@@ -1,0 +1,162 @@
+import { createHash } from 'node:crypto';
+import { automationWireId, exactAutomationId } from './automation-policy.mjs';
+import { rewardData } from './missing-rewards.mjs';
+import { formationSignature } from './saved-lineups.mjs';
+
+const orders = { 2:[[1,2],[2,1]], 3:[[1,2,3],[1,3,2],[2,1,3],[3,2,1],[2,3,1],[3,1,2]] };
+const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const positive = n => Number.isSafeInteger(n) && n > 0;
+const actor = player => [player.worldId, player.playerId].map(exactAutomationId);
+const orderKey = player => 'league-order:' + actor(player).join(':');
+export async function readLeagueInfo(client) {
+  const response = await client.request('LeagueInfoRequest', {}, 'LeagueInfoResponse', 8000);
+  return { ...rewardData(response), ownFormations:response?.ownFormations };
+}
+
+export function leagueOrderState(config, player, info) {
+  const role = actor(player);
+  if (!role.every(Boolean) || exactAutomationId(info.mine?.playerId) !== role[1] || !positive(info.settleTime))
+    throw Error('积分赛角色或赛期待同步');
+  const count = config?.tables?.LeagueDanCfg?.data?.find(row => row.dan === info.roomDan)?.teamCount;
+  const teams = [...(info.ownFormations ?? [])].sort((a,b) => a.index-b.index);
+  if (!orders[count] || teams.length !== count || teams.some((row,i) => row.index !== i+1 || !row.heroPositions?.length))
+    throw Error('请先在游戏中配齐积分赛队伍');
+  const signatures = teams.map(formationSignature);
+  if (new Set(signatures).size !== count) throw Error('积分赛队伍无法逐队区分');
+  const token = createHash('sha256').update(JSON.stringify([role, info.settleTime, signatures])).digest('hex');
+  return { role, settle:info.settleTime, teams, signatures, token };
+}
+
+function powerOrder(own, rival) {
+  let best;
+  for (const order of orders[own.length]) {
+    const wins = order.filter((index, slot) => own[index - 1] > rival[slot]).length;
+    const moves = order.filter((index, slot) => index !== slot + 1).length;
+    if (!best || wins > best.wins || wins === best.wins && moves < best.moves) best = { order, wins, moves };
+  }
+  return best;
+}
+
+export async function compareLeagueOrders(client, config, player, info, candidates) {
+  let lineup;
+  try { lineup = leagueOrderState(config,player,info); }
+  catch (error) { return { reason:error.message, pending:true }; }
+  if (!candidates.length) return { reason:'当前没有符合战力条件的对手' };
+  const end = Date.now() + 6000;
+  const read = (name, body) => client.request(name+'Request', body, name+'Response',
+    Math.max(1, Math.min(2500, end-Date.now()))).then(rewardData);
+  try {
+    const roster = (await read('AllHero',{})).heroes;
+    const power = new Map((roster ?? []).map(hero => [hero.heroId,hero.power]));
+    const own = lineup.teams.map(team => {
+      const values = team.heroPositions.map(slot => power.get(slot.heroId));
+      return values.every(positive) ? values.reduce((sum, n) => sum+n,0) : null;
+    });
+    if (!own.every(positive)) return { reason:'本方分队战力待同步', pending:true };
+    let best = null, compared = 0;
+    const eligible = [...new Map(candidates.map(row => [exactAutomationId(row.playerId), row])).entries()].filter(([id]) => id);
+    for (const [id, row] of eligible.slice(0, 5)) {
+      if (Date.now() >= end) break;
+      const response = await read('LeagueOtherFormation',{ playerId:automationWireId(id) }).catch(()=>null);
+      const rival = response?.formation?.map(team => team.power);
+      if (rival?.length !== own.length || !rival.every(positive)) continue;
+      compared++;
+      const proposal = { ...powerOrder(own,rival), id, name:row.nickname, own, rival, token:lineup.token, signatures:lineup.signatures };
+      if (!best || proposal.wins > best.wins || proposal.wins === best.wins && proposal.moves < best.moves) best = proposal;
+      if (best.wins === own.length && !best.moves) break;
+    }
+    return best ? { best, compared, total:eligible.length }
+      : { reason:'对手分队战力待同步', pending:true };
+  } catch { return { reason:'分队战力读取未完成', pending:true }; }
+}
+
+const stillOnSeason = (old, fresh) => same(old.role, fresh.role) && old.settle === fresh.settle;
+const permute = (values, order) => order.map(index => values[index-1]);
+
+async function writeOrder(client, config, player, original, order, allowed) {
+  const expected = permute(original.signatures, order);
+  let failure;
+  try {
+    await client.request('LeagueFormationSequenceRequest', { index:order }, 'LeagueFormationResponse', 8000,
+      { beforeSend: allowed });
+  } catch (error) {
+    if (error.notSent || error.prompt && error.request === 'LeagueFormationSequenceRequest') throw error;
+    failure = error;
+  }
+  if (!allowed()) throw Error('积分赛连接已变化，队序待核对');
+  const after = leagueOrderState(config,player,await readLeagueInfo(client));
+  if (!allowed() || !stillOnSeason(original,after) || !same(after.signatures,expected))
+    throw failure ?? Error('游戏尚未确认目标队序');
+  return after;
+}
+
+// 与主阵容的恢复规则一致，只恢复本工具切换过且后来未被改动的完整队序。
+export async function recoverLeagueOrder(client, config, player, ledger, allowed = () => client.connected) {
+  const key = orderKey(player), record = ledger.keyRecords()[key];
+  if (!record) return;
+  if (!allowed()) throw Error('积分赛队序待恢复');
+  const current = leagueOrderState(config,player,await readLeagueInfo(client));
+  if (!allowed()) throw Error('积分赛队序待恢复');
+  const previous = record.details;
+  if (stillOnSeason(previous,current) && same(current.signatures,previous.temporary) && previous.restore) {
+    const order = previous.signatures.map(signature => current.signatures.indexOf(signature)+1);
+    if (order.some(index => index < 1)) throw Error('无法确认原积分赛队序');
+    await writeOrder(client,config,player,current,order,allowed);
+  }
+  // 赛期变化或完整阵容不再匹配时保留游戏中的新阵容。
+  if (ledger.keyRecords()[key]?.id === record.id) ledger.cancel({ id:record.id });
+}
+
+function reserveOrder(ledger, player, original, order, restore) {
+  return ledger.reserve({}, {}, {}, { uniqueKey:orderKey(player),
+    details:{ kind:'leagueOrder', role:original.role, settle:original.settle, signatures:original.signatures,
+      temporary:permute(original.signatures,order), restore } });
+}
+
+export async function withLeagueOrder(client,config,player,ledger,proposal,allowed,canRestore,work) {
+  const before = leagueOrderState(config,player,await readLeagueInfo(client));
+  if (!allowed() || before.token !== proposal.token) throw Error('积分赛队序已变化，请重新核对');
+  if (!proposal.moves) return work(before);
+  reserveOrder(ledger,player,before,proposal.order,true);
+  try {
+    const sorted = await writeOrder(client,config,player,before,proposal.order,allowed);
+    if (!allowed()) throw Error('积分赛设置已变化，取消挑战');
+    return await work(sorted);
+  } finally {
+    await recoverLeagueOrder(client,config,player,ledger,canRestore);
+  }
+}
+
+function orderView(config, state) {
+  const names = new Map(config?.tables?.HeroCfg?.data?.map(row => [row.id,row.name]));
+  return { token:state.token, teams:state.teams.map(team => team.heroPositions.map(slot => names.get(slot.heroId) || slot.heroId)) };
+}
+
+export async function readLeagueTeamOrder(client, config, player, ledger) {
+  const level = config?.tables?.ModuleOpenCfg?.data?.find(row => row.moduleId === '跨服积分赛')?.playerLevel;
+  if (!positive(level) || !(player.level >= level)) throw Error('跨服积分赛尚未开放');
+  return { ...orderView(config,leagueOrderState(config,player,await readLeagueInfo(client))),
+    recoveryPending:ledger.hasKey(orderKey(player)) };
+}
+
+export async function moveLeagueTeam(client, config, player, ledger, payload, allowed) {
+  const level = config?.tables?.ModuleOpenCfg?.data?.find(row => row.moduleId === '跨服积分赛')?.playerLevel;
+  if (!positive(level) || !(player.level >= level)) throw Error('跨服积分赛尚未开放');
+  await recoverLeagueOrder(client,config,player,ledger,allowed);
+  const before = leagueOrderState(config,player,await readLeagueInfo(client));
+  if (!allowed() || before.token !== payload.token) throw Error('积分赛队序已变化，请重新读取');
+  const { from, to } = payload;
+  if (![from,to].every(index => positive(index) && index <= before.teams.length) || Math.abs(from-to) !== 1)
+    throw Error('请选择相邻的两支队伍');
+  const order = [...orders[before.teams.length][0]];
+  [order[from-1],order[to-1]] = [to,from];
+  const ticket = reserveOrder(ledger,player,before,order,false);
+  try {
+    const after = await writeOrder(client,config,player,before,order,allowed);
+    ledger.cancel(ticket);
+    return orderView(config,after);
+  } catch (error) {
+    if (error.notSent || error.prompt && error.request === 'LeagueFormationSequenceRequest') ledger.cancel(ticket);
+    throw error;
+  }
+}

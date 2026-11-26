@@ -1,0 +1,404 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { createResourceUpdateController, syncResources } from '../src/resource-updater.mjs';
+import { activeResources } from '../src/resource-store.mjs';
+import { loadMapAsset } from '../src/world.mjs';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-resource-sync-'));
+const cacheRoot = path.join(root, 'work/cdn');
+const resources = path.join(cacheRoot, 'resources');
+const previousHome = os.homedir, previousOverride = process.env.CW_CONFIG_PACK;
+const previousData = process.env.CW_DATA_DIR;
+process.env.CW_DATA_DIR = path.join(root, 'data');
+let passed = 0;
+const test = async (name, work) => { await work(); passed++; console.log('通过：' + name); };
+const cdn = { revision: 1, release: 1, transform: null, requests: [] };
+const fixed = path.join(root, 'fixed.json'), local = path.join(cacheRoot, 'config_cn_pack.json');
+const wechat = path.join(root, 'AppData/Roaming/Tencent/xwechat/radium/users/fixture/applet/local/wx2ea52a972ea18e5e/usr/gamecaches/config_cn/123.json');
+
+function configPack(label) {
+  const tables = {
+    ResourceCfg: [{ id: 'GOLD', show_name: '金币' }], ItemCfg: [{ id: '汽油' }],
+    ModuleOpenCfg: [{ moduleId: '世界', playerLevel: 16 }], WorldParamCfg: [{ paramName: '耐久', paramValue: 100 }],
+    WorldScenarioCfg: [{ id: 1 }, { id: 2 }], StageCfg: [{ stage: 1, playerLevel: 1 }],
+    BuildingProduceCfg: [{ buildType: '材料厂', itemId: '布匹', unlockLevel: 1, produceTime: 300, costItem: [['碎布', 20]] }],
+    FarmlandPlantCfg: [{ id: '小麦', time: 300, produceNum: 10, material: ['小麦种子', 1] }],
+    MuseumExpeditionStageCfg: [{ stageId: 1, exploreTime: 300 }],
+    MuseumExploreTimeFactorCfg: [{ factor: 1, playerLevel: 15 }],
+    MuseumExpeditionTeamCfg: [{ teamCount: 1, playerLevel: 15 }],
+    MarkerCfg: [{ label }],
+  };
+  for (const id of [1, 2]) {
+    tables[id + '_CityCfg'] = [{ id: 1, guildIndex: 7 }, { id: 2, guildIndex: 8 }];
+    tables[id + '_AttackCityConsumeCfg'] = [{ dist: 1, cost: cdn.revision * 0.4 }];
+  }
+  for (let i = 0; i < 100; i++) tables['Extra' + i] = [];
+  return Object.entries(tables).map(([name, data], index) => [index, name, { data }]);
+}
+
+const mapPack = () => [null, null, null, null, null, [[0, 'map', {
+  mapInfo: { width: 2, height: 2, tileWidth: 100 * cdn.revision, tileHeight: 75 },
+  mapData: [1001, 1002, 1001, 1002], cityInfo: { 1: { gridIdx: 0 }, 2: { gridIdx: 1 } },
+}]]];
+const responses = [
+  [/\/1\.14\.5\/version\.manifest$/, () => ({ version: '1.14.5.' + cdn.release,
+    bundleVers: { config_cn: 'cfg' + cdn.revision, world_map: 'map' + cdn.revision } })],
+  [/\/config_cn\/config\.cfg\d+\.json$/, () => ({
+    packs: { abconfig: [0] }, uuids: ['abconfig'], versions: { import: [0, 'p' + cdn.revision] },
+  })],
+  [/\/config_cn\/import\/ab\/abconfig\.p\d+\.json$/, () => configPack('同步 ' + cdn.revision)],
+  [/\/world_map\/config\.map\d+\.json$/, () => ({
+    paths: { 0: ['world_map1', 0], 1: ['world_map2', 0] },
+    types: ['cc.JsonAsset'], uuids: ['abmap1', 'abmap2'], versions: { import: [0, 'm' + cdn.revision, 1, 'm' + cdn.revision] },
+  })],
+  [/\/world_map\/import\/ab\/abmap[12]\.m\d+\.json$/, mapPack],
+];
+async function fetchImpl(url, options) {
+  assert.equal(new URL(url).hostname, 'dhyaoj-cdn.khlgamen.com');
+  assert.equal(options.redirect, 'error');
+  const pathname = new URL(url).pathname;
+  cdn.requests.push(pathname);
+  const found = responses.find(([pattern]) => pattern.test(pathname));
+  assert.ok(found, '未声明的 CDN 资源路径');
+  const data = found[1]();
+  return cdn.transform?.(pathname, data) ?? new Response(JSON.stringify(data));
+}
+const sync = () => syncResources({ root: resources, fetchImpl });
+const readPointer = () => fs.readFileSync(path.join(resources, 'active.json'), 'utf8');
+const marker = config => config.tables.MarkerCfg.data[0].label;
+
+try {
+  fs.mkdirSync(path.join(root, 'src'));
+  for (const name of ['config.mjs', 'resource-store.mjs', 'wechat-resource-paths.mjs'])
+    fs.copyFileSync(new URL('../src/' + name, import.meta.url), path.join(root, 'src', name));
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  fs.mkdirSync(path.dirname(wechat), { recursive: true });
+  fs.writeFileSync(local, JSON.stringify(configPack('项目副本')));
+  fs.utimesSync(local, 1000, 1000);
+  fs.writeFileSync(wechat, JSON.stringify([...configPack('微信'), 'x'.repeat(1_000_000)]));
+  fs.writeFileSync(fixed, JSON.stringify(configPack('指定')));
+  const before = [fixed, local, wechat].map(file => fs.readFileSync(file));
+  os.homedir = () => root;
+  delete process.env.CW_CONFIG_PACK;
+  const { findConfigPack, findLocalConfigPack, getConfig, resourceVersionView } =
+    await import(pathToFileURL(path.join(root, 'src/config.mjs')));
+
+  await test('只读状态默认无后台更新，按现有方式使用较新的微信缓存', () => {
+    assert.equal(resourceVersionView().source, 'wechat');
+    assert.equal(resourceVersionView().backgroundEnabled, false);
+    assert.equal(resourceVersionView().managed, null);
+    assert.equal(marker(getConfig()), '微信');
+    assert.equal(cdn.requests.length, 0);
+  });
+
+  await test('指定文件继续优先，手动同步完整配置和地图，不碰本地或微信缓存', async () => {
+    process.env.CW_CONFIG_PACK = fixed;
+    assert.equal((await sync()).maps, 2);
+    assert.equal(cdn.requests.length, 6);
+    assert.equal(findConfigPack(), fixed);
+    assert.equal(marker(getConfig()), '指定');
+    assert.equal(resourceVersionView().source, 'specified');
+    assert.equal(resourceVersionView().managed.version, '1.14.5.1');
+    assert(!JSON.stringify(resourceVersionView()).includes(root));
+    delete process.env.CW_CONFIG_PACK;
+    assert.equal(findLocalConfigPack(), wechat);
+    assert.equal(findConfigPack(), activeResources(resources).configFile);
+    assert.equal(marker(getConfig()), '同步 1');
+  });
+
+  await test('场景 202 复用地图 2，下载只做一次，城市与费用仍按场景核对', async () => {
+    const target = path.join(root,'resource-alias');
+    const before = cdn.requests.length;
+    let badCities = false;
+    cdn.transform = (pathname, data) => {
+      if (!pathname.includes('/abconfig.')) return;
+      data.find(row=>row[1]==='WorldScenarioCfg')[2].data.push({id:202,map:'world_map2'});
+      data.push([1001,'202_CityCfg',{data:[{id:1,guildIndex:9},{id:badCities ? 3 : 2,guildIndex:10}]}],
+        [1002,'202_AttackCityConsumeCfg',{data:[{dist:1,cost:0.8}]}]);
+    };
+    try {
+      const update = () => syncResources({root:target,fetchImpl});
+      assert.equal((await update()).maps,3);
+      const active = activeResources(target);
+      assert.deepEqual(active.scenarios,[1,2,202]);
+      assert.equal(cdn.requests.slice(before).filter(url=>url.includes('/abmap2.')).length,1);
+      assert.notEqual(active.mapFiles[2],active.mapFiles[202]);
+      assert.deepEqual(fs.readFileSync(active.mapFiles[2]),fs.readFileSync(active.mapFiles[202]));
+      assert.equal((await loadMapAsset(202,active)).scenarioId,202);
+      badCities = true;
+      cdn.revision = cdn.release = 2;
+      await assert.rejects(update(),/场景 202 地图与城市配置不匹配/);
+      assert.equal(activeResources(target).generation,active.generation);
+    } finally {
+      cdn.revision = cdn.release = 1;
+      cdn.transform = null;
+    }
+  });
+
+  await test('第二张地图下载失败、城市坐标不匹配和配置缺表时保留正在使用的一套', async () => {
+    const original = readPointer();
+    cdn.revision = cdn.release = 2;
+    for (const transform of [
+      name => name.includes('/abmap2.') ? new Response('暂时不可用', { status: 503 }) : undefined,
+      (name, data) => { if (name.includes('/abmap2.')) data[5][0][2].cityInfo[2].gridIdx = 0; },
+      (name, data) => { if (name.includes('/abconfig.')) data.find(row => row[1] === 'StageCfg')[2].data = []; },
+      (name, data) => { if (name.includes('/abconfig.')) data.find(row => row[1] === 'BuildingProduceCfg')[2].data[0].costItem = [['碎布', '无效']]; },
+      (name, data) => { if (name.endsWith('manifest')) data.bundleVers.world_map = '../other'; },
+      name => name.endsWith('manifest') ? new Response('坏 JSON') : undefined,
+    ]) {
+      cdn.transform = transform;
+      await assert.rejects(sync());
+      assert.equal(readPointer(), original);
+      assert.equal(marker(getConfig()), '同步 1');
+    }
+    cdn.transform = null;
+  });
+
+  await test('同步成功后当前版本原子切换，持有旧配置的任务仍读旧地图', async () => {
+    const old = getConfig();
+    assert.equal((await loadMapAsset(1, old.resources)).tileWidth, 100);
+    assert.equal((await sync()).version, '1.14.5.2');
+    const current = getConfig();
+    assert.equal(marker(current), '同步 2');
+    assert.equal((await loadMapAsset(1, current.resources)).tileWidth, 200);
+    assert.equal((await loadMapAsset(2, old.resources)).tileWidth, 100);
+    await assert.rejects(loadMapAsset(3, current.resources), /缺少场景 3/);
+    assert.equal(resourceVersionView().managed.mapVersion, 'map2');
+    const count = cdn.requests.length;
+    assert.equal((await sync()).status, 'current');
+    assert.equal(cdn.requests.length, count + 1);
+    assert.deepEqual([fixed, local, wechat].map(file => fs.readFileSync(file)), before);
+  });
+
+  await test('同一版本资源被改动时重新下载并校验，补回成套版本', async () => {
+    const original = activeResources(resources);
+    fs.writeFileSync(original.mapFiles[2], '{}');
+    assert.equal((await sync()).status, 'updated');
+    assert.notEqual(activeResources(resources).generation, original.generation);
+    assert.equal((await loadMapAsset(2, getConfig().resources)).tileWidth, 200);
+  });
+
+  await test('网页与命令行并发时，后发布的旧清单不能覆盖已生效的新资源', async () => {
+    let releaseMap, enteredMap;
+    const blocked = new Promise(resolve => { releaseMap = resolve; });
+    const entered = new Promise(resolve => { enteredMap = resolve; });
+    cdn.revision = cdn.release = 3;
+    cdn.transform = (url, data) => {
+      if (!url.includes('/abmap2.')) return;
+      enteredMap();
+      return blocked.then(() => new Response(JSON.stringify(data)));
+    };
+    const older = sync();
+    const stale = assert.rejects(older, /另一项同步更新/);
+    try {
+      await Promise.race([entered, older]);
+      cdn.transform = null;
+      cdn.revision = cdn.release = 4;
+      assert.equal((await sync()).version, '1.14.5.4');
+    } finally { releaseMap(); }
+    await stale;
+    assert.equal(activeResources(resources).version, '1.14.5.4');
+  });
+
+  await test('管理员才能读取和同步资源，手动同步共用任务且失败保留旧版本', async () => {
+    const { createConsole } = await import('../src/server.mjs');
+    const { GameClient } = await import('../src/client.mjs');
+    const { saveStore } = await import('../src/accounts.mjs');
+    const { defaultSettings, saveAutomationSettings } = await import('../src/automation-settings.mjs');
+    const { initializeAdmin } = await import('../src/system-auth-store.mjs');
+    const password = 'Resource-sync-test-only-2026';
+    await initializeAdmin(process.env.CW_DATA_DIR, 'resource-admin', password);
+    const oldConnect = GameClient.prototype.connect;
+    let calls = 0, attemptedConnection = 0, enableFailure = false;
+    GameClient.prototype.connect = async () => {
+      attemptedConnection++;
+      throw new Error('资源同步不应连接游戏');
+    };
+    saveStore({ activeId: 'resource-test', accounts: [{ id: 'resource-test', label: '资源回归账号', source: 'mitm',
+      url: 'ws://invalid.invalid', login: {}, automation: { enabled: false } }] });
+    const settings = defaultSettings();
+    settings.reconnect.intervalSeconds = 17;
+    saveAutomationSettings('resource-test', settings, { revision: 0 });
+    const settingsFile = path.join(process.env.CW_DATA_DIR, 'automation-settings.json');
+    const initialConfig = fs.readFileSync(settingsFile);
+    let starter;
+    const whenStarted = new Promise(resolve => { starter = resolve; });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let receivedSecond, syncing = false, posts = 0;
+    const secondReceived = new Promise(resolve => { receivedSecond = resolve; });
+    const app = createConsole({ port: 0, async resourceSync() {
+      calls++;
+      starter();
+      if (calls === 1) await gate;
+      if (enableFailure) throw new Error('场景地图校验失败');
+      return { status: 'current', version: '1.14.5.4', maps: 2 };
+    } });
+    app.server.on('request', req => {
+      if (syncing && req.method === 'POST' && req.url === '/api/resources/sync' && ++posts === 2)
+        req.on('end', receivedSecond);
+    });
+    try {
+      await app.listen();
+      const origin = 'http://127.0.0.1:' + app.server.address().port;
+      const markup = await (await fetch(origin)).text();
+      const general = markup.split('<section id="tab-general"')[1]?.split('</main>')[0] ?? '';
+      const account = markup.split('<section id="tab-account"')[1]?.split('<section id="tab-general"')[0] ?? '';
+      assert.match(general, /id="account-reconnect"/);
+      assert.match(general, /id="admin-resource-panel" hidden=""/);
+      assert.match(general, /id="resource-version-sync"/);
+      assert.match(general, /id="resource-auto-update"/);
+      assert.doesNotMatch(account, /id="(?:account-reconnect|resource-version-sync)"/);
+      assert.match(markup, /'#account-reconnect': \['general'/);
+      assert.match(markup, /'#config-group-reconnect': \['general'/);
+      assert.match(markup, /'#resource-version': \['general'/);
+      const login = async username => {
+        const response = await fetch(origin + '/api/auth/login', { method: 'POST',
+          headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ username, password }) });
+        assert.equal(response.status, 200);
+        return { origin, cookie: response.headers.get('set-cookie').split(';')[0],
+          'x-system-csrf': (await response.json()).csrf, 'content-type': 'application/json' };
+      };
+      const admin = await login('resource-admin');
+      const added = await fetch(origin + '/api/system/users', { method: 'POST', headers: admin,
+        body: JSON.stringify({ username: 'resource-member', displayName: '资源验收用户', password, role: 'member' }) });
+      assert.equal(added.status, 201);
+      const member = await login('resource-member');
+      const version = headers => fetch(origin + '/api/resources', { headers });
+      assert.equal((await version({})).status, 401);
+      assert.equal((await version(member)).status, 403);
+      const initialVersionResponse = await version(admin);
+      assert.equal(initialVersionResponse.status, 200);
+      const initialVersion = await initialVersionResponse.json();
+      assert.equal(initialVersion.backgroundEnabled, false);
+      assert.equal(initialVersion.background.blockedReason, '');
+      const toggle = (headers, enabled = true) => fetch(origin + '/api/resources/auto-update', {
+        method: 'POST', headers, body: JSON.stringify({ confirm: true, enabled }),
+      });
+      assert.equal((await toggle(member)).status, 403);
+      assert.equal((await toggle(admin, 'true')).status, 400);
+      assert.equal(calls, 0);
+      const post = (body = { confirm: true }, headers = {}) => fetch(origin + '/api/resources/sync', {
+        method: 'POST', body: JSON.stringify(body), headers: { ...admin, ...headers },
+      });
+      assert.equal((await post({}, {})).status, 400);
+      assert.equal((await post({ confirm: true }, { origin: 'http://unrelated.invalid' })).status, 403);
+      assert.equal((await post({ confirm: true }, { 'x-system-csrf': '' })).status, 403);
+      assert.equal((await post({ confirm: true }, { 'content-type': 'text/plain' })).status, 400);
+      assert.equal((await post({ confirm: true }, member)).status, 403);
+      assert.equal((await post({ confirm: true }, { cookie: '' })).status, 401);
+      assert.equal(calls, 0);
+      syncing = true;
+      const first = post({ confirm: true }, { origin });
+      await whenStarted;
+      const second = post({ confirm: true }, { origin });
+      await secondReceived;
+      release();
+      const responses = await Promise.all([first, second]);
+      assert(responses.every(response => response.ok));
+      const payloads = await Promise.all(responses.map(response => response.json()));
+      assert.deepEqual(payloads[0], payloads[1]);
+      assert.equal(payloads[0].result.version, '1.14.5.4');
+      assert.deepEqual(payloads[0].resources.managed, initialVersion.managed);
+      assert.equal(payloads[0].resources.backgroundEnabled, false);
+      assert(Number.isFinite(payloads[0].resources.background.lastCheckedAt));
+      assert.equal(calls, 1);
+      enableFailure = true;
+      const failure = await post();
+      assert.equal(failure.status, 400);
+      assert.match((await failure.json()).error, /校验失败/);
+      const afterFailure = await (await version(admin)).json();
+      assert.deepEqual(afterFailure.managed, initialVersion.managed);
+      assert.equal(afterFailure.source, initialVersion.source);
+      assert.match(afterFailure.background.error, /校验失败/);
+      enableFailure = false;
+      const enabled = await toggle(admin);
+      assert.equal(enabled.status, 200);
+      assert.equal((await enabled.json()).backgroundEnabled, true);
+      const scheduled = await (await version(admin)).json();
+      assert(Number.isFinite(scheduled.background.nextCheckAt));
+      assert.equal(calls, 3);
+      const disabled = await toggle(admin, false);
+      assert.equal(disabled.status, 200);
+      assert.equal((await disabled.json()).background.nextCheckAt, null);
+      assert.equal(attemptedConnection, 0);
+      assert.equal(app.sessions.size, 0);
+      assert.deepEqual(fs.readFileSync(settingsFile), initialConfig);
+    } finally {
+      release();
+      app.server.closeAllConnections();
+      await app.close();
+      GameClient.prototype.connect = oldConnect;
+    }
+  });
+  await test('后台更新持久化启停，手动同步复用当前检查，失败后仍按周期检查', async () => {
+    const file = path.join(root, 'resource-update-check.json');
+    const timers = new Map();
+    let calls = 0, time = 1000, behavior = 'current', cancelled = false;
+    const options = { file, now: () => time,
+      setTimer(fn, delay) { const handle = Symbol(); timers.set(handle, { fn, delay }); return handle; },
+      clearTimer: handle => timers.delete(handle),
+      async sync({ signal }) {
+        calls++;
+        if (behavior === 'failed') throw Error('资源包未通过校验');
+        if (behavior === 'waiting') await new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => { cancelled = true; reject(signal.reason); }, { once:true });
+        });
+        return { status: 'current', version: '1.14.5.4' };
+      },
+    };
+    function fireNext() {
+      assert.equal(timers.size, 1);
+      const [[id, next]] = timers;
+      assert.equal(next.delay, 30 * 60_000);
+      timers.delete(id);
+      time += next.delay;
+      next.fn();
+    }
+    let updater = createResourceUpdateController(options);
+    try {
+      updater.start();
+      await nextTurn();
+      assert.equal(calls, 0);
+      updater.setEnabled(true);
+      await updater.check();
+      assert.equal(calls, 1);
+      assert.equal(updater.view().nextCheckAt, time + 30 * 60_000);
+      const blocked = createResourceUpdateController({ ...options, blockedReason: '已指定配置文件' });
+      blocked.start();
+      assert.equal(blocked.view().active, false);
+      assert.throws(() => blocked.setEnabled(true), /已指定配置文件/);
+      await blocked.close();
+      behavior = 'failed';
+      fireNext();
+      await nextTurn();
+      assert.match(updater.view().error, /未通过校验/);
+      assert.equal(updater.view().nextCheckAt, time + 30 * 60_000);
+      await updater.close();
+      assert.equal(timers.size, 0);
+      updater = createResourceUpdateController(options);
+      assert.equal(updater.view().enabled, true);
+      behavior = 'waiting';
+      updater.start();
+      await nextTurn();
+      assert.equal(calls, 3);
+      updater.setEnabled(false);
+      await nextTurn();
+      assert.equal(cancelled, true);
+      assert.equal(timers.size, 0);
+      assert.equal(createResourceUpdateController(options).view().enabled, false);
+    } finally { await updater.close(); }
+  });
+} finally {
+  os.homedir = previousHome;
+  if (previousOverride === undefined) delete process.env.CW_CONFIG_PACK;
+  else process.env.CW_CONFIG_PACK = previousOverride;
+  if (previousData === undefined) delete process.env.CW_DATA_DIR;
+  else process.env.CW_DATA_DIR = previousData;
+  fs.rmSync(root, { recursive: true, force: true });
+}
+console.log('配置与地图成套同步专项 ' + passed + '/' + passed + ' 通过');

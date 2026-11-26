@@ -1,0 +1,402 @@
+function lineupEditorMessage(message, error = false) {
+  showFeedback('lineup-editor', message, error ? 'error' : 'info');
+}
+
+function lineupEditorButton(label) {
+  const button = smallButton(label);
+  button.type = 'button';
+  return button;
+}
+
+function lineupEditorShell(label) {
+  const form = clear($('lineup-form'));
+  form.onsubmit = null;
+  const header = el('header', 'lineup-editor-header');
+  const title = el('h3', '', label); title.id = 'lineup-editor-title'; title.tabIndex = -1;
+  const actions = el('div', 'lineup-header-actions');
+  const close = lineupEditorButton('关闭'); close.onclick = closeLineupEditor;
+  actions.append(close); header.append(title, actions);
+  const body = el('div', 'lineup-editor-body');
+  const footer = el('div', 'lineup-editor-footer'); footer.hidden = true;
+  form.append(header, body, footer);
+  return { form, title, actions, close, body, footer };
+}
+
+function lineupEditorField(label, control) {
+  const field = el('label', 'lineup-editor-field');
+  field.append(el('span', '', label), control);
+  return field;
+}
+
+function lineupPortrait(hero, size) {
+  const portrait = el('span', 'lineup-portrait');
+  portrait.dataset.quality = hero.quality ?? '';
+  portrait.setAttribute('aria-hidden', 'true');
+  portrait.append(iconEl(hero.icon, size, hero.name));
+  const image = portrait.querySelector('img');
+  if (image) image.draggable = false;
+  return portrait;
+}
+
+const lineupPositionKey = ({ x, y }) => `${x},${y}`;
+
+function paintLineupBoard(board, positions, heroPositions, heroes, createSlot) {
+  const focused = board.contains(document.activeElement) ? document.activeElement.dataset.position : null;
+  clear(board);
+  const minX = Math.min(0, ...positions.map(p => p.x - 1)), maxX = Math.max(6, ...positions.map(p => p.x + 1));
+  const minY = Math.min(0, ...positions.map(p => p.y)), maxY = Math.max(6, ...positions.map(p => p.y));
+  for (const [index, position] of positions.entries()) {
+    const key = lineupPositionKey(position);
+    const placement = heroPositions.find(item => lineupPositionKey(item.pos) === key);
+    const hero = placement && (heroes.get(placement.heroId) ?? { name: placement.heroId });
+    const slot = createSlot ? createSlot(position, placement) : el('div');
+    slot.classList.add('lineup-slot');
+    slot.dataset.position = key;
+    slot.style.left = ((position.x - minX) / (maxX - minX) * 100) + '%';
+    slot.style.top = (10 + (maxY - position.y) / (maxY - minY) * 80) + '%';
+    const label = '阵位 ' + (index + 1) + ' · ' + (hero?.name ?? '空位');
+    if (createSlot) slot.setAttribute('aria-label', label);
+    else slot.title = label;
+    if (hero) slot.append(lineupPortrait(hero, 38), el('span', 'lineup-slot-name', hero.name));
+    else slot.append(el('span', 'lineup-slot-empty', '空位'));
+    board.append(slot);
+    if (key === focused) slot.focus({ preventScroll: true });
+  }
+}
+
+function lineupGuidePanel(data, applyGuide) {
+  const panel = el('section', 'lineup-guides');
+  const { entries = [], reason } = data.recommendations ?? {};
+  if (!entries.length) {
+    panel.append(el('p', 'dim', reason || '游戏内攻略阵容尚未同步'));
+    return panel;
+  }
+  const filterControl = component('ui-select');
+  const filter = filterControl.querySelector('select');
+  filter.add(new Option('全部', ''));
+  for (const category of new Set(entries.flatMap(entry => entry.categories))) filter.add(new Option(category, category));
+  const tools = el('div', 'lineup-guide-tools');
+  const search = el('input', 'config-input');
+  search.type = 'search';
+  search.placeholder = '搜索搭配、英雄或阵型';
+  search.setAttribute('aria-label', search.placeholder);
+  tools.append(lineupEditorField('攻略用途', filterControl), search);
+  const list = el('div', 'lineup-guide-list');
+  panel.append(tools, list);
+  let limit = 6;
+
+  function paint() {
+    clear(list);
+    const query = search.value.trim().toLocaleLowerCase();
+    const matches = entries.filter(entry => (!filter.value || entry.categories.includes(filter.value)) &&
+      (!query || [...entry.labels, entry.formationName, ...entry.members.map(hero => hero.name)]
+        .some(name => name?.toLocaleLowerCase().includes(query))));
+    if (!matches.length) list.append(el('p', 'dim', '没有符合条件的阵容'));
+    for (const entry of matches.slice(0, limit)) {
+      const row = el('article', 'lineup-guide');
+      const head = el('div', 'lineup-guide-head');
+      const label = el('div'); label.append(el('strong', '', entry.labels[0]), el('span', 'dim', ' · ' + entry.formationName));
+      head.append(label);
+      if (entry.draft) {
+        const fill = lineupEditorButton('填入草稿');
+        fill.onclick = () => applyGuide(entry);
+        head.append(fill);
+      }
+      const heroes = el('ul', 'lineup-guide-heroes');
+      for (const hero of entry.members) {
+        const member = el('li');
+        member.append(lineupPortrait(hero, 30), el('span', 'lineup-guide-hero-name', hero.name));
+        const details = [hero.role, hero.owned ? '' : '未拥有'].filter(Boolean).join(' · ');
+        if (details) member.append(el('small', 'dim', details));
+        heroes.append(member);
+      }
+      row.append(head, heroes);
+      const condition = [entry.missing.length ? '缺 ' + entry.missing.join('、') : '', entry.reason,
+        entry.draft ? entry.fallback : ''].filter(Boolean).join(' · ');
+      if (condition) row.append(el('p', 'dim lineup-guide-condition', condition));
+      const detail = el('details', 'lineup-guide-detail');
+      detail.append(el('summary', '', entry.petAdvice.length ? '站位与海兽建议' : '查看站位'));
+      detail.ontoggle = () => {
+        if (!detail.open || detail.children.length > 1) return;
+        const formation = data.formations.find(item => item.presetId === entry.preview.presetId);
+        const board = el('div', 'lineup-board lineup-board-preview');
+        paintLineupBoard(board, formation?.positions ?? [], entry.preview.heroPositions, new Map(entry.members.map(hero => [hero.heroId, hero])));
+        detail.append(board);
+        for (const tip of entry.petAdvice) detail.append(el('p', 'dim', tip));
+      };
+      row.append(detail); list.append(row);
+    }
+    if (matches.length > limit) {
+      const more = lineupEditorButton('显示更多阵容');
+      more.onclick = () => { limit += 6; paint(); };
+      list.append(more);
+    }
+  }
+  filter.onchange = search.oninput = () => { limit = 6; paint(); };
+  paint();
+  return panel;
+}
+
+function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEditor) {
+  const editorTitle = fleetEditor?.title ?? (preset ? '编辑阵容' : '新建阵容');
+  const heroes = new Map(data.heroes.map(hero => [hero.heroId, hero]));
+  const formations = new Map(data.formations.map(formation => [formation.presetId, formation]));
+  const initial = data.formations.find(formation => formation.unlocked);
+  const active = formations.get(data.formation.presetId);
+  const initialFormation = preset?.formation ?? {
+    presetId: active?.unlocked ? active.presetId : initial?.presetId, petUid: '0', heroPositions: [],
+  };
+  const draft = structuredClone(stored?.formation ?? initialFormation);
+  let selectedHero = null, selectedPosition = null, inGuides = false;
+  let editorScroll = stored?.scrollTop ?? 0;
+  const editor = el('section', 'lineup-editor');
+  const workspace = el('div', 'lineup-workspace');
+  const field = el('section', 'lineup-field');
+  const boardHeader = el('div', 'lineup-board-heading'), count = el('span');
+  boardHeader.append(el('strong', '', '上阵站位'), count);
+  const board = el('div', 'lineup-board');
+  const selection = el('div', 'lineup-selection');
+  const hint = el('span'); hint.setAttribute('aria-live', 'polite');
+  const remove = lineupEditorButton('下阵'); remove.hidden = true;
+  selection.append(hint, remove); field.append(boardHeader, board, selection);
+  const options = el('div', 'lineup-editor-options');
+  if (fleetEditor) options.classList.add('lineup-editor-options-fleet');
+  const formationControl = component('ui-select');
+  const formation = formationControl.querySelector('select');
+  formation.setAttribute('aria-label', '阵型');
+  for (const item of data.formations) {
+    const option = new Option(item.name + (item.unlocked ? '' : '（未解锁）'), String(item.presetId));
+    option.disabled = !item.unlocked;
+    formation.add(option);
+  }
+  if (!formations.has(draft.presetId) && draft.presetId) {
+    const unavailable = new Option('原阵型未同步', String(draft.presetId)); unavailable.disabled = true;
+    formation.add(unavailable);
+  }
+  formation.value = String(draft.presetId ?? '');
+  const effect = el('p', 'dim lineup-formation-effect');
+  const petControl = component('ui-select');
+  const pet = petControl.querySelector('select'); pet.add(new Option('不携带海兽', '0'));
+  pet.setAttribute('aria-label', '随队海兽');
+  for (const item of data.pets) pet.add(new Option(item.name, item.uid));
+  pet.value = draft.petUid;
+  if (!pet.value) {
+    const unavailable = new Option('原海兽未同步，请重新选择', draft.petUid); unavailable.disabled = true;
+    pet.add(unavailable); pet.value = draft.petUid;
+  }
+  options.append(formationControl, effect);
+  if (!fleetEditor) options.append(petControl);
+  workspace.append(field, options);
+
+  const rosterSection = el('section', 'lineup-roster-section');
+  const rosterTools = el('div', 'lineup-roster-tools');
+  const search = el('input'); search.type = 'search'; search.placeholder = '搜索英雄'; search.setAttribute('aria-label', '搜索英雄');
+  const careerControl = component('ui-select');
+  const career = careerControl.querySelector('select'); career.setAttribute('aria-label', '英雄职业'); career.add(new Option('全部职业', ''));
+  for (const role of new Set(data.heroes.map(hero => hero.career).filter(Boolean))) career.add(new Option(role, role));
+  rosterTools.append(el('h4', '', '已拥有英雄'), search, careerControl);
+  const roster = el('div', 'lineup-roster');
+  rosterSection.append(rosterTools, roster); editor.append(workspace, rosterSection);
+  const name = el('input'); name.required = true; name.maxLength = 60; name.value = stored?.name ?? preset?.name ?? '';
+  const save = component('ui-primary-button'); save.type = 'submit'; save.textContent = fleetEditor ? '保存编队' : '保存阵容'; save.classList.add('lineup-save');
+  const cancel = lineupEditorButton('取消'); cancel.onclick = closeLineupEditor;
+  const footerActions = el('div', 'lineup-footer-actions'); footerActions.append(save, cancel);
+  if (fleetEditor) shell.footer.classList.add('lineup-fleet-footer');
+  else shell.footer.append(lineupEditorField('阵容名称', name));
+  shell.footer.append(footerActions);
+  const modeButton = lineupEditorButton('推荐阵容');
+  if (!fleetEditor) shell.actions.prepend(modeButton);
+
+  function showGuides(open) {
+    if (open && !inGuides) editorScroll = shell.body.scrollTop;
+    inGuides = open;
+    shell.title.textContent = open ? '推荐阵容' : editorTitle;
+    modeButton.textContent = open ? '返回编辑' : '推荐阵容';
+    editor.hidden = open;
+    guides.hidden = !open;
+    shell.footer.hidden = open;
+    lineupEditorMessage('');
+    shell.body.scrollTop = open ? 0 : editorScroll;
+    shell.title.focus({ preventScroll: true });
+  }
+
+  const guides = fleetEditor ? null : lineupGuidePanel(data, entry => {
+    draft.presetId = entry.draft.presetId;
+    draft.heroPositions = structuredClone(entry.draft.heroPositions);
+    formation.value = String(draft.presetId);
+    if (!name.value.trim()) name.value = entry.labels[0].slice(0, 60);
+    selectedHero = selectedPosition = null;
+    showGuides(false); paint();
+    lineupEditorMessage('已填入' + (entry.fallback ? '基础阵型草稿' : '草稿'));
+  });
+  modeButton.onclick = () => showGuides(!inGuides);
+
+  function placeHero(heroId, position) {
+    if (!heroes.has(heroId)) return;
+    const from = draft.heroPositions.find(slot => slot.heroId === heroId);
+    const to = draft.heroPositions.find(slot => lineupPositionKey(slot.pos) === lineupPositionKey(position));
+    if (!from && !to && draft.heroPositions.length >= data.capacity) {
+      lineupEditorMessage('已达到上阵上限，点占用的阵位可替换', true);
+      return;
+    }
+    draft.heroPositions = draft.heroPositions.filter(slot => slot !== from && slot !== to);
+    draft.heroPositions.push({ heroId, pos: position });
+    if (from && to && from !== to) draft.heroPositions.push({ heroId: to.heroId, pos: from.pos });
+    selectedHero = selectedPosition = null;
+    lineupEditorMessage(''); paint();
+  }
+
+  function draggable(button, heroId, handle) {
+    button.classList.add('lineup-draggable');
+    let drag = null, dropSlot = null, moved = false;
+    const cancel = () => {
+      if (dropSlot) delete dropSlot.dataset.lineupDrop;
+      drag = dropSlot = null;
+    };
+    const slotAtPointer = event => {
+      const slot = document.elementFromPoint(event.clientX, event.clientY)?.closest('.lineup-slot');
+      return board.contains(slot) ? slot : null;
+    };
+    button.onpointerdown = event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      moved = false;
+      if (event.pointerType !== 'mouse' && handle && !handle.contains(event.target)) return;
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      button.setPointerCapture(event.pointerId);
+    };
+    button.onpointermove = event => {
+      if (drag?.id !== event.pointerId) return;
+      if (!moved && Math.hypot(drag.x - event.clientX, drag.y - event.clientY) < 6) return;
+      moved = true;
+      if (dropSlot) delete dropSlot.dataset.lineupDrop;
+      dropSlot = slotAtPointer(event);
+      if (dropSlot) dropSlot.dataset.lineupDrop = 'true';
+    };
+    button.onpointerup = event => {
+      if (drag?.id !== event.pointerId) return;
+      const slot = moved ? slotAtPointer(event) : null;
+      cancel();
+      if (slot) {
+        const [x, y] = slot.dataset.position.split(',').map(Number);
+        placeHero(heroId, { x, y });
+      }
+    };
+    button.onlostpointercapture = button.onpointercancel = cancel;
+    button.addEventListener('click', event => {
+      if (moved && event.detail) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, { capture: true });
+  }
+
+  function paintRoster() {
+    const focused = roster.contains(document.activeElement) ? document.activeElement.dataset.hero : null;
+    clear(roster);
+    const query = search.value.trim().toLocaleLowerCase();
+    const used = new Set(draft.heroPositions.map(slot => slot.heroId));
+    for (const hero of data.heroes) {
+      if (!hero.name.toLocaleLowerCase().includes(query) || (career.value && career.value !== hero.career)) continue;
+      const card = el('button', 'lineup-hero'); card.type = 'button'; card.dataset.hero = hero.heroId;
+      card.setAttribute('aria-pressed', String(selectedHero === hero.heroId));
+      card.setAttribute('aria-label', '选择英雄 ' + hero.name);
+      const deployed = used.has(hero.heroId);
+      const stats = hero.level + '级·' + hero.star + '星';
+      const portrait = lineupPortrait(hero, 32);
+      if (deployed) {
+        card.classList.add('is-deployed');
+        portrait.append(el('span', 'lineup-hero-deployed', '上阵'));
+      }
+      card.setAttribute('aria-description', [stats, deployed ? '已上阵' : ''].filter(Boolean).join('，'));
+      card.append(portrait, el('span', 'lineup-hero-name', hero.name), el('small', 'dim', stats));
+      draggable(card, hero.heroId, portrait);
+      card.onclick = () => {
+        if (selectedPosition) return placeHero(hero.heroId, selectedPosition);
+        selectedHero = selectedHero === hero.heroId ? null : hero.heroId;
+        paint();
+      };
+      roster.append(card);
+      if (focused === hero.heroId) card.focus({ preventScroll: true });
+    }
+    if (!roster.childElementCount) roster.append(el('p', 'dim lineup-roster-empty', '没有符合条件的英雄'));
+  }
+
+  function paint() {
+    const scrollTop = shell.body.scrollTop;
+    const definition = formations.get(draft.presetId);
+    const positions = definition?.positions ?? draft.heroPositions.map(slot => slot.pos);
+    paintLineupBoard(board, positions, draft.heroPositions, heroes, (position, placement) => {
+      const slot = el('button'); slot.type = 'button';
+      const targeted = selectedPosition && lineupPositionKey(selectedPosition) === lineupPositionKey(position);
+      slot.setAttribute('aria-pressed', String(Boolean(targeted || (placement && selectedHero === placement.heroId))));
+      slot.onclick = () => {
+        if (selectedHero && selectedHero !== placement?.heroId) return placeHero(selectedHero, position);
+        selectedHero = placement && selectedHero !== placement.heroId ? placement.heroId : null;
+        selectedPosition = !placement && !targeted ? position : null;
+        paint();
+      };
+      if (placement && heroes.has(placement.heroId)) draggable(slot, placement.heroId);
+      return slot;
+    });
+    count.textContent = draft.heroPositions.length + '/' + data.capacity;
+    effect.textContent = !definition?.unlocked ? '请选择已解锁的阵型' : definition.effect ?? '';
+    effect.hidden = !effect.textContent;
+    hint.textContent = selectedHero ? '已选 ' + (heroes.get(selectedHero)?.name ?? selectedHero) + '，点阵位放置'
+      : selectedPosition ? '已选空位，点英雄上阵' : '点选英雄和阵位';
+    remove.hidden = !draft.heroPositions.some(slot => slot.heroId === selectedHero);
+    save.disabled = !definition?.unlocked || !draft.heroPositions.length;
+    paintRoster();
+    shell.body.scrollTop = scrollTop;
+  }
+
+  formation.onchange = () => {
+    const next = formations.get(Number(formation.value));
+    if (!next?.unlocked) return;
+    if (next.positions.length < draft.heroPositions.length) {
+      formation.value = String(draft.presetId);
+      lineupEditorMessage('该阵型站位不足，请先下阵部分英雄', true);
+      return;
+    }
+    const positions = [...next.positions].sort((left, right) => right.x - left.x);
+    draft.presetId = next.presetId;
+    draft.heroPositions = draft.heroPositions.map((slot, index) => ({ heroId: slot.heroId, pos: positions[index] }));
+    selectedHero = selectedPosition = null;
+    lineupEditorMessage(''); paint();
+  };
+  remove.onclick = () => {
+    draft.heroPositions = draft.heroPositions.filter(slot => slot.heroId !== selectedHero);
+    selectedHero = null;
+    lineupEditorMessage(''); paint();
+  };
+  search.oninput = career.onchange = paintRoster;
+  search.onkeydown = event => { if (event.key === 'Enter') event.preventDefault(); };
+  shell.form.onsubmit = async event => {
+    event.preventDefault();
+    if (inGuides || lineupSaving || save.disabled) return;
+    if (!fleetEditor && !name.value.trim()) { lineupEditorMessage('请填写阵容名称', true); name.focus(); return; }
+    save.disabled = cancel.disabled = shell.close.disabled = modeButton.disabled = name.disabled = true;
+    shell.body.inert = true;
+    lineupEditorMessage(fleetEditor ? '正在保存编队…' : '正在保存阵容…');
+    if (fleetEditor) await fleetEditor.save({ presetId:draft.presetId, heroPositions:draft.heroPositions });
+    else await writeLineup('save', { id: preset?.id, name: name.value.trim(),
+      formation: { ...draft, petUid: pet.value } }, '已保存阵容');
+    cancel.disabled = shell.close.disabled = modeButton.disabled = name.disabled = false;
+    shell.body.inert = false;
+    paint();
+  };
+  shell.body.append(editor);
+  if (guides) {
+    shell.body.append(guides);
+    showGuides(startInGuides);
+  } else {
+    shell.footer.hidden = false;
+    shell.title.focus({ preventScroll: true });
+  }
+  paint();
+  if (stored && !startInGuides) lineupEditorMessage('已恢复未保存草稿');
+  return () => {
+    const formation = { ...draft, petUid: pet.value };
+    if (name.value === (preset?.name ?? '') && JSON.stringify(formation) === JSON.stringify(initialFormation)) return null;
+    return { name: name.value, formation, scrollTop: inGuides ? editorScroll : shell.body.scrollTop };
+  };
+}

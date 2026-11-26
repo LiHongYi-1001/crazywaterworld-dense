@@ -1,0 +1,12 @@
+node_modules/
+work/
+data/
+# Local CA private keys and proxy restoration state must never be committed.
+/certificates/
+# Local project research, migration backups and QA artifacts may contain account data.
+/.planning/
+/migration-originals/
+/qa/
+/site-analysis/
+*.apk
+/.impeccable

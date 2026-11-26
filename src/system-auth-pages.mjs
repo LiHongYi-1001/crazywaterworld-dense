@@ -1,0 +1,240 @@
+import { REMEMBER_LOGIN_DAYS } from './system-auth-store.mjs';
+import { feedbackCss, feedbackScript } from './ui/feedback.mjs';
+
+const style = `
+:root {
+  font:14px/1.6 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;
+  color:#18343c;
+  background:#edf4f2;
+  color-scheme:light;
+  --accent:#126476;
+  --muted:#4c686e;
+  --line:#cbdcda;
+}
+* { box-sizing:border-box }
+body { margin:0; min-height:100vh; min-height:100svh; display:grid; grid-template-rows:auto 1fr }
+a { color:var(--accent); text-underline-offset:3px }
+[hidden] { display:none!important }
+header { background:#fff; border-bottom:1px solid var(--line) }
+.login-topbar {
+  width:min(100%,1120px); min-height:64px; margin:auto; padding-inline:20px;
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+}
+.login-brand { display:flex; align-items:center; gap:9px; font-size:15px }
+.login-brand-mark { position:relative; display:grid; place-items:center; width:34px; height:34px; flex:none; border-radius:8px; background:#124b58 }
+.login-brand-mark::before { content:""; width:17px; height:17px; border:1.5px solid #faecd0; border-radius:50% }
+.login-brand-mark::after { content:""; position:absolute; width:5px; height:11px; background:#faecd0; clip-path:polygon(100% 0,76% 73%,0 100%,20% 28%); transform:rotate(28deg) }
+.login-return { display:inline-flex; align-items:center; min-height:44px; white-space:nowrap; font-size:13px }
+.login { display:grid; place-items:center; padding:28px 16px }
+.login-card {
+  width:min(100%,432px); padding:32px; background:#fff; border:1px solid var(--line); border-radius:14px;
+  box-shadow:0 14px 38px #17384112;
+}
+.login-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:5px 12px }
+.login-heading h1 { margin:0; font-size:26px; line-height:1.22; letter-spacing:-.02em }
+.login-mode { color:#1d655b; font-size:12px; background:#eaf4f0; border-radius:5px; padding:2px 7px }
+.login-mode[data-enabled="false"] { background:#eef3f4; color:var(--muted) }
+.login-intro { margin:8px 0 22px; color:var(--muted); font-size:13px }
+#login { display:grid; gap:14px }
+.login-field label { display:block; margin-bottom:5px; font-weight:600 }
+input,button { font:inherit }
+.login-field input {
+  display:block; width:100%; min-height:46px; padding:8px 11px; color:inherit; background:#fcfefd;
+  border:1px solid #9ab5b6; border-radius:6px;
+}
+.login-field input:hover { border-color:#61898c }
+.login-field input:focus { border-color:var(--accent); background:#fff }
+:focus-visible { outline:2px solid #147888; outline-offset:3px }
+.login-remember {
+  display:flex; align-items:center; gap:9px; min-height:44px; margin:-3px 0; cursor:pointer;
+}
+.login-remember input { margin:0; width:17px; height:17px; flex:none; accent-color:var(--accent) }
+.login-remember-copy { display:flex; flex-wrap:wrap; align-items:baseline; gap:1px 8px }
+.login-remember small { font-size:12px; color:var(--muted) }
+#login-submit {
+  width:100%; min-height:46px; border:1px solid var(--accent); border-radius:6px; padding:8px 14px;
+  background:var(--accent); color:#fff; font-weight:600; cursor:pointer;
+}
+#login-submit:hover:enabled { background:#0d5363 }
+#login-submit:disabled { opacity:.58; cursor:wait }
+#setup p { margin:0 0 8px }
+#setup a { display:inline-flex; min-height:44px; align-items:center }
+#setup .muted { color:var(--muted) }
+@media(max-width:640px) {
+  .login-topbar { min-height:56px; padding-inline:16px }
+  .login { align-items:start; padding-block:24px }
+  .login-card { padding:22px 20px; border-radius:12px }
+  .login-heading h1 { font-size:24px }
+  .login-field input { min-height:48px; font-size:16px }
+  #login-submit { min-height:48px }
+}
+@media(max-width:360px) { .login-card { padding-inline:16px } }
+`;
+function shell(title, body, script) {
+  return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + title + ' · 疯狂水世界</title><style>' + style + feedbackCss + '</style></head><body>' + body + '<script>' + feedbackScript + script + '</script></body></html>';
+}
+const common = (prefix='') => `
+const $=id=>document.getElementById(${JSON.stringify(prefix)}+id);let state=null;
+function message(text,error=false){showFeedback('system-auth',text,error?'error':'success');}
+function report(error){message(error.message,true);}
+async function api(url,method='GET',body){
+ const headers={};if(method!=='GET'){headers['content-type']='application/json';if(state?.csrf)headers['x-system-csrf']=state.csrf;}
+ if(url==='/api/auth/bootstrap'&&method==='POST'){const ticket=await fetch('/api/auth/bootstrap',{cache:'no-store'});const data=await ticket.json();if(!ticket.ok)throw Error(data.error);headers['x-system-bootstrap']=data.token;}
+ const res=await fetch(url,{method,headers,body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
+ const data=await res.json();if(!res.ok){if(res.status===401&&location.pathname==='/system'){document.body.replaceChildren();location.replace('/login?next=%2Fsystem');}throw Error(data.error||'请求失败');}return data;
+}
+function work(form,fn){
+ form.addEventListener('submit',async event=>{event.preventDefault();const button=event.submitter; if(button)button.disabled=true;
+ try{await fn();}catch(error){report(error);}finally{if(button)button.disabled=false;}});
+}
+`;
+export const loginPage = shell('系统登录', `
+<header><div class="login-topbar"><strong class="login-brand"><span class="login-brand-mark" aria-hidden="true"></span>疯狂水世界</strong><a class="login-return" href="/">返回控制台</a></div></header>
+<main class="login"><section class="login-card" aria-labelledby="login-title">
+<div class="login-heading"><h1 id="login-title">系统登录</h1><span id="mode" class="login-mode" hidden></span></div>
+<p class="login-intro">使用系统用户登录，游戏账号独立管理。</p>
+<form id="login" action="/api/auth/login" method="post">
+  <div class="login-field"><label for="username">用户名</label><input id="username" name="username" autocomplete="username" autocapitalize="none" enterkeyhint="next" required maxlength="40"></div>
+  <div class="login-field"><label for="password">密码</label><input id="password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" required maxlength="128"></div>
+  <label class="login-remember" for="remember">
+    <input id="remember" name="remember" type="checkbox" aria-labelledby="remember-label" aria-describedby="remember-hint">
+    <span class="login-remember-copy"><span id="remember-label">记住密码</span><small id="remember-hint">当前设备保持登录 ${REMEMBER_LOGIN_DAYS} 天</small></span>
+  </label>
+  <button id="login-submit" type="submit" disabled>登录</button>
+</form>
+<div id="setup" hidden><p>尚未创建系统管理员。</p><a href="/#tab-general">前往通用 → 系统管理，在页面中设置</a><p class="muted">首次设置需在本机访问。</p></div>
+</section></main>`, common() + `
+const next=new URLSearchParams(location.search).get('next')==='/system'?'/#tab-general':'/';
+const submit=$('login-submit');
+api('/api/auth/status').then(s=>{
+ state=s;
+ if(s.authenticated){location.replace(next);return;}
+ $('mode').textContent=s.enabled?'登录保护已开启':'业务登录保护未开启';
+ $('mode').dataset.enabled=String(s.enabled);$('mode').hidden=false;
+ $('setup').hidden=s.initialized;$('login').hidden=!s.initialized;submit.disabled=!s.initialized;
+}).catch(e=>message(e.message,true));
+work($('login'),async()=>{
+ message('');submit.textContent='登录中…';
+ try {
+  await api('/api/auth/login','POST',{username:$('username').value,password:$('password').value,remember:$('remember').checked});
+  $('password').value='';location.replace(next);
+ } finally { submit.textContent='登录'; }
+});
+`);
+
+const managementBody = `
+<p id="identity" class="muted">正在读取登录信息…</p>
+<form id="setup-form" hidden><p>首次使用，在这里创建系统管理员。登录保护默认关闭。</p><div class="fields">
+<div><label for="setup-user">管理员用户名</label><input id="setup-user" autocomplete="username" required pattern="[a-zA-Z0-9_.\\-]{3,40}" maxlength="40"></div>
+<div><label for="setup-password">管理员密码</label><input id="setup-password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></div>
+<div><label for="setup-confirm">确认管理员密码</label><input id="setup-confirm" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></div></div>
+<p class="muted">用户名为 3 至 40 位字母、数字、点、下划线或短横线；密码为 12 至 128 个字符。</p><button type="submit">创建管理员并登录</button></form>
+<p id="local-only" hidden>请在运行服务的电脑上，通过 127.0.0.1 或 localhost 打开“通用 → 系统管理”完成首次设置。</p>
+<form id="inline-login" hidden><p>业务登录保护关闭时，管理系统用户仍需登录。</p><div class="fields"><div><label for="login-user">系统用户名</label><input id="login-user" autocomplete="username" required maxlength="40"></div><div><label for="login-password">系统密码</label><input id="login-password" type="password" autocomplete="current-password" required maxlength="128"></div></div><div class="actions"><button type="submit">登录系统管理</button></div></form>
+<div class="actions"><button id="logout" class="secondary" hidden>退出系统登录</button><button id="show-password" type="button" class="secondary" hidden>修改我的密码</button></div>
+<div id="admin" hidden>
+<section><form id="settings"><label class="check"><input id="enabled" type="checkbox">开启业务登录保护</label><p class="muted">开启后，所有业务页面和接口必须登录。关闭后未登录访问者仅使用独立访客账号区，用户管理仍限管理员。切换立即生效，不停止已有挂机。</p><button type="submit">保存登录设置</button></form></section>
+</div>
+<dialog id="own" aria-labelledby="own-title"><h2 id="own-title">修改我的密码</h2><form id="password-form"><div class="fields"><div><label for="current-password">当前密码</label><input id="current-password" type="password" autocomplete="current-password" required maxlength="128"></div><div><label for="own-password">新密码</label><input id="own-password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></div></div><p class="muted">密码修改后，全部设备需要重新登录。已运行的挂机继续执行。</p><div class="actions"><button type="submit">修改密码并重新登录</button><button id="cancel-password" type="button" class="secondary">取消</button></div></form></dialog>
+`;
+const usersBody = `
+<p id="users-denied" class="muted">请先在系统管理中登录管理员。</p><div id="users-admin" hidden>
+<p class="muted">每个系统用户仅管理自己添加的游戏账号，可拥有多个账号。</p>
+<div class="actions"><button id="show-create" type="button">新增用户</button></div>
+<div class="table-scroll"><table aria-label="系统用户列表"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead><tbody id="users"></tbody></table></div>
+<div class="pager"><span id="users-page-info" role="status" aria-live="polite"></span><label for="users-page-size">每页</label><select id="users-page-size"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option></select><button id="users-prev" type="button">上一页</button><button id="users-next" type="button">下一页</button></div>
+<dialog id="edit-dialog" aria-labelledby="edit-title"><form id="edit"><h2 id="edit-title">编辑用户</h2><div class="fields"><div><label for="edit-role">角色</label><select id="edit-role"><option value="member">普通用户</option><option value="admin">管理员</option></select></div><div><label for="edit-password">重置密码（留空保留原密码）</label><input id="edit-password" type="password" autocomplete="new-password" minlength="12" maxlength="128"></div><div><label class="check"><input id="edit-enabled" type="checkbox">启用用户</label></div></div>
+<p class="muted">保存修改或重置密码会使该用户的已有会话失效。</p><div class="actions"><button type="submit">保存用户</button><button id="revoke" type="button" class="secondary">强制退出全部会话</button><button id="delete" type="button" class="danger">删除用户</button><button id="cancel-edit" type="button" class="secondary">取消</button></div></form></dialog>
+<dialog id="create-dialog" aria-labelledby="create-title"><form id="create"><h2 id="create-title">新增用户</h2><div class="fields"><div><label for="new-user">用户名</label><input id="new-user" autocomplete="off" required pattern="[a-zA-Z0-9_.\\-]{3,40}" maxlength="40"><small>3 至 40 位字母、数字、点、下划线或短横线</small></div><div><label for="new-password">初始密码</label><input id="new-password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"><small>12 至 128 个字符</small></div><div><label for="new-role">角色</label><select id="new-role"><option value="member">普通用户</option><option value="admin">管理员</option></select></div></div><div class="actions"><button type="submit">创建用户</button><button id="cancel-create" type="button" class="secondary">取消</button></div></form></dialog>
+</div>
+`;
+const auditBody = `
+<p id="logs-denied" class="muted">请先在系统管理中登录管理员。</p><div id="logs-admin" hidden><p class="muted">登录及用户管理操作记录，最多保留最近 200 条。</p><div class="actions"><button id="clear-audit" type="button" class="danger">清理日志</button></div><div class="table-scroll"><table aria-label="用户日志"><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>目标</th></tr></thead><tbody id="audit"></tbody></table></div>
+<div class="pager"><span id="audit-page-info" role="status" aria-live="polite"></span><label for="audit-page-size">每页</label><select id="audit-page-size"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option></select><button id="audit-prev" type="button">上一页</button><button id="audit-next" type="button">下一页</button></div></div>
+<dialog id="clear-audit-dialog" aria-labelledby="clear-audit-title"><h2 id="clear-audit-title">清理用户日志</h2><p>确定清理全部用户日志吗？清理后无法恢复。</p><p class="muted">不会清理游戏运行日志，也不会停止挂机。</p><form id="clear-audit-form"><div class="actions"><button type="submit" class="danger">确认清理</button><button id="cancel-clear-audit" type="button" class="secondary">取消</button></div></form></dialog>
+`;
+const managementScript = `
+let editing=null,allUsers=[],userPage=1,pageSize=10,allAudit=[],auditPage=1,auditSize=10;
+function closeDialog(id){if($(id).open)$(id).close();}
+for(const id of ['create-dialog','edit-dialog','own','clear-audit-dialog']){$(id).addEventListener('close',()=>{for(const input of $(id).querySelectorAll('input[type=password]'))input.value='';});}
+$('show-password').onclick=()=>{$('password-form').reset();$('own').showModal();};$('cancel-password').onclick=()=>closeDialog('own');
+const tabs=[...document.querySelectorAll('[data-general-tab]')];
+window.selectGeneralTab=name=>{
+ if(!['system','users','logs'].includes(name))return;
+ for(const tab of tabs){const selected=tab.dataset.generalTab===name;tab.setAttribute('aria-selected',String(selected));tab.setAttribute('aria-current',selected?'page':'false');tab.tabIndex=selected?0:-1;}
+ for(const panel of document.querySelectorAll('[data-general-panel]'))panel.hidden=panel.dataset.generalPanel!==name;
+};
+for(const tab of tabs){tab.onclick=()=>{window.selectGeneralTab(tab.dataset.generalTab);history.replaceState(null,'','#general-'+tab.dataset.generalTab);};tab.onkeydown=event=>{let i=tabs.indexOf(tab);if(event.key==='ArrowRight')i=(i+1)%tabs.length;else if(event.key==='ArrowLeft')i=(i+tabs.length-1)%tabs.length;else if(event.key==='Home')i=0;else if(event.key==='End')i=tabs.length-1;else return;event.preventDefault();tabs[i].click();tabs[i].focus({preventScroll:true});};}
+function cells(row,values){for(const value of values){const td=document.createElement('td');td.textContent=value;row.append(td);}}
+function renderAudit(){
+ const pages=Math.max(1,Math.ceil(allAudit.length/auditSize));auditPage=Math.min(Math.max(1,auditPage),pages);$('audit').replaceChildren();
+ for(const entry of allAudit.slice((auditPage-1)*auditSize,auditPage*auditSize)){const tr=document.createElement('tr');cells(tr,[new Date(entry.at).toLocaleString('zh-CN'),entry.actor,entry.action,entry.target||'—']);$('audit').append(tr);}
+ if(!allAudit.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=4;td.textContent='暂无用户日志';tr.append(td);$('audit').append(tr);}
+ $('audit-page-info').textContent='第 '+auditPage+' / '+pages+' 页，共 '+allAudit.length+' 条日志';$('audit-prev').disabled=auditPage===1;$('audit-next').disabled=auditPage===pages;$('clear-audit').disabled=!allAudit.length;
+}
+$('audit-prev').onclick=()=>{auditPage--;renderAudit();};$('audit-next').onclick=()=>{auditPage++;renderAudit();};$('audit-page-size').onchange=()=>{auditSize=Number($('audit-page-size').value);auditPage=1;renderAudit();};
+$('clear-audit').onclick=()=>{$('clear-audit-dialog').showModal();};$('cancel-clear-audit').onclick=()=>closeDialog('clear-audit-dialog');
+work($('clear-audit-form'),async()=>{const result=await api('/api/system/audit/clear','POST',{confirm:true});closeDialog('clear-audit-dialog');auditPage=1;message('已清理 '+result.removed+' 条用户日志');await load();});
+function renderUsers(){
+ const pages=Math.max(1,Math.ceil(allUsers.length/pageSize));userPage=Math.min(Math.max(1,userPage),pages);$('users').replaceChildren();
+ for(const user of allUsers.slice((userPage-1)*pageSize,userPage*pageSize)){const tr=document.createElement('tr');cells(tr,[user.username,user.role==='admin'?'管理员':'普通用户',user.enabled?'启用':'禁用',user.lastLoginAt?new Date(user.lastLoginAt).toLocaleString('zh-CN'):'尚未登录']);const td=document.createElement('td'),b=document.createElement('button');b.textContent='编辑';b.className='secondary';b.onclick=()=>{editing=user.id;closeDialog('create-dialog');$('edit-title').textContent='编辑用户 · '+user.username;$('edit-role').value=user.role;$('edit-enabled').checked=user.enabled;$('edit-password').value='';$('edit-dialog').showModal();};td.append(b);tr.append(td);$('users').append(tr);}
+ if(!allUsers.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=5;td.textContent='暂无系统用户';tr.append(td);$('users').append(tr);}
+ $('users-page-info').textContent='第 '+userPage+' / '+pages+' 页，共 '+allUsers.length+' 个用户';$('users-prev').disabled=userPage===1;$('users-next').disabled=userPage===pages;
+}
+$('users-prev').onclick=()=>{userPage--;renderUsers();};$('users-next').onclick=()=>{userPage++;renderUsers();};$('users-page-size').onchange=()=>{pageSize=Number($('users-page-size').value);userPage=1;renderUsers();};
+$('show-create').onclick=()=>{closeDialog('edit-dialog');$('create').reset();$('create-dialog').showModal();};$('cancel-create').onclick=()=>closeDialog('create-dialog');
+async function load(){
+ state=await api('/api/auth/status');
+ $('setup-form').hidden=state.initialized||!state.canInitialize;
+ $('local-only').hidden=state.initialized||state.canInitialize;
+ $('inline-login').hidden=!state.initialized||state.authenticated;
+ $('logout').hidden=$('show-password').hidden=!state.authenticated;if(!state.authenticated)closeDialog('own');
+ $('admin').hidden=!state.authenticated||state.user.role!=='admin';
+ const canManage=state.authenticated&&state.user.role==='admin';
+ const resourcePanel=document.getElementById('admin-resource-panel');
+ if(resourcePanel){
+   const revealed=resourcePanel.hidden&&canManage;
+   resourcePanel.hidden=!canManage;
+   if(revealed&&!document.getElementById('tab-general').classList.contains('hidden'))void refreshResourceVersion('read',true);
+ }
+ for(const kind of ['users','logs']){$(kind+'-admin').hidden=!canManage;$(kind+'-denied').hidden=canManage;$(kind+'-denied').textContent=state.authenticated?'仅管理员可查看此模块。':'请先在系统管理中登录管理员。';}
+ if(!canManage){allUsers=[];userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
+ if(!state.authenticated){$('identity').textContent=state.initialized?'系统管理尚未登录':'尚未创建系统管理员';$('users').replaceChildren();$('audit').replaceChildren();return;}
+ $('identity').textContent=state.user.displayName+' · '+(state.user.role==='admin'?'管理员':'普通用户')+' · 登录有效至 '+new Date(state.expiresAt).toLocaleString('zh-CN');
+ $('admin').hidden=state.user.role!=='admin';if(state.user.role!=='admin')return;
+ const [settings,list,history]=await Promise.all([api('/api/system/settings'),api('/api/system/users'),api('/api/system/audit')]);
+ $('enabled').checked=settings.enabled;allUsers=list.users;renderUsers();
+ allAudit=history.entries;renderAudit();
+}
+work($('setup-form'),async()=>{const username=$('setup-user').value,password=$('setup-password').value;await api('/api/auth/bootstrap','POST',{username,password,passwordConfirm:$('setup-confirm').value});await api('/api/auth/login','POST',{username,password});window.systemAuth.changeIdentity();});
+work($('inline-login'),async()=>{await api('/api/auth/login','POST',{username:$('login-user').value,password:$('login-password').value});window.systemAuth.changeIdentity();});
+work($('settings'),async()=>{if(!$('enabled').checked&&!confirm('关闭后，未登录访问者可以使用独立访客账号区，不能访问系统用户的游戏账号。确认关闭？'))return;await api('/api/system/settings','POST',{enabled:$('enabled').checked});message('登录设置已保存，立即生效');await load();});
+work($('create'),async()=>{await api('/api/system/users','POST',{username:$('new-user').value,password:$('new-password').value,role:$('new-role').value});$('create').reset();closeDialog('create-dialog');userPage=Number.MAX_SAFE_INTEGER;message('用户已创建');await load();});
+work($('edit'),async()=>{const body={role:$('edit-role').value,enabled:$('edit-enabled').checked};if($('edit-password').value)body.password=$('edit-password').value;await api('/api/system/users/'+editing,'PATCH',body);closeDialog('edit-dialog');message('用户已更新，原会话已失效');await load();});
+$('cancel-edit').onclick=()=>closeDialog('edit-dialog');
+$('revoke').onclick=async()=>{try{await api('/api/system/users/'+editing+'/revoke','POST',{});closeDialog('edit-dialog');message('该用户全部会话已退出');await load();}catch(e){report(e);}};
+$('delete').onclick=async()=>{if(!confirm('确认删除这个系统用户？不会删除游戏账号。'))return;try{await api('/api/system/users/'+editing,'DELETE',{});closeDialog('edit-dialog');message('用户已删除');await load();}catch(e){report(e);}};
+$('logout').onclick=async()=>{try{await api('/api/auth/logout','POST',{});if(state.enabled){document.body.replaceChildren();location.replace('/login');}else window.systemAuth.changeIdentity();}catch(e){report(e);}};
+work($('password-form'),async()=>{await api('/api/auth/password','POST',{currentPassword:$('current-password').value,password:$('own-password').value});if(state.enabled){document.body.replaceChildren();location.replace('/login?next=%2Fsystem');}else window.systemAuth.changeIdentity();});
+load().catch(e=>message(e.message,true));
+setInterval(async()=>{try{const s=await api('/api/auth/status');if(s.authenticated!==state?.authenticated||s.initialized!==state?.initialized)await load();}catch{/* 下次轮询再次检查认证状态。 */}},5000);
+`;
+export const systemManagementMarkup = managementBody.replaceAll('id="','id="sys-').replaceAll('for="','for="sys-').replaceAll('aria-labelledby="','aria-labelledby="sys-');
+export const systemUsersMarkup = usersBody.replaceAll('id="','id="sys-').replaceAll('for="','for="sys-').replaceAll('aria-labelledby="','aria-labelledby="sys-');
+export const systemAuditMarkup = auditBody.replaceAll('id="','id="sys-').replaceAll('for="','for="sys-').replaceAll('aria-labelledby="','aria-labelledby="sys-');
+export const systemManagementScript = '(()=>{'+common('sys-')+managementScript+'})();';
+export const systemManagementCss = `
+#tab-general>div,[data-general-panel],[data-general-panel] [data-slot="card"],[data-general-panel] [data-slot="card-content"],.system-management{min-width:0;max-width:100%;box-sizing:border-box}
+.system-management .table-scroll{min-width:0;max-width:100%;overflow-x:auto}.system-management dialog .danger[type=submit]{background:#a22f25;border-color:#a22f25;color:#fff}
+.system-management .muted{color:var(--muted)}.system-management p{margin:6px 0 10px}
+.system-management dialog{width:min(540px,94vw);max-height:90dvh;overflow:auto;padding:20px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);box-shadow:0 12px 40px #102d3930}.system-management dialog::backdrop{background:#102d398c}body:has(.system-management dialog[open]){overflow:hidden}
+.system-management section{border:0;border-top:1px solid var(--line);border-radius:0;padding:12px 0 0;margin:12px 0 0;background:transparent}
+.system-management h2{font-size:14px;margin:0 0 8px}.system-management .fields{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px}.system-management .fields>div{min-width:0}
+.system-management label{display:block;margin:6px 0 4px}.system-management input:not([type=checkbox]),.system-management select{width:100%;max-width:100%}
+.system-management .check{display:flex;gap:8px;align-items:center}.system-management .check input{width:auto;accent-color:var(--teal)}
+.system-management button{font:inherit;min-height:30px;padding:4px 9px;border:1px solid var(--line);border-radius:3px;background:#fff;color:var(--ink);cursor:pointer}.system-management button[type=submit]{background:var(--teal);border-color:var(--teal);color:#fff}.system-management button.danger{color:#a22f25;border-color:#a22f25}.system-management button:disabled{opacity:.55;cursor:wait}
+.system-management .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.system-management .actions:has(>button[hidden]:only-child){display:none}
+.system-management .table-scroll{overflow:auto}.system-management th,.system-management td{white-space:nowrap}.system-management [role=status]{overflow-wrap:anywhere}.system-management .error{color:#a22f25}.system-management [hidden]{display:none!important}
+.system-management .pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.system-management .pager label{margin:0}.system-management .pager select{width:auto}.system-management .pager>span{margin-right:auto}
+@media(max-width:560px){.system-management .fields{grid-template-columns:1fr}}
+`;

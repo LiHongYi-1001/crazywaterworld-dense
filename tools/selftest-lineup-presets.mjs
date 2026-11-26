@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-lineup-'));
+process.env.CW_DATA_DIR = directory;
+process.env.CW_CONFIG_PACK = path.join(directory, 'config.json');
+const original = { presetId: 1, heroPositions: [{ heroId: '兰博', pos: { x: 4, y: 4 } }], petUid: '0' };
+const selected = { presetId: 7, heroPositions: [{ heroId: '蜜雪', pos: { x: 5, y: 1 } }], petUid: '9007199254740993' };
+const role = { playerId: '9007199254740995', worldId: '31' };
+const tables = {
+  HeroCfg: [{ id: '兰博', name: '兰博', career: '坦克' }, { id: '蜜雪', name: '蜜雪儿', career: '射手' }, { id: '缺少', name: '未拥有英雄' }],
+  FormationHeroNumCfg: [{ mainlineStage: 0, heroNum: 2 }],
+  FormationTypePositionCfg: [{ id: 1, index: 1, position: [4, 4] }, { id: 1, index: 2, position: [1, 5] },
+    { id: 7, index: 1, position: [5, 1] }, { id: 8, index: 1, position: [2, 2] }],
+  FormationTypeUnlockCfg: [{ id: 7, name: '攻速增强' }, { id: 8, name: '锁定阵型' }],
+  HeroStrategyFormationCfg: [
+    { formId: 7, formInfo: 'PVP对战', heros: [['蜜雪']], heroPos: [['主C']], heroStance: [['5,1']], pet: '海兽：声波海豚' },
+    { formId: 7, formInfo: '世界BOSS阵容', heros: [['蜜雪']], heroStance: [['5,1']] },
+    { formId: 1, formInfo: '通用缺将', heros: [['缺少']], heroStance: [['1,5']] },
+    { formId: 8, formInfo: '通用备用', heros: [['兰博']], heroStance: [['2,2']] },
+    { formId: 1, formInfo: '两人阵容', heros: [['兰博'], ['蜜雪']], heroStance: [['4,4'], ['1,5']] },
+    { formId: 1, formInfo: '错误站位', heros: [['兰博']], heroStance: [['4,']] },
+    { formId: 7, formInfo: '无效英雄', heros: [null], heroStance: [['5,1']] },
+  ],
+  PetBreedCfg: [{ petId: 'p', spId: 1, quality: 'BLUE' }], PetSpeciesCfg: [{ spId: 1, name: '声波海豚' }],
+  StageCfg: [{ stage: 1, playerLevel: 1 }], TrialRaidCfg: [{ raidId: 2, title: '强化石副本' }],
+  TrialRaidStageCfg: [{ raidId: 2, stageId: 2001, stageLevel: 1, openLevel: 1, power: 100, reward: [], sweepReward: [] }],
+  HeroRaidCfg: [{ id: 120, name: '测试限时副本', heroId: '兰博' }],
+  HeroRaidStageCfg: [{ raidId: 120, stageId: 1201, level: 1, reward: [] }],
+};
+fs.writeFileSync(process.env.CW_CONFIG_PACK, JSON.stringify(Object.entries(tables).map(([name, data], index) => [index, name, { data }])));
+const { saveStore } = await import('../src/accounts.mjs');
+const { defaultSettings, validateSettings } = await import('../src/automation-settings.mjs');
+const { createConsole } = await import('../src/server.mjs');
+const { loadProtocol } = await import('../src/proto.mjs');
+const { lineupRecommendations, normalizeFormation, validateEditorFormation } = await import('../src/saved-lineups.mjs');
+const { readLineupRuntime, recoverLineup, withTemporaryLineup } = await import('../src/lineup-runtime.mjs');
+const protocol = loadProtocol();
+
+function game(accountId) {
+  return Object.assign(new EventEmitter(), {
+    connected: true, connectionEpoch: 1, formation: structuredClone(original), saved: [], passedStage: 0,
+    beforeBattle: null, beforeFormation: null,
+    async request(name, body, response, timeout, options) {
+      if (!this.connected) throw Error('连接已中断');
+      if (name === 'GetFormationRequest') return { formation: structuredClone(this.formation) };
+      if (name === 'AllHeroRequest') return { heroes: [{ heroId: '兰博', level: 210, star: 25 }, { heroId: '蜜雪' }] };
+      if (name === 'MyFormationPresetRequest') return { ids: [7] };
+      if (name === 'AllPetRequest') return { pets: [{ uid: { low: 1, high: 2097152 }, petId: 'p', star: 2, level: 10 }] };
+      if (name === 'SaveFormationRequest') {
+        assert(readLineupRuntime(accountId).pending, '游戏写入前必须保存恢复记录');
+        await this.beforeFormation?.(body.formation);
+        if (!options.beforeSend()) throw Object.assign(Error('发送前连接已变化'), { notSent: true });
+        const wire = protocol[name].decode(protocol[name].encode(body).finish());
+        this.formation = normalizeFormation(wire.formation, { allowEmpty: true });
+        this.saved.push(this.formation);
+        return {};
+      }
+      if (name === 'TrialRaidInfoRequest') return { raid: { raidId: 2, passedStage: this.passedStage } };
+      if (name === 'TrialRaidChallengeRequest' || name === 'ChallengeStageRequest' || name === 'HeroRaidChallengeRequest') {
+        assert.deepEqual(this.formation, selected);
+        assert.equal(readLineupRuntime(accountId).phase, 'battling');
+        assert(options.beforeSend());
+        options.onSent?.();
+        await this.beforeBattle?.();
+        if (name === 'ChallengeStageRequest') return { initialData: { mainlineStage: body.stage }, stats: { isLeftWin: true } };
+        if (name === 'HeroRaidChallengeRequest') {
+          this.heroRaids[0].passedStage = body.stageId;
+          return { ...body, reward: { asset: [] } };
+        }
+        this.passedStage = body.stageId;
+        return { ...body };
+      }
+      throw Error('离线测试中未预期的请求 ' + name);
+    },
+    stop() { this.connected = false; },
+  });
+}
+
+saveStore({ activeId: 'a', accounts: ['a', 'b'].map(id => ({ id, label: id, url: 'ws://invalid.invalid', login: {}, automation: { enabled: false } })) });
+const app = createConsole({ port: 0, protocol });
+const root = await app.listen();
+async function request(route, body, account = 'a') {
+  const res = await fetch(root + '/api/' + route + '?account=' + account, {
+    ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }), signal: AbortSignal.timeout(15000),
+  });
+  return { status: res.status, data: await res.json() };
+}
+function ok(result) { assert.equal(result.status, 200, JSON.stringify(result.data)); return result.data; }
+const waitFor = async condition => {
+  const deadline = Date.now() + 12000;
+  while (!condition()) { assert(Date.now() < deadline, '等待离线挑战结束超时'); await sleep(10); }
+};
+
+try {
+  const legacy = defaultSettings(); delete legacy.lineups; delete legacy.treasure.marchSpeedUp;
+  assert.equal(validateSettings(legacy).lineups.presets.length, 0);
+  assert.equal(validateSettings(legacy).treasure.marchSpeedUp, false);
+  const empty = ok(await request('lineup-presets'));
+  assert.deepEqual(empty.presets, []);
+  assert.equal(app.sessions.get('a').client, null);
+  const client = game('a'), session = app.sessions.get('a');
+  session.client = client;
+  session.player = { ...role, mainlineStage: 1, level: 20 };
+  session.loop.tasks.afk = false;
+
+  const gameView = ok(await request('lineup-game'));
+  assert.deepEqual(gameView.formation,original);
+  assert.equal(gameView.targets[0].id,'shared');
+  assert.equal(client.saved.length,0);
+  const staleGame = await request('lineup-presets/capture',{name:'过期游戏阵容',target:'shared',signature:'outdated',
+    revision:empty.revision,baseRevision:empty.baseRevision});
+  assert.equal(staleGame.status,400);
+  assert.deepEqual(ok(await request('lineup-presets')).presets,[]);
+
+  const editor = ok(await request('lineup-editor'));
+  assert.deepEqual(editor.heroes.map(({ heroId, level, star }) => [heroId, level, star]), [['兰博', 210, 25], ['蜜雪', 0, 0]]);
+  assert.equal(editor.pets[0].uid, selected.petUid);
+  const entries = editor.recommendations.entries;
+  assert.equal(entries.length, 4);
+  const ready = entries.find(row => row.labels.includes('PVP对战'));
+  assert.deepEqual(ready.categories, ['对战', '世界Boss']);
+  assert.equal(ready.members[0].role, '主C');
+  assert.deepEqual(ready.petAdvice, ['海兽：声波海豚']);
+  assert.deepEqual(ready.draft.heroPositions, selected.heroPositions);
+  const missing = entries.find(row => row.labels[0] === '通用缺将');
+  assert.deepEqual(missing.missing, ['未拥有英雄']);
+  assert.equal(missing.draft, null);
+  const fallback = entries.find(row => row.labels[0] === '通用备用');
+  assert.match(fallback.fallback, /使用基础阵型/);
+  assert.deepEqual(validateEditorFormation(fallback.draft, editor), original);
+  const fixtureConfig = { tables: Object.fromEntries(Object.entries(tables).map(([key, data]) => [key, { data }])) };
+  const two = lineupRecommendations(fixtureConfig, { ...editor, capacity: 1 }).entries.find(row => row.labels[0] === '两人阵容');
+  assert.equal(two.draft, null);
+  assert.match(two.reason, /当前上限 1/);
+  assert.equal(client.saved.length, 0, '读取推荐不会换阵');
+  assert.deepEqual(ok(await request('lineup-presets')).presets, []);
+  const beforeSave = ok(await request('lineup-presets'));
+  const saved = ok(await request('lineup-presets/save', { name: '推关队', formation: selected,
+    revision: beforeSave.revision, baseRevision: beforeSave.baseRevision }));
+  const presetId = saved.presets[0].id;
+  assert.deepEqual(saved.presets[0].formation, selected);
+  assert.equal(client.saved.length, 0);
+  assert.deepEqual(ok(await request('lineup-presets', undefined, 'b')).presets, []);
+  assert.equal((await request('lineup-presets/save', { name: '旧页面', formation: selected, revision: empty.revision })).status, 400);
+  const preferences = ok(await request('settings'));
+  preferences.settings.lineups.mainlinePresetId = presetId;
+  preferences.settings.lineups.trialPresets = [{ raidId: '2', presetId }];
+  ok(await request('settings', { settings: preferences.settings, revision: preferences.revision }));
+
+  // A read slot is available during the trial battle, but module 1 still has the temporary lineup.
+  client.interleaveRead = async work => work();
+  let releaseBattle;
+  client.beforeBattle = () => new Promise(resolve => { releaseBattle = resolve; });
+  const trial = request('trials/challenge', { raidId: 2, stageId: 2001, lineupPresetId: presetId });
+  const views = [];
+  try {
+    await waitFor(() => typeof releaseBattle === 'function');
+    for (const route of ['stages/formation', 'lineup-editor']) {
+      const lastQueued = session.queueTail;
+      let settled = false;
+      views.push(request(route).finally(() => { settled = true; }));
+      await waitFor(() => settled || session.queueTail !== lastQueued);
+      assert.equal(settled, false, `${route} 应等待试炼阵容恢复`);
+      assert.deepEqual(client.formation, selected);
+    }
+  } finally {
+    client.beforeBattle = null;
+    releaseBattle?.();
+    await Promise.allSettled([trial, ...views]);
+  }
+  ok(await trial);
+  assert.equal(ok(await views[0]).presetId, original.presetId);
+  assert.deepEqual(ok(await views[1]).formation, original);
+  assert.deepEqual(client.saved, [selected, original]);
+  assert.equal(readLineupRuntime('a').pending, false);
+  await request('stages/start', { confirm: true, maxFailures: 1, lineupPresetId: presetId }).then(ok);
+  await waitFor(() => !session.stages.view().running);
+  assert.equal(session.stages.view().wins, 1);
+  assert.deepEqual(client.saved, [selected, original, selected, original]);
+  const now = Math.floor(Date.now() / 1000);
+  client.heroRaids = [{ raidId: 120, passedStage: 0, startTime: now - 10, finishTime: now + 120 }];
+  await request('hero-raid/challenge', { raidId: 120, stageId: 1201, lineupPresetId: presetId }).then(ok);
+  assert.deepEqual(client.saved.slice(-2), [selected, original]);
+  assert.equal(readLineupRuntime('a').pending, false);
+  client.heroRaids[0].passedStage = 0;
+  await request('hero-raid/start', { confirm:true, raidId: 120, maxFailures: 1, lineupPresetId: presetId }).then(ok);
+  await waitFor(() => !session.heroRaids.get(120)?.view().running);
+  assert.equal(session.heroRaids.get(120).view().wins, 1);
+  assert.deepEqual(client.saved.slice(-2), [selected, original]);
+  const current = ok(await request('lineup-presets'));
+  assert.equal(current.mainlinePresetId, presetId);
+  assert.deepEqual(ok(await request('lineup-presets/delete', { id: presetId, revision: current.revision })).trialPresets, []);
+  assert.equal(ok(await request('lineup-presets')).mainlinePresetId, '');
+
+  await assert.rejects(withTemporaryLineup(client, { accountId: 'a', role, formation: selected, canRestore: () => false }, async () => {}),
+    error => error.lineupRestorePending);
+  for (const route of ['stages/formation', 'lineup-editor']) {
+    const res = await request(route);
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /挑战阵容尚待恢复/);
+  }
+  assert.deepEqual(client.formation, selected);
+  await recoverLineup(client, { accountId: 'a', role });
+  const recovered = ok(await request('lineup-game')), beforeCapture=ok(await request('lineup-presets'));
+  const writes=client.saved.length;
+  const captured = ok(await request('lineup-presets/capture',{name:'当前主线阵容',target:'shared',signature:recovered.signature,
+    revision:beforeCapture.revision,baseRevision:beforeCapture.baseRevision}));
+  assert.deepEqual(captured.presets[0].formation,original);
+  assert.equal(client.saved.length,writes,'另存为预设只写控制台设置');
+
+  const isolated = game('runtime');
+  const run = work => withTemporaryLineup(isolated, { accountId: 'runtime', role, formation: selected }, work);
+  await assert.rejects(run(() => { isolated.connected = false; throw Error('连接中断'); }), error => error.lineupRestorePending);
+  const pending = readLineupRuntime('runtime');
+  assert.equal(pending.pending, true);
+  isolated.connected = true;
+  await assert.rejects(recoverLineup(isolated, { accountId: 'runtime', role: { ...role, worldId: '32' } }), /其他角色或区服/);
+  isolated.formation = { ...original, heroPositions: [{ heroId: '第三套英雄', pos: { x: 4, y: 4 } }] };
+  await assert.rejects(recoverLineup(isolated, { accountId: 'runtime', role }), /其他操作修改/);
+  assert.equal(isolated.saved.length, 1);
+  await recoverLineup(isolated, { accountId: 'runtime', role, resolution: 'restore', expectedTransactionId: pending.transactionId });
+  assert.deepEqual(isolated.formation, original);
+  assert.equal(readLineupRuntime('runtime').pending, false);
+  let canSend = true;
+  isolated.beforeFormation = () => { canSend = false; };
+  await assert.rejects(withTemporaryLineup(isolated, { accountId: 'runtime', role, formation: selected, enabled: () => canSend },
+    () => assert.fail('授权变化后不得挑战')), /发送前连接已变化/);
+  assert.deepEqual(isolated.formation, original);
+  assert.equal(readLineupRuntime('runtime').pending, false);
+  console.log('阵容专项通过：旧设置、按账号保存、配装校验、主线与试炼入口、战后恢复、断线与外部修改。');
+} finally {
+  await app.close();
+  const resolved = fs.realpathSync(directory);
+  if (path.dirname(resolved) === fs.realpathSync(os.tmpdir()) && path.basename(resolved).startsWith('cw-lineup-'))
+    fs.rmSync(resolved, { recursive: true, force: true });
+}

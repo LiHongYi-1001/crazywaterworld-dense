@@ -1,0 +1,273 @@
+import { displayMaterial } from './config.mjs';
+import { normalize } from './worlds.mjs';
+import { createHmac, randomBytes } from 'node:crypto';
+
+// WorldIdRule.getSeason in the game client.
+export async function pirateTracker(client, config, player) {
+  const worldId = normalize(player?.worldId);
+  if (!(worldId > 0)) throw new Error('未取得角色世界编号');
+  const season = Math.floor(worldId / 1e6) % 1000;
+  const required = config?.tables.ModuleOpenCfg?.data.find(row => row.moduleId === '世界')?.playerLevel;
+  const rows = config?.tables.WorldPirateCfg?.data.filter(r => Number(r.season) === season);
+  if (!required || !rows?.length) throw new Error('缺少本赛季海盗配置');
+  const locked = player.level < required;
+  let records, pirates;
+  const errors = [];
+  if (!locked) {
+    for (const [req, field] of [['PirateKillRecord', 'records'], ['AllPirate', 'pirates']]) {
+      try {
+        const reply = await client.request(req + 'Request', {}, req + 'Response');
+        if (field === 'records') records = reply.records ?? [];
+        else pirates = reply.pirates ?? [];
+      } catch (error) { errors.push(error.message); }
+    }
+  }
+  const targets = [];
+  for (const type of new Set(rows.map(r => r.type))) {
+    const cleared = records ? records.find(r => r.type === type)?.maxKilledLevel ?? 0 : null;
+    const levels = rows.filter(r => r.type === type).sort((a, b) => a.level - b.level);
+    const row = levels.find(r => r.level > (cleared ?? 0)) ?? levels.at(-1);
+    targets.push({ name: row.showName, level: row.level, cleared, finished: cleared !== null && cleared >= row.level,
+      power: row.power, soil: row.firstKillReward.find(([id]) => id === '有机土壤')?.[1] ?? 0,
+      materials: row.firstKillReward.map(([id, n]) => displayMaterial(config, id) + ' ×' + n).join('、'),
+      visible: pirates ? pirates.filter(p => p.type === type && p.level === row.level).length : null });
+  }
+  return { season, required, locked, targets, errors };
+}
+
+// Tokens bind the displayed map target and fleet formation to this game connection.
+// Advance the revision on each send so replaying an old click cannot spend fuel twice.
+const huntSessions = new WeakMap();
+function huntSession(client) {
+  let session = huntSessions.get(client);
+  if (session) return session;
+  session = { secret: randomBytes(32), revision: 0, pending: new Map() };
+  huntSessions.set(client, session);
+  function update(flight, status, text, finished = false) {
+    if (finished && session.pending.get(flight.uid) === flight) session.pending.delete(flight.uid);
+    if (flight.result?.status === status && flight.result?.arrivalAt === flight.arrivalAt && flight.result?.ownBattle === !!flight.ownBattle && flight.result?.battleAt === flight.battleAt) return;
+    flight.result = { status, label: flight.label + ' · ' + text, ownBattle:!!flight.ownBattle, ...(flight.battleAt ? {battleAt:flight.battleAt} : {}), ...(flight.arrivalAt ? {arrivalAt:flight.arrivalAt} : {}) };
+    flight.report?.(flight.result);
+  }
+  session.update = update;
+  function record(record) {
+    for (const flight of session.pending.values()) {
+      if (!flight.repeat && record?.type === flight.type && record.maxKilledLevel >= flight.level)
+        update(flight, 'won', '已确认首杀，记录已更新', true);
+    }
+  }
+  session.record = record;
+  function observeFleet(fleet) {
+    for (const flight of session.pending.values()) {
+      if (fleet.buildingId !== flight.buildingId) continue;
+      // SCMyFleetUpdate 和 MyFleets 都只包含本人舰队。海盗行军可能给出目标城0，
+      // 开战时 cityId 也可能仍是出发城；归属依据已派舰队和海盗的准确格子。
+      const outbound = fleet.state === 2 && Object.hasOwn(fleet,'targetGridIdx') && fleet.targetGridIdx === flight.grid;
+      const fighting = fleet.state === 3 && Object.hasOwn(fleet,'curGridIdx') && fleet.curGridIdx === flight.grid;
+      if (!outbound && !fighting) {
+        if (!flight.endSeen) flight.ownBattle = false;
+        continue;
+      }
+      flight.ownMovement = true;
+      if (fighting) {
+        flight.ownBattle = true;
+        flight.fightingAt=Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000);
+        if(Math.abs(flight.fightingAt-flight.beginAt)<=2)flight.battleAt=flight.beginAt;
+      }
+      if (outbound && Number.isSafeInteger(fleet.moveEndTs) && fleet.moveEndTs > 0) flight.arrivalAt = fleet.moveEndTs;
+      if (!flight.endSeen) update(flight, 'started', '舰队已向目标出征');
+    }
+  }
+  session.observeFleet = observeFleet;
+  client.on?.('message', ({ name, body }) => {
+    if (name === 'SCPirateKillRecordUpdate') { record(body.record); return; }
+    if (name === 'SCMyFleetUpdate') {
+      for (const fleet of body.fleets ?? []) observeFleet(fleet);
+      return;
+    }
+    const flight = session.pending.get(body?.uid);
+    if (!flight) return;
+    // World battle pushes identify the target, not the participant. The selected
+    // fleet's movement or our own kill record provides the account-specific evidence.
+    if(name==='SCPirateCampaignBegin' && !flight.endSeen){
+      flight.beginAt=Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000);
+      if(flight.ownBattle && Math.abs(flight.beginAt-flight.fightingAt)<=2){
+        flight.battleAt=flight.beginAt;update(flight,'started','舰队已在目标格参战');
+      } else if(!flight.ownMovement)update(flight,'pending','目标已开战，等待舰队状态');
+    }
+    if (name === 'SCPirateCampaignEnd' && !flight.endSeen) {
+      flight.endSeen = !!flight.ownBattle;
+      if(body.isWin===true&&flight.repeat&&flight.ownBattle) update(flight,'won','已确认本舰队重复挑战获胜',true);
+      else if (body.isWin === true) update(flight, 'ended', '目标战斗已胜，等待个人首杀记录');
+      else if (body.isWin === false && flight.ownBattle) update(flight, 'lost', '目标战斗未获胜', true);
+      else if (body.isWin === false) update(flight, 'unknown', '目标战斗已结束，尚未确认本队战果');
+    }
+  });
+  return session;
+}
+
+export function restorePirateFlight(client, details, report, reservationId) {
+  const session = huntSession(client);
+  if (session.pending.has(details.uid)) return;
+  session.pending.set(details.uid, {
+    world:String(details.world),reservationId,
+    repeat:details.repeat===true, uid:details.uid, type:details.type, level:details.level, grid:details.grid,
+    buildingId:details.buildingId, ownMovement:false, ownBattle:false, arrivalAt:details.arrivalAt, battleAt:details.battleAt,
+    endSeen:details.outcome==='ended', label:details.buildingId+' 核对海盗 '+details.level+' 级', report,
+  });
+}
+
+export function reconcilePirateFlights(client, records, worldId) {
+  const session=huntSessions.get(client),world=String(worldId);
+  if(!session||!worldId)return;
+  for(const flight of session.pending.values()){
+    if(flight.repeat||flight.world!==world||!flight.reservationId)continue;
+    const key='pirate-first:'+world+':'+flight.type+':'+flight.level+':'+flight.uid;
+    const record=records?.[key],d=record?.details;
+    if(!record||record.expired||record.id!==flight.reservationId||d?.kind!=='pirateFirst'
+      ||String(d.world)!==world||d.buildingId!==flight.buildingId||d.uid!==flight.uid||d.type!==flight.type||d.level!==flight.level)continue;
+    if(record.confirmed&&['won','lost'].includes(d.outcome))
+      session.update(flight,d.outcome,d.outcome==='won'?'个人首杀记录已确认':'个人战报已确认战败',true);
+    else if(d.active===false)session.pending.delete(flight.uid);
+  }
+}
+
+function huntKey(session, parts) {
+  return createHmac('sha256', session.secret).update(JSON.stringify([session.revision, ...parts])).digest('hex');
+}
+
+export async function inspectHunt(client, config, player, enterMap = false, mode = 'first') {
+  const session = huntSession(client);
+  const world = normalize(player?.worldId);
+  const tables = config?.tables ?? {};
+  const required = tables.ModuleOpenCfg?.data?.find(r => r.moduleId === '世界')?.playerLevel;
+  const view = { locked: true, required, targets: [], fleets: [], fuel: null, fuelPerFleet: null, reason: '' };
+  const targets = new Map(), fleets = new Map();
+  const snapshot = { view, targets, fleets, revision: session.revision };
+  if (!required || !player?.level || !world) { view.reason = '无法确认世界入口是否已开放'; return snapshot; }
+  if (player.level < required) { view.reason = '世界在角色 ' + required + ' 级开放'; return snapshot; }
+  view.locked = false;
+  const season = Math.floor(world / 1e6) % 1000;
+  const scenario = player.scenarioId || 1;
+  const configRows = tables.WorldPirateCfg?.data?.filter(row => Number(row.season) === season);
+  if (!configRows?.length) { view.reason = '缺少本赛季海盗配置'; return snapshot; }
+  const buildings = (await client.request('OnWaterRequest', {}, 'OnWaterResponse')).building;
+  const { stage } = await client.request('SeasonTaskStageRequest', {}, 'SeasonTaskStageResponse');
+  const stages = tables[scenario + '_SeasonTaskCfg']?.data;
+  const stageCap = stage === 0 ? Infinity : stages?.find(r => Number(r.season) === season && r.stage === stage)?.maxPirateLevel;
+  if (!stageCap) view.reason = '无法确认当前赛季阶段的海盗等级上限';
+
+  const merge = await client.request('UniteWorldsPlanRequest', {}, 'UniteWorldsPlanResponse');
+  const now = Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
+  const sameDay = (a, b) => Math.floor((a + 28800) / 86400) === Math.floor((b + 28800) / 86400);
+  if (!merge || !Array.isArray(merge.worldIds)) view.reason = '无法确认合服安排';
+  else if ((merge.matchMaking || (merge.worldIds.length && merge.executeTs > 0)) &&
+    (now >= (merge.executeTs ?? 0) - 3600 || sameDay(now, merge.executeTs))) view.reason = '合服匹配或执行期间，暂不能出征';
+
+  const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
+  if (!Array.isArray(bag.items)) view.reason ||= '无法确认汽油库存';
+  else view.fuel = bag.items.find(item => item.itemId === '汽油')?.num ?? 0;
+  view.fuelPerFleet = tables.WorldParamCfg?.data?.find(row => row.paramName === '打野怪消耗汽油')?.paramValue ?? null;
+  if (!Number.isSafeInteger(view.fuelPerFleet) || view.fuelPerFleet <= 0) view.reason ||= '缺少海盗出征的汽油消耗配置';
+  else if (!Number.isSafeInteger(view.fuel) || view.fuel < 0) view.reason ||= '无法确认汽油库存';
+  else if (view.fuel !== null && view.fuel < view.fuelPerFleet) view.reason ||= '汽油不足，派一支舰队需要 ' + view.fuelPerFleet + ' 汽油';
+
+  if (enterMap && !view.reason) await client.request('WorldInfoRequest', { screenCenter: { x: 0, y: 0 } }, 'WorldInfoResponse');
+  const records = (await client.request('PirateKillRecordRequest', {}, 'PirateKillRecordResponse')).records;
+  const map = (await client.request('AllPirateRequest', {}, 'AllPirateResponse')).pirates;
+  const own = normalize(await client.request('MyFleetsRequest', {}, 'MyFleetsResponse')).fleets;
+  if (![records, map, own, buildings].every(Array.isArray)) { view.reason = '未取得完整的海盗、舰队或建筑状态'; return snapshot; }
+  snapshot.records=records; snapshot.ownFleets=own;
+  const maximumByType = new Map();
+  for (const row of configRows) {
+    if (row.level <= stageCap && row.level > (maximumByType.get(row.type)?.level ?? 0))
+      maximumByType.set(row.type, row);
+  }
+  view.typeProgress = [...maximumByType.values()].sort((a,b)=>a.type-b.type).map(row => {
+    const matches = records.filter(record => record.type === row.type);
+    return { type:row.type, name:row.showName, levelLimit:row.level,
+      cleared:matches.length > 1 ? null : matches[0]?.maxKilledLevel ?? 0 };
+  });
+  records.forEach(session.record);
+  own.forEach(session.observeFleet);
+  const cities = tables[scenario + '_CityCfg']?.data ?? [];
+  const places = new Map();
+  const counts = new Map();
+  for (const pirate of map) counts.set(pirate.uid, (counts.get(pirate.uid) ?? 0) + 1);
+  for (const pirate of [...map].sort((a, b) => a.cityId - b.cityId || a.uid - b.uid)) {
+    const cleared = records.find(r => r.type === pirate.type)?.maxKilledLevel ?? 0;
+    const cfg = configRows.find(r => r.type === pirate.type && r.level === pirate.level);
+    if (!cfg || (mode==='repeat' ? pirate.level>cleared : pirate.level !== cleared + 1) || !(pirate.uid > 0 && pirate.cityId > 0) || !Number.isInteger(pirate.gridIdx) || pirate.gridIdx < 0) continue;
+    const key = huntKey(session, ['pirate', mode, world, pirate.uid, pirate.cityId, pirate.gridIdx, pirate.type, pirate.level]);
+    const cityName = cities.find(c => c.id === pirate.cityId)?.name || '当前海域';
+    const place = cityName + '/' + pirate.type + '/' + pirate.level;
+    const number = (places.get(place) ?? 0) + 1;
+    places.set(place, number);
+    const target = { targetKey: key, type: pirate.type, uid: pirate.uid, cityId: pirate.cityId, gridIdx: pirate.gridIdx, name: cfg.showName, level: cfg.level, power: cfg.power, location: cityName + ' · 第 ' + number + ' 处',
+      reason: counts.get(pirate.uid) !== 1 ? '地图返回重复目标，请刷新' : session.pending.has(pirate.uid) ? '已有出征请求，等待战果' :
+        pirate.level > stageCap ? '当前赛季阶段尚未开放此等级' : '' };
+    view.targets.push(target);
+    targets.set(key, { pirate, target });
+  }
+  for (const fleet of own) {
+    const building = buildings.find(b => b.buildingId === fleet.buildingId);
+    const positions = building?.fleet?.formation?.heroPositions ?? [];
+    const ids = positions.map(p => p.heroId).filter(Boolean);
+    const formation = building?.fleet?.formation;
+    const key = huntKey(session, ['fleet', world, fleet.buildingId, positions.map(p => [p.heroId, normalize(p.pos)]), formation?.presetId, normalize(formation?.petUid)]);
+    const held = [...session.pending.values()].some(f => f.buildingId === fleet.buildingId);
+    const reason = held ? '已派出或尚待确认' : !/^\d+远征船$/.test(fleet.buildingId) ? '无法确认远征舰队建筑' : !(building?.level > 0) ? '舰队建筑尚未建成' :
+      !ids.length ? '请先在「远征舰队编队」查看并保存这支舰队的首次编队' : fleet.state !== 1 ? '舰队未闲置' :
+      fleet.treasureLootUid || fleet.chipWar?.rewardTs || fleet.curGridIdx > 0 ? '舰队正在驻守地块或执行其他任务' :
+      !(fleet.durability > 0) ? '舰队没有耐久，请先修理' : '';
+    const number = /^([1-9]\d*)远征船$/.exec(fleet.buildingId)?.[1];
+    const option = { key, buildingId: fleet.buildingId, maxDura: fleet.maxDura, name: number ? '远征舰队 ' + number + ' 队' : '远征舰队', power: fleet.power ?? null,
+      durability: fleet.durability ?? 0, heroes: ids.map(id => tables.HeroCfg?.data?.find(h => h.id === id)?.name || '已编队英雄'), reason };
+    view.fleets.push(option);
+    fleets.set(key, { fleet, option });
+  }
+  if (!view.targets.length && !view.reason) {
+    view.targetsMissing = true;
+    view.reason = mode==='repeat'?'地图上暂无已首杀等级的海盗':'地图上暂无可首杀的下一等级海盗';
+  }
+  if (!view.fleets.length) view.reason ||= buildings.some(b => b.level > 0 && /^\d+远征船$/.test(b.buildingId))
+    ? '远征舰队已建成，世界地图尚未列出出征队伍，请查看「远征舰队编队」' : '尚无出征舰队，请先建成远征舰队并编入英雄';
+  return snapshot;
+}
+
+export async function pirateHuntOptions(client, config, player) {
+  return (await inspectHunt(client, config, player)).view;
+}
+
+export async function startPirateHunt(client, config, player, { targetKey, fleetKey, enabled = () => true, report, beforeSend, mode = 'first' }) {
+  if (!enabled()) throw new Error('账号已暂停，出征已取消');
+  const { view, targets, fleets, revision } = await inspectHunt(client, config, player, true, mode);
+  const session = huntSession(client);
+  if (view.reason) throw new Error(view.reason);
+  const selection = targets.get(targetKey), troop = fleets.get(fleetKey);
+  if (!selection || !troop || revision !== session.revision) throw new Error('目标或舰队状态已变化，请刷新后重新选择');
+  const { pirate, target } = selection;
+  if (session.pending.has(pirate.uid) || target.reason) throw new Error(target.reason || '该目标已经派出舰队');
+  if (troop.option.reason) throw new Error(troop.option.reason);
+  if (!enabled()) throw new Error('账号已暂停，出征已取消');
+  const reservation=await beforeSend?.({view,target,fleet:troop.fleet});
+  if (!enabled()) throw Object.assign(new Error('账号已暂停，出征已取消'), { notSent:true });
+  if (session.revision !== revision) throw Object.assign(new Error('目标或舰队状态已变化，请刷新后重新选择'), { notSent:true });
+  const flight = { repeat:mode==='repeat', uid: pirate.uid, type: pirate.type, level: pirate.level, grid: pirate.gridIdx, city: pirate.cityId,
+    world:String(normalize(player.worldId)),reservationId:reservation?.id,
+    buildingId: troop.fleet.buildingId, report, label: troop.option.name + ' 讨伐' + target.name + ' ' + target.level + ' 级' };
+  session.pending.set(pirate.uid, flight);
+  session.revision++;
+  let unknown = false;
+  try {
+    await client.sendWatch('ChallengePirateRequest', { uid: pirate.uid, fleetBuildingIds: [flight.buildingId], cityId: pirate.cityId }, { window: 600, beforeSend:()=>{if(!enabled())throw Object.assign(new Error('首杀已取消，未发送'),{notSent:true});return true;} });
+  } catch (error) {
+    if (error.notSent || (error.prompt && error.request === 'ChallengePirateRequest' && !flight.result)) {
+      session.pending.delete(pirate.uid);
+      throw error;
+    }
+    unknown = true;
+  }
+  return flight.result ?? { status: unknown ? 'unknown' : 'sent', label: flight.label +
+    (unknown ? ' · 发送结果未知，等待服务器确认，已阻止重复出征' : ' · 请求已发送，等待服务器确认出征') };
+}

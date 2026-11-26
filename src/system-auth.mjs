@@ -1,0 +1,289 @@
+import { randomBytes, createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import path from 'node:path';
+import { AuthError, REMEMBER_LOGIN_DAYS, openAuthStore, passwordMatches, passwordRecord, publicUser, usernameOf, displayNameOf, audit, initializeAdmin } from './system-auth-store.mjs';
+import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { loginPage } from './system-auth-pages.mjs';
+
+const COOKIE = 'cw_system_session';
+const LIFETIME = 12 * 60 * 60 * 1000;
+const REMEMBER_LIFETIME = REMEMBER_LOGIN_DAYS * 24 * 60 * 60 * 1000;
+const digest = value => createHash('sha256').update(value).digest('hex');
+const rememberCsrf = token => digest('cw-system-remember-csrf:' + token);
+const readToken = req => {
+  const values = (req.headers.cookie ?? '').split(';').map(v => v.trim()).filter(v => v.startsWith(COOKIE + '='));
+  const token = values.length === 1 ? values[0].slice(COOKIE.length + 1) : '';
+  return /^[a-f0-9]{64}$/.test(token) ? token : '';
+};
+function json(res, value, status = 200) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+  res.end(JSON.stringify(value));
+}
+function html(res, content) {
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'same-origin',
+    'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
+  res.end(content);
+}
+async function readBody(req) {
+  const chunks = []; let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 16384) throw new AuthError('请求内容过大', 413);
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  try { const value = JSON.parse(text || '{}'); if (!value || Array.isArray(value) || typeof value !== 'object') throw Error(); return value; }
+  catch { throw new AuthError('请求格式错误'); }
+}
+
+export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser = () => {} } = {}) {
+  const store = openAuthStore(directory), sessions = new Map(), attempts = new Map(), streams = new Map();
+  const context = new AsyncLocalStorage();
+  const setupTokens = new Map();
+  const rememberFile = path.join(directory, 'system-remember-sessions.json');
+  function rememberRecords() {
+    const data = readJson(rememberFile, { version:1, sessions:{} });
+    if (data?.version !== 1 || !data.sessions || typeof data.sessions !== 'object' || Array.isArray(data.sessions))
+      throw new AuthError('记住登录记录不可用', 503);
+    return data.sessions;
+  }
+  function changeRememberRecords(update) {
+    try {
+      return withFileLock(rememberFile, () => {
+        const records = rememberRecords();
+        update(records);
+        atomicJson(rememberFile, { version:1, sessions:records });
+      });
+    } catch { throw new AuthError('记住登录记录暂不可用，请稍后重试', 503); }
+  }
+  function rememberedSession(key) {
+    try {
+      const record = rememberRecords()[key];
+      return record && typeof record.userId === 'string' && Number.isSafeInteger(record.version)
+        && Number.isSafeInteger(record.expiresAt) ? record : null;
+    } catch { return null; }
+  }
+  function localSetup(req) {
+    const address = req.socket.remoteAddress;
+    let host; try { host = new URL('http://' + req.headers.host).hostname; } catch { return false; }
+    return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address)
+      && ['127.0.0.1', 'localhost', '[::1]'].includes(host)
+      && !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'].some(key => req.headers[key]);
+  }
+  function identity(req, data = store.read()) {
+    const token = readToken(req);
+    if (!token) return null;
+    const key = digest(token), transient = sessions.get(key);
+    const remembered = transient ? null : rememberedSession(key);
+    const session = transient ?? (remembered && { ...remembered, csrf:rememberCsrf(token) });
+    if (!session) return null;
+    const user = data.users.find(u => u.id === session.userId);
+    if (now() >= session.expiresAt || !user?.enabled || user.authVersion !== session.version) { sessions.delete(key); return null; }
+    return { user, session, key, remembered:!!remembered };
+  }
+  function sameOrigin(req) {
+    const expected = (req.socket.encrypted ? 'https://' : 'http://') + req.headers.host;
+    if (req.headers.origin !== expected || req.headers['sec-fetch-site'] === 'cross-site') throw new AuthError('请求来源不匹配，请从本系统页面操作', 403);
+  }
+  function authorize(req, { admin = false, required = false, csrf = true } = {}) {
+    const data = store.read(), who = identity(req, data);
+    if ((data.enabled || required || admin) && !who) throw new AuthError('请先登录系统', 401);
+    if (admin && who.user.role !== 'admin') throw new AuthError('仅管理员可执行此操作', 403);
+    if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && (data.enabled || required || admin)) {
+      sameOrigin(req);
+      if (!who || req.headers['x-system-csrf'] !== who.session.csrf) throw new AuthError('登录校验已失效，请刷新页面后重试', 403);
+    }
+    return who;
+  }
+  function cookie(req, res, token, lifetime = LIFETIME) {
+    res.setHeader('set-cookie', COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + lifetime / 1000 + (req.socket.encrypted ? '; Secure' : ''));
+  }
+  function reject(req, res, error) {
+    if (res.headersSent || res.destroyed) { res.end(); return; }
+    if (error.status === 401 && req.method === 'GET' && !req.url.startsWith('/api/')) {
+      res.writeHead(303, { location: '/login?next=' + (req.url.startsWith('/system') ? '%2Fsystem' : '%2F'), 'cache-control': 'no-store' }); res.end();
+    } else json(res, { error: error.code === 'SYSTEM_AUTH' ? error.message : '系统认证暂不可用', code: 'SYSTEM_AUTH' }, error.status ?? 503);
+  }
+  function checkStream(res) {
+    const entry = streams.get(res);
+    if (!entry) return true;
+    try {
+      authorize(entry.req, { required: entry.authenticated, csrf: false });
+      return true;
+    } catch {
+      streams.delete(res);
+      if (!res.destroyed && !res.writableEnded) res.end('event: auth-required\ndata: {}\n\n');
+      return false;
+    }
+  }
+  function sweep() {
+    for (const res of streams.keys()) checkStream(res);
+    for (const [key, session] of sessions) if (session.expiresAt <= now()) sessions.delete(key);
+    for (const [key, entry] of attempts) if (entry.until <= now()) attempts.delete(key);
+    for (const [key, entry] of setupTokens) if (entry.until <= now()) setupTokens.delete(key);
+  }
+  const timer = setInterval(sweep, 1000); timer.unref();
+  function throttle(req, username) {
+    for (const [key, limit] of [['ip:' + req.socket.remoteAddress, 30], ['user:' + username, 8]]) {
+      let entry = attempts.get(key);
+      if (!entry || entry.until <= now()) { entry = { count: 0, until: now() + 600000 }; attempts.set(key, entry); }
+      if (++entry.count > limit) throw new AuthError('登录尝试过于频繁，请 10 分钟后重试', 429);
+    }
+    if (attempts.size > 10000) throw new AuthError('登录繁忙，请稍后重试', 429);
+  }
+  const invalidate = id => { for (const [key, session] of sessions) if (session.userId === id) sessions.delete(key); sweep(); };
+  function activeAdmin(data) {
+    if (!data.users.some(u => u.enabled && u.role === 'admin')) throw new AuthError('必须保留至少一个启用的管理员');
+  }
+  async function intercept(req, res) {
+    try {
+      const url = new URL(req.url, 'http://localhost'), route = req.method + ' ' + url.pathname;
+      // 读取失败时包括登录页在内均失败关闭，不回退到匿名业务访问。
+      const data = store.read();
+      if (route === 'GET /login') { html(res, loginPage); return true; }
+      if (route === 'GET /api/auth/status') {
+        const who = identity(req, data);
+        json(res, { enabled: data.enabled, authenticated: !!who, initialized: data.users.length > 0,
+          canInitialize: !data.enabled && !data.users.length && localSetup(req),
+          ...(who ? { user: publicUser(who.user), csrf: who.session.csrf, expiresAt: who.session.expiresAt } : {}) }); return true;
+      }
+      if (url.pathname === '/api/auth/bootstrap' && ['GET', 'POST'].includes(req.method)) {
+        if (!localSetup(req)) throw new AuthError('首次管理员设置仅允许在本机直接访问', 403);
+        if (data.enabled || data.users.length) throw new AuthError('管理员已创建，请登录系统管理', 409);
+        if (req.method === 'GET') {
+          const token = randomBytes(32).toString('hex');
+          if (setupTokens.size >= 8) setupTokens.delete(setupTokens.keys().next().value);
+          setupTokens.set(digest(token), { address: req.socket.remoteAddress, until: now() + 600000 });
+          json(res, { token }); return true;
+        }
+        sameOrigin(req);
+        const token = req.headers['x-system-bootstrap'];
+        const key = typeof token === 'string' ? digest(token) : '', permit = setupTokens.get(key);
+        if (!permit || permit.until <= now() || permit.address !== req.socket.remoteAddress) throw new AuthError('首次设置校验失效，请刷新页面重试', 403);
+        setupTokens.delete(key);
+        const body = await readBody(req);
+        if (body.password !== body.passwordConfirm) throw new AuthError('两次密码不一致');
+        throttle(req, '__initial_admin__');
+        await initializeAdmin(directory, body.username, body.password);
+        setupTokens.clear(); json(res, { ok: true }, 201); return true;
+      }
+      if (route === 'POST /api/auth/login') {
+        sameOrigin(req);
+        const body = await readBody(req);
+        if (body.remember !== undefined && typeof body.remember !== 'boolean') throw new AuthError('记住密码选项不合法');
+        const username = typeof body.username === 'string' ? body.username.toLowerCase().slice(0, 80) : '';
+        throttle(req, username);
+        const before = store.read().users.find(u => u.username === username);
+        const valid = await passwordMatches(body.password, before?.password);
+        const fresh = store.read(), user = fresh.users.find(u => u.id === before?.id);
+        if (!valid || !user?.enabled || user.authVersion !== before.authVersion || user.password.hash !== before.password.hash) {
+          store.update(d => audit(d, '匿名', '登录失败')); throw new AuthError('用户名或密码错误', 401);
+        }
+        const old = identity(req, fresh), remember = body.remember === true;
+        const token = randomBytes(32).toString('hex'), key = digest(token);
+        const csrf = remember ? rememberCsrf(token) : randomBytes(32).toString('hex');
+        const at = now(), lifetime = remember ? REMEMBER_LIFETIME : LIFETIME, expiresAt = at + lifetime;
+        const record = { userId:user.id, version:user.authVersion, expiresAt };
+        if (remember || old?.remembered) changeRememberRecords(records => {
+          if (old?.remembered) delete records[old.key];
+          for (const [id, entry] of Object.entries(records)) {
+            if (!Number.isSafeInteger(entry?.expiresAt) || entry.expiresAt <= at) delete records[id];
+          }
+          if (remember) records[key] = record;
+        });
+        if (old) sessions.delete(old.key);
+        if (!remember) sessions.set(key, { ...record, csrf });
+        attempts.delete('user:' + username);
+        store.update(d => { d.users.find(u => u.id === user.id).lastLoginAt = new Date(now()).toISOString(); audit(d, user.username, '登录'); });
+        cookie(req, res, token, lifetime); json(res, { user: publicUser(user), csrf, expiresAt }); sweep(); return true;
+      }
+      if (route === 'POST /api/auth/logout') {
+        const who = authorize(req, { required: true });
+        if (who.remembered) changeRememberRecords(records => { delete records[who.key]; });
+        sessions.delete(who.key); cookie(req, res, '', 0);
+        store.update(d => audit(d, who.user.username, '退出登录')); sweep(); json(res, { ok: true }); return true;
+      }
+      if (route === 'POST /api/auth/password') {
+        const who = authorize(req, { required: true }), body = await readBody(req);
+        if (!await passwordMatches(body.currentPassword, who.user.password)) throw new AuthError('当前密码错误');
+        const password = await passwordRecord(body.password);
+        authorize(req, { required: true });
+        store.update(d => { const u = d.users.find(u => u.id === who.user.id); u.password = password; u.authVersion++; audit(d, u.username, '修改本人密码'); });
+        invalidate(who.user.id); cookie(req, res, '', 0); json(res, { ok: true }); return true;
+      }
+      if (route === 'GET /system') { authorize(req); res.writeHead(303, { location: '/#tab-general', 'cache-control': 'no-store' }); res.end(); return true; }
+      if (url.pathname === '/api/system' || url.pathname.startsWith('/api/system/')) {
+        const who = authorize(req, { admin: true });
+        if (route === 'GET /api/system/users') { json(res, { users: data.users.map(publicUser) }); return true; }
+        if (route === 'GET /api/system/settings') { json(res, { enabled: data.enabled, lifetimeHours: 12 }); return true; }
+        if (route === 'GET /api/system/audit') { json(res, { entries: data.audit.slice().reverse() }); return true; }
+        if (route === 'POST /api/system/audit/clear') {
+          const body = await readBody(req); authorize(req, { admin: true });
+          if (body.confirm !== true) throw new AuthError('清理日志需要确认');
+          let removed = 0;
+          store.update(d => { removed = d.audit.length; d.audit = []; });
+          json(res, { ok: true, removed }); return true;
+        }
+        if (route === 'POST /api/system/settings') {
+          const body = await readBody(req); authorize(req, { admin: true });
+          if (typeof body.enabled !== 'boolean') throw new AuthError('登录保护开关不合法');
+          store.update(d => { activeAdmin(d); d.enabled = body.enabled; audit(d, who.user.username, body.enabled ? '开启登录保护' : '关闭登录保护'); });
+          sweep(); json(res, { enabled: body.enabled }); return true;
+        }
+        if (route === 'POST /api/system/users') {
+          const body = await readBody(req), username = usernameOf(body.username);
+          const displayName = body.displayName === undefined ? username : displayNameOf(body.displayName);
+          if (!['admin', 'member'].includes(body.role)) throw new AuthError('用户角色不合法');
+          const password = await passwordRecord(body.password); authorize(req, { admin: true });
+          let added;
+          store.update(d => {
+            if (d.users.length >= 100) throw new AuthError('最多创建 100 个系统用户');
+            if (d.users.some(u => u.username === username)) throw new AuthError('用户名已存在');
+            added = { id: randomBytes(16).toString('hex'), username, displayName, role: body.role, enabled: true, password, authVersion: 1, createdAt: new Date(now()).toISOString() };
+            d.users.push(added); audit(d, who.user.username, '创建用户', username);
+          }); json(res, { user: publicUser(added) }, 201); return true;
+        }
+        const match = url.pathname.match(/^\/api\/system\/users\/([a-zA-Z0-9-]+)(\/revoke)?$/);
+        if (match && (req.method === 'PATCH' && !match[2] || req.method === 'DELETE' && !match[2] || req.method === 'POST' && match[2])) {
+          const body = await readBody(req);
+          const password = body.password !== undefined ? await passwordRecord(body.password) : null;
+          authorize(req, { admin: true });
+          store.update(d => {
+            const u = d.users.find(u => u.id === match[1]); if (!u) throw new AuthError('用户不存在', 404);
+            if (req.method === 'DELETE') { beforeDeleteUser(u.id); d.users = d.users.filter(v => v.id !== u.id); }
+            else if (match[2]) u.authVersion++;
+            else {
+              if (body.displayName !== undefined) u.displayName = displayNameOf(body.displayName);
+              if (body.role !== undefined) { if (!['admin', 'member'].includes(body.role)) throw new AuthError('用户角色不合法'); u.role = body.role; }
+              if (body.enabled !== undefined) { if (typeof body.enabled !== 'boolean') throw new AuthError('用户状态不合法'); u.enabled = body.enabled; }
+              if (password) u.password = password;
+              u.authVersion++;
+            }
+            activeAdmin(d); audit(d, who.user.username, req.method === 'DELETE' ? '删除用户' : match[2] ? '强制退出用户' : password ? '重置用户密码' : '修改用户', u.username);
+          }); invalidate(match[1]); json(res, { ok: true }); return true;
+        }
+        throw new AuthError('接口不存在', 404);
+      }
+      authorize(req);
+      return false;
+    } catch (error) { reject(req, res, error); return true; }
+  }
+  return {
+    intercept, authorize, reject, checkStream,
+    canRunFor(owner) {
+      const data = store.read();
+      return owner === '__guest__' ? !data.enabled : data.users.some(user => user.id === owner && user.enabled);
+    },
+    principal(req) { return authorize(req, { csrf: false })?.user.id ?? '__guest__'; },
+    requestPrincipal() { return context.getStore()?.owner ?? null; },
+    activePrincipal() { const entry = context.getStore(); return entry?.active ? entry.owner : null; },
+    bindStream(req, res) { streams.set(res, { req, authenticated: !!identity(req) }); res.once('close', () => streams.delete(res)); },
+    run(req, res, work) {
+      const entry = { req, owner: authorize(req, { csrf: false })?.user.id ?? '__guest__', active: true }; res.once('finish', () => { entry.active = false; }); res.once('close', () => { entry.active = false; });
+      return context.run(entry, work);
+    },
+    requestCheck() { const entry = context.getStore(); return entry?.active ? () => { const who = authorize(entry.req); if ((who?.user.id ?? '__guest__') !== entry.owner) throw new AuthError('系统登录身份已变化，请重新操作', 401); } : () => {}; },
+    close() { clearInterval(timer); for (const res of streams.keys()) res.end(); streams.clear(); sessions.clear(); },
+  };
+}

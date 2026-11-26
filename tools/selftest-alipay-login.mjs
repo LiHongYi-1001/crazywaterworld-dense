@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createCodec } from '../src/codec.mjs';
+import { createAlipayLogin } from '../src/alipay-login.mjs';
+import { DEFAULT_GATEWAY, GameClient } from '../src/client.mjs';
+import { initializeAdmin } from '../src/system-auth-store.mjs';
+import { exactAutomationId } from '../src/automation-policy.mjs';
+
+const credentials = {
+  source: 'alipay', url: DEFAULT_GATEWAY,
+  login: { eworldParams: {openId: 'fixture-same-channel-id', token: 'fixture-private-token', sign: 'fixture-private-sign', timestamp: 1794890000}, worldId: 0 },
+};
+const qr = 'data:image/png;base64,ZmFrZQ==';
+const qrResponse = {
+  url: () => 'https://webgwmobiler.alipay.com/gameauth/com.alipay.gameauth.common.facade.service.GameCenterPcAuthFacade/getLoginToken',
+  json: async () => ({success:true, data:{qrCode:{token:'fixture-scan-token',url:'fixture-not-a-real-code'}}}),
+};
+
+async function testScanner() {
+  const protocol = { LoginRequest: { encode: (value, writer) => writer.string(JSON.stringify(value)), decode: reader => JSON.parse(reader.string()) } };
+  const context = new EventEmitter(), browser = new EventEmitter();
+  let page, closed = 0, origin = 'https://www.wanyiwan.top/game/fkssj', time = Date.now();
+  context.newPage = async () => {
+    page = new EventEmitter();
+    page.url = () => origin;
+    page.goto = async () => context.emit('response', { ...qrResponse, frame: () => ({page: () => page}) });
+    page.locator = () => ({ first: () => ({waitFor: async () => {}}) });
+    page.waitForFunction = async () => ({jsonValue: async () => qr, dispose: async () => {}});
+    page.getByText = page.getByRole = () => ({ waitFor: async () => { throw Error('没有设备状态提示'); } });
+    return page;
+  };
+  browser.newContext = async () => context;
+  context.close = async () => {};
+  browser.close = async () => { closed++; };
+  const login = createAlipayLogin({ protocol, launch: async () => browser, now: () => time });
+  const frame = Buffer.from(createCodec(protocol).encode('LoginRequest', 1, credentials.login));
+  const send = url => {
+    const socket = new EventEmitter();
+    socket.url = () => url;
+    page.emit('websocket', socket);
+    socket.emit('framesent', {payload:frame});
+  };
+  try {
+    const state = await login.start();
+    assert.equal(state.phase, 'waiting');
+    assert.equal(state.qrImage, qr);
+    send(DEFAULT_GATEWAY);
+    assert.equal(login.status(state.id).phase, 'waiting');
+    context.emit('response', {
+      url: () => qrResponse.url().replace('getLoginToken', 'loginForPc'),
+      json: async () => ({success:true, data:{token:'fixture-confirmed',userId:'fixture-user'}}),
+      frame: () => ({page: () => page}),
+    });
+    await delay(0);
+    assert.equal(login.status(state.id).phase, 'authorizing');
+    send('wss://fixture.invalid/ws');
+    origin = 'https://fixture.invalid/game';
+    send(DEFAULT_GATEWAY);
+    assert.equal(login.status(state.id).phase, 'authorizing');
+    origin = 'https://www.wanyiwan.top/game/fkssj';
+    send(DEFAULT_GATEWAY);
+    const captured = login.status(state.id);
+    assert.equal(captured.phase, 'captured');
+    assert.equal(captured.qrImage, null);
+    assert.doesNotMatch(JSON.stringify(captured), /fixture-private/);
+    assert.deepEqual(login.takeCredential(state.id).login, credentials.login);
+    assert.equal(login.takeCredential(state.id).loginFrameHex, undefined);
+    await delay(0);
+    assert.equal(closed, 1);
+    time = captured.expiresAt + 1;
+    assert.equal(login.status(state.id).phase, 'expired');
+    assert.throws(() => login.takeCredential(state.id));
+  } finally { await login.close(); }
+  console.log('通过：扫码控制器限制游戏页和网关，读取后关闭浏览器，过期清除登录结果');
+}
+
+await testScanner();
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-alipay-login-'));
+process.env.CW_DATA_DIR = directory;
+const password = 'Local-fixture-only-2026';
+await initializeAdmin(directory, 'alpha', password);
+const { loadStore, saveStore } = await import('../src/accounts.mjs');
+const { createConsole } = await import('../src/server.mjs');
+const { createWechatLogin } = await import('../src/wechat-login.mjs');
+const { defaultSettings, loadAutomationSettings, saveAutomationSettings } = await import('../src/automation-settings.mjs');
+const controllers = [];
+let gameConnections = 0, roleReads = 0;
+GameClient.prototype.connect = async function () { gameConnections++; return { playerInfo: { level: 10 } }; };
+GameClient.prototype.request = async function (name) {
+  assert.equal(name, 'GameWorldListRequest');
+  roleReads++;
+  return {recentWorlds: [
+    {worldId: 2002001001, roleInfo: {id: 111, worldId: 2002001002, nickname: '演练合服角色', level: 21, power: 3000}},
+    {worldId: 2002001003, roleInfo: {id: 112, worldId: 2002001003, nickname: '演练另一区服', level: 11, power: 1000}},
+  ]};
+};
+GameClient.prototype.stop = function () {};
+saveStore({version:1,activeId:null,accounts:[]});
+function scanFixture(currentCredential) {
+  const state = {id:'scan-' + controllers.length, phase:'cancelled', expiresAt:Date.now() + 60000};
+  const delegate = {
+    state, status: () => ({...state, qrImage:state.phase === 'waiting' ? qr : null}),
+    async start() { state.phase = 'waiting'; return this.status(); },
+    async cancel() { state.phase = 'cancelled'; },
+    takeCredential() { assert.equal(state.phase, 'captured'); return structuredClone(currentCredential); },
+    async close() { state.phase = 'cancelled'; },
+  };
+  controllers.push(delegate);
+  return delegate;
+}
+const douyinCredential = { ...credentials, source:'douyin', login:{ ...credentials.login, eworldParams:{
+  ...credentials.login.eworldParams, openId:'fixture-previous-douyin', token:'fixture-private-new-douyin',
+} } };
+const wechatCredential = { ...credentials, source:'wechat', login:{ ...credentials.login, eworldParams:{
+  ...credentials.login.eworldParams, openId:'fixture-previous-wechat', token:'fixture-private-new-wechat',
+} } };
+let wechatPhase = 'waiting', qrClosed = 0;
+const app = createConsole({ port:0, alipayLoginFactory:() => scanFixture(credentials), douyinLoginFactory:() => scanFixture(douyinCredential),
+  wechatLoginFactory:() => createWechatLogin({ pollDelayMs:5,
+    createQr:async () => ({ qrImage:qr, expiresAt:Date.now()+60_000, identityKey:'fixture-device',
+      poll:async () => ({ phase:wechatPhase }), getLoginBuffer:async () => 'fixture-buffer', close:() => { qrClosed++; } }),
+    getCode:async buffer => { assert.equal(buffer, 'fixture-buffer'); return 'fixture-code'; },
+    exchange:async code => { assert.equal(code, 'fixture-code'); return wechatCredential; },
+  }),
+});
+const base = await app.listen(), prefix = '/api/accounts/alipay-login/';
+async function request(actor, route, body) {
+  const headers = {origin:base, 'content-type':'application/json'};
+  if (actor) Object.assign(headers, {cookie:actor.cookie, 'x-system-csrf':actor.csrf});
+  const response = await fetch(base + route, {headers, method:body === undefined ? 'GET' : 'POST', body:JSON.stringify(body)});
+  return { status:response.status, data:await response.json(), headers:response.headers };
+}
+async function login(username) {
+  const result = await request(null, '/api/auth/login', {username, password});
+  assert.equal(result.status, 200);
+  return {cookie:result.headers.get('set-cookie').split(';')[0], csrf:result.data.csrf};
+}
+try {
+  const alpha = await login('alpha');
+  const created = await request(alpha, '/api/system/users', {username:'beta', displayName:'隔离用户', role:'member', password});
+  assert.equal(created.status, 201);
+  const beta = await login('beta');
+  const started = await request(alpha, prefix+'start', {confirm:true});
+  assert.equal(started.status, 200);
+  const id = started.data.id;
+  assert.equal((await request(beta, prefix+'status?id='+id)).status, 403);
+  assert.equal((await request(beta, prefix+'cancel', {id})).status, 403);
+  assert.equal((await request(beta, prefix+'save', {id,role:'forged',confirm:true})).status, 403);
+  assert.equal(gameConnections, 0);
+  console.log('通过：另一用户不能读取、取消或保存当前用户的扫码会话');
+
+  controllers[0].state.phase = 'captured';
+  const first = await request(alpha, prefix+'status?id='+id);
+  assert.equal(first.status, 200);
+  let ready;
+  for (let tries = 0; tries < 10; tries++) {
+    ready = (await request(alpha, prefix+'status?id='+id)).data;
+    if (ready.phase === 'captured') break;
+    await delay(10);
+  }
+  assert.equal(ready.phase, 'captured');
+  assert.equal(ready.roles.length, 2);
+  assert.equal(ready.roles[0].merged, true);
+  assert.doesNotMatch(JSON.stringify(ready), /fixture-private|fixture-same-channel-id/);
+  assert.equal(roleReads, 1);
+  assert.deepEqual(loadStore().accounts, []);
+  assert.equal((await request(alpha, prefix+'save', {id,role:'forged',confirm:true})).status, 400);
+  const saved = await request(alpha, prefix+'save', {id,role:ready.roles[0].id,confirm:true});
+  assert.equal(saved.status, 200);
+  const [account] = loadStore().accounts;
+  assert.equal(account.id, 'alipay:' + credentials.login.eworldParams.openId);
+  assert.equal(exactAutomationId(account.login.worldId), '2002001001');
+  assert.equal(String(account.lastSeen.worldId), '2002001002');
+  assert.equal(account.automation.enabled, false);
+  assert.doesNotMatch(JSON.stringify(saved.data), /fixture-private/);
+  assert.equal((await request(beta, '/api/accounts')).data.accounts.length, 0);
+  assert.equal((await request(alpha, prefix+'save', {id,role:ready.roles[0].id,confirm:true})).status, 400);
+  assert.equal(gameConnections, 1);
+  console.log('通过：扫码后先读角色，选定合服角色才保存，重复提交不再写入');
+
+  const accountView = async () => (await request(alpha, '/api/accounts')).data.accounts.find(row => row.id === account.id);
+  const labelRoute = '/api/accounts/label';
+  const rename = (actor, label) => request(actor, labelRoute, {id:account.id, label, confirm:true});
+  const original = await accountView();
+  assert.equal(original.label, account.label ?? null);
+  const nickname = original.lastSeen.nickname, world = original.lastSeen.worldName;
+  assert.notEqual((await rename(beta, '其他用户的修改')).status, 200);
+  assert.equal((await rename(alpha, ' 新备注 ')).status, 200);
+  assert.equal(loadStore().accounts[0].label, '新备注');
+  assert.equal((await accountView()).label, '新备注');
+  assert.equal((await accountView()).title, ['新备注', nickname, world].filter(Boolean).join(' · '));
+  assert.equal((await rename(alpha, '')).status, 200);
+  assert.equal((await accountView()).label, null);
+  assert.equal((await accountView()).title, [nickname, world].filter(Boolean).join(' · '));
+  console.log('通过：支付宝备注独立读写，修改和清空均保留角色与区服');
+
+  const oldDouyin = { ...douyinCredential, source:'douyin-mitm', label:'原抖音备注', login:{ ...douyinCredential.login,
+    eworldParams:{ ...douyinCredential.login.eworldParams, token:'fixture-private-old-douyin' },
+  } };
+  const previousId = 'douyin:' + oldDouyin.login.eworldParams.openId;
+  const imported = await request(alpha, '/api/accounts/import', {confirm:true, backup:{version:1,accounts:[{...oldDouyin,id:previousId}]}});
+  assert.equal(imported.status, 200, imported.data.error);
+  const previousAutomation = loadStore().accounts.find(row => row.id === previousId).automation;
+  const preferences = defaultSettings(); preferences.treasure.followMode = 'eachTime';
+  const sameSettings = saveAutomationSettings(previousId, preferences, {revision:0});
+  const douyin = '/api/accounts/douyin-login/';
+  const opened = await request(alpha, douyin+'start', {confirm:true});
+  const douyinId = opened.data.id;
+  assert.equal(opened.status, 200);
+  assert.equal((await request(beta, douyin+'status?id='+douyinId)).status, 403);
+  assert.equal((await request(beta, douyin+'cancel', {id:douyinId})).status, 403);
+  assert.equal((await request(beta, douyin+'roles', {id:douyinId,confirm:true})).status, 403);
+  assert.equal((await request(beta, douyin+'save', {id:douyinId,role:'forged',confirm:true})).status, 403);
+  controllers.at(-1).state.phase = 'captured';
+  let douyinReady;
+  for (let tries = 0; tries < 12; tries++) {
+    douyinReady = (await request(alpha, douyin+'status?id='+douyinId)).data;
+    if (douyinReady.phase === 'captured') break;
+    await delay(10);
+  }
+  assert.equal(douyinReady.phase, 'captured');
+  assert.equal(douyinReady.existing, true);
+  assert.doesNotMatch(JSON.stringify(douyinReady), /fixture-private/);
+  assert.equal((await request(alpha, douyin+'save', {id:douyinId,role:'forged',confirm:true})).status, 400);
+  const refreshedDouyin = await request(alpha, douyin+'save', {id:douyinId,role:douyinReady.roles[0].id,confirm:true});
+  assert.equal(refreshedDouyin.status, 200, refreshedDouyin.data.error);
+  assert.doesNotMatch(JSON.stringify(refreshedDouyin.data), /fixture-private/);
+  const douyinRows = loadStore().accounts.filter(row => row.id.startsWith('douyin:'));
+  assert.equal(douyinRows.length, 1);
+  assert.equal(douyinRows[0].id, previousId);
+  assert.equal(douyinRows[0].label, '原抖音备注');
+  assert.equal(douyinRows[0].source, 'douyin');
+  assert.equal(douyinRows[0].login.eworldParams.token, douyinCredential.login.eworldParams.token);
+  assert.deepEqual(douyinRows[0].automation, previousAutomation);
+  assert.deepEqual(loadAutomationSettings(previousId), sameSettings);
+  assert.equal((await request(alpha, douyin+'save', {id:douyinId,role:douyinReady.roles[0].id,confirm:true})).status, 400);
+  console.log('通过：抖音扫码会话按系统用户隔离，旧抓包账号只更新凭证并保留原备注、开关和配置');
+
+  const wechat = '/api/accounts/wechat-login/';
+  const wechatId = wechatCredential.login.eworldParams.openId;
+  const oldWechat = { ...wechatCredential, id:wechatId, source:'mitm', label:'微信原备注' };
+  assert.equal((await request(alpha, '/api/accounts/import', { confirm:true, backup:{version:1,accounts:[oldWechat]} })).status, 200);
+  const automaticGift = '/api/gift-codes/automatic?account=' + wechatId;
+  assert.equal((await request(beta, automaticGift, { confirm:true, enabled:true })).status, 403);
+  assert.equal((await request(alpha, automaticGift, { confirm:true, enabled:true })).data.automatic, true);
+  assert.equal((await request(alpha, automaticGift, { confirm:true, enabled:false })).data.automatic, false);
+  const previousWechatAutomation = loadStore().accounts.find(row => row.id === wechatId).automation;
+  assert.equal(app.sessions.get(wechatId).paused, true);
+  const wechatSettings = saveAutomationSettings(wechatId, preferences, { revision:0 });
+  const scan = (await request(alpha, wechat+'start', {confirm:true})).data;
+  assert.equal((await request(beta, wechat+'status?id='+scan.id)).status, 403);
+  assert.equal((await request(beta, wechat+'cancel', {id:scan.id})).status, 403);
+  let state;
+  for (let tries = 0; tries < 20; tries++) {
+    state = (await request(alpha, wechat+'status?id='+scan.id)).data;
+    if (state.phase === 'waiting') break;
+    await delay(5);
+  }
+  assert.equal(state.qrImage, qr);
+  assert.equal((await request(alpha, wechat+'cancel', {id:scan.id})).status, 200);
+  assert.equal(qrClosed, 1);
+  assert.equal((await request(alpha, wechat+'status?id='+scan.id)).data.phase, 'cancelled');
+
+  const next = (await request(alpha, wechat+'start', {confirm:true})).data;
+  assert.notEqual(next.id, scan.id);
+  wechatPhase = 'authorized';
+  for (let tries = 0; tries < 30; tries++) {
+    state = (await request(alpha, wechat+'status?id='+next.id)).data;
+    if (state.phase === 'captured') break;
+    await delay(10);
+  }
+  assert.equal(state.phase, 'captured');
+  assert.equal(state.existing, true);
+  assert.doesNotMatch(JSON.stringify(state), /fixture-(private|code|buffer)/);
+  assert.equal(state.roles.length, 2);
+  const roles = state.roles.map(role => role.id);
+  const beforeBatch = loadStore().accounts.length;
+  assert.equal((await request(alpha, wechat+'save', { id:next.id, roles:[roles[0],'obsolete'], confirm:true })).status,400);
+  assert.equal((await request(beta, wechat+'save', { id:next.id, roles, confirm:true })).status,403);
+  assert.equal(loadStore().accounts.length,beforeBatch);
+  const refreshed = await request(alpha, wechat+'save', { id:next.id, roles, confirm:true });
+  assert.equal(refreshed.status, 200, refreshed.data.error);
+  assert.equal(refreshed.data.accounts.length,2);
+  assert.equal(new Set(refreshed.data.accounts.map(row=>row.id)).size,2);
+  assert.equal(loadStore().accounts.length,beforeBatch+1);
+  const matching = loadStore().accounts.filter(row => row.id === wechatId);
+  assert.equal(matching.length, 1);
+  assert.equal(matching[0].label, oldWechat.label);
+  assert.equal(matching[0].source, 'wechat');
+  assert.deepEqual(loadAutomationSettings(wechatId), wechatSettings);
+  assert.deepEqual(matching[0].automation, previousWechatAutomation);
+  assert.equal(matching[0].automation.enabled, false);
+  assert.doesNotMatch(JSON.stringify(refreshed.data), /fixture-private/);
+  console.log('通过：微信扫码可取消重开、批量角色保存先核对归属和整批选项、原账号复用备注与配置');
+} finally {
+  await app.close();
+  const target = fs.realpathSync(directory), root = fs.realpathSync(os.tmpdir());
+  if (path.dirname(target) !== root || !path.basename(target).startsWith('cw-alipay-login-')) throw Error('测试目录边界不匹配');
+  fs.rmSync(target, {recursive:true, force:true});
+}
