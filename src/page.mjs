@@ -274,7 +274,7 @@ async function call(path, options, { quiet = false } = {}) {
   opts.signal = opts.signal ? AbortSignal.any([opts.signal, consoleIdentity.signal]) : consoleIdentity.signal;
   opts.signal.throwIfAborted();
   let url = path;
-  const globalResourceRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update'].includes(path);
+  const globalResourceRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update', '/api/resources/art-sync'].includes(path);
   if (current && !globalResourceRoute && url.indexOf('/api/') === 0 && url.indexOf('account=') < 0) {
     url += (url.indexOf('?') < 0 ? '?' : '&') + 'account=' + encodeURIComponent(current);
   }
@@ -900,14 +900,30 @@ let resourceVersion = null, resourceVersionRequest = null, resourceVersionBusy =
 function paintResourceVersionControls() {
   const background = resourceVersion?.background;
   const automatic = $('resource-auto-update');
-  if (!automatic) return;
   if (background && isChecked(automatic) !== background.enabled) setTaskSwitch(automatic, background.enabled);
   const disabled = resourceVersionBusy || !background || (!!background.blockedReason && !background.enabled);
   if (automatic.disabled !== disabled) automatic.disabled = disabled;
+  const artDisabled = resourceVersionBusy || !resourceVersion?.art || !!resourceVersion.art.busy;
+  $('resource-art-sync').disabled = $('resource-art-fetch').disabled = artDisabled;
+}
+function paintResourceArt(art) {
+  const target = $('resource-art-status');
+  const rows = [['', art?.generatedAt
+    ? '游戏图片 · ' + art.icons + ' 个图标、' + art.pages + ' 张图集'
+      + (art.missing ? ' · ' + art.missing + ' 项素材待补' : '') + ' · 同步于 ' + when(art.generatedAt)
+    : '游戏图片 · 尚无素材索引']];
+  if (art?.busy) rows.push(['dim', '正在同步图片…']);
+  if (art?.cacheAvailable === false) rows.push(['dim', '请先在运行控制台的电脑上用电脑版微信打开游戏。']);
+  if (art?.needsConfig) rows.push(['dim', '缺少道具配置，请先同步配置与地图。']);
+  const signature = JSON.stringify(rows);
+  if (target.resourceVersionSignature === signature) return;
+  target.resourceVersionSignature = signature;
+  target.replaceChildren(...rows.map(([cls, text]) => el('p', cls, text)));
 }
 function paintResourceVersion(data) {
   resourceVersion = data;
   paintResourceVersionControls();
+  paintResourceArt(data.art);
   const background = data.background;
   const target = $('resource-version-status');
   const sources = { specified: '指定配置文件', managed: '成套同步', local: '项目同步副本', wechat: '微信缓存', unavailable: '未找到可用配置' };
@@ -939,13 +955,17 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
   if ($('admin-resource-panel').hidden || resourceVersionBusy || (quietly && resourceVersionRequest)) return;
   const refresh = $('resource-version-refresh'), update = $('resource-version-sync');
   const automatic = $('resource-auto-update');
+  const syncArt = action === 'art' || action === 'art-fetch';
   if (action === 'toggle' && (!resourceVersion || automatic.disabled)) return;
+  if (syncArt && (!resourceVersion?.art || resourceVersion.art.busy)) return;
   const request = {};
   resourceVersionRequest = request;
   if (!quietly) {
     resourceVersionBusy = true;
-    refresh.disabled = update.disabled = automatic.disabled = true;
-    showFeedback('resource-version', action === 'sync' ? '正在同步配置与地图…' : '');
+    refresh.disabled = update.disabled = true;
+    paintResourceVersionControls();
+    const progress = { sync:'正在同步配置与地图…', art:'正在同步本机图片…', 'art-fetch':'正在从 CDN 补图…' };
+    showFeedback('resource-version', progress[action] || '');
   }
   try {
     if (action === 'sync') {
@@ -957,6 +977,14 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
         ? '已同步 ' + result.version + ' · ' + result.tables + ' 张配置表、' + result.maps + ' 张地图'
         : '配置与地图已是 ' + result.version + ' · 共 ' + result.maps + ' 张地图';
       showFeedback('resource-version', summary + (resources.source === 'specified' ? ' · 当前仍使用指定配置文件' : ''), 'success');
+    } else if (syncArt) {
+      const { result, resources } = await call('/api/resources/art-sync', {
+        method:'POST', headers:{ 'content-type':'application/json' },
+        body:JSON.stringify({ confirm:true, fetchMissing:action === 'art-fetch' }),
+      });
+      paintResourceVersion(resources);
+      const summary = result.missing ? '图片索引已更新，仍有 ' + result.missing + ' 项素材待补。' : '图片同步完成。';
+      showFeedback('resource-version', summary + '刷新控制台查看新图片。', result.missing ? 'warning' : 'success');
     } else if (action === 'toggle') {
       paintResourceVersion(await call('/api/resources/auto-update', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -983,9 +1011,12 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
 $('resource-version-refresh').onclick = () => void refreshResourceVersion();
 $('resource-version-sync').onclick = () => void refreshResourceVersion('sync');
 $('resource-auto-update').onclick = () => void refreshResourceVersion('toggle');
+$('resource-art-sync').onclick = () => void refreshResourceVersion('art');
+$('resource-art-fetch').onclick = () => void refreshResourceVersion('art-fetch');
 setInterval(() => {
   if (!document.hidden && !$('tab-general').classList.contains('hidden') && !$('general-system').hidden &&
-      !$('general-resource-content').hidden && (resourceVersion?.background.active || resourceVersion?.background.updating)) {
+      !$('general-resource-content').hidden &&
+      (resourceVersion?.background.active || resourceVersion?.background.updating || resourceVersion?.art?.busy)) {
     void refreshResourceVersion('read', true);
   }
 }, 5000);

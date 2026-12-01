@@ -174,6 +174,7 @@ import { createAlipayLogin } from './alipay-login.mjs';
 import { createDouyinLogin } from './douyin-login.mjs';
 import { createWechatLogin } from './wechat-login.mjs';
 import { iconIndex, iconEntry, atlasFile, itemIcon, resourceIcon, materialIcon, heroIcon, heroCard, buildingIcon, residentOrderIcon } from './art.mjs';
+import { findCacheDir, syncArt } from '../tools/sync-art.mjs';
 
 const LOG_LIMIT = 400;
 const STREAM_BUFFER_LIMIT = 1024 * 1024;
@@ -215,8 +216,15 @@ const STATE_TEXT = {
   STOPPED: '已停止',
 };
 
+function localArtStatus() {
+  const { generatedAt, icons, pages, missing, needsConfig } = iconIndex();
+  let cacheAvailable = false;
+  try { cacheAvailable = Boolean(findCacheDir()); } catch { /* 缓存不可读时仍可展示已同步的素材。 */ }
+  return { generatedAt, icons:Object.keys(icons).length, pages:pages.length, missing, needsConfig, cacheAvailable };
+}
+
 export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconnectTimers = {}, resourceSync = syncResources,
-  resourceTimers = {}, giftCodeFetch, giftCodeTimers = {},
+  resourceTimers = {}, artSync = syncArt, artStatus = localArtStatus, giftCodeFetch, giftCodeTimers = {},
   captureRecovery = { inspect: inspectCaptureRecovery, recover: recoverCapture }, phoneLoginFactory = createPhoneLogin,
   alipayLoginFactory = createAlipayLogin, douyinLoginFactory = createDouyinLogin, wechatLoginFactory = createWechatLogin } = {}) {
   const pageVersion = randomUUID();
@@ -296,7 +304,30 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     onEvent: (level, message) => emit(null, level, message, { taskKey: 'system' }, null),
     now: resourceTimers.now, setTimer: resourceTimers.setTimer, clearTimer: resourceTimers.clearTimer,
   });
-  function resourcesView() {
+  let artJob = null;
+  async function syncResourceArt(fetchMissing) {
+    if (closing) throw new AuthError('控制台正在关闭', 409);
+    if (artJob) throw new AuthError('正在同步游戏图片，请稍后再试', 409);
+    const permit = auth.captureSession();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const release = permit.onRevoke(() => controller.abort(new AuthError('系统登录会话已失效，请重新登录', 401)));
+    const promise = Promise.resolve().then(() => {
+      permit.check();
+      signal.throwIfAborted();
+      return artSync({ fetchMissing, signal });
+    });
+    artJob = { controller, promise };
+    try {
+      const { generatedAt, icons, pages, missing, needsConfig } = await promise;
+      permit.check();
+      return { generatedAt, icons, pages, missing, needsConfig:!!needsConfig };
+    } finally {
+      release();
+      artJob = null;
+    }
+  }
+  function resourcesView(artResult) {
     const background = resourceUpdates.view();
     let protocol;
     try {
@@ -306,7 +337,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         pendingConnections:[...sessions.values()].filter(session => session.client?.connected &&
           session.client.protocol !== latestProtocol.protocol && ownership.ownerOf(session.id) === currentOwner()).length };
     } catch (error) { protocol = { error:error.message }; }
-    return { ...resourceVersionView(), backgroundEnabled: background.active, background, protocol };
+    return { ...resourceVersionView(), backgroundEnabled: background.active, background, protocol,
+      art:{ ...artStatus(), ...artResult, busy:!!artJob } };
   }
   // 只缓存已授权的凭证和服务器返回的角色选项，不保存密码或验证码。
   const pendingPhoneLogins = new Map();
@@ -3001,14 +3033,18 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         json(resourcesView());
         return;
       }
-      if (route === 'POST /api/resources/sync' || route === 'POST /api/resources/auto-update') {
+      if (route === 'POST /api/resources/sync' || route === 'POST /api/resources/auto-update' || route === 'POST /api/resources/art-sync') {
         auth.authorize(req, { admin: true });
         if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)
           throw new Error('仅接受本地控制台的资源更新请求');
         const payload = jsonBody();
         if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json' || payload?.confirm !== true)
           throw new Error('需要确认资源更新操作');
-        if (route === 'POST /api/resources/auto-update') {
+        if (route === 'POST /api/resources/art-sync') {
+          if (typeof payload.fetchMissing !== 'boolean') throw new Error('请选择本地同步或从 CDN 补图');
+          const result = await syncResourceArt(payload.fetchMissing);
+          json({ result, resources:resourcesView(result) });
+        } else if (route === 'POST /api/resources/auto-update') {
           resourceUpdates.setEnabled(payload.enabled);
           json(resourcesView());
         } else {
@@ -6512,6 +6548,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     close: () => {
       closing = true;
       const resourceClosing = resourceUpdates.close();
+      const artClosing = artJob?.promise;
+      artJob?.controller.abort();
       const giftClosing = Promise.allSettled([giftLibrary.close(), giftAutomation.close()]);
       const scanClosing = Promise.allSettled(Object.values(scanChannels).flatMap(channel => {
         const waiting = [...channel.sessions.values()].map(flow => {
@@ -6543,7 +6581,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       return new Promise((resolve) => {
         server.close(() => {
           const settling = [...sessions.values()].flatMap(session=>[session.queueTail,session.loop.job]);
-          Promise.allSettled([traceLog.close(), scanClosing, resourceClosing, giftClosing, ...disconnected,...settling])
+          Promise.allSettled([traceLog.close(), scanClosing, resourceClosing, artClosing, giftClosing, ...disconnected,...settling])
             .then(()=>sceneLedgers?.close()).then(resolve, error=>{ emit(null,'warn','核验账本关闭：'+error.message); resolve(); });
         });
         server.closeAllConnections();

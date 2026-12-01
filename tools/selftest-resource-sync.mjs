@@ -7,7 +7,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createResourceUpdateController, syncResources } from '../src/resource-updater.mjs';
 import { activeResources } from '../src/resource-store.mjs';
 import { loadMapAsset } from '../src/world.mjs';
-import { APPID, SERVER } from './sync-art.mjs';
+import { APPID, SERVER, syncArt } from './sync-art.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-resource-sync-'));
 const cacheRoot = path.join(root, 'work/cdn');
@@ -339,7 +339,33 @@ try {
     assert.equal(activeResources(resources).version, releaseVersion(4));
   });
 
-  await test('管理员才能读取和同步资源，手动同步共用任务且失败保留旧版本', async () => {
+  await test('缺少微信缓存或取消图片同步时保留索引，不完整缓存沿用已有图集', async () => {
+    const cacheDir = path.join(root, 'art-fixture/user/applet/local', APPID, 'usr/gamecaches');
+    const artDir = path.join(root, 'art-fixture/output');
+    const indexPath = path.join(artDir, 'index.json');
+    const atlasDir = path.join(artDir, 'ui_iconlib');
+    const icon = { bundle: 'ui_iconlib', page: 'existing.png', x: 0, y: 0, w: 1, h: 1, rotated: false };
+    fs.mkdirSync(atlasDir, { recursive: true });
+    fs.writeFileSync(path.join(atlasDir, icon.page), '已有图集测试数据');
+    fs.writeFileSync(indexPath, JSON.stringify({ icons: { existing: icon }, pages: ['ui_iconlib/existing.png'] }));
+    const previousIndex = fs.readFileSync(indexPath);
+    await assert.rejects(syncArt({ fetchMissing: true, cacheDir: null, artDir }), /没找到微信小游戏缓存/);
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(syncArt({ signal: aborted.signal, cacheDir, artDir }), { name: 'AbortError' });
+    assert.deepEqual(fs.readFileSync(indexPath), previousIndex);
+
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const cacheList = path.join(cacheDir, 'cacheList.json');
+    fs.writeFileSync(cacheList, '{"files":{}}');
+    const result = await syncArt({ cacheDir, artDir });
+    assert.equal(result.icons, 1);
+    assert.equal(result.pages, 1);
+    assert(result.missing > 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(indexPath, 'utf8')).icons, { existing: icon });
+    assert.equal(fs.readFileSync(cacheList, 'utf8'), '{"files":{}}');
+  });
+  await test('管理员才能读取和同步资源，配置和图片同步失败均保留已用版本', async () => {
     const { createConsole } = await import('../src/server.mjs');
     const { GameClient } = await import('../src/client.mjs');
     const { saveStore } = await import('../src/accounts.mjs');
@@ -366,13 +392,39 @@ try {
     const gate = new Promise(resolve => { release = resolve; });
     let receivedSecond, syncing = false, posts = 0;
     const secondReceived = new Promise(resolve => { receivedSecond = resolve; });
-    const app = createConsole({ port: 0, async resourceSync() {
-      calls++;
-      starter();
-      if (calls === 1) await gate;
-      if (enableFailure) throw new Error('场景地图校验失败');
-      return { status: 'current', version: releaseVersion(4), maps: 2 };
-    } });
+    const originalArt = { generatedAt: '2026-01-01T00:00:00.000Z', icons: 3, pages: 1, missing: 2, cacheAvailable: true };
+    let currentArt = originalArt, failArt = false, startArt, releaseArt;
+    const artStarted = new Promise(resolve => { startArt = resolve; });
+    const artGate = new Promise(resolve => { releaseArt = resolve; });
+    const artCalls = [];
+    const app = createConsole({
+      port: 0,
+      async resourceSync() {
+        calls++;
+        starter();
+        if (calls === 1) await gate;
+        if (enableFailure) throw new Error('场景地图校验失败');
+        return { status: 'current', version: releaseVersion(4), maps: 2 };
+      },
+      artStatus: () => ({ ...currentArt }),
+      async artSync({ fetchMissing, signal }) {
+        assert(signal instanceof AbortSignal);
+        artCalls.push(fetchMissing);
+        if (artCalls.length === 1) {
+          startArt();
+          await artGate;
+        }
+        signal.throwIfAborted();
+        if (failArt) throw new Error('离线测试图集同步失败');
+        const result = {
+          generatedAt: '2026-01-02T00:00:00.000Z',
+          icons: fetchMissing ? 6 : 4, pages: fetchMissing ? 3 : 2, missing: fetchMissing ? 0 : 1,
+          needsConfig: !fetchMissing,
+        };
+        currentArt = { ...result, cacheAvailable: true };
+        return result;
+      },
+    });
     app.server.on('request', req => {
       if (syncing && req.method === 'POST' && req.url === '/api/resources/sync' && ++posts === 2)
         req.on('end', receivedSecond);
@@ -412,6 +464,7 @@ try {
       const initialVersion = await initialVersionResponse.json();
       assert.equal(initialVersion.backgroundEnabled, false);
       assert.equal(initialVersion.background.blockedReason, '');
+      for (const [key, value] of Object.entries(originalArt)) assert.equal(initialVersion.art[key], value);
       const toggle = (headers, enabled = true) => fetch(origin + '/api/resources/auto-update', {
         method: 'POST', headers, body: JSON.stringify({ confirm: true, enabled }),
       });
@@ -461,11 +514,60 @@ try {
       const disabled = await toggle(admin, false);
       assert.equal(disabled.status, 200);
       assert.equal((await disabled.json()).background.nextCheckAt, null);
+
+      const postArt = (body, headers = {}) => fetch(origin + '/api/resources/art-sync', {
+        method: 'POST', body: JSON.stringify(body), headers: { ...admin, ...headers },
+      });
+      const localArt = { confirm: true, fetchMissing: false };
+      const remoteArt = { confirm: true, fetchMissing: true };
+      assert.equal((await postArt(localArt, { cookie: '' })).status, 401);
+      assert.equal((await postArt(localArt, member)).status, 403);
+      assert.equal((await postArt(localArt, { origin: 'http://unrelated.invalid' })).status, 403);
+      assert.equal((await postArt(localArt, { 'x-system-csrf': '' })).status, 403);
+      assert.equal((await postArt(localArt, { 'content-type': 'text/plain' })).status, 400);
+      assert.equal((await postArt({ fetchMissing: false })).status, 400);
+      assert.equal((await postArt({ confirm: true, fetchMissing: 'true' })).status, 400);
+      assert.deepEqual(artCalls, []);
+
+      const firstArt = postArt(localArt);
+      await artStarted;
+      const duringArt = await (await version(admin)).json();
+      assert.equal(duringArt.art.busy, true);
+      assert.equal(duringArt.art.icons, originalArt.icons);
+      assert.equal((await postArt(remoteArt)).status, 409);
+      assert.deepEqual(artCalls, [false]);
+      releaseArt();
+      const localResult = await firstArt;
+      assert.equal(localResult.status, 200);
+      const localPayload = await localResult.json();
+      assert.equal(localPayload.result.missing, 1);
+      assert.equal(localPayload.result.needsConfig, true);
+      assert.equal(localPayload.resources.art.icons, 4);
+      assert.equal(localPayload.resources.art.cacheAvailable, true);
+      assert.equal(localPayload.resources.art.busy, false);
+      assert.deepEqual(localPayload.resources.managed, initialVersion.managed);
+
+      const remoteResult = await postArt(remoteArt);
+      assert.equal(remoteResult.status, 200);
+      const remotePayload = await remoteResult.json();
+      assert.equal(remotePayload.result.missing, 0);
+      assert.equal(remotePayload.resources.art.icons, 6);
+      assert.equal(remotePayload.resources.art.pages, 3);
+      failArt = true;
+      const rejectedArt = await postArt(remoteArt);
+      assert.equal(rejectedArt.status, 400);
+      const afterArtFailure = await (await version(admin)).json();
+      for (const [key, value] of Object.entries(currentArt)) assert.equal(afterArtFailure.art[key], value);
+      assert.equal(afterArtFailure.art.busy, false);
+      assert.deepEqual(afterArtFailure.managed, initialVersion.managed);
+      assert.deepEqual(artCalls, [false, true, true]);
+      assert.equal(calls, 3);
       assert.equal(attemptedConnection, 0);
       assert.equal(app.sessions.size, 0);
       assert.deepEqual(fs.readFileSync(settingsFile), initialConfig);
     } finally {
       release();
+      releaseArt();
       app.server.closeAllConnections();
       await app.close();
       GameClient.prototype.connect = oldConnect;

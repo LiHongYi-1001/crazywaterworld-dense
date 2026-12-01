@@ -531,10 +531,15 @@ export function generalPage() {
           <Button id="resource-version-refresh" type="button" size="sm" variant="outline">刷新版本状态</Button>
         </div>
         <div className="config-row" data-kind="switch">
-          <label className="config-label" htmlFor="resource-auto-update">自动更新</label>
+          <label className="config-label" htmlFor="resource-auto-update">配置与地图自动更新</label>
           <div className="config-control"><Switch id="resource-auto-update" className="p-0" disabled /></div>
         </div>
         <div id="resource-version-status" role="status">等待读取</div>
+        <div className="bar">
+          <Button id="resource-art-sync" type="button" size="sm" variant="outline" disabled>同步本机图片</Button>
+          <Button id="resource-art-fetch" type="button" size="sm" variant="outline" disabled>从 CDN 补图</Button>
+        </div>
+        <div id="resource-art-status" role="status">等待读取图片状态</div>
         <p className="dim">也可在控制台项目目录运行 <code>npm run sync-resources</code></p>
       </div>
     </Panel>

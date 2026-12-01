@@ -15,6 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { parsePackage, ITEM_TYPE } from '../src/fgui.mjs';
 import { getConfig } from '../src/config.mjs';
 import { wechatResourceUsers } from '../src/wechat-resource-paths.mjs';
+import { withFileLock } from '../src/json-store.mjs';
 import { decrypt, inspectArchive } from './wxapkg.mjs';
 
 export const APPID = 'wx2ea52a972ea18e5e';
@@ -137,7 +138,8 @@ export function assetUrl(bundle, cfg, index, typeName) {
   return `${SERVER}remote/${bundle}/import/${uuid.slice(0, 2)}/${uuid}.${importVer.get(index)}.json`;
 }
 
-async function materialize(url, target, byUrl, allowFetch) {
+async function materialize(url, target, byUrl, allowFetch, signal) {
+  signal?.throwIfAborted();
   if (fs.existsSync(target)) return fs.statSync(target).size;
   const cached = byUrl.get(url);
   const local = cached?.local && fs.existsSync(cached.local);
@@ -148,10 +150,15 @@ async function materialize(url, target, byUrl, allowFetch) {
     else {
       let bytes;
       try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+        const timeout = AbortSignal.timeout(20000);
+        const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
         if (!res.ok) return -1;
         bytes = Buffer.from(await res.arrayBuffer());
-      } catch { return -1; }
+      } catch {
+        signal?.throwIfAborted();
+        return -1;
+      }
+      signal?.throwIfAborted();
       fs.writeFileSync(temp, bytes);
     }
     fs.renameSync(temp, target);
@@ -166,47 +173,45 @@ function resourceFile(name, url, ext) {
   return name + '.' + version + '.' + ext;
 }
 
-async function main() {
-  const allowFetch = process.argv.includes('--fetch');
-  const cacheDir = findCacheDir();
-  if (!cacheDir) {
-    console.error('没找到微信小游戏缓存目录，先在电脑上打开过一次游戏再试');
-    process.exit(1);
-  }
+export async function syncArt({ fetchMissing = false, signal, cacheDir = findCacheDir(), artDir = ART_DIR } = {}) {
+  signal?.throwIfAborted();
+  if (!cacheDir) throw new Error('没找到微信小游戏缓存，请在运行控制台的电脑上用电脑版微信打开一次游戏');
   const byUrl = readCacheList(cacheDir);
   const { versions, fallback } = bundleVersions(cacheDir);
-  const indexPath = path.join(ART_DIR, 'index.json');
-  const previous = fs.existsSync(indexPath) ? JSON.parse(fs.readFileSync(indexPath, 'utf8')).icons : {};
+  const indexPath = path.join(artDir, 'index.json');
   let itemNames;
   try { itemNames = new Set(getConfig().tables.ItemCfg.data.flatMap(r => r.pic ? [r.pic, r.pic + '_hw', r.pic + '_s_hw'] : [])); } catch {}
-  const icons = {};
-  const pages = {};
-  const missing = [];
+  const needsConfig = !itemNames?.size;
+  const icons = Object.create(null);
+  const pages = new Set();
+  const missing = new Set();
   const stats = [];
   const incomplete = new Set();
 
   for (const bundle of [...BUNDLES, ...ITEM_BUNDLES]) {
-    if (ITEM_BUNDLES.includes(bundle) && !itemNames?.size) {
+    signal?.throwIfAborted();
+    if (ITEM_BUNDLES.includes(bundle) && needsConfig) {
       incomplete.add(bundle);
       stats.push(`${bundle}: 缺少道具配置，保留原有图标`);
       continue;
     }
     if (fallback) incomplete.add(bundle);
-    const dir = path.join(ART_DIR, bundle);
+    const dir = path.join(artDir, bundle);
     fs.mkdirSync(dir, { recursive: true });
     const version = versions[bundle];
     let cfg;
     if (version) {
       const name = 'config.' + version + '.json';
       const full = path.join(dir, name);
-      if (await materialize(SERVER + 'remote/' + bundle + '/' + name, full, byUrl, allowFetch) > 0) cfg = parseBundleConfig(full);
+      if (await materialize(SERVER + 'remote/' + bundle + '/' + name, full, byUrl, fetchMissing, signal) > 0) cfg = parseBundleConfig(full);
     }
     if (!cfg) {
       incomplete.add(bundle);
-      cfg = readBundleConfig(cacheDir, bundle) ?? readBundleConfig(ART_DIR, bundle);
+      cfg = readBundleConfig(cacheDir, bundle) ?? readBundleConfig(artDir, bundle);
     }
     if (!cfg) {
       incomplete.add(bundle);
+      missing.add(bundle + '/配置');
       stats.push(`${bundle}: 缓存里没有这个包`);
       continue;
     }
@@ -220,16 +225,19 @@ async function main() {
       const url = assetUrl(bundle, cfg, index, typeName);
       if (typeName === 'cc.ImageAsset') { textures.set(name, url); continue; }
       const target = path.join(dir, resourceFile(name, url, 'bin'));
-      if (await materialize(url, target, byUrl, allowFetch) > 0) binFile = target;
-      else missing.push(bundle + '/' + name);
+      if (await materialize(url, target, byUrl, fetchMissing, signal) > 0) binFile = target;
+      else missing.add(bundle + '/' + name);
     }
     if (!binFile) {
       incomplete.add(bundle);
+      if (![...missing].some(key => key.startsWith(bundle + '/'))) missing.add(bundle + '/图集定义');
       stats.push(`${bundle}: 没有 FGUI 二进制`);
       continue;
     }
 
     const pkg = parsePackage(fs.readFileSync(binFile), bundle);
+    if (!pkg.name || path.basename(pkg.name) !== pkg.name || /[\\/:]/.test(pkg.name))
+      throw new Error('图集包名无效：' + bundle);
     fs.writeFileSync(path.join(dir, `${pkg.name}.package.json`), `${JSON.stringify({ name: pkg.name, id: pkg.id, version: pkg.version, items: pkg.items.length, sprites: pkg.sprites.size }, null, 1)}\n`);
 
     // 图集页：FGUI 里写的是 atlas0.png 这种裸名，Cocos 里的名字是 <包名>_atlas0，两边对一下。
@@ -253,44 +261,58 @@ async function main() {
       if (texture && !pageFiles.has(texture)) {
         const url = textures.get(texture);
         const file = resourceFile(texture, url, 'png');
-        const present = await materialize(url, path.join(dir, file), byUrl, allowFetch) > 0;
+        const present = await materialize(url, path.join(dir, file), byUrl, fetchMissing, signal) > 0;
         pageFiles.set(texture, present ? file : null);
-        if (!present) missing.push(bundle + '/' + texture);
+        if (!present) missing.add(bundle + '/' + texture);
       }
       const page = pageFiles.get(texture);
       if (!page) {
         noPage += 1;
         incomplete.add(bundle);
+        if (!texture) missing.add(bundle + '/' + (sprite.atlas?.rawFile ?? sprite.atlas?.file ?? '图集页'));
         continue;
       }
       icons[item.name] = { bundle, page, x: sprite.rect.x, y: sprite.rect.y, w: sprite.rect.width, h: sprite.rect.height, rotated: sprite.rotated };
-      pages[`${bundle}/${page}`] = true;
+      pages.add(`${bundle}/${page}`);
       withRect += 1;
     }
     stats.push(`${bundle}: 图标 ${withRect} 个，使用 ${[...pageFiles.values()].filter(Boolean).length} 张图集，缺页图标 ${noPage} 个`);
   }
 
-  // An offline sync can see only a subset of the game's cache. Keep usable
-  // old entries together with their matching PNG instead of erasing them.
-  for (const [name, icon] of Object.entries(previous)) {
-    if (!icons[name] && incomplete.has(icon.bundle) && fs.existsSync(path.join(ART_DIR, icon.bundle, icon.page))) {
-      icons[name] = icon;
-      pages[icon.bundle + '/' + icon.page] = true;
+  return withFileLock(indexPath, () => {
+    signal?.throwIfAborted();
+    // CLI 和网页可能先后完成。发布前重新读取索引，保留缺包中仍有图的条目。
+    const previous = fs.existsSync(indexPath) ? JSON.parse(fs.readFileSync(indexPath, 'utf8')).icons : {};
+    for (const [name, icon] of Object.entries(previous)) {
+      if (!icons[name] && incomplete.has(icon.bundle) && fs.existsSync(path.join(artDir, icon.bundle, icon.page))) {
+        icons[name] = icon;
+        pages.add(icon.bundle + '/' + icon.page);
+      }
     }
-  }
-  const index = { generatedAt: new Date().toISOString(), icons, pages: Object.keys(pages) };
-  fs.mkdirSync(ART_DIR, { recursive: true });
-  const temp = path.join(ART_DIR, 'index.' + randomUUID() + '.tmp');
-  try {
-    fs.writeFileSync(temp, JSON.stringify(index));
-    fs.renameSync(temp, indexPath);
-  } finally { fs.rmSync(temp, { force: true }); }
-  const size = (fs.statSync(indexPath).size / 1024).toFixed(0);
-  console.log(`索引已写入 ${indexPath} (${size} KB, ${Object.keys(icons).length} 个图标)`);
-  for (const line of stats) console.log(`  ${line}`);
-  if (missing.length) {
-    console.log(`缺 ${missing.length} 个图集页${allowFetch ? '（已尝试下载）' : '，加 --fetch 从 CDN 补'}:`);
-    console.log(`  ${missing.join(', ')}`);
+    const index = { generatedAt:new Date().toISOString(), icons, pages:[...pages], missing:missing.size, needsConfig };
+    const serialized = JSON.stringify(index);
+    const temp = path.join(artDir, 'index.' + randomUUID() + '.tmp');
+    try {
+      fs.writeFileSync(temp, serialized);
+      fs.renameSync(temp, indexPath);
+    } finally { fs.rmSync(temp, { force: true }); }
+    return {
+      generatedAt:index.generatedAt, icons:Object.keys(icons).length, pages:pages.size,
+      missing:missing.size, needsConfig, stats, missingFiles:[...missing],
+      indexPath, indexBytes:Buffer.byteLength(serialized),
+    };
+  });
+}
+
+async function main() {
+  const fetchMissing = process.argv.includes('--fetch');
+  const result = await syncArt({ fetchMissing });
+  const size = (result.indexBytes / 1024).toFixed(0);
+  console.log(`索引已写入 ${result.indexPath} (${size} KB, ${result.icons} 个图标)`);
+  for (const line of result.stats) console.log(`  ${line}`);
+  if (result.missing) {
+    console.log(`缺 ${result.missing} 项素材${fetchMissing ? '（已尝试下载）' : '，加 --fetch 从 CDN 补'}:`);
+    console.log(`  ${result.missingFiles.join(', ')}`);
   }
 }
 
