@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -284,6 +285,7 @@ try {
     const accounts = ['city-a', 'city-b'].map(id => ({ id, label: id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false } }));
     saveStore({ version: 1, activeId: 'city-a', accounts });
     saveAutomationSettings('city-a', settings, { revision: 0 });
+    await bindConsoleFixtureGuests();
     let app = createConsole({ port: 0 }), origin = await app.listen();
     const call = async (url, body, account = 'city-a') => {
       const response = await fetch(origin + '/api/' + url + (url.includes('?') ? '&' : '?') + 'account=' + account,

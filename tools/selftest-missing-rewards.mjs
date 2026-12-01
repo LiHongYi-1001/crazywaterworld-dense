@@ -6,12 +6,12 @@ process.on('uncaughtException',error=>{console.error(error.stack);process.exitCo
 // 新增领奖与首战专项：协议编解码、持久防重、派遣条件均使用隔离数据。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {EventEmitter} from 'node:events';
-import {automationWireId} from '../src/automation-policy.mjs';
+import {automationWireId,nativePreferenceEnabled} from '../src/automation-policy.mjs';
 import {loadProtocol} from '../src/proto.mjs';
 import {createUsageLedger,defaultSettings,importAutomationSettings,SETTINGS_FORMAT} from '../src/automation-settings.mjs';
 import {claimOpenRank,claimFestivalActive,claimReportRewards,claimLeagueCollect,claimLeaguePass,claimWeekSupply,readWeekCalendar,rewardData} from '../src/missing-rewards.mjs';
 import {runWorldBoss,claimWorldBossDamage,readWorldBoss,worldBossQuote} from '../src/world-boss.mjs';
-import {recoverWorldBossLineups} from '../src/world-boss-lineups.mjs';
+import {prepareWorldBossLineups,recoverWorldBossLineups} from '../src/world-boss-lineups.mjs';
 import {reserveDispatch,fleetRecordReason,reconcileBossFleets,dispatchOrder} from '../src/fleet-availability.mjs';
 const protocol=loadProtocol(),root=fs.mkdtempSync(path.join(os.tmpdir(),'cw-missing-rewards-'));let total=0,serial=0;
 const reward={reward:{asset:[{id:'RUBY',num:20}]}},now=()=>Math.floor(Date.now()/1000),player={level:37,worldId:1001001};
@@ -31,6 +31,26 @@ await test('战报独立接口一键领取，完整分页和大编号不丢精�
  await claimReportRewards(f.client,{},f.options);await claimReportRewards(f.client,{},f.options);assert.equal(f.client.writes.length,1);assert.equal(rewardData({uid:automationWireId('9007199254740993')}).uid,'9007199254740993');
 });
 await test('战报未知结果持久防重，不假报成功',async()=>{let sends=0;const f=fixture(n=>{if(n==='CampaignReportsRequest')return {total:1,reports:[{uid:1,received:false,rewards:{assetPackage:reward.reward}}]};sends++;throw Error('timeout');});await claimReportRewards(f.client,{},f.options);await claimReportRewards(f.client,{},f.options);assert.equal(sends,1);assert(!f.output.some(e=>e.ok));});
+await test('战报显式关闭优先于旧调度，发包时关闭则撤回预留',async()=>{
+ const settings=defaultSettings(), f=fixture(name=>{
+  assert.equal(name,'CampaignReportsRequest');
+  return {total:1,reports:[{uid:1,received:false,rewards:{assetPackage:reward.reward}}]};
+ });
+ const read=f.client.request;
+ f.client.request=async(name,body,response,timeout,{beforeSend}={})=>{
+  if(name!=='QuickGotCampaignReportRequest')return read(name,body,response);
+  settings.schedule.battleReportRewards=false;
+  assert.equal(beforeSend(),false);
+  throw Object.assign(Error('战报领取已关闭'),{notSent:true});
+ };
+ const enabled=()=>nativePreferenceEnabled(settings,'battleReportRewards');
+ assert.equal(enabled(),true);
+ await claimReportRewards(f.client,{},{...f.options,enabled});
+ assert.equal(enabled(),false);
+ assert.equal(f.ledger.snapshot().uncertain,0);
+ assert.deepEqual(f.ledger.keyRecords(),{});
+ assert.deepEqual(f.client.writes,[]);
+});
 await test('战报第 201 页有奖励时仍读完整并一键领取', async () => {
  let lastPage=0,claimed=false;
  const f=fixture((name,body,client)=>{
@@ -129,6 +149,57 @@ await test('手动双队按总汽油核对，临时编队持久记录并在各�
  assert.equal((await recoverWorldBossLineups(f.client,actor,f.ledger)).restored.length,1);
  assert.equal(docks[0].fleet.formation.heroPositions[0].heroId,'测试甲');
  assert.match(fleetRecordReason(f.ledger.keyRecords(),'2远征船',String(actor.worldId)),/尚未结束/);
+});
+await test('世界Boss借用空闲舰队英雄，优先交换或补最强替补，归来成组恢复',async()=>{
+ const actor={...player,playerId:123,mainlineStage:100};
+ const formation=(...heroes)=>({presetId:1,heroPositions:heroes.map((heroId,i)=>({heroId,pos:{x:i+1,y:1}}))});
+ const roster=['甲','乙','丙','丁'], table=data=>({data});
+ const config={tables:{HeroCfg:table(roster.map(id=>({id}))),
+  FormationTypePositionCfg:table([1,2].map(index=>({id:1,index,position:[index,1]}))),
+  FormationHeroNumCfg:table([{mainlineStage:1,heroNum:2}])}};
+ for(const mode of ['swap','cycle','substitute','busy','changed']){
+  const fleets=['1远征船','2远征船'].map(buildingId=>({buildingId,state:1,curGridIdx:0}));
+  const docks=fleets.map((fleet,i)=>({buildingId:fleet.buildingId,level:1,fleet:{formation:formation(roster[i])}}));
+  const f=fixture(name=>({
+   MyFleetsRequest:{fleets},OnWaterRequest:{building:docks},GetFormationRequest:{formation:formation('甲')},
+   MyFormationPresetRequest:{ids:[1]}, AllPetRequest:{pets:[]},
+   AllHeroRequest:{heroes:roster.map((heroId,i)=>({heroId,power:i*10+1}))}
+  })[name]);
+  f.client.sendWatch=async(name,body,{beforeSend})=>{
+   assert.equal(beforeSend(),true);
+   const {buildingId,formation:next}=protocol[name].decode(protocol[name].encode(body).finish());
+   const other=docks.find(row=>row.buildingId!==buildingId);
+   assert(!next.heroPositions.some(slot=>other.fleet.formation.heroPositions.some(hero=>hero.heroId===slot.heroId)));
+   docks.find(row=>row.buildingId===buildingId).fleet.formation=next;
+   f.client.writes.push(name);
+  };
+  const settings=defaultSettings();
+  settings.lineups.presets=[{id:'saved',name:'借用英雄',formation:mode==='substitute'?formation('甲','乙'):formation('乙')}];
+  const options={settings,ledger:f.ledger,fleetIds:['1远征船'],bindings:[{buildingId:'1远征船',presetId:'saved'}]};
+  if(mode==='cycle'){
+   settings.lineups.presets.push({id:'exchange',name:'互换英雄',formation:formation('甲')});
+   options.fleetIds.push('2远征船');
+   options.bindings.push({buildingId:'2远征船',presetId:'exchange'});
+  }
+  if(mode==='busy'){
+   fleets[1].state=2;
+   await assert.rejects(prepareWorldBossLineups(f.client,config,actor,options),/在途/);
+   assert.deepEqual(f.client.writes,[]);
+   continue;
+  }
+  const keys=await prepareWorldBossLineups(f.client,config,actor,options);
+  assert.equal(keys.length,2);
+  assert.equal(docks[1].fleet.formation.heroPositions[0].heroId,mode==='substitute'?'丁':'甲');
+  if(mode==='changed'){
+   docks[1].fleet.formation=formation('丙');
+   const writes=f.client.writes.length;
+   assert.equal((await recoverWorldBossLineups(f.client,actor,f.ledger)).pending.length,2);
+   assert.equal(f.client.writes.length,writes);
+   continue;
+  }
+  assert.equal((await recoverWorldBossLineups(f.client,actor,f.ledger)).restored.length,2);
+  assert.deepEqual(docks.map(row=>row.fleet.formation.heroPositions[0].heroId),roster.slice(0,2));
+ }
 });
 await test('世界Boss每日仅首战一队，确认后不重派，返回主城才释放占用',async()=>{const f=bossFixture();await runWorldBoss(f.client,f.config,player,f.args);await runWorldBoss(f.client,f.config,player,f.args);assert.equal(f.client.writes.length,1);assert(f.output.some(e=>e.ok));assert(fleetRecordReason(f.ledger.keyRecords(),'1远征船'));Object.assign(f.fleet,{state:1,targetGridIdx:0});reconcileBossFleets(f.ledger,[f.fleet]);assert.equal(fleetRecordReason(f.ledger.keyRecords(),'1远征船'),'');});
 await test('世界Boss只读计划不写账本；城战预留、低耐久、汽油保留分别阻断',async()=>{for(const mode of ['reserved','durability','fuel']){const f=bossFixture();if(mode==='reserved'){f.settings.cityWar.enabled=true;f.settings.cityWar.fleetIds=['1远征船'];reserveDispatch(f.client,'cityWar',['1远征船']);}if(mode==='durability')f.fleet.durability=1;if(mode==='fuel')f.settings.worldBoss.petrolReserve=900;const before=JSON.stringify(f.ledger.keyRecords());await readWorldBoss(f.client,f.config,player,f.settings,f.ledger);assert.equal(JSON.stringify(f.ledger.keyRecords()),before);await runWorldBoss(f.client,f.config,player,f.args);assert.equal(f.client.writes.length,0);assert(f.output.some(e=>e.skipped));}});

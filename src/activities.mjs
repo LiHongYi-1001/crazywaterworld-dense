@@ -123,16 +123,19 @@ export async function readWeekOrder(client, week, config) {
   if (!current) return { needed, finished: false };
   const order = normalize(await client.request('WeekOrderInfoRequest', {}, 'WeekOrderInfoResponse'));
   const prizes = config?.tables?.WeekOrderRwdCfg?.data?.filter(row => row.periodId === current.period && row.rwdId > 0);
-  const progress = prizes?.length && Array.isArray(order?.gotRwdId)
-    ? { delivered: prizes.filter(row => order.gotRwdId.includes(row.rwdId)).length, total: prizes.length }
+  const rewardIds = new Set(prizes?.map(row => row.rwdId).filter(Number.isSafeInteger));
+  const claimed = Array.isArray(order?.gotRwdId)
+    ? new Set(order.gotRwdId.filter(id => Number.isSafeInteger(id) && id > 0 && (!rewardIds.size || rewardIds.has(id))))
     : null;
+  const progress = { delivered: order?.isGotFinal && rewardIds.size ? rewardIds.size : (claimed?.size ?? null), total:rewardIds.size || null };
   if (order?.isGotFinal) return { needed, finished: true, progress };
-  if (prizes?.length && prizes.every(row => order?.gotRwdId?.includes(row.rwdId))) {
+  if (rewardIds.size && rewardIds.size === claimed?.size) {
     return { needed, finished: true, finalReady: true, progress };
   }
-  if (!order?.order?.length) throw new Error('未能确认当前周订单的材料清单');
+  const materialError = message => Object.assign(new Error(message), { orderProgress:progress });
+  if (!Array.isArray(order?.order) || !order.order.length) throw materialError('未能确认当前周订单的材料清单');
   for (const item of order.order) {
-    if (!item?.id || !Number.isSafeInteger(item.num) || item.num <= 0) throw new Error('周订单材料或数量不完整');
+    if (!item?.id || !Number.isSafeInteger(item.num) || item.num <= 0) throw materialError('周订单材料或数量不完整');
     needed.set(item.id, (needed.get(item.id) ?? 0) + item.num);
   }
   const identity = [current.period, current.startTime, current.endTime, order.gotRwdId, [...needed]];
@@ -193,7 +196,7 @@ export async function activityView(client, festivals = [], config = null) {
     });
     return { activities, lottery, lotteryError, orderProgress, order: { orderKey, materials, finished, ready: materials.every(m => m.missing === 0) } };
   } catch (error) {
-    return { activities, lottery, lotteryError, orderProgress, order: null, orderError: error.message };
+    return { activities, lottery, lotteryError, orderProgress:orderProgress ?? error.orderProgress, order: null, orderError: error.message };
   }
 }
 

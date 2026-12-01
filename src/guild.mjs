@@ -86,25 +86,37 @@ export async function readGuild(client, config, player, { includeOnline = false 
 
 // 用于配置页的真实盟友选择；只读取成员，不修改原有名单或触发联盟操作。
 export async function readGuildMembers(client, config, player, { status } = {}) {
+  const ownId = idText(player.playerId), worldId = idText(player.worldId);
+  const guildId = idText(player.guildId), epoch = client.connectionEpoch;
+  const sameRoster = () => idText(player.guildId) === guildId && idText(player.playerId) === ownId
+    && idText(player.worldId) === worldId && epoch === client.connectionEpoch;
   status ??= await guildStatus(client, config, player);
+  if (!sameRoster()) throw new Error('角色或联盟已变化，请重新读取盟友名单');
   if (status.state !== 'member') return { state: status.state, reason: status.reason, members: [] };
-  const ownId = idText(player.playerId), response = await client.request('GuildMemberRequest', {}, 'GuildMemberResponse');
-  if (idText(player.guildId) !== status.id || idText(player.playerId) !== ownId) throw new Error('角色或联盟已变化，请重新读取盟友名单');
+  if (status.id !== guildId) throw new Error('角色或联盟已变化，请重新读取盟友名单');
+  const response = await client.request('GuildMemberRequest', {}, 'GuildMemberResponse');
+  if (!sameRoster()) throw new Error('角色或联盟已变化，请重新读取盟友名单');
   if (!Array.isArray(response?.titleList) || !Number.isSafeInteger(response.total) || response.total < 0) throw new Error('服务器未返回完整盟友名单');
+  if (response.titleList.some(group => !Array.isArray(group?.members))) throw new Error('盟友分组数据不完整');
   const members = new Map();
   const onlineById = new Map();
+  const blocked = new Set(response.titleList.flatMap(group => group.members
+    .filter(member => group.guildTitle === 1 || (member && Object.hasOwn(member, 'guildTitle') && member.guildTitle === 1))
+    .map(member => idText(member?.playerId))));
   for (const group of response.titleList) {
-    if (!Array.isArray(group.members)) throw new Error('盟友分组数据不完整');
     // BLACK为黑名单，不属于可跟随的本盟成员。
     if (![2, 3, 4, 5].includes(group.guildTitle)) continue;
     for (const member of group.members) {
       const id = idText(member.playerId);
       if (!id || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > (1n << 63n) - 1n || typeof member.nickname !== 'string' || !member.nickname.trim()) throw new Error('盟友身份未能精确读取，请稍后重试');
+      if (blocked.has(id)) continue;
       const online = typeof member.online === 'boolean' ? member.online : null;
       onlineById.set(id, onlineById.has(id) && onlineById.get(id) !== online ? null : online);
       if (id === ownId) continue;
       if (members.has(id) && members.get(id).name !== member.nickname) throw new Error('盟友身份重复且昵称冲突，请重新读取');
-      members.set(id, { id, name: member.nickname, online: member.online === true, title: group.guildTitle });
+      const reported = Object.hasOwn(member, 'power') ? idText(member.power) : null;
+      const power = /^\d+$/.test(reported ?? '') ? reported : null;
+      members.set(id, { id, name: member.nickname, power, online: member.online === true, title: group.guildTitle });
     }
   }
   const onlineStates = [...onlineById.values()];
@@ -152,6 +164,40 @@ export async function readMyGuildAid(client, config, player, guildId) {
   return [...rows.values()].map(row => row.item).filter(row => !claims.confirmed.has(row.id));
 }
 
+function guildAidReceipt(reply, candidates) {
+  const materials = new Set(candidates.map(row => row.itemId));
+  const counts = new Map();
+  for (const asset of reply?.reward?.asset ?? []) {
+    if (!materials.has(asset.id)) continue;
+    const amount = Number(idText(asset.num)), total = (counts.get(asset.id) ?? 0) + amount;
+    if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(total)) throw Error('领取回执的物资数量无效');
+    counts.set(asset.id, total);
+  }
+  return [...counts];
+}
+
+export function guildAidClaimCount(details, confirmed) {
+  if (details.receiptItems?.length) return details.receiptItems.reduce((total, [, amount]) => total + amount, 0);
+  return new Set(confirmed ? details.ids : details.claimedIds).size;
+}
+
+// 整批领取时，已发布的求助可能在读列表和服务器结算之间收到回赠。
+export function guildAidSettlement(details, after, now) {
+  const visible = new Set(after.map(row => row.id));
+  const claimed = new Set(details.ids.filter(id => !visible.has(id)));
+  let complete = claimed.size === details.ids.length;
+  if (details.receiptItems?.length && details.candidates.some(row => row.ready && !details.receiptItems.some(([item])=>item===row.itemId))) complete = false;
+  for (const [itemId, amount] of details.receiptItems ?? []) {
+    const batch = details.candidates.filter(row => row.itemId === itemId);
+    const extra = amount - batch.filter(row => row.ready).length;
+    if (extra === 0) continue;
+    const gone = batch.filter(row => !row.ready && !visible.has(row.id) && row.endTime > now);
+    if (gone.length === extra) for (const row of gone) claimed.add(row.id);
+    else complete = false;
+  }
+  return { complete, claimedIds:[...claimed] };
+}
+
 export async function claimMyGuildAid(client, config, { player, enabled = () => true, beforeSend, afterSend } = {}) {
   if (!enabled()) throw new Error('账号已暂停');
   const status = await guildStatus(client, config, player);
@@ -159,25 +205,34 @@ export async function claimMyGuildAid(client, config, { player, enabled = () => 
   const before = await readMyGuildAid(client, config, player, status.id);
   const ready = before.filter(row => row.ready);
   if (!ready.length) return { ok: true, count: 0, label: '目前没有待领取的求助物资' };
-  const { pending, confirmed } = guildAidClaims(client, player, status.id);
+  const { pending, confirmed, playerId, epoch } = guildAidClaims(client, player, status.id);
+  const current = () => enabled() && client.connected !== false && client.connectionEpoch === epoch && idText(player.guildId) === status.id && idText(player.playerId) === playerId;
   if (ready.some(row => pending.has(row.id))) throw new Error('上次领取结果仍待确认，请稍后刷新，暂不重复领取');
-  if (!enabled() || idText(player.guildId) !== status.id) throw new Error('账号或联盟状态已变化');
-  beforeSend?.(ready.map(row => row.id), ready, before);
+  if (!current()) throw new Error('账号或联盟状态已变化');
+  const ids = ready.map(row => row.id);
+  const candidates = before.map(({id,itemId,ready,endTime}) => ({id,itemId,ready,endTime}));
+  beforeSend?.(ids, ready, before, candidates);
   ready.forEach(row => pending.add(row.id));
+  let receiptItems = [], sent = false, replied = false;
   try {
-    // 此协议仅有援助类型，没有单条reqId；一次领取当前全部个人求助物资。
-    await client.sendWatch('GotMyGuildAidRequest', { type: 0 }, { window: 400, beforeSend:()=>{if(!enabled() || idText(player.guildId)!==status.id)throw Object.assign(new Error('领取已取消，未发送'),{notSent:true,released:true});return true;} });
+    const reply = await client.request('GotMyGuildAidRequest', {type:0}, ['GotRewardResponse','OkResponse'], 8000, {
+      beforeSend:current, onSent:()=>{sent=true;},
+    });
+    replied = true;
+    receiptItems = guildAidReceipt(reply, candidates);
   } catch (error) {
     if (error.prompt || error.notSent) ready.forEach(row => pending.delete(row.id));
-    throw error;
+    // 兼容仅静默结算的服务器。已发的同一批只回读本人列表，绝不重新提交。
+    if (!sent || replied || !current() || error.prompt || error.notSent || !error.message?.endsWith('(sent GotMyGuildAidRequest)')) throw error;
   }
-  afterSend?.();
-  if (!enabled()) throw new Error('领取请求已发送，账号状态已变化，请重新连接后核对结果');
+  if (replied) afterSend?.(receiptItems);
+  if (!current()) throw new Error('领取请求已发送，账号状态已变化，请重新连接后核对结果');
   const after = await readMyGuildAid(client, config, player, status.id);
-  const claimed = ready.filter(row => !after.some(item => item.id === row.id));
-  for (const row of claimed) confirmed.add(row.id);
-  const count = claimed.length;
-  return { ok: count === ready.length, count, claimedIds: claimed.map(row => row.id), label: count === ready.length
+  const {complete,claimedIds} = guildAidSettlement({ids,candidates,receiptItems}, after, Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000));
+  if (!replied && complete) afterSend?.(receiptItems);
+  for (const id of claimedIds) confirmed.add(id);
+  const count = guildAidClaimCount({ids,claimedIds,receiptItems}, false);
+  return { ok:complete, count, claimedIds, receiptItems, label:complete
     ? '已领取 ' + count + ' 份求助物资' : '已确认领取 ' + count + ' 份，其余结果待确认，请稍后刷新' };
 }
 

@@ -1,5 +1,6 @@
 // 巨轮新批注专项：真实协议编解码的虚构业务数据，禁止真实连接和消费。
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultSettings, validateSettings, createUsageLedger, loadAutomationSettings, exportAutomationSettings, importAutomationSettings } from '../src/automation-settings.mjs';
@@ -206,10 +207,16 @@ try {
     } finally { Date.now = originalNow; }
   });
 
-  await check('真实成员协议保持64位ID、同名独立选择，排除自己和黑名单', async () => {
-    const f = treasureCycleFixture(); const view = await readGuildMembers(f.client, f.config, f.player);
+  await check('真实成员协议保持64位ID和战力、同名独立选择，排除自己和黑名单', async () => {
+    const f = treasureCycleFixture();
+    f.state.members.titleList[0].members[1].power = '9007199254741995';
+    f.state.members.titleList[0].members[2].power = 0;
+    f.state.members.titleList[0].members.push({ playerId: '9007199254741001', nickname: '黑名单重复项', guildTitle: 2 });
+    const view = await readGuildMembers(f.client, f.config, f.player);
     assert.equal(view.members.length, 3); assert.deepEqual(view.members.filter(m => m.name === '同名盟友').map(m => m.id).sort(), ['9007199254740995', '9007199254740997']);
-    assert(!view.members.some(m => m.name === '黑名单成员')); assert.equal(f.client.writes.length, 0);
+    assert.deepEqual(Object.fromEntries(view.members.map(({id,power}) => [id,power])),
+      { '9007199254740995': '9007199254741995', '9007199254740997': '0', '9007199254740999': null });
+    assert(!view.members.some(m => m.id === '9007199254741001')); assert.equal(f.client.writes.length, 0);
     const s = treasureCycleSettings(); s.treasure.follow = true; s.treasure.followPlayerIds = [view.members[0].id]; assert.equal(validateSettings(s).treasure.followPlayerIds[0], view.members[0].id);
   });
 
@@ -219,6 +226,9 @@ try {
     const g = treasureCycleFixture(); g.state.members.titleList[0].members.push({ playerId: '9007199254740995', nickname: '另一昵称', guildTitle: 2 });
     await assert.rejects(readGuildMembers(g.client, g.config, g.player), /昵称冲突/);
     const h = treasureCycleFixture(); h.player.guildId = '0'; const v = await readGuildMembers(h.client, h.config, h.player); assert.equal(v.state, 'notJoined'); assert.deepEqual(v.members, []);
+    const changedWorld = treasureCycleFixture();
+    changedWorld.beforeRead = name => { if (name === 'GuildMemberRequest') changedWorld.player.worldId = '2002009292'; };
+    await assert.rejects(readGuildMembers(changedWorld.client, changedWorld.config, changedWorld.player), /角色或联盟已变化/);
   });
 
   await check('所选避战ID只约束当前参与者，历史排名本身不阻挡', async () => {
@@ -233,6 +243,7 @@ try {
     process.env.CW_DATA_DIR = directory;
     const { saveStore, DATA_DIR } = await import('../src/accounts.mjs'); assert.equal(DATA_DIR, directory);
     saveStore({ activeId: 'cycle-a', accounts: ['cycle-a', 'cycle-b'].map(id => ({ id, label: id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: true } })) });
+    await bindConsoleFixtureGuests();
     const { createConsole } = await import('../src/server.mjs'); const app = createConsole({ port: 0 }); await app.listen();
     const base = 'http://127.0.0.1:' + app.server.address().port;
     const api = async (account, route, body) => { const r = await fetch(base + route + '?account=' + account, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); return { status: r.status, body: await r.json() }; };
@@ -246,6 +257,18 @@ try {
       assert.equal((await api('cycle-b', '/api/settings')).body.settings.treasure.participationMode, 'untilFull');
       assert.deepEqual(importAutomationSettings(exportAutomationSettings(saved.body.settings)).treasure, s.treasure);
       assert.equal((await api('cycle-a', '/api/settings/preview', {category:'world',settings:s})).body.actions.length,0,'没有跟随对象时不为其他货轮维修');
+      const roster = a.state.members.titleList[0].members, followed = roster[1];
+      followed.power = '9007199254741995';
+      const withPower = (await api('cycle-a', '/api/settings/players')).body;
+      assert.equal(withPower.members.find(row => row.id === s.treasure.followPlayerIds[0])?.power, '9007199254741995');
+      roster.splice(1, 1);
+      try {
+        const removed = (await api('cycle-a', '/api/settings/players')).body;
+        assert.ok(removed.members.every(row => row.id !== s.treasure.followPlayerIds[0]));
+        assert.deepEqual(removed.selectedLabels, [{ id:s.treasure.followPlayerIds[0], name:'同名盟友',
+          aliases:[], power:'9007199254741995', source:'上次记录' }]);
+        assert.deepEqual((await api('cycle-b', '/api/settings/players')).body.selectedLabels, []);
+      } finally { roster.splice(1, 0, followed); }
       a.state.members.titleList[0].members[1].nickname='指定盟友';
       a.state.targets[0].ownerGuildIdx=7;a.state.targets[0].ownerFleetNum=1;
       a.state.defenders[a.state.targets[0].uid]=[{name:'指定盟友',guildIdx:7,isNpc:false}];

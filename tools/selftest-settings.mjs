@@ -379,6 +379,73 @@ try {
     const events = planBaseAutomation(snapshot, config, settings).actions.filter(a => a.kind === 'choiceEvent'); assert.equal(events.length, 2); assert.deepEqual(events[0].body, { uid: '10', optionIndex: 2 });
   });
 
+  await check('指南按目标星级和实际省时分配，末本低于门槛不消耗，所有已返航地图照常结算', () => {
+    const cfg=structuredClone(config), settings=quiet(), world=survey({博物馆加速:3});
+    cfg.tables.MuseumStageStarCfg=table([{star:1,exploreValue:0},{star:2,exploreValue:50}]);
+    cfg.tables.MuseumExpeditionRewardCfg=table([{stageId:2,star:2,randomRewards:[['目标碎片',1]],randomRewardWeights:[1]}]);
+    Object.assign(settings.museum,{enabled:true,useGuide:true,dailyGuideLimit:1,targetFragments:['目标碎片'],guideTargetOnly:true,maps:[]});
+    const mk=(stageId,seconds)=>({stageId,progress:50,expedition:{startTime:world.now-600,endTime:world.now+seconds,heroIds:[]}});
+    const stages=[mk(1,30),mk(2,1700),mk(3,-1)];
+    const snapshot=extra(world,{museum:{exploreStages:stages,exhibitions:[],claimedAchievements:[]}});
+    const plan=(used=0)=>planBaseAutomation(snapshot,cfg,settings,{counters:{museumGuides:used}}).actions;
+    const guides=(used=0)=>plan(used).filter(s=>s.kind==='museumGuide').map(s=>s.body);
+    assert.deepEqual(guides(),[{stageId:2,useNum:1}]);
+    assert.deepEqual(plan().filter(s=>s.kind==='museumComplete').map(s=>s.body.stageId),[3]);
+    assert.deepEqual(guides(1),[]);
+    stages[1].progress=0;
+    assert.deepEqual(guides(),[]);
+    settings.museum.guideTargetOnly=false;
+    assert.deepEqual(guides(),[{stageId:2,useNum:1}]);
+    settings.museum.maps=['1'];
+    assert.deepEqual(guides(),[{stageId:1,useNum:1}]);
+    settings.museum.guideMinMinutes=1;
+    assert.deepEqual(guides(),[]);
+    settings.museum.maps=['2']; settings.museum.dailyGuideLimit=3;
+    stages[1].expedition.endTime=world.now+1859;
+    assert.deepEqual(guides(),[{stageId:2,useNum:1}]);
+    stages[1].expedition.endTime++;
+    assert.deepEqual(guides(),[{stageId:2,useNum:2}]);
+    const legacy=exportAutomationSettings(defaultSettings());
+    delete legacy.settings.museum.guideMinMinutes;delete legacy.settings.museum.guideTargetOnly;
+    assert.equal(importAutomationSettings(legacy).museum.guideMinMinutes,0);
+    assert.equal(importAutomationSettings(legacy).museum.guideTargetOnly,true);
+  });
+
+  await check('指南发送前跨过末本门槛、已返航、掉落星级变化或目标设置变化时释放预占', async () => {
+    for (const mode of ['末本不足','已返航','星级已变','新目标','可加速']) {
+      const now=Math.floor(Date.now()/1000), cfg=structuredClone(config), settings=quiet(), world=survey({博物馆加速:3});
+      cfg.tables.MuseumStageStarCfg=table([{star:1,exploreValue:0},{star:2,exploreValue:50}]);
+      cfg.tables.MuseumExpeditionRewardCfg=table([{stageId:2,star:2,randomRewards:[['目标碎片',1]],randomRewardWeights:[1]}]);
+      Object.assign(settings.museum,{enabled:true,useGuide:true,guideTargetOnly:true,targetFragments:['目标碎片'],maps:[],guideMinMinutes:1,dailyGuideLimit:3});
+      const expedition={startTime:now-600,endTime:now+1870,factor:1,heroIds:['甲']};
+      const stage={stageId:2,progress:55,expedition};
+      const museum={exploreStages:[stage],exhibitions:[],claimedAchievements:[]};
+      const player={worldId:'2002001001',playerId:'901',level:40};
+      const snapshot=extra(world,{now,player,museum}), plan=planBaseAutomation(snapshot,cfg,settings);
+      const guide=plan.actions.find(s=>s.kind==='museumGuide');assert.equal(guide.body.useNum,2);
+      if (mode==='星级已变') stage.progress=0;
+      if (mode==='新目标') settings.museum.targetFragments=['其他碎片'];
+      const ledger=createUsageLedger('qa',{file:path.join(directory,'museum-guide-'+mode+'.json')});
+      let books=3,writes=0;
+      const client={connected:true,serverClockOffsetMs:0,async request(name,body,response,timeout,opts) {
+        if (name==='MuseumInfoRequest') return structuredClone(museum);
+        if (name==='AllItemRequest') return {items:[{itemId:'博物馆加速',num:books}]};
+        assert.equal(name,'MuseumSpeedUpExploreRequest');
+        if (mode==='末本不足') this.serverClockOffsetMs=15000;
+        if (mode==='已返航') this.serverClockOffsetMs=2000000;
+        if (!opts.beforeSend()) throw Object.assign(Error('发送前取消'),{notSent:true});
+        writes++; books-=body.useNum; expedition.endTime=now;
+        return {expedition};
+      }};
+      const [result]=await runBaseAutomation(client,loadProtocol(),cfg,{actions:[guide]},{getSettings:()=>settings,ledger,player});
+      const sent=mode==='可加速';
+      assert.equal(result.ok,sent,mode);
+      assert.equal(writes,sent?1:0,mode);
+      assert.equal(ledger.snapshot().counters.museumGuides??0,sent?2:0,mode);
+      assert.equal(ledger.pendingCounters().museumGuides??0,0,mode);
+    }
+  });
+
   await check('博物馆优先用推荐英雄并按派遣上限计算倍数与消耗', () => {
     const settings = quiet();
     Object.assign(settings.museum, { enabled:true, factorMode:'recommended', maxDispatches:1, fullRecommendedFactor:3, partialRecommendedFactor:2 });
@@ -768,8 +835,17 @@ try {
 
   await check('设置接口保存不连接游戏、账号隔离、导入只校验、预览不自动登录', async () => {
     process.env.CW_DATA_DIR = directory;
+    process.env.CW_CONFIG_PACK = path.join(directory, 'http-config.json');
+    fs.writeFileSync(process.env.CW_CONFIG_PACK, JSON.stringify([
+      [0,'GuildTechCfg',{data:[1,2].map(techId=>({techId,name:'测试科技'+techId,type:'世界',season:2,
+        effectId:'提高攻城移速',effectDesc:'效果',effectInit:0.1,effectGrowth:0.1,techPointCost:100,techPointCostGrowth:0}))}],
+      [1,'TechUnlockCfg',{data:[1,2].map(techId=>({techId,openStage:1,maxLevel:3,preTech:0}))}],
+    ]));
     const { saveStore, DATA_DIR } = await import('../src/accounts.mjs'); assert.equal(DATA_DIR, directory);
     saveStore({ activeId: 'qa-a', accounts: ['qa-a', 'qa-b'].map(id => ({ id, label: id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: true } })) });
+    const { createAccountOwnership,GUEST_OWNER } = await import('../src/account-ownership.mjs');
+    const ownership = createAccountOwnership(directory);
+    for (const id of ['qa-a','qa-b']) ownership.bindLegacy(id,GUEST_OWNER);
     const { createConsole } = await import('../src/server.mjs'); const app = createConsole({ port: 0 }); await app.listen();
     const origin = 'http://127.0.0.1:' + app.server.address().port;
     const api = async (account, route, body) => { const response = await fetch(origin + route + '?account=' + account, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); return { status: response.status, body: await response.json() }; };
@@ -791,6 +867,39 @@ try {
       session.client = { connected: true, stop() {}, async request(name) { queries.push(name); if (name === 'AllHeroRequest') return { heroes: [{ heroId: '兰博', level: 180, star: 20 }] }; if (name === 'AllItemRequest') return { items: [] }; throw new Error('英雄预览不应读取其他模块'); } };
       const heroPreview = await api('qa-a', '/api/settings/preview', { settings: save.body.settings, category: 'heroes' });
       assert.equal(heroPreview.status, 200); assert.equal(heroPreview.body.scopeLabel, '英雄养成'); assert.equal(heroPreview.body.counts.heroes, 1); assert.deepEqual(queries, ['AllHeroRequest', 'AllItemRequest']);
+
+      const identity='123:1001:2002001001', ledger=createUsageLedger('qa-a');
+      const key=id=>'manual-tech:'+identity+':'+id+':0';
+      for (const techId of [1,2]) ledger.reserve({guildTechPoints:100},{},{},{uniqueKey:key(techId),
+        details:{kind:'manualGuildTech',identity,techId,beforeLevel:0,balanceBefore:2100,cost:100,itemId:'公会科技点',confirmBy:Date.now()-1000}});
+      session.player={worldId:2002001001,playerId:123,guildId:1001,level:36};
+      session.client=null;
+      assert.equal((await api('qa-a','/api/guild/tech')).status,400);
+      assert.equal(session.client,null);
+      let upgrades=0;
+      session.client={connected:true,stop(){},async request(name,body,response,timeout,guards) {
+        if (name==='GuildInfoRequest') return {guild:{guildId:1001}};
+        if (name==='GuildTechInfoRequest') return {tech:[{techId:1,level:1+upgrades}]};
+        if (name==='SeasonTaskStageRequest') return {stage:1};
+        if (name==='AllItemRequest') {
+          if (upgrades) throw Error('隔离模拟余额回包缺失');
+          return {items:[{itemId:'公会科技点',num:2000},{itemId:'联盟职级科技点',num:2000}]};
+        }
+        if (name==='UpgradeGuildTechRequest' && guards.beforeSend()) {upgrades++;return {tech:{techId:1,level:2}};}
+        throw Error('科技测试收到未授权请求 '+name);
+      }};
+      const beforeKeys=ledger.keyRecords();
+      const tech=await api('qa-a','/api/guild/tech');
+      assert.equal(tech.status,200,tech.body.error);
+      assert.match(tech.body.rows.find(r=>r.id===2).reason,/超时/);
+      assert.deepEqual(ledger.keyRecords(),beforeKeys,'正式 GET 不补确认、不写超时');
+      assert.equal(upgrades,0);
+      const upgraded=await api('qa-a','/api/guild/tech/upgrade',{confirm:true,techId:1,expectedLevel:1,maxCost:100});
+      assert.equal(upgraded.status,200,upgraded.body.error);
+      assert.equal(upgrades,1);assert.equal(upgraded.body.actualCost,null);
+      assert.match(upgraded.body.note,/报价 100 科技点.*实扣未核实/);
+      assert.equal(ledger.hasKey(key(1)),false);
+      assert.equal(ledger.keyRecord(key(2)).expired,true);
     } finally { await app.close(); }
   });
 } finally {

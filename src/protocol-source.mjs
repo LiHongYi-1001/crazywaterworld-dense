@@ -42,11 +42,27 @@ function readBundle(file) {
   return data.toString('utf8', entry.off, entry.off + entry.size);
 }
 
-export function readProtocolSource(bundlePath, reportSource) {
+function protocolFileIdentity(file, { type, version }) {
+  try {
+    const info = fs.statSync(file, { bigint:true, throwIfNoEntry:false });
+    if (info?.isFile()) return JSON.stringify([path.resolve(file), type, version,
+      ...[info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String)]);
+  } catch { /* 无法取得文件标识时，仍按原规则读取协议。 */ }
+  return null;
+}
+
+export function readProtocolSource(bundlePath, reportSource, knownIdentity = null) {
   const read = (file, type, version = null) => {
-    const source = readBundle(file);
-    reportSource?.({ type, version });
-    return source;
+    const source = { type, version };
+    const identity = reportSource ? protocolFileIdentity(file, source) : null;
+    if (identity && identity === knownIdentity) {
+      reportSource(source, identity);
+      return null;
+    }
+    const content = readBundle(file);
+    if (identity && protocolFileIdentity(file, source) !== identity) throw new Error('读取期间协议文件已变化，请重新读取');
+    reportSource?.(source, identity);
+    return content;
   };
   const explicit = bundlePath || process.env.CW_PROTO_BUNDLE;
   if (explicit) return read(explicit, '指定协议包');

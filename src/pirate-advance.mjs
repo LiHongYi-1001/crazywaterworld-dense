@@ -11,7 +11,7 @@ import { pirateFirstWaitMs } from './automation-settings.mjs';
 
 // 汽油确认与终态在同一次账本写入中完成。迟到的行军消息不能覆盖已确认的战果。
 export function savePirateOutcome(ledger, key, event, reservationId) {
- const record = ledger.keyRecords()[key];
+ const record = ledger.keyRecord(key);
  if (!record || reservationId && record.id!==reservationId || record.expired || ['won','lost'].includes(record.details?.outcome)) return;
  const details = { ...record.details, outcome:event.status };
  if (event.arrivalAt) details.arrivalAt = event.arrivalAt;
@@ -159,7 +159,7 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
  const live=()=>!signal?.aborted && enabled() && sameRole() && sameOptions(options,getOptions()) && (!daily||daily.current());
  const publish=()=>{save();onState({...state});};
  const update=(key,event,reservationId)=>{
-  if(reservationId&&ledger.keyRecords()[key]?.id!==reservationId)return;
+  if(reservationId&&ledger.keyRecord(key)?.id!==reservationId)return;
   if(active?.key===key)active.result=event.status;
   try {
    savePirateOutcome(ledger,key,event,reservationId);
@@ -187,7 +187,7 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
     if(d && snap.records.some(r=>r.type===d.type && r.maxKilledLevel>=d.level))update(key,{status:'won'},record.id);
    }
    if(active) {
-    const record=ledger.keyRecords()[active.key];
+    const record=ledger.keyRecord(active.key);
     if(!record || (active.id&&record.id!==active.id))return{stop:'原首杀派遣记录已变化，等待核对'};
     const outcome=record.details?.outcome??active.result;
     if(outcome==='lost'&&!byType)return{stop:'本次首杀战败，已停止推进'};
@@ -228,7 +228,7 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
    if(maxCost!==undefined&&picked.cost!==maxCost)return{stop:'首杀油费已变化，请重新确认'};
    const {target,fleet}=picked;
    const key=prefix+target.type+':'+target.level+':'+target.uid;
-   const prior=ledger.keyRecords()[key];if(prior?.confirmed && prior.details?.outcome==='lost')ledger.releaseCompletedKey(key);
+   const prior=ledger.keyRecord(key);if(prior?.confirmed && prior.details?.outcome==='lost')ledger.releaseCompletedKey(key);
    let ticket,quotedFuel;
    const label=fleet.name+' → '+target.name+' '+target.level+'级';state.target=label;
    try {

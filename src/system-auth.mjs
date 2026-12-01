@@ -2,7 +2,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { AuthError, REMEMBER_LOGIN_DAYS, openAuthStore, passwordMatches, passwordRecord, publicUser, usernameOf, displayNameOf, audit, initializeAdmin } from './system-auth-store.mjs';
-import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { atomicJson, cachedFileReader, readJson, withFileLock } from './json-store.mjs';
 import { loginPage } from './system-auth-pages.mjs';
 
 const COOKIE = 'cw_system_session';
@@ -10,8 +10,9 @@ const LIFETIME = 12 * 60 * 60 * 1000;
 const REMEMBER_LIFETIME = REMEMBER_LOGIN_DAYS * 24 * 60 * 60 * 1000;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const rememberCsrf = token => digest('cw-system-remember-csrf:' + token);
+const sessionCookies = req => (req.headers.cookie ?? '').split(';').map(v => v.trim()).filter(v => v.startsWith(COOKIE + '='));
 const readToken = req => {
-  const values = (req.headers.cookie ?? '').split(';').map(v => v.trim()).filter(v => v.startsWith(COOKIE + '='));
+  const values = sessionCookies(req);
   const token = values.length === 1 ? values[0].slice(COOKIE.length + 1) : '';
   return /^[a-f0-9]{64}$/.test(token) ? token : '';
 };
@@ -39,19 +40,22 @@ async function readBody(req) {
 
 export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser = () => {} } = {}) {
   const store = openAuthStore(directory), sessions = new Map(), attempts = new Map(), streams = new Map();
+  const revocationWatches = new Set();
+  let closed = false;
   const context = new AsyncLocalStorage();
   const setupTokens = new Map();
   const rememberFile = path.join(directory, 'system-remember-sessions.json');
-  function rememberRecords() {
+  function readRememberRecords() {
     const data = readJson(rememberFile, { version:1, sessions:{} });
     if (data?.version !== 1 || !data.sessions || typeof data.sessions !== 'object' || Array.isArray(data.sessions))
       throw new AuthError('记住登录记录不可用', 503);
     return data.sessions;
   }
+  const rememberRecords = cachedFileReader(rememberFile, readRememberRecords);
   function changeRememberRecords(update) {
     try {
       return withFileLock(rememberFile, () => {
-        const records = rememberRecords();
+        const records = readRememberRecords();
         update(records);
         atomicJson(rememberFile, { version:1, sessions:records });
       });
@@ -71,16 +75,21 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
       && ['127.0.0.1', 'localhost', '[::1]'].includes(host)
       && !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'].some(key => req.headers[key]);
   }
-  function identity(req, data = store.read()) {
-    const token = readToken(req);
-    if (!token) return null;
-    const key = digest(token), transient = sessions.get(key);
+  function sessionByKey(key, data = store.read()) {
+    const transient = sessions.get(key);
     const remembered = transient ? null : rememberedSession(key);
-    const session = transient ?? (remembered && { ...remembered, csrf:rememberCsrf(token) });
+    const session = transient ?? remembered;
     if (!session) return null;
     const user = data.users.find(u => u.id === session.userId);
     if (now() >= session.expiresAt || !user?.enabled || user.authVersion !== session.version) { sessions.delete(key); return null; }
     return { user, session, key, remembered:!!remembered };
+  }
+  function identity(req, data = store.read()) {
+    const token = readToken(req);
+    if (!token) return null;
+    const who = sessionByKey(digest(token), data);
+    if (who?.remembered) who.session = { ...who.session, csrf:rememberCsrf(token) };
+    return who;
   }
   function sameOrigin(req) {
     const expected = (req.socket.encrypted ? 'https://' : 'http://') + req.headers.host;
@@ -88,11 +97,12 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
   }
   function authorize(req, { admin = false, required = false, csrf = true } = {}) {
     const data = store.read(), who = identity(req, data);
-    if ((data.enabled || required || admin) && !who) throw new AuthError('请先登录系统', 401);
+    const writing = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (!who && (data.enabled || required || admin || writing && sessionCookies(req).length)) throw new AuthError('请先登录系统', 401);
     if (admin && who.user.role !== 'admin') throw new AuthError('仅管理员可执行此操作', 403);
-    if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && (data.enabled || required || admin)) {
+    if (csrf && writing && who) {
       sameOrigin(req);
-      if (!who || req.headers['x-system-csrf'] !== who.session.csrf) throw new AuthError('登录校验已失效，请刷新页面后重试', 403);
+      if (req.headers['x-system-csrf'] !== who.session.csrf) throw new AuthError('登录校验已失效，请刷新页面后重试', 403);
     }
     return who;
   }
@@ -117,8 +127,15 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
       return false;
     }
   }
+  function cancelWatch(watch) {
+    revocationWatches.delete(watch);
+    try { Promise.resolve(watch.cancel()).catch(() => {}); } catch { /* 单笔清理异常不影响其他会话。 */ }
+  }
   function sweep() {
     for (const res of streams.keys()) checkStream(res);
+    for (const watch of revocationWatches) {
+      try { watch.check(); } catch { cancelWatch(watch); }
+    }
     for (const [key, session] of sessions) if (session.expiresAt <= now()) sessions.delete(key);
     for (const [key, entry] of attempts) if (entry.until <= now()) attempts.delete(key);
     for (const [key, entry] of setupTokens) if (entry.until <= now()) setupTokens.delete(key);
@@ -271,6 +288,7 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
   }
   return {
     intercept, authorize, reject, checkStream,
+    userExists: id => store.read().users.some(user => user.id === id),
     canRunFor(owner) {
       const data = store.read();
       return owner === '__guest__' ? !data.enabled : data.users.some(user => user.id === owner && user.enabled);
@@ -284,6 +302,27 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
       return context.run(entry, work);
     },
     requestCheck() { const entry = context.getStore(); return entry?.active ? () => { const who = authorize(entry.req); if ((who?.user.id ?? '__guest__') !== entry.owner) throw new AuthError('系统登录身份已变化，请重新操作', 401); } : () => {}; },
-    close() { clearInterval(timer); for (const res of streams.keys()) res.end(); streams.clear(); sessions.clear(); },
+    captureSession() {
+      const entry = context.getStore();
+      if (closed || !entry?.active) throw new AuthError('请先登录系统', 401);
+      const { key, user: { id: owner } } = authorize(entry.req, { required: true });
+      const check = () => {
+        if (closed || sessionByKey(key)?.user.id !== owner) throw new AuthError('系统登录会话已失效，请重新操作', 401);
+      };
+      return { owner, key, check, onRevoke(cancel) {
+        check();
+        const watch = { check, cancel };
+        revocationWatches.add(watch);
+        return () => revocationWatches.delete(watch);
+      } };
+    },
+    close() {
+      closed = true;
+      clearInterval(timer);
+      for (const res of streams.keys()) res.end();
+      streams.clear();
+      sessions.clear();
+      for (const watch of revocationWatches) cancelWatch(watch);
+    },
   };
 }

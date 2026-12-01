@@ -1,7 +1,7 @@
 // 试炼钻石/免广告扫荡：只使用游戏正常请求，费用与权益在发送前再次核对。
 import { exactAutomationId } from './automation-policy.mjs';
 import { readAdMode, adAccess, adAccessValid, takeAdSlot, prepareAd, coolAd, AD_PACED_REASON } from './ad-shop.mjs';
-import { freeSweepState } from './trials.mjs';
+import { freeSweepState,freeTrialVerification } from './trials.mjs';
 const rows = (config, key) => config?.tables?.[key]?.data ?? [];
 const valid = n => Number.isSafeInteger(n) && n >= 0;
 const nowOf = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
@@ -16,6 +16,21 @@ function quantity(value) {
   return n >= 0n && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : null;
 }
 function keyOf(state, mode) { return `trialSweep:${state.worldId}:${state.playerId}:${state.day}:${state.raidId}:${mode}:${mode === 'paid' ? state.buyUsed : state.adUsed}`; }
+
+export function readTrialSweepRecords(ledger, player) {
+  const worldId = exactAutomationId(player?.worldId), playerId = exactAutomationId(player?.playerId);
+  if (!worldId || !playerId) return {};
+  return {
+    ...ledger.keyRecords({ prefixes:[`trialSweep:${worldId}:${playerId}:`] }),
+    ...ledger.keyRecords({ kinds:['trialSweep'], details:{ worldId, playerId }, unconfirmedOnly:true }),
+  };
+}
+
+function trialPendingRecords(ledger, { worldId, playerId, raidId }, activeOnly = false) {
+  if (!worldId || !playerId) return {};
+  return ledger.keyRecords({ kinds:['trialSweep'], details:{ worldId, playerId, raidId },
+    unconfirmedOnly:true, pendingOnly:activeOnly });
+}
 function pendingFor(state, records) {
   return Object.values(records).find(r => !r.confirmed && !r.expired && r.details?.kind === 'trialSweep' && r.details.worldId === state.worldId &&
     r.details.playerId === state.playerId && r.details.raidId === state.raidId && (r.details.mode !== 'ad' || r.details.day === state.day));
@@ -106,7 +121,7 @@ export async function readTrialSweeps(client, protocol, config, player, settings
 
 export async function readTrialSweepPreview(client, protocol, config, player, settings, { channel, ledger, freeEnabled }) {
   const day = dayOf(nowOf(client)), usage = ledger.snapshot(), confirmed = ledger.confirmedCounters();
-  const records = ledger.keyRecords(), pendingDiamonds = ledger.pendingCounters().diamonds ?? 0;
+  const records = readTrialSweepRecords(ledger, player), pendingDiamonds = ledger.pendingCounters().diamonds ?? 0;
   const water = await client.request('OnWaterRequest', {}, 'OnWaterResponse', 8000).catch(() => null);
   const { trials } = settings;
   const selected = new Set(trials.raidIds.map(Number));
@@ -158,18 +173,25 @@ export async function executeTrialSweep(client, protocol, config, player, raidId
     const limit = rows(config,'AdvEffectCfg').find(row => row.id === effectIds[raidId])?.dailyLimit;
     const doneKey = !manual && scope.worldId && scope.playerId && valid(limit)
       ? `trialAd:${scope.worldId}:${scope.playerId}:${scope.day}:${raidId}:${limit}` : '';
-    const knownExhausted = !!(doneKey && ledger.hasDailyCompletion?.(doneKey) && !pendingFor(scope, ledger.keyRecords()));
+    const knownExhausted = !!(doneKey && ledger.hasDailyCompletion?.(doneKey) && !pendingFor(scope, trialPendingRecords(ledger, scope, true)));
     if (mode === 'ad' && knownExhausted) return { title, skipped:true, cached:true, reason:'今日该副本广告扫荡次数已用完' };
     const markDone = state => {
       if (doneKey && state.adLeft === 0 && state.adLimit === limit && state.day === scope.day
         && dayOf(nowOf(client)) === scope.day && state.worldId === scope.worldId && state.playerId === scope.playerId
-        && !pendingFor(scope, ledger.keyRecords())) ledger.markDailyCompletion?.(doneKey);
+        && !pendingFor(scope, trialPendingRecords(ledger, scope, true))) ledger.markDailyCompletion?.(doneKey);
     };
     const read = () => readTrialSweeps(client, protocol, config, player, getSettings(), raidId, { channel, usage: ledger.snapshot(),
-      records: ledger.keyRecords(), pendingDiamonds: ledger.pendingCounters().diamonds ?? 0, checkAds:!knownExhausted });
+      records: readTrialSweepRecords(ledger, player), pendingDiamonds: ledger.pendingCounters().diamonds ?? 0, checkAds:!knownExhausted });
     let state = await read();
+    const freeJournal = mode==='paid' ? freeTrialVerification(client,raidId,scope.day) : null;
+    const outstandingFree = freeJournal?.pending()[0];
+    if (outstandingFree) {
+      if (state.day!==scope.day || !valid(state.buyUsed) || state.buyUsed<outstandingFree.nextCount)
+        return {title,skipped:true,reason:'前次免费扫荡待核对，暂缓使用普通次数'};
+      await freeJournal.transition(outstandingFree,'confirmed',{source:'普通扫荡次数回读',result:String(state.buyUsed)});
+    }
     let reconciled = false;
-    for (const [key, record] of Object.entries(ledger.keyRecords())) {
+    for (const [key, record] of Object.entries(trialPendingRecords(ledger, state))) {
       const d = record.details;
       if (!record.confirmed && d?.kind === 'trialSweep' && d.worldId === state.worldId && d.playerId === state.playerId && d.raidId === raidId && d.day === state.day &&
         ((d.mode === 'paid' && state.buyUsed >= d.nextCount) || (d.mode === 'ad' && state.adUsed != null && state.adUsed >= d.nextCount))) { ledger.resolveKey(key, true); reconciled = true; }
@@ -187,7 +209,9 @@ export async function executeTrialSweep(client, protocol, config, player, raidId
     const target='effect:'+fresh.effectId;
     if(!paid && !takeAdSlot(client,access,{target})) return {title,skipped:true,reason:access.reason||AD_PACED_REASON};
     const ticket = ledger.reserve(paid ? { diamonds: cost, trialDiamonds: cost, [counter]: 1 } : {}, paid ? { diamonds: settings.resources.diamondDailyLimit, [counter]: settings.trials.paidPerRaidLimit } : {}, {},
-      { uniqueKey: keyOf(fresh,mode), details: { kind:'trialSweep', mode, raidId, worldId:fresh.worldId, playerId:fresh.playerId, day:fresh.day, nextCount:(paid?fresh.buyUsed:fresh.adUsed)+1 } });
+      { uniqueKey: keyOf(fresh,mode), details: { kind:'trialSweep', mode, raidId, worldId:fresh.worldId,
+        playerId:fresh.playerId, day:fresh.day, nextCount:(paid?fresh.buyUsed:fresh.adUsed)+1,
+        request:'TrialRaidBuySweepRequest',origin:manual?'手动':'挂机',quotedDiamonds:paid?cost:undefined } });
     if (!permitted() || getSettings() !== settings || dayOf(nowOf(client)) !== fresh.day) { ledger.cancel(ticket); return { title, skipped:true, reason:'扫荡已暂停或已跨日' }; }
     try {
       if (!paid) {
@@ -205,7 +229,13 @@ export async function executeTrialSweep(client, protocol, config, player, raidId
       await client.sendWatch('TrialRaidBuySweepRequest', { raidId, useAdvCard:!paid }, { window:600, beforeSend: sendAllowed });
       const after = await read();
       const confirmed = after.day === fresh.day && after.worldId === fresh.worldId && after.playerId === fresh.playerId && (paid ? after.buyUsed === fresh.buyUsed+1 : after.adUsed === fresh.adUsed+1);
-      if (confirmed) { ledger.confirm(ticket); markDone(after); return { title, ok:true, cost, note:'服务端已确认扫荡次数增加' }; }
+      if (confirmed) {
+        const debitMatched = paid && valid(after.ruby) && fresh.ruby - after.ruby === cost;
+        ledger.confirm(ticket, debitMatched ? {diamonds:cost,trialDiamonds:cost} : null,
+          {observation:debitMatched ? '扫荡次数与钻石余额回读' : '扫荡次数回读'});
+        markDone(after);
+        return { title, ok:true, cost, note:'服务端已确认扫荡次数增加' };
+      }
       return { title, ok:false, pending:true, error:'扫荡已发送，次数变化尚未确认；保留额度和记录，不重复提交' };
     } catch (error) {
       if (error.notSent) { ledger.cancel(ticket); return { title, skipped:true, reason:'发送前授权已取消，未发送扫荡' }; }

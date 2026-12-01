@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultSettings, validateSettings, importAutomationSettings, loadAutomationSettings, createUsageLedger, saveAutomationSettings } from '../src/automation-settings.mjs';
@@ -113,7 +114,9 @@ try{
   assert.equal(f.state.writes.length, 0);
  });
  await check('HTTP单次扫荡报价确认、重复提交拦截且不改自动设置',async()=>{
-  const f=trialModesFixture();f.settings.trials.paid=false;f.settings.trials.ads=false;fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:'http-qa',accounts:[{id:'http-qa',label:'扫荡隔离验证',url:'ws://127.0.0.1:1',login:{eworldClientInfo:f.channel.clientInfo,language:f.channel.language},automation:{enabled:false,paused:true}}]}));saveAutomationSettings('http-qa',f.settings,{revision:0});const {createConsole}=await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();const root='http://127.0.0.1:'+app.server.address().port;
+  const f=trialModesFixture();f.settings.trials.paid=false;f.settings.trials.ads=false;fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:'http-qa',accounts:[{id:'http-qa',label:'扫荡隔离验证',url:'ws://127.0.0.1:1',login:{eworldClientInfo:f.channel.clientInfo,language:f.channel.language},automation:{enabled:false,paused:true}}]}));saveAutomationSettings('http-qa',f.settings,{revision:0});
+  await bindConsoleFixtureGuests();
+  const {createConsole}=await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();const root='http://127.0.0.1:'+app.server.address().port;
   try{await fetch(root+'/api/settings');const session=app.sessions.get('http-qa');session.client=f.client;session.player=f.player;session.paused=false;const before=fs.readFileSync(path.join(dir,'automation-settings.json'));const rows=await fetch(root+'/api/trials').then(r=>r.json());const s=rows[0].sweeps;assert.equal(s.paid.allowed,true);const payload={confirm:true,raidId:1,mode:'paid',expected:{passedStage:s.passedStage,buyUsed:s.buyUsed,adUsed:s.adUsed,cost:s.paid.cost,day:s.day}};const post=()=>fetch(root+'/api/trials/sweep',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});assert.equal((await(await post()).json()).ok,true);await post();assert.equal(f.state.writes.length,1);assert.deepEqual(fs.readFileSync(path.join(dir,'automation-settings.json')),before);assert.equal(session.loop.running,false);}finally{app.server.closeAllConnections();await app.close();}
  });
 }finally{const report={at:new Date().toISOString(),kind:'受控虚构数据，实际协议编解码，不操作真实游戏',passed:results.filter(x=>x.passed).length,total:results.length,results};fs.writeFileSync(path.join(dir,'result.json'),JSON.stringify(report,null,2));console.log(`${report.passed}/${report.total} 通过`);console.log(path.join(dir,'result.json'));if(report.passed!==report.total)process.exitCode=1;}

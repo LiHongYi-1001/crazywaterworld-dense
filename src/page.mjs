@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { createConsoleReadRequests } from './console-read-requests.mjs';
 import { systemManagementScript, systemManagementCss } from './system-auth-pages.mjs';
 import { feedbackCss, feedbackScript } from './ui/feedback.mjs';
 import { automationControls } from './automation-controls.mjs';
@@ -10,7 +11,7 @@ import { isRoutineJournalRecord, LOG_CATEGORIES, LOG_GROUPS, LOG_SECTIONS } from
 import { operationLabels } from './operation-labels.mjs';
 import { iconEntry } from './art.mjs';
 import { scheduledShops } from './shop-types.mjs';
-import { chrome, journal, dialogs, templates, giftCodesPage, overviewPage, manualPage, inventoryPage, heroesPage, dailiesPage, guildPage, chatPage, seasonPage, snowballPage, snapPage, activityHubPage, accountPage, generalPage, idlePanel, stagePanel, settingsPage } from './ui/dist/console.mjs';
+import { chrome, journal, dialogs, templates, giftCodesPage, overviewPage, manualPage, inventoryPage, heroesPage, dailiesPage, homelandPage, guildPage, chatPage, seasonPage, snowballPage, snapPage, activityHubPage, accountPage, generalPage, idlePanel, stagePanel, settingsPage } from './ui/dist/console.mjs';
 const componentCss = readFileSync(new URL('./ui/dist/theme.css', import.meta.url), 'utf8');
 const consoleCss = readFileSync(new URL('./console.css', import.meta.url), 'utf8');
 const progressionScript = readFileSync(new URL('./ui/progression.js', import.meta.url), 'utf8');
@@ -25,11 +26,14 @@ const giftCodeScript=readFileSync(new URL('./gift-codes-ui.js',import.meta.url),
 const systemAuthScript=readFileSync(new URL('./system-auth-client.js',import.meta.url),'utf8');
 const rankingScript=readFileSync(new URL('./activity-rankings-ui.js',import.meta.url),'utf8');
 const seasonScript=readFileSync(new URL('./ui/season-preview.js',import.meta.url),'utf8');
+const seasonTeamScript=readFileSync(new URL('./ui/season-team.js',import.meta.url),'utf8');
+const expeditionWorkbenchScript=readFileSync(new URL('./ui/expedition-workbench.js',import.meta.url),'utf8');
 const activityStatisticsScript=readFileSync(new URL('./activity-statistics-ui.js',import.meta.url),'utf8');
 const dailyResourceScript=readFileSync(new URL('./daily-resource-ui.js',import.meta.url),'utf8');
 const inventoryScript=readFileSync(new URL('./inventory-ui.js',import.meta.url),'utf8');
 const gearWarehouseScript=readFileSync(new URL('./ui/gear-warehouse.js',import.meta.url),'utf8');
 const quickSearchScript=readFileSync(new URL('./ui/quick-search.js',import.meta.url),'utf8');
+const homelandScript = readFileSync(new URL('./ui/homeland.js', import.meta.url), 'utf8');
 const chatScript=readFileSync(new URL('./ui/chat.js',import.meta.url),'utf8');
 const chatAssetBytes=Buffer.from('(function(){\n'+chatScript+'\nwindow.cwChatPanel={sync:syncChatView,reset:resetChatView,changed(channels){if(channels.includes(chatChannel))requestChatRefresh();if(channels.includes("emojis")&&!chatEmojiPanel.hidden)void readChatEmojis(chatView);}};\n})();');
 export const CHAT_ASSET={path:'/console-assets/chat-'+createHash('sha256').update(chatAssetBytes).digest('hex').slice(0,24)+'.js',bytes:chatAssetBytes};
@@ -48,12 +52,116 @@ export const PAGE = `<!doctype html>
 <title>疯狂水世界</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>@layer theme, legacy, utilities; @layer legacy { ${consoleCss} ${settingsCss} ${systemManagementCss} ${feedbackCss} } ${componentCss}</style>
+<style>
+#homeland-title { margin-inline-end:auto }
+#homeland-status { margin:0 0 8px }
+#homeland-status:empty { display:none }
+#homeland-status.homeland-status-pending {
+  padding:5px 8px;
+  border-radius:4px;
+  background:color-mix(in srgb, var(--signal) 22%, white);
+  color:#694321;
+  overflow-wrap:anywhere;
+}
+#homeland-content {
+  display:grid;
+  gap:8px;
+  min-width:0;
+  container:homeland / inline-size;
+}
+#homeland-content :is(h3,h4,p,dl,ul) { margin:0 }
+#homeland-content button { max-width:100%; height:auto; min-height:26px; white-space:normal }
+.homeland-overview, .homeland-section, .homeland-workshop-state, .homeland-orders {
+  display:grid;
+  gap:6px;
+  min-width:0;
+}
+.homeland-identity, .homeland-section-heading, .homeland-order-heading,
+.homeland-inline-actions, .homeland-order-info, .homeland-floor-task {
+  display:flex;
+  align-items:baseline;
+  flex-wrap:wrap;
+  gap:4px 8px;
+  min-width:0;
+}
+.homeland-identity h3 { font-size:16px; overflow-wrap:anywhere }
+.homeland-section-heading, .homeland-floor-task { justify-content:space-between }
+.homeland-section { padding-block-start:7px; border-top:1px solid var(--line) }
+.homeland-summary {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,86px),1fr));
+  gap:4px 8px;
+  padding:6px;
+  background:var(--paper);
+  border-radius:4px;
+}
+.homeland-summary dt { font-size:12px; color:var(--muted) }
+.homeland-summary dd { margin:0; font-size:14px; font-weight:600; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+.homeland-summary small { display:block; font-size:11px; font-weight:400 }
+.homeland-workshop-layout { display:grid; gap:8px; align-items:start; min-width:0 }
+.homeland-workshop-row { display:grid; gap:3px; min-width:0; justify-items:start }
+.homeland-workshop-row + .homeland-workshop-row { padding-block-start:5px; border-top:1px solid var(--line) }
+.homeland-warehouse-pieces {
+  display:flex;
+  flex-wrap:wrap;
+  gap:4px;
+  padding:0;
+  list-style:none;
+}
+.homeland-warehouse-pieces li { padding:1px 6px; background:var(--paper); border-radius:3px; overflow-wrap:anywhere }
+.homeland-supply-guidance { padding:5px 8px; background:var(--paper); border-radius:4px }
+.homeland-order {
+  display:grid;
+  gap:3px;
+  padding-block-start:4px;
+  border-top:1px solid var(--line);
+  min-width:0;
+}
+#homeland-content .homeland-order-heading h4 { margin-inline-end:auto }
+.homeland-order-needs { display:grid; gap:1px; padding:0; list-style:none }
+.homeland-order-needs li {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto minmax(3em,auto);
+  align-items:baseline;
+  gap:2px 8px;
+  min-width:0;
+  font-variant-numeric:tabular-nums;
+}
+.homeland-order-needs strong { overflow-wrap:anywhere }
+.homeland-order-needs span { font-size:12px }
+.homeland-order-needs li > :last-child { justify-self:end }
+.homeland-need-missing { color:#8e462c; font-weight:600 }
+.homeland-order-info > button { margin-inline-start:auto }
+.homeland-growth-steps {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));
+  gap:8px;
+  align-items:start;
+}
+.homeland-growth-step { min-width:0; padding:6px 8px; border:1px solid var(--line); border-radius:4px }
+.homeland-technology { display:grid; gap:4px; justify-items:start }
+.homeland-floor { min-width:0; padding-block-start:4px; border-top:1px solid var(--line) }
+.homeland-floor-label { display:inline-flex; justify-content:space-between; flex-wrap:wrap; gap:0 8px; width:calc(100% - 20px) }
+.homeland-floor-tasks { display:grid; gap:4px; justify-items:start; margin-block-start:5px; padding-inline-start:14px }
+.homeland-floor-task { width:100%; padding:3px 0 }
+@container homeland (min-width:620px) {
+  .homeland-workshop-layout { grid-template-columns:minmax(225px,.9fr) minmax(0,1.1fr); gap:16px }
+  .homeland-orders { padding-inline-start:16px; border-inline-start:1px solid var(--line) }
+}
+@container homeland (max-width:300px) {
+  .homeland-order-needs li { grid-template-columns:minmax(0,1fr) auto }
+  .homeland-need-stock { grid-area:2 / 1 / auto / -1 }
+}
+@media (pointer:coarse) {
+  #homeland-content button, .homeland-floor summary, .homeland-growth-step summary { min-height:44px }
+}
+</style>
 </head>
 <body>
 ${chrome(iconEntry, mastIconUrl)}
 <div class="deck"><main>
   <nav id="resource-tabs" class="resource-tabs segmented-tabs" aria-label="手动功能分类" hidden>
-    <button type="button" data-resource-tab="stages">挑战</button><button type="button" data-resource-tab="activity-hub">活动</button><button type="button" data-resource-tab="manual">资源</button><button type="button" data-resource-tab="dailies">日常</button><button type="button" data-resource-tab="guild">联盟</button><button type="button" data-resource-tab="inventory">仓库</button><button type="button" data-resource-tab="heroes">英雄</button><button type="button" data-resource-tab="snowball" hidden>走江踏浪</button><button type="button" data-resource-tab="snap" hidden>水世界牌</button><button type="button" data-resource-tab="giftcodes">礼包</button><button type="button" data-resource-tab="season">赛季</button><button type="button" data-resource-tab="chat">聊天</button>
+    <button type="button" data-resource-tab="stages">挑战</button><button type="button" data-resource-tab="activity-hub">活动</button><button type="button" data-resource-tab="manual">资源</button><button type="button" data-resource-tab="dailies">日常</button><button type="button" data-resource-tab="homeland">家园</button><button type="button" data-resource-tab="guild">联盟</button><button type="button" data-resource-tab="inventory">仓库</button><button type="button" data-resource-tab="heroes">英雄</button><button type="button" data-resource-tab="snowball" hidden>走江踏浪</button><button type="button" data-resource-tab="snap" hidden>水世界牌</button><button type="button" data-resource-tab="giftcodes">礼包</button><button type="button" data-resource-tab="season">赛季</button><button type="button" data-resource-tab="chat">聊天</button>
   </nav>
   <section id="tab-overview">
     ${overviewPage()}
@@ -73,6 +181,11 @@ ${chrome(iconEntry, mastIconUrl)}
 
   <section id="tab-stages" class="hidden">
     ${stagePanel()}
+    <section id="challenge-expedition" class="expedition-workbench" aria-labelledby="challenge-expedition-title">
+      <div class="bar"><strong id="challenge-expedition-title">远征</strong><button type="button" id="expedition-work-refresh">刷新</button><button type="button" data-menu-route="#config-group-expedition">挂机设置</button></div>
+      <p id="expedition-work-status" class="dim" role="status">尚未读取远征</p>
+      <div id="expedition-work-content"></div>
+    </section>
   </section>
 
   <section id="tab-inventory" class="hidden">
@@ -84,6 +197,7 @@ ${chrome(iconEntry, mastIconUrl)}
   </section>
 
   <section id="tab-activity-hub" class="hidden">${activityHubPage()}</section>
+  <section id="tab-homeland" class="hidden" aria-labelledby="homeland-title">${homelandPage()}</section>
   <section id="tab-dailies" class="hidden">
     ${dailiesPage()}
   </section>
@@ -124,10 +238,14 @@ new ResizeObserver(([{ target }]) => {
 const logEl = $('log');
 const operationNames = ${JSON.stringify(operationLabels)};
 const consolePageVersion = document.querySelector('meta[name="cw-console-version"]')?.content;
+const consoleReadRequests = (${createConsoleReadRequests.toString()})();
+const consoleIdentity = new AbortController();
+let consoleSuspended = document.hidden, consoleResumeTimer = 0, lastConsoleResume = 0;
 
 // 同一个页面只伺候一个账号：所有请求都带 ?account=<当前选中>。
 let current = null;
 let accounts = [];
+let pendingAccounts = [];
 let stream = null;
 let dailyAccount = null, dailyVersion = 0;
 const pendingDailyAccounts = new Set();
@@ -153,6 +271,8 @@ function when(value) {
 
 async function call(path, options, { quiet = false } = {}) {
   const opts = { ...options };
+  opts.signal = opts.signal ? AbortSignal.any([opts.signal, consoleIdentity.signal]) : consoleIdentity.signal;
+  opts.signal.throwIfAborted();
   let url = path;
   const globalResourceRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update'].includes(path);
   if (current && !globalResourceRoute && url.indexOf('/api/') === 0 && url.indexOf('account=') < 0) {
@@ -165,8 +285,15 @@ async function call(path, options, { quiet = false } = {}) {
   }
   const account = current;
   try {
-    const res = await fetch(url, opts);
-    const data = await res.json();
+    const read = async signal => {
+      const res = await fetch(url, { ...opts, signal });
+      const data = await res.json();
+      signal?.throwIfAborted();
+      return { res, data };
+    };
+    const method = (opts.method || 'GET').toUpperCase();
+    const { res, data } = await (method === 'GET' || method === 'HEAD'
+      ? consoleReadRequests.read(read, opts.signal) : read(opts.signal));
     if (!res.ok) {
       showConsoleVersionError(data);
       const error = new Error(data.error || res.statusText);
@@ -181,6 +308,7 @@ async function call(path, options, { quiet = false } = {}) {
     }
     return data;
   } catch (error) {
+    if (opts.signal?.aborted) throw error;
     if (!quiet && !error.logged && account === current) reportError(error, path, { notify:false });
     error.logged = true;
     throw error;
@@ -362,6 +490,7 @@ let canClearSystemLogs = false;
 function openJournal() {
   if ($('journal-dialog').open) return;
   closeHelpTip(false); logReturnFocus = document.activeElement;
+  flushQueuedLogs();
   document.body.classList.add('has-log-dialog'); $('journal-dialog').showModal(); $('logs-close').focus({ preventScroll: true });
   syncJournalAccounts();
   void window.systemAuth?.check().then(state => { canClearSystemLogs = state.user?.role === 'admin'; updateLogSummary(); }).catch(()=>{});
@@ -499,11 +628,6 @@ function removeLogRow(row) {
   for (const item of row.logEntries) if (item.id) seen.delete(item.id);
   row.remove();
 }
-let logSummaryFrame;
-function scheduleLogSummary() {
-  if (logSummaryFrame) return;
-  logSummaryFrame = requestAnimationFrame(() => { logSummaryFrame = 0; updateLogSummary(); });
-}
 function journalMessage(entry, category) {
   const label = entry.feature?.label ?? journalCategories[category];
   let message = entry.message;
@@ -515,17 +639,48 @@ function journalMessage(entry, category) {
   return message;
 }
 
+const queuedLogs = new Map();
+let logFlushTimer = 0;
 function appendLog(entry) {
+  const source = sourceKey(entry.account), cutoff = logClearances.get(source);
+  if (cutoff && (entry.id ? entry.id <= cutoff.before : entry.t <= cutoff.at)) return;
+  if (isRoutineJournalRecord(entry) || entry.id && seen.has(entry.id)) return;
+  if (!queuedLogs.has(source)) queuedLogs.set(source, new Map());
+  const bucket = queuedLogs.get(source);
+  bucket.set(entry.id || Symbol(), entry);
+  if (bucket.size > 400) bucket.delete(bucket.keys().next().value);
+  if (!document.hidden && !consoleSuspended && !logFlushTimer) logFlushTimer = setTimeout(flushQueuedLogs, 50);
+}
+function flushQueuedLogs() {
+  clearTimeout(logFlushTimer); logFlushTimer = 0;
+  if (document.hidden || consoleSuspended || !queuedLogs.size) return;
+  const sources = new Set(queuedLogs.keys());
+  const entries = [...queuedLogs.values()].flatMap(bucket => [...bucket.values()])
+    .sort((a,b) => a.t - b.t || (a.id || 0) - (b.id || 0));
+  queuedLogs.clear();
+  const atTop = logEl.scrollTop < 30;
+  const top = !atTop && $('journal-dialog').open ? logEl.getBoundingClientRect().top : null;
+  const anchor = top === null ? null : [...logEl.children].find(row => !row.hidden && row.getBoundingClientRect().bottom > top);
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  for (const entry of entries) paintLogEntry(entry);
+  const counts = new Map();
+  for (const row of [...logEl.children]) {
+    if (!sources.has(row.dataset.source)) continue;
+    const count = (counts.get(row.dataset.source) || 0) + 1;
+    counts.set(row.dataset.source, count);
+    if (count > 400) removeLogRow(row);
+  }
+  updateLogSummary();
+  if (atTop) logEl.scrollTop = 0;
+  else if (anchor?.isConnected) logEl.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+}
+function paintLogEntry(entry) {
   const source = sourceKey(entry.account), cutoff = logClearances.get(source);
   const category = Object.hasOwn(journalCategories, entry.category) ? entry.category : 'system';
   if (cutoff && (entry.id ? entry.id <= cutoff.before : entry.t <= cutoff.at)) return;
   if (isRoutineJournalRecord(entry)) return;
   if (entry.id && seen.has(entry.id)) return;
   if (entry.id) seen.add(entry.id);
-  const atTop = logEl.scrollTop < 30;
-  const anchor = $('journal-dialog').open && !atTop
-    ? [...logEl.children].find(row => !row.hidden && row.getBoundingClientRect().bottom > logEl.getBoundingClientRect().top) : null;
-  const anchorTop = anchor?.getBoundingClientRect().top;
   const batch = entry.extra?.batch;
   const namedFeature = entry.feature?.label && entry.feature.label !== journalCategories[category] ? entry.feature : null;
   const featureKey = namedFeature ? 'feature:' + category + ':' + namedFeature.key : '';
@@ -573,12 +728,7 @@ function appendLog(entry) {
     const next = !first || newer(entry, first.logEntries[0]) ? first : [...logEl.children].find(item => newer(entry, item.logEntries[0]));
     row.hidden = !logRowVisible(row);
     logEl.insertBefore(row, next || null);
-    let count = 0;
-    for (const item of [...logEl.children]) if (item.dataset.source === source && ++count > 400) removeLogRow(item);
   }
-  scheduleLogSummary();
-  if (atTop) logEl.scrollTop = 0;
-  else if (anchor?.isConnected) logEl.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
 }
 function updateLogRow(row) {
   const entry = row.logEntries[0];
@@ -625,6 +775,7 @@ $('log-clear').onclick = () => {
   },'确认清空');
 };
 function reportError(error, context, { notify = true } = {}) {
+  if (consoleIdentity.signal.aborted) return;
   const api = context?.startsWith('/api/');
   const action = api ? operationNames[context.split('?')[0]] || '控制台操作' : context;
   const raw = error?.message || String(error);
@@ -649,25 +800,32 @@ for (const [id, filtered] of [['log-all', false], ['log-issues', true]]) {
     updateLogSummary();
   };
 }
+let logReconnectTimer = 0;
+function stopConsoleLogStream(account = current) {
+  clearTimeout(logReconnectTimer); logReconnectTimer = 0;
+  if (!stream) return;
+  stream.close(); stream = null;
+  configGuildShipPreviewSyncLost(account);
+}
 function subscribe() {
   const account = current;
-  if (stream) { stream.close(); configGuildShipPreviewSyncLost(account); }
+  stopConsoleLogStream(account);
+  if (document.hidden || consoleSuspended || consoleIdentity.signal.aborted) return;
   const source = new EventSource('/api/events?scope=owned' + (account ? '&account=' + encodeURIComponent(account) : ''));
   stream = source;
   source.addEventListener('log-context', event => {
     if (stream !== source) return;
     if (journalContext && journalContext !== event.data) {
-      seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
+      queuedLogs.clear(); seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
     }
     journalContext = event.data;
   });
-  source.addEventListener('auth-required', event => {
+  source.addEventListener('auth-required', () => {
     if (stream !== source) return;
-    event.target.close();
+    stopConsoleLogStream(account);
     resetChatView();
-    configGuildShipPreviewSyncLost(account);
-    seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
-    void window.systemAuth.check().then(state => {
+    queuedLogs.clear(); seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
+    void window.systemAuth.revalidate().then(state => {
       if (account === current && (state.authenticated || !state.enabled)) subscribe();
     }).catch(() => window.systemAuth.expire());
   });
@@ -675,9 +833,18 @@ function subscribe() {
     if (stream !== source) return;
     configGuildShipPreviewSyncLost(account);
     void window.systemAuth.check().catch(() => {});
+    if (source.readyState === EventSource.CLOSED) {
+      stopConsoleLogStream(account);
+      logReconnectTimer = setTimeout(async () => {
+        logReconnectTimer = 0;
+        if (stream || current !== account || document.hidden || consoleSuspended) return;
+        const state = await window.systemAuth.check().catch(() => null);
+        if (state && (state.authenticated || !state.enabled) && !stream && current === account) subscribe();
+      }, 3000);
+    }
   };
   source.addEventListener('logs-cleared', event => { if (stream === source) clearLogBefore(JSON.parse(event.data)); });
-  source.addEventListener('world-updated', () => { if (stream === source && account === current) refreshManualWorld(); });
+  source.addEventListener('world-updated', () => { if (stream === source && account === current) queueManualWorldRefresh(); });
   source.addEventListener('fleets-changed', () => { if (stream === source && account === current) worldMapRefreshRequested=true; });
   source.addEventListener('open', () => {
     if (stream !== source || account !== current) return;
@@ -712,7 +879,7 @@ function subscribe() {
     const entry = JSON.parse(event.data);
     appendLog(entry);
     if (entry.extra?.pauseChanged && entry.account) void loadAccounts(false);
-    if (entry.extra?.worldUpdated && entry.account === current && Date.now() - entry.t < 10_000) refreshManualWorld();
+    if (entry.extra?.worldUpdated && entry.account === current && Date.now() - entry.t < 10_000) queueManualWorldRefresh();
     if ((entry.extra?.cityWarSettingsChanged || entry.extra?.settingsCopied) && entry.account === current && Date.now() - entry.t < 10_000) {
       if (configVisible() && !configIsDirty()) void configLoad();
       void refreshLoop();
@@ -728,17 +895,6 @@ let accountStatusRevision = 0;
 let accountStatusRead = null;
 let accountListVersion = 0;
 let accountListsLoading = 0;
-
-function paintReconnectStatus(recovery) {
-  let text = current ? '无待重试' : '请先选择账号';
-  if (recovery?.pending) {
-    text = Number.isFinite(recovery.nextAt)
-      ? new Date(recovery.nextAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间，第 ' + (recovery.attempt + 1) + ' 次）'
-      : '正在重试（第 ' + recovery.attempt + ' 次）';
-  }
-  const node = $('reconnect-next-at');
-  if (node.textContent !== text) node.textContent = text;
-}
 
 let resourceVersion = null, resourceVersionRequest = null, resourceVersionBusy = false;
 function paintResourceVersionControls() {
@@ -891,10 +1047,7 @@ function refreshAccountStatuses() {
       if (status.connected) disconnected.delete(row.id);
       changed = true;
     }
-    if (changed) {
-      paintReconnectStatus(snapshot.reconnect);
-      renderAccountSelect();
-    }
+    if (changed) renderAccountSelect();
   }).catch(() => { /* call 已记录错误。 */ }).finally(() => { accountStatusRead = null; });
   return accountStatusRead;
 }
@@ -943,10 +1096,6 @@ function renderAccountSelect() {
     $('dailies-hint').textContent = snapshot.paused ? '账号已暂停' : '点击探测查看当前日常';
   }
   renderAccountOptions();
-  const accountName = accountDisplayName(accounts.find(row => row.id === current)) || '当前账号';
-  const reconnectAccount = $('reconnect-account-name');
-  const reconnectName = current ? accountName : '';
-  if (reconnectAccount && reconnectAccount.textContent !== reconnectName) reconnectAccount.textContent = reconnectName;
   if(accountDetailsOwner!==current){
     accountDetailsOwner=current;credentialVersion++;
     accountRole=null;
@@ -969,6 +1118,7 @@ function renderAccountSelect() {
   if (!$('tab-activity-hub').classList.contains('hidden')) paintActivityHub();
   syncChatView();
   syncGearWarehouse();
+  homelandPanel.accountChanged();
 }
 
 async function loadAccounts(reload) {
@@ -988,15 +1138,16 @@ async function loadAccounts(reload) {
   accountStatusRevision++;
   const previous = current;
   accounts = data.accounts;
+  pendingAccounts = data.pendingAccounts ?? [];
+  for (const id of parkedConfigDrafts.keys()) if (!accounts.some(account => account.id === id)) parkedConfigDrafts.delete(id);
   syncJournalAccounts();
   if (!current && data.activeId) current = data.activeId;
   if (current && !accounts.some((a) => a.id === current)) current = data.activeId;
   snapshot = accounts.find(a => a.id === current)?.status ?? {};
-  paintReconnectStatus(snapshot.reconnect);
   renderAccountSelect();
   if (previous !== current || reload) refreshProgression();
   if (previous !== current) refreshManualWorld();
-  if (previous !== current) refreshSeasonView();
+  if (previous !== current) { refreshSeasonView(); refreshExpeditionWorkbench(); }
   if (previous !== current) {configAccountChanged();giftAccountChanged();snapAccountChanged();lineupAccountChanged();resetProductionPreview();}
   if (previous !== current && !$('tab-activity-hub').classList.contains('hidden')) void syncMenuActivities();
   if (reload) {
@@ -1016,7 +1167,6 @@ $('account').onchange = async () => {
   lineupAccountChanged();
   resetProductionPreview();
   snapshot = accounts.find(a => a.id === current)?.status ?? {};
-  paintReconnectStatus(snapshot.reconnect);
   renderAccountSelect();
   if (!$('tab-activity-hub').classList.contains('hidden')) void syncMenuActivities();
   refreshProgression();
@@ -1024,6 +1174,7 @@ $('account').onchange = async () => {
   refreshWeekOrder();
   refreshSeasonView();
   refreshStages();
+  refreshExpeditionWorkbench();
   refreshLoop();
   await call('/api/accounts/active', { method: 'POST', body: JSON.stringify({ confirm: true, id: account }) });
   if (account !== current) return;
@@ -1048,7 +1199,6 @@ function beginAccountOperation(account, label) {
 function endAccountOperation(account) {
   accountOperations.delete(account);
   accountStatusRevision++;
-  paintReconnectStatus(snapshot.reconnect);
   renderAccountSelect();
   void refreshAccountStatuses();
 }
@@ -1188,12 +1338,14 @@ const HERO_STATUS = { ready: '可做', done: '已完成', blocked: '不可做' }
 
 let stageVersion = 0;
 let stageAccount = null;
+let stagePreferencesReady = false;
 
 function stagePreferences() {
   return { maxFailures: Number($('stage-failures').value), lineupPresetId: $('stage-challenge-lineup').value };
 }
 function renderStages(data) {
-  $('stage-start').disabled = !current || data.running || data.automaticBusy || data.formationSaving;
+  $('stage-start').disabled = !current || data.running || data.automaticBusy || data.formationSaving
+    || Boolean($('stage-challenge-lineup').dataset.savedPreference);
   $('stage-stop').disabled = !data.running || data.stopping;
   $('stage-failures').disabled = data.running;
   $('stage-challenge-lineup').disabled = data.running || data.automaticBusy;
@@ -1213,9 +1365,10 @@ async function refreshStages() {
   const account = current;
   if (stageAccount !== account) {
     stageAccount = account;
-    let saved = {};
-    try { saved = JSON.parse(localStorage.getItem('stages:' + account)) || {}; } catch {}
-    $('stage-failures').value = saved.maxFailures || 3;
+    stagePreferencesReady = false;
+    $('stage-failures').value = 3;
+    $('stage-challenge-lineup').value = '';
+    delete $('stage-challenge-lineup').dataset.savedPreference;
     $('stage-start').disabled = $('stage-stop').disabled = true;
     $('stage-view').textContent = '正在读取状态';
     $('stage-next').textContent = '下一关未同步';
@@ -1223,7 +1376,15 @@ async function refreshStages() {
   if (!account) { $('stage-view').textContent = '请先选择账号'; return; }
   try {
     const data = await call('/api/stages');
-    if (current === account && stageVersion === version) renderStages(data);
+    if (current !== account || stageVersion !== version) return;
+    if (!stagePreferencesReady) {
+      stagePreferencesReady = true;
+      $('stage-failures').value = data.manualPreferences?.maxFailures ?? 3;
+      const lineup = $('stage-challenge-lineup');
+      lineup.dataset.savedPreference = data.manualPreferences?.lineupPresetId ?? '';
+      fillChallengeLineups(lineup);
+    }
+    renderStages(data);
   } catch (error) {
     if (current === account && stageVersion === version) reportError(error, undefined, { notify:false });
   }
@@ -1241,9 +1402,6 @@ async function stageCommand(start) {
     const data = await call('/api/stages/' + (start ? 'start' : 'stop'), {
       method: 'POST', body: JSON.stringify({ confirm: true, ...prefs }),
     });
-    if (start) {
-      try { localStorage.setItem('stages:' + account, JSON.stringify(prefs)); } catch {}
-    }
     if (account === current) renderStages(data);
   } catch (error) {
     if (account === current) { reportError(error); }
@@ -1251,6 +1409,7 @@ async function stageCommand(start) {
 }
 $('stage-start').onclick = () => stageCommand(true);
 $('stage-stop').onclick = () => stageCommand(false);
+$('stage-challenge-lineup').addEventListener('change', event => { delete event.target.dataset.savedPreference; });
 
 let loopVersion = 0;
 let loopAccount = null;
@@ -1576,18 +1735,7 @@ function readLoopStatus(account) {
 async function refreshLoop() {
   if(document.hidden || loopReads.has(current))return;
   const account = current, version = ++loopVersion;
-  const generalVisible = !$('tab-general').classList.contains('hidden');
-  if (!generalVisible && ['idle','overview','stages','guild'].every(tab => $('tab-'+tab).classList.contains('hidden'))) return;
-  if (generalVisible) {
-    if (!account) return;
-    loopReads.add(account);
-    try {
-      const data = await call('/api/accounts');
-      if (account === current && version === loopVersion) paintReconnectStatus(data.accounts.find(row => row.id === account)?.status?.reconnect);
-    } catch { /* call 已记录错误 */ }
-    finally { loopReads.delete(account); }
-    return;
-  }
+  if (['idle','overview','stages','guild'].every(tab => $('tab-'+tab).classList.contains('hidden'))) return;
   if (loopAccount !== account || !account) {
     for (const input of controlInputs) {
       input.disabled = true;
@@ -1690,6 +1838,7 @@ function residentOrderButton(order) {
   const inspect = ['missing','unknown'].includes(decision?.status);
   const button = smallButton(pending ? '提交中…' : inspect ? (decision.status === 'missing' ? '查看缺料' : '查看条件') : '提交订单');
   button.dataset.residentOrder = String(order.index);
+  if (order.orderKey) button.dataset.orderKey = order.orderKey;
   button.disabled = pending || !(ready || inspect) || !account || snapshot.paused || disconnected.has(account);
   button.title = pending ? '账号忙时自动排队，结果见运行日志'
     : order.manualDecision?.reason || '请先刷新订单状态';
@@ -1718,6 +1867,7 @@ function residentOrderButton(order) {
   };
   button.onclick = () => {
     if (inspect) {
+      if (decision.status === 'missing' && order.orderKey) return viewResidentMaterials(account,order);
       const content = [el('p','',decision.reason)];
       if (decision.materials?.length) {
         const detail = table(['材料','需要','可用','预留','缺口'],decision.materials.map(row=>[
@@ -1736,6 +1886,40 @@ function residentOrderButton(order) {
     openConfirm('使用预留材料', [el('p','','交付居民订单 #' + order.index + ' 会使用以下预留材料。'), list], submit, '确认交付');
   };
   return button;
+}
+
+function viewResidentMaterials(account, order) {
+  const body = el('div','resident-materials');
+  const tableFor = rows => {
+    const materials = table(['材料','需要','可用','预留','缺口'],rows.map(r => [r.name,fmt(r.required),fmt(r.available),fmt(r.reserved),fmt(r.shortage)]));
+    materials.classList.add('resident-shortage-table');
+    return materials;
+  };
+  const status = el('p','dim','正在重新核对库存与排产…');
+  body.append(status);
+  if (order.manualDecision.materials?.length) body.append(tableFor(order.manualDecision.materials));
+  openConfirm('居民订单 #' + order.index, [body], () => {
+    if (current === account) return refreshManualWorld(true);
+  },'刷新订单');
+  const active = () => current === account && !snapshot.paused && !disconnected.has(account)
+    && $('modal').open && body.parentElement === $('m-body');
+  const params = new URLSearchParams({index:String(order.index),orderKey:order.orderKey});
+  void call('/api/world/order/materials?' + params,undefined,{quiet:true}).then(data => {
+    if (!active()) return;
+    const row = $('world-orders').querySelector('[data-resident-order="' + order.index + '"]');
+    if (data.orderKey !== order.orderKey || row?.dataset.orderKey !== order.orderKey) {
+      body.textContent = '订单已变化，请刷新订单';
+      return;
+    }
+    clear(body).append(el('p','',data.decisionReason));
+    if (Number.isFinite(data.readyAt)) {
+      const minutes = Math.ceil((data.readyAt - data.snapshotTime) / 60);
+      body.append(el('p','', '预计齐料 ' + productionSnapshotClock.format(data.readyAt * 1000) + '（约 ' + fmt(minutes) + ' 分钟）'));
+    } else if (data.reason && data.reason !== data.decisionReason) body.append(el('p','dim','预计齐料 · ' + data.reason));
+    if (data.materials.length) body.append(tableFor(data.materials));
+    if (data.sources.length) body.append(table(['缺料','生产来源','状态'],data.sources.map(r => [r.name,r.buildingId,r.status + ' ×' + fmt(r.quantity)])));
+    if (data.snapshotTime) body.append(el('p','dim','库存与队列快照 ' + productionSnapshotClock.format(data.snapshotTime * 1000)));
+  }).catch(error => { if (active()) status.textContent = error.message + ' · 材料数量为上次读取值'; });
 }
 
 function residentOrderActions(order){
@@ -1874,16 +2058,171 @@ function renderCraftQueues(root, queues, progress, forgeOnly = false) {
         }
         jobs.append(item);
       }
-      if (row.state || !row.jobs.length) jobs.append(el('div', 'dim', row.state || '空闲'));
       if (key==='forge' && row.level>0 && !row.nativeAuto && !row.jobs.length) {
-        const button=smallButton('制作装备');
-        button.onclick=()=>void openManualForge(row.buildingId,button);
-        jobs.append(button);
-      }
-      return [name, queue, jobs];
+        const idle = el('div', 'forge-idle-action');
+        const button = component('ui-factory-start');
+        button.type = 'button';
+        button.title = '制作装备';
+        button.setAttribute('aria-label', '制作装备');
+        button.onclick = () => void openManualForge(row.buildingId, button);
+        idle.append(el('span', 'dim', row.state || '空闲'), button);
+        jobs.append(idle);
+      } else if (row.state || !row.jobs.length) jobs.append(el('div', 'dim', row.state || '空闲'));
+      return [row.icon ? { cell: row.icon, text: name } : name, queue, jobs];
     })));
   }
   root.append(section);
+}
+
+function manualForgeRecipePicker({recipes,choices,autoUniversal,autoForge}) {
+  const grades = { BLUE:'稀有', PURPLE:'史诗', ORANGE:'传说', RED:'超凡' };
+  const picker = el('div', 'manual-forge-picker');
+  const types = el('div', 'manual-factory-products manual-forge-options');
+  const qualities = el('div', 'manual-factory-products manual-forge-options');
+  const stock = el('dl','manual-forge-stock');
+  stock.setAttribute('aria-label','所选配方库存');
+  const materialProgress = el('div','manual-forge-progress');
+  const progressInfo = el('div','manual-forge-progress-info');
+  const progressCount = el('strong'), progressNote = el('span','dim');
+  progressInfo.setAttribute('aria-live','polite');
+  progressInfo.append(progressCount,progressNote);
+  const progressBar = el('div','manual-forge-progress-track');
+  progressBar.setAttribute('role','progressbar');
+  progressBar.setAttribute('aria-label','锻造材料进度');
+  progressBar.setAttribute('aria-valuemin','0');
+  const dedicatedFill = el('span'), universalFill = el('span','manual-forge-progress-universal');
+  progressBar.append(dedicatedFill,universalFill);
+  materialProgress.append(progressInfo,progressBar);
+  const goldProgress = el('div','manual-forge-progress');
+  const goldInfo = el('div','manual-forge-progress-info');
+  const goldCount = el('strong'), goldNote = el('span','dim');
+  goldInfo.setAttribute('aria-live','polite');
+  goldInfo.append(goldCount,goldNote);
+  const goldBar = el('div','manual-forge-progress-track');
+  goldBar.setAttribute('role','progressbar');
+  goldBar.setAttribute('aria-label','锻造金币进度');
+  goldBar.setAttribute('aria-valuemin','0');
+  const goldFill = el('span');
+  goldBar.append(goldFill);
+  goldProgress.append(goldInfo,goldBar);
+  const universal = el('label','config-option');
+  const allow = el('input'); allow.type='checkbox';
+  universal.append(allow,el('span','','本次允许万能材料补足'));
+  const auto = el('span','dim',!autoUniversal?'挂机万能补足关闭':autoForge?'挂机万能补足开启':'挂机已允许补足 · 当前不自动下单');
+  const costs = el('p'), notice = el('p','dim');
+  for (const [group, label] of [[types,'装备'], [qualities,'品级']]) {
+    const section = el('div');
+    group.setAttribute('role','group');
+    group.setAttribute('aria-label','选择' + label);
+    section.append(el('h4','',label), group);
+    picker.append(section);
+  }
+  const quoteView = el('div','manual-forge-quote');
+  quoteView.setAttribute('aria-live','polite'); quoteView.append(costs,notice);
+  const authorization = el('div','bar manual-forge-universal'); authorization.append(universal,auto);
+  picker.append(stock,materialProgress,goldProgress,authorization,quoteView);
+
+  const byType = new Map(), typeButtons = new Map(), qualityButtons = new Map();
+  const quoteById = new Map(choices.map(choice=>[choice.id,choice]));
+  for (const recipe of recipes) {
+    const type = recipe.type || '装备';
+    if (!byType.has(type)) byType.set(type, []);
+    byType.get(type).push(recipe);
+  }
+  const initial = choices.find(choice=>!choice.universal) ?? choices[0];
+  let selected = recipes.find(recipe=>recipe.id===initial?.id) ?? recipes[0];
+  const isAllowed = () => {
+    const quote = quoteById.get(selected.id);
+    return !!quote && (!quote.universal || allow.checked);
+  };
+  function paintQuote() {
+    const quote = quoteById.get(selected.id), ready = isAllowed();
+    const needs = [{name:'金币',num:selected.gold},{name:selected.material.name,num:selected.material.need}];
+    costs.textContent = (ready?'本次消耗 ':'配方需要 ') + (ready?quote.costs:needs).map(row=>row.name+' ×'+fmt(row.num)).join('、');
+    const {need,usable:dedicated} = selected.material;
+    const known = Number.isSafeInteger(dedicated);
+    const universal = allow.checked ? selected.universal?.usable ?? 0 : 0;
+    progressBar.hidden = !known;
+    progressCount.textContent = known ? '材料进度 '+fmt(dedicated+universal)+' / '+fmt(need) : '材料进度待核对';
+    progressNote.textContent = known ? [
+      universal ? '万能补足 '+fmt(universal) : '',
+      dedicated+universal < need ? '还缺 '+fmt(need-dedicated-universal) : '材料已齐',
+    ].filter(Boolean).join(' · ') : '';
+    if (known) {
+      progressBar.setAttribute('aria-valuemax',String(need));
+      progressBar.setAttribute('aria-valuenow',String(dedicated+universal));
+      progressBar.setAttribute('aria-valuetext',progressCount.textContent+' · '+progressNote.textContent);
+      dedicatedFill.style.width = dedicated/need*100+'%';
+      universalFill.style.width = universal/need*100+'%';
+    }
+    const condition = quote?.universal ? (ready?'':'勾选后使用 '+selected.universal.name+' ×'+fmt(quote.costs.at(-1).num)+' 补足') : selected.reason;
+    notice.textContent = condition;
+    notice.hidden = !notice.textContent;
+    if ($('modal').open && picker.parentElement===$('m-body')) $('m-ok').disabled = !ready;
+  }
+  allow.onchange = paintQuote;
+  function option(choice, label, withQuality) {
+    const button = smallButton('');
+    button.type = 'button';
+    button.classList.add('manual-factory-card');
+    const icon = withQuality ? gearPicture({name:label,icon:choice.icon,qualityCode:choice.quality},24)
+      : iconEl(choice.icon,24,label,true);
+    icon.setAttribute('aria-hidden','true');
+    button.append(icon, el('span','manual-factory-card-name',label));
+    return button;
+  }
+  function select(choice) {
+    if (choice!==selected) allow.checked=false;
+    selected = choice;
+    for (const [id, button] of qualityButtons) button.setAttribute('aria-pressed',String(id===choice.id));
+    clear(stock);
+    for (const [label, count] of [
+      [choice.material.name+'库存', fmt(choice.material.count)],
+      ['万能材料库存', choice.universal ? fmt(choice.universal.count) : '—'],
+    ]) {
+      const item = el('div');
+      item.append(el('dt','dim',label), el('dd','',count));
+      stock.append(item);
+    }
+    const {balance,usable,reason} = choice.goldStatus ?? {};
+    const covered = Number.isSafeInteger(usable) ? Math.min(usable,choice.gold) : null;
+    goldBar.hidden = covered === null;
+    goldCount.textContent = covered === null ? '金币进度待核对' : '金币进度 '+fmt(covered)+' / '+fmt(choice.gold);
+    goldNote.textContent = [
+      Number.isSafeInteger(balance) ? '余额 '+fmt(balance) : '',
+      covered === null ? '' : covered < choice.gold ? '还缺 '+fmt(choice.gold-covered) : '金币已齐',
+      reason,
+    ].filter(Boolean).join(' · ');
+    if (covered !== null) {
+      goldBar.setAttribute('aria-valuemax',String(choice.gold));
+      goldBar.setAttribute('aria-valuenow',String(covered));
+      goldBar.setAttribute('aria-valuetext',goldCount.textContent+' · '+goldNote.textContent);
+      goldFill.style.width = covered/choice.gold*100+'%';
+    }
+    paintQuote();
+  }
+  function selectType(type) {
+    const recipes = byType.get(type);
+    const next = recipes.includes(selected) ? selected : recipes.find(row=>row.quality===selected.quality) ?? recipes[0];
+    for (const [name, button] of typeButtons) button.setAttribute('aria-pressed',String(name===type));
+    clear(qualities);
+    qualityButtons.clear();
+    for (const recipe of recipes) {
+      const button = option(recipe,grades[recipe.quality] ?? recipe.quality,true);
+      button.onclick = ()=>select(recipe);
+      qualityButtons.set(recipe.id,button);
+      qualities.append(button);
+    }
+    select(next);
+  }
+  for (const [type, recipes] of byType) {
+    const button = option(recipes[0],type,false);
+    button.onclick = ()=>selectType(type);
+    typeButtons.set(type,button);
+    types.append(button);
+  }
+  selectType(selected.type || '装备');
+  return { picker,paintQuote,selection:()=>isAllowed()?{selection:selected.id,allowUniversal:allow.checked}:null };
 }
 
 async function openManualForge(buildingId, button) {
@@ -1893,24 +2232,24 @@ async function openManualForge(buildingId, button) {
   try {
     const result=await call(route+'?buildingId='+encodeURIComponent(buildingId));
     if (!same() || $('modal').open) return;
-    if (!result.token || !result.choices.length) {
+    const claim = result.choices[0]?.id==='claim';
+    if (!claim && !result.recipes?.length) {
       openConfirm(buildingId,[el('p','',result.reason || '当前没有可用锻造操作')],()=>{},'知道了');
       return;
     }
-    const select=el('select','config-select'), costs=el('p','');
-    select.setAttribute('aria-label','锻造配方');
-    for (const row of result.choices) select.append(new Option(row.label,row.id));
-    const selection=()=>result.choices.find(row=>row.id===select.value);
-    const paint=()=>{costs.textContent=selection()?.costs.map(row=>row.name+' ×'+fmt(row.num)).join('、') || '本次领取无消耗';};
-    select.onchange=paint;paint();
-    openConfirm(buildingId,[select,costs],async()=>{
+    const recipe = claim ? null : manualForgeRecipePicker(result);
+    const body = claim ? [el('p','',result.choices[0].label), el('p','dim','本次领取无消耗')] : [recipe.picker];
+    openConfirm(buildingId,body,async()=>{
       if (!same()) return;
-      const data=await call(route,{method:'POST',body:JSON.stringify({confirm:true,token:result.token,selection:select.value})});
+      const choice = claim ? {selection:'claim'} : recipe.selection();
+      if (!choice || !result.token) return;
+      const data=await call(route,{method:'POST',body:JSON.stringify({confirm:true,token:result.token,...choice})});
       if (!same()) return;
       showFeedback('manual-forge',data.label,data.ok?'success':'warning');
       void refreshManualWorld(true);
       if (gearPanelVisible()) void loadGearWarehouse();
-    },result.choices[0].id==='claim'?'确认领取':'确认制作');
+    },claim?'确认领取':'确认制作');
+    recipe?.paintQuote();
   } catch(error) { if(same()) reportError(error); }
   finally { button.disabled=false; }
 }
@@ -2287,14 +2626,15 @@ async function selectResourceFields(group, button) {
     const remaining = data.remaining, selected = new Set();
     const {perFleet, available} = data.fuel;
     const knownFuel = perFleet !== null && available !== null;
-    const maxSelection = knownFuel ? Math.min(remaining, perFleet ? Math.floor(available / perFleet) : remaining) : 0;
+    const maxSelection = knownFuel && !data.dispatchReason ? Math.min(remaining, perFleet ? Math.floor(available / perFleet) : remaining) : 0;
     const status = el('p', 'dim'); status.setAttribute('role', 'status');
     const list = el('div', 'resource-field-candidates');
     const checks = [];
     const updateSelection = () => {
       status.textContent = '已占 ' + data.owned + '/' + data.maxNum + ' · 可占 ' + remaining + ' 块 · 已选 ' + selected.size + ' 块';
       status.textContent += knownFuel ? ' · 预计汽油 ' + fmt(selected.size * perFleet) + '/' + fmt(available) + '（可用）'
-        + (remaining > 0 && maxSelection === 0 ? ' · 汽油不足' : '') : ' · 汽油费用或库存待同步';
+        + (remaining > 0 && maxSelection === 0 && !data.dispatchReason ? ' · 汽油不足' : '') : ' · 汽油费用或库存待同步';
+      if (data.dispatchReason) status.textContent += ' · ' + data.dispatchReason;
       $('m-ok').disabled = selected.size === 0;
       for (const check of checks) check.disabled = !check.checked && selected.size >= maxSelection;
     };
@@ -2674,10 +3014,10 @@ function renderFactoryProduction(root, data) {
   if (!products.size) return;
 
   const heading = el('h3', 'factory-production-heading', '本轮排产');
-  if (data.factoryPlans?.length) heading.append(el('span', 'world-section-stat', '本轮拟排尚未发送'));
+  if (data.factoryPlans?.some(item => !item.blocked)) heading.append(el('span', 'world-section-stat', '本轮拟排尚未发送'));
   const box = table(['产品', '数量', '需求与条件'], [...products.values()].map(({ name, icon, shortage, plans, backlog }) => {
     const counts = el('div', 'factory-production-counts');
-    const planned = [...plans.values()].reduce((sum, item) => sum + item.num, 0);
+    const planned = [...plans.values()].filter(item => !item.blocked).reduce((sum, item) => sum + item.num, 0);
     if (shortage) counts.append(el('div', '', '下游缺口 ' + fmt(shortage.missing)));
     if (planned) counts.append(el('div', '', '本轮拟排 ' + fmt(planned)));
     if (backlog) counts.append(el('div', '', '仍待排 ' + fmt(backlog.num)));
@@ -2693,7 +3033,7 @@ function renderFactoryProduction(root, data) {
       const ambiguous = type && data.factories.some(b => b.buildingId !== item.buildingId && b.typeName === type);
       const factory = ambiguous ? item.buildingId : type || item.buildingId;
       const reason = item.reason === '等待执行（尚未发送）' ? '' : item.reason?.replace(/；本计划尚未发送$/, '');
-      reasons.add(factory + ' ×' + fmt(item.num) + (reason ? ' · ' + reason : ''));
+      reasons.add(factory + (item.blocked ? ' 暂缓 ' : ' ×') + fmt(item.num) + (reason ? ' · ' + reason : ''));
       if (item.fastStock) reasons.add('秒级优先 · ' + (item.timingSource === 'observed' ? '同厂实测 ' : '加成计算约 ')
         + fmt(item.seconds) + ' 秒/件');
     }
@@ -2728,6 +3068,7 @@ function renderFactoryBacklog(root, backlog, shortages = []) {
 
 const worldReads = new Map();
 let displayedWorldAccount;
+let queuedWorldRefresh = null;
 function activeWorldView() {
   if (!$('tab-manual').classList.contains('hidden')) return 'base';
   if (!$('tab-dailies').classList.contains('hidden')) return 'orders';
@@ -2736,6 +3077,26 @@ function activeWorldView() {
     if (!$('warehouse-forge').hidden && $('warehouse-forge').open) return 'forge';
   }
   return null;
+}
+function queueManualWorldRefresh() {
+  const account = current, view = activeWorldView();
+  if (!account || !view || snapshot.paused || disconnected.has(account)) return;
+  const read = worldReads.get(view);
+  if (read?.account === account) {
+    read.again = true;
+    return;
+  }
+  if (queuedWorldRefresh?.account === account && queuedWorldRefresh.view === view) return;
+  const refresh = { account, view };
+  queuedWorldRefresh = refresh;
+  setTimeout(() => {
+    if (queuedWorldRefresh !== refresh) return;
+    queuedWorldRefresh = null;
+    if (account !== current || view !== activeWorldView() || snapshot.paused || disconnected.has(account)) return;
+    const pending = worldReads.get(view);
+    if (pending?.account === account) pending.again = true;
+    else void refreshManualWorld();
+  }, 250);
 }
 function refreshManualWorld(force = false) {
   const view = activeWorldView();
@@ -2761,7 +3122,7 @@ function refreshManualWorld(force = false) {
   if (!available || !view) return;
   const pending = worldReads.get(view);
   if (!force && pending) return pending.job;
-  const read = {};
+  const read = { account, again:false };
   worldReads.set(view,read);
   const active = () => worldReads.get(view) === read && current === account && activeWorldView() === view &&
     !snapshot.paused && !disconnected.has(account);
@@ -2788,7 +3149,10 @@ function refreshManualWorld(force = false) {
     else $('world-view').textContent = '基地数据读取失败，可点「刷新数据」重试。';
     reportError(error, undefined, { notify:force });
   }).finally(() => {
-    if (worldReads.get(view) === read) worldReads.delete(view);
+    if (worldReads.get(view) !== read) return;
+    const again = read.again && active();
+    worldReads.delete(view);
+    if (again) queueManualWorldRefresh();
   });
   return read.job;
 }
@@ -3341,7 +3705,16 @@ async function refreshWeekOrder() {
     clear(materials);
     if (data.orderProgress) {
       const { delivered, total } = data.orderProgress;
-      materials.append(el('p', 'week-order-progress', '已交付 ' + fmt(delivered) + '/' + fmt(total) + ' 单'));
+      const status = el('div', 'week-order-progress', delivered == null ? '订单交付进度待同步'
+        : '已交付 ' + fmt(delivered) + (total ? '/' + fmt(total) + ' 单' : ' 单 · 总数待同步'));
+      if (inActivity && delivered != null && total) {
+        const meter = el('progress');
+        meter.max = total;
+        meter.value = delivered;
+        meter.setAttribute('aria-label', '本期商人订单交付进度');
+        status.append(meter);
+      }
+      materials.append(status);
     }
     if(data.order?.materials.length&&!data.order.finished){
       const order=data.order;
@@ -3420,42 +3793,122 @@ async function openAccountSettingsCopy(account, button) {
   const roleTitle = row => [row.name, row.role === row.name ? null : row.role, row.world].filter(Boolean).join(' · ');
   button.disabled = true;
   try {
-    const { source, targets } = await call(url);
+    const { source, targets, fields } = await call(url);
     if (!button.isConnected || $('tab-account').classList.contains('hidden') || $('modal').open) return;
-    const list = el('div', 'config-option-list');
-    list.setAttribute('role', 'group');
-    list.setAttribute('aria-label', '目标角色');
-    const options = [];
-    for (const target of targets) {
-      if (target.reason) {
-        list.append(el('p', 'config-option dim', roleTitle(target) + ' · ' + target.reason));
-        continue;
+    const available = new Set(fields), selected = new Set();
+    const mode = el('select', 'config-select');
+    mode.setAttribute('aria-label', '复制范围');
+    mode.add(new Option('按模块选择参数', 'fields'));
+    mode.add(new Option('复制整套配置', 'all'));
+    const modulePicker = el('select', 'config-select');
+    modulePicker.setAttribute('aria-label', '选择复制模块');
+    modulePicker.add(new Option('选择模块', ''));
+    const groups = new Map(), labels = new Map([['giftCodes.automatic','礼包码自动兑换']]);
+    for (const group of configGroups) {
+      const items = new Map();
+      for (const field of group.fields) {
+        if (field.kind === 'shopSweep') {
+          for (const [suffix, title] of [['rules','商品优先清单与购买份数'],['times','扫货时间'],['budgets','货币每日上限'],['enabled','启用定时扫货']])
+            items.set(field.key + '.' + suffix, title);
+        } else if (available.has(field.key)) items.set(field.key, field.label);
       }
-      const { label, input } = backupCheckbox(roleTitle(target));
+      if (!items.size) continue;
+      groups.set(group.id, items);
+      modulePicker.add(new Option((configCategories[configNavigationCategory(group.category,group.id)] || '通用') + ' · ' + group.title, group.id));
+      for (const [key,title] of items) labels.set(key, group.title + ' · ' + title);
+    }
+    const controls = el('div'), choices = el('div','config-option-list'), selection = el('span','dim');
+    const toggleGroup = smallButton('全选本组参数');
+    const groupSelection = () => {
+      const items = groups.get(modulePicker.value);
+      const all = items && [...items.keys()].every(key => selected.has(key));
+      toggleGroup.hidden = !items;
+      toggleGroup.textContent = all ? '取消本组' : '全选本组参数';
+      selection.textContent = '已选 ' + selected.size + ' 项参数';
+    };
+    const updateGroup = () => {
+      clear(choices);
+      const items = groups.get(modulePicker.value);
+      groupSelection();
+      if (items) for (const [key,title] of items) {
+        const { label,input } = backupCheckbox(title, selected.has(key));
+        input.onchange = () => { if (input.checked) selected.add(key); else selected.delete(key); groupSelection(); updateNext(); };
+        choices.append(label);
+      }
+    };
+    toggleGroup.onclick = () => {
+      const items = [...groups.get(modulePicker.value).keys()];
+      const remove = items.every(key => selected.has(key));
+      for (const key of items) { if (remove) selected.delete(key); else selected.add(key); }
+      updateGroup(); updateNext();
+    };
+    modulePicker.onchange = updateGroup;
+    const groupBar = el('div','bar'); groupBar.append(modulePicker,toggleGroup,selection);
+    controls.append(el('p','dim','只复制勾选的参数，保留目标角色的其他设置。'),groupBar,choices);
+    const fullHint = el('p','dim','整套复制会覆盖玩法配置、挂机开关、登录设置、保存阵容和自动兑换开关。');
+    const list = el('div','config-option-list');
+    list.setAttribute('role','group'); list.setAttribute('aria-label','目标角色');
+    const options = [];
+    const updateNext = () => {
+      const full = mode.value === 'all';
+      controls.hidden = full; fullHint.hidden = !full;
+      $('m-ok').disabled = !options.some(row => row.input.checked) || (!full && !selected.size);
+    };
+    mode.onchange = updateNext;
+    for (const target of targets) {
+      if (target.reason) { list.append(el('p','config-option dim',roleTitle(target) + ' · ' + target.reason)); continue; }
+      const { label,input } = backupCheckbox(roleTitle(target));
       list.append(label);
-      options.push({ input, id:target.id, version:target.version });
-      input.onchange = () => { $('m-ok').disabled = !options.some(row => row.input.checked); };
+      options.push({ input, ...target });
+      input.onchange = updateNext;
     }
     if (!options.length) throw new Error('没有可复制配置的其他角色');
-    openConfirm('复制角色配置', [
-      el('p', '', '将「' + roleTitle(source) + '」的配置复制给'),
-      list,
-      el('p', 'dim', '覆盖已选角色的玩法配置、挂机开关、登录设置、保存阵容和自动兑换开关。正在托管的角色会在后续检查使用新配置。'),
-    ], async () => {
-      const chosen = options.filter(row => row.input.checked).map(({ id, version }) => ({ id, version }));
-      if (!chosen.length) return;
-      button.disabled = true;
-      try {
-        const result = await call(url, { method:'POST', headers:{ 'content-type':'application/json' },
-          body:JSON.stringify({ confirm:true, sourceVersion:source.version, targets:chosen }) });
-        if (result.ids.includes(current) && !configIsDirty()) configEditor.owner = null;
-        const message = '已复制配置到 ' + result.copied + ' 个角色';
-        showFeedback('account-copy-settings', message + (result.pending ? ' · ' + result.pending + ' 个运行状态待同步' : ''),
-          result.pending ? 'warning' : 'success');
-      } catch (error) { showFeedback('account-copy-settings', error.message, 'error'); }
-      finally { button.disabled = false; }
-    }, '确认覆盖');
-    $('m-ok').disabled = true;
+    const valueText = (key, value) => {
+      if (value == null) return '—';
+      if (typeof value === 'boolean') return value ? '开' : '关';
+      if (Array.isArray(value)) {
+        if (key.startsWith('shopSweep.') && key.endsWith('.times'))
+          return value.map(n => [Math.floor(n/60),n%60].map(v => String(v).padStart(2,'0')).join(':')).join('、') || '未设置';
+        return value.map(v => v?.itemId && v?.quantity ? v.itemId + ' ×' + v.quantity : typeof v === 'object' ? JSON.stringify(v) : String(v)).join('、') || '未设置';
+      }
+      return typeof value === 'object' ? (Object.keys(value).length ? JSON.stringify(value) : '未设置') : String(value);
+    };
+    const select = () => {
+      openConfirm('复制角色配置 · ' + roleTitle(source), [el('p','dim','使用来源角色已保存的设置。'),mode,controls,fullHint,el('strong','','目标角色'),list], async () => {
+        const chosen = options.filter(row => row.input.checked);
+        const payload = { sourceVersion:source.version, targets:chosen.map(({id,version})=>({id,version})), mode:mode.value };
+        if (payload.mode === 'fields') payload.fields = [...selected];
+        const post = data => call(url, { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(data) });
+        const preview = await post({ ...payload, preview:true });
+        if ($('tab-account').classList.contains('hidden') || $('modal').open) return;
+        const body = [el('p','dim',roleTitle(source) + ' → ' + chosen.length + ' 个角色 · ' + (payload.mode === 'all' ? '整套配置' : selected.size + ' 项参数'))];
+        let different = false;
+        for (const { id, changes } of preview.targets) {
+          const target = chosen.find(row => row.id === id);
+          const detail = el('details'); detail.open = chosen.length === 1;
+          detail.append(el('summary','',roleTitle(target) + ' · ' + (changes.length ? changes.length + ' 项差异' : '一致')));
+          if (changes.length) {
+            different = true;
+            detail.append(table(['参数','当前值','复制后'], changes.map(({key,before,after}) => [
+              labels.get(key) || key,el('span','break-all',valueText(key,before)),el('span','break-all',valueText(key,after)),
+            ])));
+          }
+          body.push(detail);
+        }
+        const back = smallButton('返回选择'); back.onclick = select; body.push(back);
+        openConfirm('核对复制差异', body, different ? async () => {
+          const result = await post({ ...payload, previewKey:preview.previewKey, confirm:true });
+          if (result.ids.includes(current) && configEditor.owner === current && !configEditor.busy && !configEditor.loading) {
+            if (configIsDirty()) { parkConfigDraft(); await configLoad(true); }
+            else configEditor.owner = null;
+          }
+          showFeedback('account-copy-settings','已复制配置到 ' + result.copied + ' 个角色' +
+            (result.pending ? ' · ' + result.pending + ' 个运行状态待同步' : ''),result.pending ? 'warning' : 'success');
+        } : null,'确认复制');
+      },'预览差异');
+      updateGroup(); updateNext();
+    };
+    select();
   } catch (error) { showFeedback('account-copy-settings', error.message, 'error'); }
   finally { button.disabled = false; }
 }
@@ -3512,23 +3965,23 @@ $('import-accounts-file').onchange = async event => {
     const post = body => call('/api/accounts/import', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ backup, ...body }) });
     const preview = await post({ preview: true });
-    const summary = el('p', '', '新增 ' + preview.added + ' 个 · 跳过 ' + preview.skipped + ' 条重复账号记录');
+    const summary = el('p', '', '待确认 ' + preview.added + ' 个 · 已有角色 ' + preview.skipped + ' 个');
     const list = el('div', 'config-option-list');
     const choices = new Map();
     for (const row of preview.rows) {
-      const description = row.title + (row.existing ? ' · 已有账号' : ' · 新增账号');
+      const description = row.title + (row.pending ? ' · 待确认角色' : ' · 已有账号');
       if (row.confirmRestore) {
         const { label, input } = backupCheckbox(description + ' · 恢复备份配置');
         list.append(label); choices.set(row.id, input);
       } else list.append(el('p', 'config-option', description + (row.hasSettings ? ' · 含配置' : '')));
     }
-    const notes = el('p', 'dim', '新增账号以暂停托管导入。' + (choices.size ? '勾选后用备份覆盖该账号的配置。' : ''));
+    const notes = el('p', 'dim', '待确认角色需用原登录渠道选中角色，确认后才能使用。' + (choices.size ? '勾选后恢复对应备份配置。' : ''));
     openConfirm('导入预览', [summary, list, notes], async () => {
       button.disabled = true;
       try {
         const restoreIds = [...choices].filter(([, option]) => option.checked).map(([id]) => id);
         const result = await post({ confirm: true, previewToken: preview.previewToken, restoreIds });
-        const summary = '导入 ' + result.added + ' 个 · 跳过 ' + result.skipped + ' 个 · 恢复配置 ' + result.settingsRestored + ' 份';
+        const summary = '待确认 ' + result.added + ' 个 · 已有角色 ' + result.skipped + ' 个 · 已恢复配置 ' + result.settingsRestored + ' 份';
         if (result.settingsRestored && !configIsDirty()) configEditor.owner = null;
         try {
           const previous = current;
@@ -3611,13 +4064,22 @@ async function renderAccounts() {
   $('export-accounts').disabled = !accounts.length;
   const ids = new Set(accounts.map(account => account.id));
   for (const id of accountResourceViews.keys()) if (!ids.has(id)) accountResourceViews.delete(id);
-  const signature=JSON.stringify([current,accounts.map(a=>[a.id,a.label,a.title,a.roleId,a.lastSeen])]);
+  const signature=JSON.stringify([current,accounts.map(a=>[a.id,a.label,a.title,a.roleId,a.lastSeen]),pendingAccounts]);
   if($('accounts').cardSnapshot===signature){paintAccountCardStatus();return;}
   $('accounts').cardSnapshot=signature;
   const details=$('account-details');$('account-detail-home').append(details);
   const box = clear($('accounts'));
+  if (pendingAccounts.length) {
+    const pending = el('div', 'acct');
+    pending.append(el('strong', null, '待确认角色 · ' + pendingAccounts.length),
+      el('p', 'dim', '请用原登录渠道重新登录并选择对应角色。确认后会出现在账号列表。'));
+    const list = el('ul');
+    for (const account of pendingAccounts) list.append(el('li', null, account.label || '待确认角色'));
+    pending.append(list);
+    box.append(pending);
+  }
   if (!accounts.length) {
-    box.appendChild(el('div', 'dim', '还没有账号。请在上方选择登录渠道。'));
+    if (!pendingAccounts.length) box.appendChild(el('div', 'dim', '还没有账号。请在上方选择登录渠道。'));
     return;
   }
   for (const account of accounts) {
@@ -3842,31 +4304,13 @@ $('enter-world').onclick = () => {
 
 // ---- 登录渠道 --------------------------------------------------------------
 const loginChoices = [...$('login-channel-choices').querySelectorAll('[data-login-channel]')];
-const wechatMethods = [...$('login-wechat-methods').querySelectorAll('[data-wechat-method]')];
-const douyinMethods = [...$('login-douyin-methods').querySelectorAll('[data-douyin-method]')];
 const loginWizard = $('account-add-dialog');
 const loginWizardBody = $('login-channel-body');
 let loginChannel = null;
-let captureNeedsAttention = false;
-let wechatMethod = 'scan', douyinMethod = 'scan', capturePlatform = null;
 let loginLeaving = false, phoneLoginBusy = false;
-const isCaptureChannel = channel => (channel === 'wechat' && wechatMethod === 'capture') || (channel === 'douyin' && douyinMethod === 'capture');
 
 function loginWizardFeedback(text = '') {
   showFeedback('login-wizard', text, 'warning');
-}
-
-function paintLoginMethod() {
-  $('login-wechat-methods').hidden = loginChannel !== 'wechat';
-  $('login-wechat').hidden = loginChannel !== 'wechat' || wechatMethod !== 'scan';
-  for (const button of wechatMethods) button.setAttribute('aria-pressed', String(button.dataset.wechatMethod === wechatMethod));
-  $('login-douyin-methods').hidden = loginChannel !== 'douyin';
-  $('login-douyin').hidden = loginChannel !== 'douyin' || douyinMethod !== 'scan';
-  for (const button of douyinMethods) button.setAttribute('aria-pressed', String(button.dataset.douyinMethod === douyinMethod));
-  $('login-capture-actions').hidden = !isCaptureChannel(loginChannel);
-  $('login-capture-status').hidden = !isCaptureChannel(loginChannel) && !captureNeedsAttention;
-  $('cap-start').hidden = loginChannel !== 'wechat';
-  $('cap-douyin').hidden = loginChannel !== 'douyin';
 }
 
 function sizeLoginWizard() {
@@ -3881,13 +4325,12 @@ function sizeLoginWizard() {
 function openLoginChannel(choice, focus = true) {
   const previous = loginChannel;
   loginChannel = choice?.dataset.loginChannel ?? null;
-  if (loginChannel === 'wechat') wechatMethod = captureNeedsAttention && capturePlatform === 'wechat' ? 'capture' : 'scan';
-  if (loginChannel === 'douyin') douyinMethod = captureNeedsAttention && capturePlatform === 'douyin' ? 'capture' : 'scan';
   loginWizardFeedback();
   $('login-channel-choices').hidden = Boolean(choice);
   $('login-channel-step').hidden = !choice;
   $('login-channel-footer').hidden = !choice;
-  paintLoginMethod();
+  $('login-wechat').hidden = loginChannel !== 'wechat';
+  $('login-douyin').hidden = loginChannel !== 'douyin';
   $('login-alipay').hidden = loginChannel !== 'alipay';
   $('login-phone').hidden = loginChannel !== 'phone';
   loginWizardBody.scrollTop = 0;
@@ -3937,158 +4380,32 @@ $('account-add').onclick = () => {
   loginChoices[0]?.focus();
 };
 for (const choice of loginChoices) choice.onclick = () => { if (loginWizard.open && !loginLeaving) openLoginChannel(choice); };
-for (const button of wechatMethods) button.onclick = async () => {
-  if (!loginWizard.open || loginChannel !== 'wechat' || loginLeaving || button.dataset.wechatMethod === wechatMethod) return;
-  if (wechatScan.busy) { loginWizardFeedback('登录请求正在处理，请稍候。'); return; }
-  loginLeaving = true;
-  try {
-    if (wechatMethod === 'scan') await wechatScan.reset();
-    wechatMethod = button.dataset.wechatMethod;
-    loginWizardFeedback();
-    paintLoginMethod();
-    loginWizardBody.scrollTop = 0;
-  } catch (error) { loginWizardFeedback(error.message); }
-  finally { loginLeaving = false; }
-};
-for (const button of douyinMethods) button.onclick = async () => {
-  if (!loginWizard.open || loginChannel !== 'douyin' || loginLeaving || button.dataset.douyinMethod === douyinMethod) return;
-  if (douyinScan.busy) { loginWizardFeedback('登录请求正在处理，请稍候。'); return; }
-  loginLeaving = true;
-  try {
-    if (douyinMethod === 'scan') await douyinScan.reset();
-    douyinMethod = button.dataset.douyinMethod;
-    loginWizardFeedback();
-    paintLoginMethod();
-    loginWizardBody.scrollTop = 0;
-  } catch (error) { loginWizardFeedback(error.message); }
-  finally { loginLeaving = false; }
-};
 $('login-channel-back').onclick = () => void leaveLoginWizard(false);
 $('login-wizard-close').onclick = () => void leaveLoginWizard(true);
 loginWizard.oncancel = event => { event.preventDefault(); void leaveLoginWizard(true); };
 window.visualViewport?.addEventListener('resize', sizeLoginWizard);
 window.visualViewport?.addEventListener('scroll', sizeLoginWizard);
 
-// ---- 微信与抖音抓包登录 ----------------------------------------------------
-let capturePoll = null;
-
-function renderCapture(state) {
-  const hint = $('cap-hint');
-  const previousQr=$('cap-box').querySelector('img'),previousLog=$('cap-box').querySelector('pre');
-  const logY=previousLog?.scrollTop??0,logX=previousLog?.scrollLeft??0;
-  const box = clear($('cap-box'));
-  const cleanupPending = state.phase === 'error';
-  const recovery = state.recovery;
-  captureNeedsAttention = Boolean(state.running || cleanupPending || recovery?.pending || recovery?.recoverable);
-  capturePlatform = state.platform ?? recovery?.platform ?? null;
+// ---- 旧采集环境恢复 --------------------------------------------------------
+function renderCapture({ recovery }) {
+  const captureNeedsAttention = Boolean(recovery?.pending || recovery?.recoverable);
   $('login-capture-notice').hidden = !captureNeedsAttention;
-  $('login-capture-status').hidden = !isCaptureChannel(loginChannel) && !captureNeedsAttention;
-  $('cap-start').disabled = state.running || cleanupPending || !!recovery?.pending;
-  $('cap-douyin').disabled = state.running || cleanupPending || !!recovery?.pending;
-  $('cap-stop').disabled = !state.running && !cleanupPending;
-  $('cap-stop').hidden = $('cap-stop').disabled;
+  $('login-capture-status').hidden = !captureNeedsAttention;
   $('cap-recover').hidden = !recovery?.recoverable;
-  hint.textContent = recovery?.message || (state.error ? '采集已停止，请查看运行日志' : (state.running ? '抓包中：' + (state.phase === 'waiting' ? '等待电脑游戏登录' : state.phase) : (state.accountId ? '凭证已保存，登录验证结果请查看日志' : '')));
-  hint.className = state.error ? 'bad' : 'warn';
-
-  if (state.running) {
-    const steps = el('ol', 'steps');
-    const lines = [
-      '先登录电脑版' + (state.platform === 'douyin' ? '抖音' : '微信') + '，再从该客户端打开《疯狂水世界》',
-      '如果游戏已经打开，请完全退出后重新进入，让它重新发送登录请求',
-      '捕获后保存凭证，并尝试读取角色验证登录；验证失败会显示在日志中',
-      '结束后自动恢复代理，清理本次生成的临时证书、私钥和新增的信任条目',
-    ];
-    for (const text of lines) steps.appendChild(el('li', null, text));
-    const qr = el('div', 'qr');
-    const side = el('div', null, '');
-    if (state.platform !== 'douyin' && state.qr && state.qr.kind === 'image') {
-      const img=previousQr?.dataset.url===state.qr.url?previousQr:el('img');
-      if(!img.dataset.url){img.dataset.url=state.qr.url;img.src=state.qr.url+'?t='+Date.now();}
-      img.alt = '游戏入口码（非扫码登录授权）';
-      qr.appendChild(img);
-    }
-    if (state.platform !== 'douyin') side.appendChild(el('div', 'dim', state.qr?.note || '请在电脑微信中打开游戏。'));
-    side.appendChild(steps);
-    qr.appendChild(side);
-    box.appendChild(qr);
-
-    const status = el('div', 'kv');
-    const rows = [
-      ['系统代理', (state.proxyOn ? '已打开 -> ' + (state.proxy?.ProxyServer ?? '') : '未打开') + '　原值 ' + (state.originalProxy?.ProxyEnable ?? '无') + ' / ' + (state.originalProxy?.ProxyServer ?? '无')],
-      ['本地证书', state.caInstalled ? (state.caAddedByCapture ? '本次安装，结束后移除' : '原有证书，结束后保留') : '未安装'],
-      ['抓包代理', state.port ? '127.0.0.1:' + state.port : '-'],
-    ];
-    for (const [k, v] of rows) {
-      status.appendChild(el('div', 'k', k));
-      status.appendChild(el('div', 'v', v));
-    }
-    box.appendChild(status);
-  }
-
-  if (state.log && state.log.length) {
-    box.appendChild(el('h2', null, '抓包记录'));
-    const pre=previousLog||el('pre');const lines=state.log.join(String.fromCharCode(10));
-    if(pre.textContent!==lines)pre.textContent=lines;box.appendChild(pre);pre.scrollTop=logY;pre.scrollLeft=logX;
-  }
+  $('cap-hint').textContent = captureNeedsAttention ? recovery.message || '旧采集环境需要恢复。' : '';
 }
 
 async function pollCapture() {
   try {
     const state = await call('/api/capture');
     renderCapture(state);
-    if (!state.running && capturePoll) {
-      clearInterval(capturePoll);
-      capturePoll = null;
-      await loadAccounts(true);
-      renderAccounts();
-    }
   } catch (error) {
-    $('cap-hint').textContent = '';
+    const hint = $('cap-hint');
+    if (hint) hint.textContent = '';
     reportError(error, undefined, { notify:false });
   }
 }
 
-
-$('cap-start').onclick = () => beginCapture('wechat');
-$('cap-douyin').onclick = () => beginCapture('douyin');
-async function beginCapture(platform) {
-  let state;
-  try {
-    state = await call('/api/capture');
-  } catch (error) {
-    $('cap-hint').textContent = '';
-    reportError(error);
-    return;
-  }
-  if (!loginWizard.open || loginChannel !== platform || !isCaptureChannel(loginChannel) || loginLeaving) return;
-  const body = [
-    el('div', null, '抓包只做两处「仅当前用户」的改动，抓到账号后立刻自动还原：'),
-    el('div', null, '1. 若缺少证书，Windows 会打开导入向导，目标已选定为当前用户的“受信任的根证书颁发机构”。点击“完成”；若出现安全警告，核对 CrazyWaterWorld Local Test CA 后选择“是”。'),
-    el('div', null, '2. 把当前用户的系统代理指向 127.0.0.1:' + state.port + '（原来指向 ' + (state.proxy?.ProxyServer ?? '无') + '，结束后写回）'),
-    el('div', null, '使用系统代理的其他程序也会临时经过本机代理；仅解密本游戏网关，结束后恢复原设置。随时可点「停止抓包」。'),
-    el('div', null, '采集就绪后，请只在电脑' + (platform === 'douyin' ? '抖音' : '微信') + '里重新打开《疯狂水世界》。'),
-    el('div', null, '捕获后会尝试连接游戏验证角色，可能让正在运行的游戏掉线一次。'),
-  ];
-  openConfirm('开始抓包（将修改当前用户的系统设置）', body, async () => {
-    $('cap-hint').textContent = '请在 Windows 证书导入向导中完成导入，返回后会自动检查根证书库…';
-    const next = await call('/api/capture/start', { method: 'POST', body: JSON.stringify({ confirm: true, platform }) });
-    renderCapture(next);
-    if (capturePoll) clearInterval(capturePoll);
-    capturePoll = setInterval(pollCapture, 1500);
-  });
-}
-
-$('cap-stop').onclick = async () => {
-  const state = await call('/api/capture/stop', { method: 'POST', body: JSON.stringify({ confirm: true }) });
-  renderCapture(state);
-  if (capturePoll) {
-    clearInterval(capturePoll);
-    capturePoll = null;
-  }
-  await loadAccounts(true);
-  renderAccounts();
-};
 
 $('cap-recover').onclick = async () => {
   const button = $('cap-recover');
@@ -4300,6 +4617,8 @@ ${settingsScript}
 ${snapScript}
 for(const button of document.querySelectorAll('[data-panel-toggle]'))button.onclick=()=>{const panel=$(button.dataset.panelToggle),open=panel.hidden;panel.hidden=!open;button.setAttribute('aria-expanded',String(open));button.textContent=open?'收起':'展开';};
 ${giftCodeScript}
+${seasonTeamScript}
+${expeditionWorkbenchScript}
 ${seasonScript}
 let selectedResource = 'activity-hub';
 let menuReturnLink = null;
@@ -4308,13 +4627,13 @@ const menuRoutes = new Map(Object.entries({
   '#general-system': ['general', '', 'general-system'],
   '#general-users': ['general', '', 'general-users'],
   '#general-logs': ['general', '', 'general-logs'],
-  '#general-reconnect': ['general', '', 'account-reconnect'],
+  '#general-reconnect': ['account', '', 'accounts'],
   '#general-resource-version': ['general', '', 'resource-version'],
-  '#account-reconnect': ['general', '', 'account-reconnect'],
+  '#account-reconnect': ['account', '', 'accounts'],
   '#resource-version': ['general', '', 'resource-version'],
-  '#config-group-reconnect': ['general', '', 'account-reconnect'],
-  '#loop-schedule': ['general', '', 'account-reconnect'],
-  '#config-group-runtime': ['general', '', 'account-reconnect'],
+  '#config-group-reconnect': ['account', '', 'accounts'],
+  '#loop-schedule': ['account', '', 'accounts'],
+  '#config-group-runtime': ['account', '', 'accounts'],
   '#activity-hub': ['resources', 'activity-hub'],
   '#resources': ['resources', 'activity-hub'],
   '#tab-resources': ['resources', 'activity-hub'],
@@ -4368,11 +4687,6 @@ function focusMenuTarget(target) {
   if (!target) return;
   const generalPanel = target.closest('[data-general-panel]');
   if (generalPanel) window.selectGeneralTab(generalPanel.dataset.generalPanel);
-  if (target.id === 'account-reconnect') {
-    $('general-reconnect-content').hidden = false;
-    const toggle = document.querySelector('[data-panel-toggle="general-reconnect-content"]');
-    toggle.setAttribute('aria-expanded', 'true'); toggle.textContent = '收起';
-  }
   if (target.id === 'resource-version') {
     $('general-resource-content').hidden = false;
     const toggle = document.querySelector('[data-panel-toggle="general-resource-content"]');
@@ -4509,8 +4823,6 @@ function activateConsolePage(button, resource = selectedResource) {
       pollCapture();
     }
     if (button.dataset.tab === 'general') {
-      void configLoad();
-      void refreshLoop();
       void refreshResourceVersion('read', true);
     }
     if (button.dataset.tab === 'idle' || target === 'stages' || target === 'guild') refreshLoop();
@@ -4527,9 +4839,10 @@ function activateConsolePage(button, resource = selectedResource) {
         void syncMenuActivities();
     }
     if(target==='snap')void refreshSnapBoard();
+    if(target==='homeland')void homelandPanel.refresh();
     if(target==='giftcodes'){void refreshGiftCodes(); void refreshGiftLibrary();}
     if (target === 'season') refreshSeasonView();
-    if (target === 'stages') { refreshStages(); void refreshLineupPresets(); }
+    if (target === 'stages') { refreshStages(); refreshExpeditionWorkbench(); void refreshLineupPresets(); }
 }
 document.querySelectorAll('#tabs button').forEach(button => { button.onclick = () => {
   if (menuRoutes.has(location.hash) || button.dataset.tab !== 'settings' && location.hash.startsWith('#config-group-')) history.replaceState(null, '', location.pathname + location.search);
@@ -4571,11 +4884,16 @@ function syncChatView(refresh=false){
   };
   document.head.append(script);
 }
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){syncChatView();refreshVisibleGiftLibrary();}});
 ${quickSearchScript}
+${homelandScript}
 
 async function boot() {
   try {
+    // 旧格式只有角色编号，无法确认写入者，清理后从角色接口读取参数。
+    try {
+      for (const key of Object.keys(localStorage)) if (key.startsWith('stages:')) localStorage.removeItem(key);
+    } catch { /* 浏览器可能禁用本地存储。 */ }
+    await window.systemAuth.check();
     await loadAccounts(true);
   } catch (error) {
     reportError(error);
@@ -4586,7 +4904,47 @@ async function boot() {
 }
 boot();
 setInterval(refreshOverview, 20000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){void refreshAccountStatuses();refreshLoop();refreshStages();}});
+function suspendConsolePage() {
+  consoleSuspended = true;
+  clearTimeout(consoleResumeTimer); consoleResumeTimer = 0;
+  clearTimeout(logFlushTimer); logFlushTimer = 0;
+  stopConsoleLogStream();
+}
+function resumeConsolePage() {
+  if (consoleIdentity.signal.aborted || document.hidden || consoleResumeTimer || !consoleSuspended && Date.now() - lastConsoleResume < 1000) return;
+  consoleReadRequests.abortStale();
+  consoleResumeTimer = setTimeout(async () => {
+    const state = await window.systemAuth.revalidate().catch(() => null);
+    consoleResumeTimer = 0;
+    if (!state || consoleIdentity.signal.aborted || document.hidden) return;
+    consoleSuspended = false; lastConsoleResume = Date.now();
+    if (!stream || stream.readyState === EventSource.CLOSED) subscribe();
+    flushQueuedLogs();
+    void refreshAccountStatuses(); refreshLoop(); refreshStages(); void refreshOverview();
+    queueManualWorldRefresh();
+    syncChatView(); refreshVisibleGiftLibrary();
+  }, 0);
+}
+window.addEventListener('cw-system-identity-invalidated', () => {
+  consoleIdentity.abort();
+  suspendConsolePage();
+  resetChatView();
+  queuedLogs.clear();
+  seen.clear();
+  logLabels.clear();
+  logClearances.clear();
+  clear(logEl);
+  accounts = [];
+  pendingAccounts = [];
+  current = null;
+});
+document.addEventListener('visibilitychange', () => { if (document.hidden) suspendConsolePage(); else resumeConsolePage(); });
+document.addEventListener('freeze', suspendConsolePage);
+document.addEventListener('resume', resumeConsolePage);
+window.addEventListener('pagehide', suspendConsolePage);
+window.addEventListener('pageshow', event => { if (event.persisted) resumeConsolePage(); });
+window.addEventListener('focus', resumeConsolePage);
+window.addEventListener('online', resumeConsolePage);
 setInterval(refreshAccountStatuses, 3000);
 setInterval(() => {
   if (!document.hidden && accounts.some(row => (row.id === current ? snapshot : row.status)?.reconnect?.pending)) renderAccountOptions();

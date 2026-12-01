@@ -113,6 +113,30 @@ await test('工厂推送合并检查，读取期间推送保留，失败退避�
   } finally { schedule.dispose(); }
   assert.equal(client.listenerCount('message'), 0);
 });
+await test('道具推送只在余额变化、库存不完整或连接改变时标记生产检查', () => {
+  const client=new EventEmitter();
+  client.connectionEpoch=1;
+  let wakes=0;
+  const schedule=watchFactorySchedule(client,{modes:()=>({collect:true,produce:true}),now:()=>10_000,wake:()=>wakes++});
+  const push=(num,name='SCUpdateItem')=>client.emit('message',{name,body:{items:[{itemId:'木材',num}]}});
+  try {
+    schedule.checked([],schedule.version(),false);
+    push({low:100,high:0},'AllItemResponse');
+    push(100);push(100);
+    assert.deepEqual([schedule.version(),wakes],[0,0]);
+    push(99);push(99);
+    assert.deepEqual([schedule.version(),wakes],[1,1]);
+    client.emit('message',{name:'SCWorkerOrder',body:{}});
+    assert.equal(schedule.version(),2);
+    client.connectionEpoch++;
+    push(99);
+    assert.equal(schedule.version(),3);
+    push(undefined);
+    assert.equal(schedule.version(),4);
+    push(99);
+    assert.equal(schedule.version(),5);
+  } finally { schedule.dispose(); }
+});
 await test('满队列等最先完工，空位、原生协同、缺计时和待核账本保留补查', () => {
   const client = new EventEmitter();
   client.serverClockOffsetMs = 7000;
@@ -480,5 +504,40 @@ await test('随机事件断线重连清除旧状态，未同步与空列表可�
 await test('生成页面脚本语法有效，独立预览与地图入口完整',()=>{
  for(const match of PAGE.matchAll(/<script>([\s\S]*?)<\/script>/g))new vm.Script(match[1]);
  assert.ok(PAGE.includes('value="radar"'));assert.ok(PAGE.includes('value="pirateHunt"'));assert.ok(PAGE.includes('world-map-refresh'));assert.ok(PAGE.includes('idle-filter'));
+});
+await test('轮间刷新合并通知并补读晚到变化，旧账号的通知不影响当前展开的工厂', async()=>{
+  const begin=PAGE.indexOf('const worldReads = new Map();');
+  const end=PAGE.indexOf("$('resident-orders-refresh').onclick",begin);
+  assert(begin>=0 && end>begin);
+  const timers=[], reads=[], rendered=[];
+  const nodes=new Map();
+  const $=id=>{
+    if(!nodes.has(id)) nodes.set(id,{classList:{contains:()=>id!=='tab-manual'}});
+    return nodes.get(id);
+  };
+  const context=vm.runInNewContext(`let current='甲', displayedWorldAccountAtStart=current;
+    const snapshot={}, disconnected=new Set(), openFactoryRows=new Set(['1家具厂']), openResourceFieldGroups=new Set();
+    const runningFieldUpgrades=new Set(), productionBatchEnds=new Map();
+    let resourceFieldUpgradeRead, resourceFieldUpgradePlan;
+    function clear(){} function resetInventory(){}
+    ${PAGE.slice(begin,end)}
+    displayedWorldAccount=displayedWorldAccountAtStart;
+    ({ notify:queueManualWorldRefresh, pending:()=>worldReads.get('base')?.job, open:()=>openFactoryRows.has('1家具厂'),
+      switchAccount:()=>{current='乙';} });`,
+  {$,setTimeout:fn=>timers.push(fn),call:url=>new Promise(resolve=>reads.push({url,resolve})),renderWorld:data=>rendered.push(data)});
+  context.notify();context.notify();
+  assert.equal(timers.length,1);
+  timers.shift()();
+  assert.equal(reads.length,1);
+  context.notify();context.notify();
+  assert.equal(timers.length,0);
+  const first=context.pending();reads[0].resolve({queue:1});await first;
+  assert.equal(timers.length,1);
+  timers.shift()();
+  const second=context.pending();reads[1].resolve({queue:2});await second;
+  assert.deepEqual(rendered,[{queue:1},{queue:2}]);
+  assert(context.open());
+  context.notify();context.switchAccount();timers.shift()();
+  assert.equal(reads.length,2);
 });
 console.log('整轮优化专项 '+passed+'/'+passed+' 通过');

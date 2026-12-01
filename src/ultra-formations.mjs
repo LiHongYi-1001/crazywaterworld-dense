@@ -50,7 +50,7 @@ export async function serviceUltraFormation(client,{player,settings,getSettings,
   if(!options.dailyLimit||(ledger.snapshot().counters.ultraActions??0)>=options.dailyLimit){waiting(ctx,'极限试炼今日操作上限为0或已用完');return{handled:true,done:true};}
   key=scope+':'+digest([plan.open,action.lv,current,ledger.snapshot().day,ledger.snapshot().counters.ultraActions??0]);
   if(ledger.hasKey(key)){waiting(ctx,'本次队伍排序已处理，等待下一轮状态');return{handled:true,done:true};}
-  const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{scope,kind:'ultraFormation',phase:'prepared',before:current,last:current,target,heroFingerprint,lv:action.lv,raidId:plan.open.raidId,startTime:plan.open.startTime,endTime:plan.open.endTime,pending:null}});ledger.confirm(ticket);d=ledger.keyRecords()[key].details;
+  const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{scope,kind:'ultraFormation',phase:'prepared',before:current,last:current,target,heroFingerprint,lv:action.lv,raidId:plan.open.raidId,startTime:plan.open.startTime,endTime:plan.open.endTime,pending:null}});ledger.confirm(ticket);d=ledger.keyRecord(key).details;
  }
  if(restore&&same(current,target)){ledger.updateKeyDetails(key,{...d,last:current,pending:null,phase:'restored',completed});return{handled:true,done:true};}
  if(!allowed())return{handled:true,done:true};

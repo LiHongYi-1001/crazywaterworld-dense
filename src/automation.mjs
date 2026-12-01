@@ -76,6 +76,7 @@ export const automationTasks = [
   ['freeGold', '免费点金', '日常', true],
   ['ticketRecruit', '用招募券补足每日招募', '日常', false],
   ['arena', '竞技场挑战', '日常', false],
+  ['arenaTopBonus', '竞技场冲榜奖励', '领奖', false],
   ['trialSweep', '试炼每日首轮免费扫荡', '挑战', true],
   ['trialPaidSweep', '试炼钻石扫荡', '挑战', false],
   ['trialAdSweep', '试炼免广告扫荡', '挑战', false],

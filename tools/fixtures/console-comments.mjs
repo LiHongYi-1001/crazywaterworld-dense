@@ -39,7 +39,7 @@ export function commentsFixture() {
   client.sendWatch = async (name, body) => { write(name, body); };
   client.request = async (name, body, responseName = name.replace(/Request$/, 'Response')) => {
     let value;
-    if (['DrawAfkRewardRequest', 'DrawDailyTaskRewardRequest'].includes(name)) value = write(name, body);
+    if (['DrawAfkRewardRequest', 'DrawDailyTaskRewardRequest','GotMyGuildAidRequest'].includes(name)) value = write(name, body);
     else {
       state.reads.push(name);
       if (state.beforeRead) await state.beforeRead(name);
@@ -59,7 +59,7 @@ export function commentsFixture() {
         default: throw new Error('夹具未声明只读请求：' + name);
       }
     }
-    const type = protocol[responseName];
+    const type = protocol[Array.isArray(responseName) ? responseName[0] : responseName];
     if (!type) throw new Error('协议不存在：' + responseName);
     return type.decode(type.encode(value).finish());
   };

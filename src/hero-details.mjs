@@ -431,7 +431,7 @@ export async function changeHeroGear(client, config, player, settings, {
     || (badge ? !positive(slot) : !['武器', '防具', '饰品'].includes(slot))) throw Error('请刷新英雄详情后重新选择');
 
   const scope = 'hero-gear:' + identity.join(':') + ':' + kind;
-  const pending = ledger.keyRecords()[scope];
+  const pending = ledger.keyRecord(scope);
   if (pending) {
     if (!pending.confirmed) {
       if (!gearChangeObserved(await readHeroRoster(client), pending.details) || !enabled()) {

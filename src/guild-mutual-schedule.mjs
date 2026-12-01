@@ -1,5 +1,6 @@
 import {beijingDay} from './automation-settings.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
+import {guildAidClaimCount} from './guild.mjs';
 import {
   configuredSingleGuildMutual, readMutualAid, planSingleGuildMutual, executeSingleGuildMutualStep,
   readGuildMutualPreview, serviceGuildMutual,
@@ -46,16 +47,16 @@ const currentRequests = state => state.requests.filter(row => row.askTime > 0 &&
 
 function trackedRun(ledger, key) {
   function update(changes) {
-    const saved = ledger.keyRecords()[key]?.details;
+    const saved = ledger.keyRecord(key)?.details;
     if (!saved || Object.entries(changes).every(([name, value]) => value === saved[name])) return;
     ledger.updateKeyDetails(key, {...saved, ...changes});
   }
   return {
     key,
     update,
-    running:() => ledger.keyRecords()[key]?.details?.status === 'running',
+    running:() => ledger.keyRecord(key)?.details?.status === 'running',
     remember(state) {
-      const saved = ledger.keyRecords()[key]?.details;
+      const saved = ledger.keyRecord(key)?.details;
       if (saved?.trigger !== 'passive') return;
       const known = new Set(saved.triggerIds);
       const ids = currentRequests(state).filter(row => !known.has(row.id)).map(row => row.id);
@@ -70,12 +71,12 @@ function trackedRun(ledger, key) {
         if (row.details.kind === 'guildAidAsk' && confirmed) totals.published++;
         if (row.details.kind === 'guildAidGift' && confirmed) totals.sent++;
         if (row.details.kind === 'guildAidClaim')
-          totals.received += confirmed ? row.details.ids.length : row.details.claimedIds?.length ?? 0;
+          totals.received += guildAidClaimCount(row.details, confirmed);
       }
       return totals;
     },
     finish(reason, status = 'done') {
-      if (ledger.keyRecords()[key]?.details?.status === 'running') update({status, reason, endedAt:Date.now()});
+      if (ledger.keyRecord(key)?.details?.status === 'running') update({status, reason, endedAt:Date.now()});
     },
   };
 }
@@ -189,7 +190,7 @@ export async function serviceAutomaticGuildMutual(context, {
     const singleRun = startRun(context, passiveKey(actor, day, id), settings, options, ids);
     try {
       startPassive(options, {...context, singleRun, runKey:singleRun.key, enabled:() => current() && singleRun.running(),
-        deadline:ledger.keyRecords()[singleRun.key].details.deadline});
+        deadline:ledger.keyRecord(singleRun.key).details.deadline});
     } catch (error) {
       singleRun.finish(error.message, 'stopped');
       throw error;
@@ -225,20 +226,22 @@ export function stopActiveGuildMutual(ledger, player, client, reason) {
 export function guildMutualAutomaticStatus(ledger, player, client, settings) {
   const actor = scope(player);
   if (!readyActor(actor)) return null;
-  const records = ledger.keyRecords(), day = beijingDay(clock(client));
+  const records = ledger.keyRecords({ kinds:['guildAidRun'], details:{ worldId:actor.worldId, playerId:actor.playerId, guildId:actor.guildId } });
+  const day = beijingDay(clock(client));
   const latest = Object.entries(records).filter(([, row]) =>
     row.details?.kind === 'guildAidRun' && scoped(row.details, actor) && row.details.guildId === actor.guildId)
     .sort(([, a], [, b]) => b.details.startedAt - a.details.startedAt)[0];
   if (!latest) return null;
-  const [key, {details}] = latest;
+  const [key, run] = latest, {details} = run;
   const configured = isSingle(settings) && signature(settings) === details.signature;
   const timedOut = details.status === 'timeout' ||
     (details.status === 'running' && details.deadline != null && details.deadline <= Date.now());
   const running = details.status === 'running' && details.day === day && configured && !timedOut;
   const reason = details.status !== 'running' || running ? details.reason : timedOut ? '本次互助扫描超时，已停止'
     : details.day !== day ? '已跨日，本次互助结束' : '单一互助设置已变化';
-  const {sent, received, published} = trackedRun(ledger, key).progress(records);
-  return {trigger:details.trigger, day:details.day, running, reason, status:details.status,
+  const activity = ledger.keyRecords({ kinds:['guildAidAsk','guildAidGift','guildAidClaim'], details:{ runKey:key } });
+  const {sent, received, published} = trackedRun(ledger, key).progress({ ...activity, [key]:run });
+  return {runKey:key, trigger:details.trigger, day:details.day, running, reason, status:details.status,
     startedAt:new Date(details.startedAt).toISOString(), timedOut,
     giftCount:details.giftCount, claimCount:details.claimCount, sent, received, published};
 }

@@ -14,7 +14,7 @@ export function guildMutualFixture(shared=null) {
   const reject=(name,message)=>Object.assign(new Error(message),{prompt:{prompt:1},request:name});
   const encode=(name,value)=>protocol[name].decode(protocol[name].encode(value).finish());
   function peerReturn(){const pending=state.own.find(r=>r.reqItemId==='橡胶圈'&&!r.helper&&r.endTime>now);if(pending&&state.peerStock>0){state.peerStock--;pending.helper={playerId:friend,nickname:'同名盟友'};return true;}return false;}
-  client.request=async(name,body={},response=name.replace(/Request$/,'Response'))=>{
+  client.request=async(name,body={},response=name.replace(/Request$/,'Response'),_timeout,options)=>{
     if(protocol[name])encode(name,body);state.reads.push(name);await state.onRead?.(name,body);
     let value;
     if(name==='GuildInfoRequest')value={guild:{guildId:state.serverGuildId,name:'互助验证联盟',level:7,memberCount:state.members.length,welfarePack:[],gotWelfareTime:0},myTitle:2};
@@ -23,7 +23,21 @@ export function guildMutualFixture(shared=null) {
     else if(name==='AllItemRequest')value={items:Object.entries(state.stock).map(([itemId,num])=>({itemId,num}))};
     else if(name==='MyGuildAidRequest')value={aids:state.own.map(row=>({...row,...(row.helper?{helper:{avatar:{},...row.helper}}:{})}))};
     else if(name==='CounterInfoRequest')value={counters:[{type:'DAILY_GUILD_AID',num:state.askUsed,updateTime:now}]};
-    else if(name==='GuildAidHelpRequest'){
+    else if(name==='GotMyGuildAidRequest'){
+      if(options?.beforeSend && !options.beforeSend())throw Object.assign(Error('模拟发送前取消'),{notSent:true});
+      options?.onSent?.();
+      state.writes.push({name,body:structuredClone(body)});
+      if(state.failure==='claimUnknown')throw new Error('模拟领取结果未知');
+      await state.onClaim?.();
+      const amounts=new Map();
+      for(const row of state.own.filter(r=>r.helper)){
+        amounts.set(row.reqItemId,(amounts.get(row.reqItemId)??0)+1);
+        state.stock[row.reqItemId]=(state.stock[row.reqItemId]??0)+1;
+      }
+      state.own=state.own.filter(r=>!r.helper);state.peak=Math.max(state.peak,state.stock.橡胶圈??0);
+      if (state.failure==='claimSilent') throw Error('timeout waiting for GotRewardResponse or OkResponse (sent GotMyGuildAidRequest)');
+      response='GotRewardResponse';value={reward:{asset:[...amounts].map(([id,num])=>({id,num}))}};
+    }else if(name==='GuildAidHelpRequest'){
       const wire=encode(name,body);if(wire.type!==0||wire.reqId.length!==1)throw new Error('必须每次只赠送一条联盟求助');
       const id=exactAutomationId(wire.reqId[0]),row=state.requests.find(r=>r.reqId===id);state.writes.push({name,id,item:row?.reqItemId});await state.onGift?.(id);
       if(state.failure==='giftReject')throw reject(name,'求助已被其他盟友处理');
@@ -41,10 +55,6 @@ export function guildMutualFixture(shared=null) {
       if(state.failure==='askUnknown')throw new Error('模拟发布结果未知');
       state.askUsed++;state.own.push({reqId:String(9007199254770000n+BigInt(++state.serial)),reqItemId:body.reqItemId,endTime:now+86400});
       if(state.failure==='askAcceptedUnknown')throw new Error('模拟已发布但回包未知');
-    }else if(name==='GotMyGuildAidRequest'){
-      if(state.failure==='claimUnknown')throw new Error('模拟领取结果未知');
-      for(const row of state.own.filter(r=>r.helper))state.stock[row.reqItemId]=(state.stock[row.reqItemId]??0)+1;
-      state.own=state.own.filter(r=>!r.helper);state.peak=Math.max(state.peak,state.stock.橡胶圈??0);
     }else throw new Error('夹具禁止未声明写入：'+name);
   };
   return {client,protocol,config,player,state,friend,other,peerReturn};

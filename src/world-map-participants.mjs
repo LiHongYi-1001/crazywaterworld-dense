@@ -42,8 +42,12 @@ export async function readWorldPlayerChoices(client, protocol, config, player, c
     if (result.status !== 'fulfilled') { unavailable.push(source); continue; }
     for (const row of result.value) {
       const id = exactAutomationId(row?.playerId ?? row?.id), name = (row?.nickname ?? row?.name)?.trim?.();
-      if (id && id !== own && name && name.length <= 120 && !members.has(id))
-        members.set(id, { id, name, source });
+      if (!id || id === own || !name || name.length > 120) continue;
+      const power = source === '联盟成员' ? amount(row.power)
+        : source === '战力榜' && Object.hasOwn(row, 'rankValue') ? amount(row.rankValue) : null;
+      const previous = members.get(id);
+      if (!previous) members.set(id, { id, name, source, power });
+      else if (previous.power === null && power !== null) previous.power = power;
     }
   }
   return { members:[...members.values()].sort((a,b) => a.name.localeCompare(b.name,'zh-CN') || a.id.localeCompare(b.id)),

@@ -1,5 +1,5 @@
 import {rewardData} from './missing-rewards.mjs';
-import {read,clock,dayOf,natural,positive,digest,waiting} from './activity-actions.mjs';import {exactAutomationId,automationWireId} from './automation-policy.mjs';import {worldTimeWindow,powerRatioAllows} from './world-strategy.mjs';import {fleetAtHome, recordsInWorld} from './fleet-settlement.mjs';
+import {read,clock,dayOf,natural,positive,digest,waiting} from './activity-actions.mjs';import {exactAutomationId,automationWireId} from './automation-policy.mjs';import {worldTimeWindow,powerRatioAllows,mergeDispatchReason} from './world-strategy.mjs';import {fleetAtHome, recordsInWorld} from './fleet-settlement.mjs';
 import { dispatchReservationReason, fleetRecordReason } from './fleet-availability.mjs';
 import { pendingPetrol } from './dispatch-preview.mjs';
 import { mineRoleName } from './automation-settings.mjs';
@@ -41,25 +41,59 @@ export function mineReturns(records, world, playerId) {
     && r.details.world === world && r.details.player === playerId && r.details.active === true);
 }
 
+function remainingMineBudget(state, p, ledger) {
+  const held = new Map(mineReturns(ledger.keyRecords({kinds:['chipMineRecall']}), state.world, state.actor[1])
+    .filter(([, row]) => row.details.intent)
+    .map(([key, row]) => [key, Math.max(row.details.intent.cost, state.cost)]));
+  const heldFuel = [...held.values()].reduce((sum, cost) => sum + cost, 0);
+  const used = ledger.snapshot({includeFactoryTasks:false}).counters;
+  const gameAttacks = positive(state.maxFightTimes) && natural(state.fightTimes) ? state.maxFightTimes - state.fightTimes : 0;
+  return {
+    dispatches:p.dailyDispatchLimit - (used.chipMineDispatches ?? 0) - held.size,
+    petrol:Math.min(p.dailyPetrolLimit - (used.chipMinePetrol ?? 0), state.fuel - pendingPetrol(ledger) - p.petrolReserve) - heldFuel,
+    attacks:Math.min(p.dailyAttackLimit - (used.chipMineAttacks ?? 0), gameAttacks) - held.size,
+    held,
+  };
+}
+
+function mineBudgetLimit(budget, cost, attack, returnKey) {
+  const reused = Number(budget.held.has(returnKey));
+  if (!(budget.dispatches + reused >= 1)) return '剩余派遣次数不足';
+  if (!(budget.petrol + (budget.held.get(returnKey) ?? 0) >= cost)) return '剩余可用汽油不足';
+  if (attack && !(budget.attacks + reused >= 1)) return '剩余矿战次数不足';
+  return '';
+}
+
 export function mineBudgetAllows(state, p, ledger, { attack = false, returnKey } = {}) {
   if (!state.reward || state.reward.myRewardTimes >= state.reward.maxRewardTimes) return false;
-  const intents = mineReturns(ledger.keyRecords(), state.world, state.actor[1])
-    .filter(([key, r]) => key !== returnKey && r.details.intent);
-  const heldFuel = intents.reduce((sum, [, r]) => sum + Math.max(r.details.intent.cost, state.cost), 0);
-  const used = ledger.snapshot().counters;
-  return p.dailyDispatchLimit > (used.chipMineDispatches ?? 0) + intents.length &&
-    p.dailyPetrolLimit >= (used.chipMinePetrol ?? 0) + state.cost + heldFuel &&
-    state.fuel - pendingPetrol(ledger) - heldFuel - state.cost >= p.petrolReserve &&
-    (!attack || (p.dailyAttackLimit > (used.chipMineAttacks ?? 0) + intents.length &&
-      positive(state.maxFightTimes) && natural(state.fightTimes) &&
-      state.fightTimes + intents.length < state.maxFightTimes));
+  return !mineBudgetLimit(remainingMineBudget(state, p, ledger), state.cost, attack, returnKey);
+}
+
+export function capMinePreview(state, p, ledger) {
+  if (state.actions.length < 2) return state;
+  const budget = remainingMineBudget(state, p, ledger), actions = [], limits = new Set();
+  for (const action of state.actions) {
+    const attack = action.kind === 'chipMineCombat' || Boolean(action.intent);
+    if (action.kind === 'chipMine' || attack) {
+      const reason = mineBudgetLimit(budget, state.cost, attack, action.returnKey);
+      if (reason) { limits.add('本次预览'+reason); continue; }
+      // 已预留的返航额度在对应派遣进入预览时转为本次计划用量。
+      const reused = Number(budget.held.has(action.returnKey));
+      budget.dispatches += reused - 1;
+      budget.petrol += (budget.held.get(action.returnKey) ?? 0) - state.cost;
+      if (attack) budget.attacks += reused - 1;
+      budget.held.delete(action.returnKey);
+    }
+    actions.push(action);
+  }
+  return { ...state, actions, notes:[...limits,...state.notes] };
 }
 
 const sameMineTarget = (intent, target) => intent.grid === target.grid && intent.index === target.index &&
   intent.targetPlayerId === target.targetPlayerId;
 
 export function finishMineReturn(ledger, key) {
-  const record = ledger.keyRecords()[key];
+  const record = ledger.keyRecord(key);
   if (record?.details?.active) ledger.resolveKey(key, true, { ...record.details, active: false });
 }
 
@@ -219,14 +253,15 @@ export async function executeMineCombat(client,config,player,{action,state,getSe
  if (!allowed() || !mineBudgetAllows(fresh, p, ledger, { attack: true, returnKey: action.returnKey }))
    return waiting(ctx, '矿战授权或剩余预算已变化');
  try{ticket=ledger.reserve({chipMinePetrol:fresh.cost,chipMineDispatches:1,chipMineAttacks:1},{chipMinePetrol:p.dailyPetrolLimit,chipMineDispatches:p.dailyDispatchLimit,chipMineAttacks:p.dailyAttackLimit},{},{uniqueKey:key,details:{kind:'chipMineCombat',world:actor[0],player:actor[1],day,grid:action.grid,index:action.index,color:action.color,targetPlayerId:action.targetPlayerId,buildingId:action.buildingId,returnKey:action.returnKey,sentAt:clock(client),reportsBefore:before.map(r=>exactAutomationId(r.uid)),outcome:'sent',active:true,observed:false}});}catch(error){return waiting(ctx,error.message);}
- const beforeSend=()=>{if(!allowed()||clock(client)>=fresh.reward.rewardResetTime||watchMineCombat(client).revision!==version)throw Object.assign(Error('矿位、奖励周期或授权已变化，未发送'),{notSent:true});return true;};
+ const beforeSend=()=>{if(!allowed()||clock(client)>=fresh.reward.rewardResetTime||watchMineCombat(client).revision!==version
+  ||mergeDispatchReason(fresh.mergePlan,clock(client)))throw Object.assign(Error('矿位、合服时段、奖励周期或授权已变化，未发送'),{notSent:true});return true;};
  try{
   await client.sendWatch('ChipMineSendFleetRequest',{gridId:action.grid,index:action.index,fleetId:action.buildingId},{window:600,beforeSend});
   if(action.returnKey)finishMineReturn(ledger,action.returnKey);
   const own=await read(client,'MyFleets'),fleet=own.fleets?.find(f=>f.buildingId===action.buildingId);
   const outbound=sailingToMine(fleet,action.grid);
   if(!fleet||!(outbound||[1,3,5].includes(fleet.state)&&fleet.curGridIdx===action.grid))throw Error('矿战派遣目标未回读确认');
-  ledger.resolveKey(key,true,{...ledger.keyRecords()[key].details,...(outbound&&positive(fleet.moveStartTs)?{outboundStartTs:fleet.moveStartTs}:{}),observed:true});
+  ledger.resolveKey(key,true,{...ledger.keyRecord(key).details,...(outbound&&positive(fleet.moveStartTs)?{outboundStartTs:fleet.moveStartTs}:{}),observed:true});
   report({label:action.label,ok:true,status:'confirmed',reason:'已确认向所选矿位派遣，战果仍需本人和目标角色的详细战报'});
  }
  catch(error){const rejected=error.notSent||error.prompt&&error.request==='ChipMineSendFleetRequest';if(rejected)ledger.cancel(ticket);else if(action.returnKey)finishMineReturn(ledger,action.returnKey);report({label:action.label,ok:false,status:rejected?'rejected':'unknown',error:error.message});}

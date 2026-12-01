@@ -60,6 +60,8 @@ export function formatTraceMessage(name, body) {
 }
 
 const longLine = Buffer.from(' [日志过长，已截断]\n');
+const batchBytes = 64 * 1024;
+const flushDelayMs = 250;
 
 // Two files alternate so a long-running console never has to rename an open
 // stream on Windows. Each file is capped independently.
@@ -67,6 +69,7 @@ export function createTraceLog(file, { maxBytes = 5 * 1024 * 1024 } = {}) {
   const limit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : 5 * 1024 * 1024;
   const files = [file, file + '.1'];
   let index = 0, fd = null, bytes = 0, initialized = false, closed = false;
+  let queued = [], queuedBytes = 0, timer = null;
 
   function trim(target) {
     try { if (fs.statSync(target).size > limit) fs.truncateSync(target, 0); } catch { /* 文件不存在 */ }
@@ -83,7 +86,7 @@ export function createTraceLog(file, { maxBytes = 5 * 1024 * 1024 } = {}) {
       fs.closeSync(next);
       throw error;
     }
-    if(fd!==null){try{fs.closeSync(fd);}catch{/* 旧句柄已关闭 */}}
+    closeFile();
     fd=next;
     index=nextIndex;
     bytes=size;
@@ -100,6 +103,38 @@ export function createTraceLog(file, { maxBytes = 5 * 1024 * 1024 } = {}) {
     if (modified[1] > modified[0]) index = 1;
     for (const target of files) trim(target);
   }
+
+  function closeFile() {
+    if (fd === null) return;
+    try { fs.closeSync(fd); } catch { /* 忽略关闭错误 */ }
+    fd = null;
+  }
+
+  function flush() {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    if (!queuedBytes) return true;
+    const buffer = queued.length === 1 ? queued[0] : Buffer.concat(queued, queuedBytes);
+    let offset = 0;
+    try {
+      if (fd === null) open(index);
+      while (offset < buffer.length) {
+        const count = fs.writeSync(fd, buffer, offset, buffer.length - offset);
+        if (!count) throw Error('协议日志写入未完成');
+        offset += count;
+        bytes += count;
+      }
+    } catch {
+      // 保留尚未写入的尾部，后续追加前先从该位置继续。
+      queued = [buffer.subarray(offset)];
+      queuedBytes = buffer.length - offset;
+      closeFile();
+      return false;
+    }
+    queued = [];
+    queuedBytes = 0;
+    return true;
+  }
+
   return {
     write(text) {
       if (closed) return;
@@ -112,20 +147,35 @@ export function createTraceLog(file, { maxBytes = 5 * 1024 * 1024 } = {}) {
         data = Buffer.concat([data.subarray(0, end), longLine]);
       }
       const size = data.length;
+      if (!size) return;
       try {
-        if(fd===null)open(index);
-        if(bytes>0 && bytes+size>limit)open(1-index,true);
+        if (fd === null) {
+          if (queuedBytes && !flush()) return;
+          if (fd === null) open(index);
+        }
+        if (bytes + queuedBytes > 0 && bytes + queuedBytes + size > limit) {
+          if (!flush()) return;
+          open(1 - index, true);
+        }
       } catch { return; }
-      try { fs.writeSync(fd, data); bytes += size; }
-      catch {
-        try { fs.closeSync(fd); } catch { /* 下次写入重新打开 */ }
-        fd = null;
+      if (queuedBytes && queuedBytes + size > batchBytes && !flush()) return;
+      queued.push(data);
+      queuedBytes += size;
+      if (queuedBytes >= batchBytes) flush();
+      else if (timer === null) {
+        timer = setTimeout(flush, flushDelayMs);
+        timer.unref?.();
       }
     },
+    flush,
     close() {
-      closed = true;
-      if (fd !== null) { try { fs.closeSync(fd); } catch { /* 忽略关闭错误 */ } }
-      fd = null;
+      if (!closed) {
+        flush();
+        closed = true;
+        closeFile();
+        queued = [];
+        queuedBytes = 0;
+      }
       return Promise.resolve();
     },
     get files() { return [...files]; },

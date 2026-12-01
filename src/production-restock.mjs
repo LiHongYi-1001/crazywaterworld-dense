@@ -119,6 +119,10 @@ export function scheduleRankedProduction(survey, model, target, priority, search
   return { ...(remaining ?? firm), status:!remaining || feasible(remaining) ? 'best-known' : 'incomplete',
     timeline:[...booked,...(remaining?.timeline ?? [])].sort((a,b) => a.start-b.start || a.end-b.end),
     orderCompletions:[...firm.orderCompletions,...(remaining?.orderCompletions ?? [])],
+    ...(search?.diagnoseOrders ? {
+      blockedOrders:[...firm.blockedOrders,...(remaining?.blockedOrders ?? [])],
+      orderShortages:[...firm.orderShortages,...(remaining?.orderShortages ?? [])],
+    } : {}),
     priorityBounds:[...firm.priorityBounds,{ priority,upperBound:refillEnd },...(remaining?.priorityBounds ?? [])]
       .map(row => ({ ...row,lowerBound:null })),
     lowerBound:null, upperBound:remaining && !feasible(remaining) ? null : Math.max(refillEnd,firm.upperBound ?? 0,remaining?.upperBound ?? 0),

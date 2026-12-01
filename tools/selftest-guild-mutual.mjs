@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';import fs from'node:fs';import path from'node:path';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import { createUsageLedger, defaultSettings, saveAutomationSettings } from '../src/automation-settings.mjs';
 import { readMutualAid, mutualOptions, runGuildMutual, createGuildMutualTask } from '../src/guild-mutual.mjs';
 import { guildMutualFixture } from './fixtures/guild-mutual.mjs';
@@ -146,8 +147,38 @@ try{
  await check('明确拒绝不消耗赠送预算，停止等待后不重发',async()=>{
   const f=guildMutualFixture(),l=ledger(),control=new AbortController();f.state.failure='giftReject';await assert.rejects(run(f,l,{target:1},{signal:control.signal,wait:async()=>control.abort(new Error('测试停止'))}));assert.equal(l.snapshot().counters.guildAidGifts,0);assert.equal(f.state.stock.橡胶圈,1);
  });
- await check('发布未知保留记录；后续真实计数和新请求确认后才继续',async()=>{
-  const f=guildMutualFixture(),l=ledger();f.state.failure='askAcceptedUnknown';const first=await run(f,l,{target:0,askEnabled:true,askItemId:'橡胶圈',askTarget:2});assert.equal(first.pending,true);assert.equal(f.state.askUsed,1);f.state.failure='';const second=await run(f,l,{target:0,askEnabled:true,askItemId:'橡胶圈',askTarget:2});assert.equal(second.published,1);assert.equal(f.state.askUsed,2);
+ await check('求助回包未知时同轮按游戏计数和新增请求确认',async()=>{
+  const f=guildMutualFixture(), l=ledger();
+  f.state.failure='askAcceptedUnknown';
+  const result=await run(f,l,{target:0,askEnabled:true,askItemId:'橡胶圈',askTarget:1});
+  assert.equal(result.published,1);
+  assert.equal(f.state.writes.filter(row=>row.name==='GuildAidAskRequest').length,1);
+  assert.equal(l.confirmedCounters().guildAidAsks,1);
+ });
+ await check('发布后回读也失败时保留记录，证据齐备再继续',async()=>{
+  const f=guildMutualFixture(), l=ledger(), options={target:0,askEnabled:true,askItemId:'橡胶圈',askTarget:2};
+  f.state.failure='askAcceptedUnknown';
+  f.state.onRead=name=>{if(name==='MyGuildAidRequest'&&f.state.askUsed===1)throw Error('回读暂不可用');};
+  const first=await run(f,l,options);
+  assert.equal(first.pending,true);
+  assert.equal(f.state.askUsed,1);
+  f.state.failure=''; f.state.onRead=null;
+  assert.equal((await run(f,l,options)).published,1);
+  assert.equal(f.state.askUsed,2);
+ });
+ await check('昨日未知求助归档后按新日额度发布',async()=>{
+  const f=guildMutualFixture(), options={target:0,askEnabled:true,askItemId:'橡胶圈',askTarget:1};
+  f.client.serverClockOffsetMs=-86400000;
+  const l=createUsageLedger('qa',{file:path.join(dir,'ledger-'+serial+++'.json'),now:()=>Date.now()+f.client.serverClockOffsetMs});
+  f.state.failure='askUnknown';
+  assert.equal((await run(f,l,options)).pending,true);
+  const [original]=Object.keys(l.keyRecords());
+  f.client.serverClockOffsetMs=0; f.state.failure='';
+  assert.equal((await run(f,l,options)).published,1);
+  assert.equal(l.keyRecord(original).expired,true);
+  assert.equal(l.keyRecord(original).details.outcome,'unknown');
+  assert.equal(l.pendingCounters().guildAidAsks??0,0);
+  assert.equal(l.confirmedCounters().guildAidAsks,1);
  });
  await check('个人领取未知跨客户端重建不重复，且不会继续赠送',async()=>{
   const f=guildMutualFixture(),l=ledger();f.state.own=[{reqId:'9007199254799999',reqItemId:'木材',endTime:Math.floor(Date.now()/1000)+100,helper:{playerId:f.friend,nickname:'同名盟友'}}];f.state.failure='claimUnknown';assert.equal((await run(f,l,{target:1})).pending,true);const g=guildMutualFixture(f.state);assert.equal((await run(g,l,{target:1})).pending,true);assert.equal(f.state.writes.filter(r=>r.name==='GotMyGuildAidRequest').length,1);assert.equal(f.state.writes.filter(r=>r.name==='GuildAidHelpRequest').length,0);
@@ -165,7 +196,9 @@ try{
   const f=guildMutualFixture(),task=createGuildMutualTask();let release;task.start({target:1},()=>new Promise(r=>{release=r}));assert.throws(()=>task.start({target:1},()=>{}));task.stop();release(context(f,ledger()));await new Promise(r=>setImmediate(r));assert.equal(task.view().running,false);assert.equal(f.state.writes.length,0);assert.equal(createGuildMutualTask().view().running,false);
  });
  await check('HTTP任务与盟友材料读取可用，重启可读上次结果，暂停停止任务',async()=>{
-  const f=guildMutualFixture();fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:'http',accounts:[{id:'http',label:'互助验证',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}}]}));saveAutomationSettings('http',defaultSettings(),{revision:0});const {createConsole}=await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();const root='http://127.0.0.1:'+app.server.address().port;
+  const f=guildMutualFixture();fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:'http',accounts:[{id:'http',label:'互助验证',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}}]}));saveAutomationSettings('http',defaultSettings(),{revision:0});
+  await bindConsoleFixtureGuests();
+  const {createConsole}=await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();const root='http://127.0.0.1:'+app.server.address().port;
   try{await fetch(root+'/api/settings');const session=app.sessions.get('http');session.client=f.client;session.player=f.player;session.paused=false;const bytes=fs.readFileSync(path.join(dir,'automation-settings.json'));const opts=await fetch(root+'/api/guild/mutual/options').then(r=>r.json());assert(opts.members.some(m=>m.id===f.friend));assert(opts.materials.some(m=>m.id==='橡胶圈'));
    const post=(route,body)=>fetch(root+route,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});assert.equal((await post('/api/guild/mutual/start',{confirm:true,...once(f,1,0)})).status,200);await new Promise(r=>setTimeout(r,1200));const state=await fetch(root+'/api/guild/mutual').then(r=>r.json());assert.equal(state.running,false);assert.equal(state.dailyUsed,1);assert.equal(state.daily.gifted,1);assert.equal(state.lastResult.sent,1);assert.equal(state.lastResult.giftCount,1);assert.equal(state.lastResult.claimCount,0);assert.equal(session.loop.running,false);assert.deepEqual(fs.readFileSync(path.join(dir,'automation-settings.json')),bytes);
    const reopened=createConsole({port:0});await reopened.listen();

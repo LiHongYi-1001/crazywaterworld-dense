@@ -9,7 +9,8 @@ import {fleetRecordReason,dispatchReservationReason,reserveDispatch} from './fle
 import {pendingPetrol} from './dispatch-preview.mjs';
 import {limitedBossEventName} from './activity-directory.mjs';
 import { gameplayOpenDay, seasonOf, worldOpenDays } from './reward-calendar.mjs';
-import { mineObservedFleets, minePositions, mineSlotReservations, sailingToMine } from './chip-mine-slots.mjs';
+import { mergeDispatchReason, readMergeDispatchPlan } from './world-strategy.mjs';
+import { mineObservedFleets, mineSlotReservations, sailingToMine, validateMineSlots } from './chip-mine-slots.mjs';
 
 const actorOf=p=>[exactAutomationId(p.worldId),exactAutomationId(p.playerId)];
 const atTarget=(f,grid)=>f&&((f.state===2&&f.targetGridIdx===grid)||([1,3,5].includes(f.state)&&f.curGridIdx===grid));
@@ -93,14 +94,14 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
  const blocked = reason => ({ actor, world, time, reason, fleets: [], mines: [], actions: [], notes: [reason] });
  const opening = mineOpening(config, player, time);
  if (opening.reason) return { ...blocked(opening.reason), ...opening };
- const merge = await read(client, 'UniteWorldsPlan');
- if (!Array.isArray(merge?.worldIds)) return blocked('合服状态未同步，暂停硅矿派遣');
- if (merge.matchMaking || (merge.worldIds.length && (!positive(merge.executeTs) ||
-     time >= merge.executeTs - 3600 || dayOf(time) === dayOf(merge.executeTs)))) return blocked('合服匹配或执行期间暂停硅矿派遣');
+ const mergePlan = await readMergeDispatchPlan(client);
+ const mergeReason = mergeDispatchReason(mergePlan, clock(client));
+ if (mergeReason) return blocked(mergeReason);
  const who = exactAutomationId(player.guildId), p = settings.chipMine;
  const [state, list, shared] = await Promise.all([
   fleetStock(client,config,player,settings,ledger,'chipMine',!!manual), read(client,'ChipMineList'), read(client,'ChipMineReward'),
  ]);
+ state.mergePlan = mergePlan;
  state.cost=table(config,'WorldParamCfg').find(r=>r.paramName==='采集硅矿消耗汽油')?.paramValue;if(!positive(state.cost))throw Error('硅矿派遣消耗未确认');
  if(!Array.isArray(list?.chipMines)||list.chipMines.some(mine => !positive(mine?.gridId)) ||
      new Set(list.chipMines.map(mine => mine.gridId)).size !== list.chipMines.length) return blocked('矿区列表未完整同步');
@@ -126,7 +127,7 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
  for (const grid of mineGrids) {
   const mine = mineList.get(grid);
   if (!mine) { if (p.gridIds.includes(grid)) notes.push('矿区 '+grid+' 当前未出现'); continue; }
-  if (!natural(mine.occupiedNum)) return blocked('矿区槽位状态未确认');
+  const personal = mine.color === 3;
   const detail = await read(client,'ChipMine',{gridId:mine.gridId});
   if (!mineRewardValid(detail?.rewardInfo, clock(client)) || detail.rewardInfo.rewardResetTime !== reward.rewardResetTime)
    return blocked('硅矿奖励周期在读取期间已变化，等待重新核对');
@@ -136,17 +137,10 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
    state.fightTimes = Math.max(state.fightTimes ?? 0, detail.fightTimes);
    state.maxFightTimes = Math.min(state.maxFightTimes ?? detail.maxFightTimes, detail.maxFightTimes);
   } else fightCounterComplete = false;
-  const positions = detail.occupiedPositions;
-  // 初等矿响应的 positionNum 可能是占位值。客户端实际使用前三个空位。
-  const capacity = mine.color === 3 ? 3 : detail.positionNum;
-  if (!Array.isArray(positions) || !positive(capacity) || capacity > 100 ||
-      (mine.color !== 3 && detail.positionNum !== mine.positionNum) || detail.occupiedNum !== positions.filter(pos => pos?.player).length ||
-      detail.occupiedNum > capacity || mine.color !== 3 && (
-        new Set(positions.map(pos => pos?.index)).size !== positions.length ||
-        positions.some(pos => !natural(pos?.index) || pos.index >= capacity)))
-   return blocked('矿位信息未完整返回或索引冲突');
-  const occupied = minePositions(positions, mine.color === 3);
-  mines.push({ ...mine, ...detail, capacity, occupiedPositions: occupied, ownSlots: readOwnMineSlots(occupied, player) });
+  const slots = validateMineSlots(detail, personal, mine);
+  if (slots.reason) return blocked('矿区 '+grid+' · '+slots.reason);
+  if (!slots.occupancyComplete) fightCounterComplete = false;
+  mines.push({ ...mine, ...detail, ...slots, ownSlots: readOwnMineSlots(slots.occupiedPositions, player) });
  }
  assertActor(player, actor);
  if (exactAutomationId(player.guildId) !== who) return blocked('读取矿区时联盟身份已变化');
@@ -171,19 +165,20 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
   }
   if (!targetGrids.has(grid) || !p.enabled || state.reward.myRewardTimes >= state.reward.maxRewardTimes) continue;
   if(mine.color<p.minQuality){notes.push('矿区 '+grid+' 品质低于门槛');continue;}
-  const empty=Array.from({length:mine.capacity},(_,i)=>i).find(i=>!mine.occupiedPositions.some(r=>r.index===i) &&
+  if (mine.vacancyReason) { notes.push('矿区 '+grid+' · '+mine.vacancyReason); continue; }
+  const empty=mine.slotIndexes.find(i=>i!==null && !mine.occupiedPositions.some(r=>r.index===i) &&
     !state.slotReservations.some(row => row.grid === mine.gridId && row.index === i));
   if(empty===undefined){notes.push('矿区 '+grid+(p.occupy||p.chase?' 空位已满，按独立矿战授权另行核对候选':' 已满；当前只采空矿，不抢占'));continue;}
   const fleet=state.fleets.find(f=>!f.reason && mineMatchesFleet(mine,p,f.buildingId) && !actions.some(row => row.buildingId === f.buildingId) &&
     !returns.some(([, row])=>row.details.buildingId===f.buildingId));if(!fleet){notes.push('没有空闲且符合矿级与矿区设置的舰队');continue;}
   if (p.enabled && mineBudgetAllows(state, p, ledger))
-    actions.push({kind:'chipMine',label:fleet.buildingId+' → 矿区 '+grid+' 空位 '+empty,grid:mine.gridId,index:empty,buildingId:fleet.buildingId,costs:[{id:'汽油',num:state.cost}]});
+    actions.push({kind:'chipMine',label:fleet.buildingId+' → 矿区 '+grid+' 空位 '+(mine.slotIndexes.indexOf(empty)+1),grid:mine.gridId,index:empty,buildingId:fleet.buildingId,costs:[{id:'汽油',num:state.cost}]});
   else if (p.enabled && returns.some(([, row]) => row.details.intent)) notes.push('剩余用油或派遣次数已预留给返航舰队');
  }
  if (!list.chipMines.length) notes.push('当前没有服务器已同步的矿区');
  else if (p.enabled && !targetGrids.size) notes.push('没有符合逐队矿级设置的矿区');
  const combat = await planMineCombat(client, config, player, settings, ledger,
-   { ...state, mines, targetMines: mines.filter(mine => targetGrids.has(String(mine.gridId))) }, { mapLoader });
+  { ...state, mines, targetMines: mines.filter(mine => mine.occupancyComplete && targetGrids.has(String(mine.gridId))) }, { mapLoader });
  notes.push(...combat.notes);
  actions.unshift(...combat.actions.filter(action => action.chase || action.intent));
  actions.push(...combat.actions.filter(action => !action.chase && !action.intent));
@@ -215,7 +210,10 @@ function planManualMineAction(state, policy, records, returns, ledger, settings,
     return { ...state, notes: [], actions: [{ kind: 'chipMineRecall', buildingId: fleet.buildingId, grid: mine.gridId,
       index: own.index, rewardTs: fleet.chipWar.rewardTs, costs: [], label: fleet.buildingId + ' 撤回硅矿舰队' }] };
   }
-  if (target.index >= mine.capacity || mine.occupiedPositions.some(row => row.index === target.index || row.index >= mine.capacity))
+  if (mine.vacancyReason) return stop(mine.vacancyReason);
+  const displayIndex = mine.slotIndexes.indexOf(target.index);
+  if (displayIndex < 0 || (target.displayIndex != null && target.displayIndex !== displayIndex)
+      || mine.occupiedPositions.some(row => row.index === target.index))
     return stop('当前矿位已被占用或索引待同步');
   if (state.slotReservations.some(row => row.grid === mine.gridId && row.index === target.index))
     return stop('该矿位已预留，请重新选择');
@@ -227,7 +225,7 @@ function planManualMineAction(state, policy, records, returns, ledger, settings,
   const actions = fleets.filter(fleet => !fleet.reason && /^[1-9]\d*远征船$/.test(fleet.buildingId) &&
     fleets.filter(row => row.buildingId === fleet.buildingId).length === 1 &&
     !returns.some(([, row]) => row.details.buildingId === fleet.buildingId && (!row.confirmed || row.details.intent))).map(fleet => ({
-    kind: 'chipMine', buildingId: fleet.buildingId, grid: target.grid, index: target.index,
+    kind: 'chipMine', buildingId: fleet.buildingId, grid: target.grid, index: target.index, displayIndex,
     costs: [{ id: '汽油', num: state.cost }], label: fleet.buildingId + ' 派遣硅矿采集',
   }));
   return { ...state, actions, notes: actions.length ? [] : ['没有空闲且满足耐久和编队要求的舰队'] };
@@ -396,7 +394,7 @@ function settleMineReturns(state, ledger) {
     const replacement = Object.values(records).some(row => row.details?.returnKey === key && !row.expired);
     const mine = state.mines.find(row => row.gridId === details.grid);
     if (state.mineList?.has(String(details.grid)) && !mine) continue;
-    const observed = mineReturnObserved(fleet, details.grid,
+    const observed = (!mine || mine.occupancyComplete) && mineReturnObserved(fleet, details.grid,
       mine?.occupiedPositions.some(pos => pos.player.fleetId === details.buildingId));
     if (replacement || (observed && fleetAtHome(fleet) && (!details.intent ||
       !state.actions.some(action => action.returnKey === key)))) {
@@ -462,6 +460,7 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
    ...(action.kind==='limitedBoss'?{sentAt:clock(client)}:{}),...(action.intent?{intent:action.intent,guildId}:{})}});}catch(error){return waiting(ctx,error.message);}
  const actionDay=dayOf(state.time),resources=settings.resources;
  const beforeSend=()=>{if(!allowed()||dayOf(clock(client))!==actionDay||
+    (action.kind === 'chipMine' && mergeDispatchReason(fresh.mergePlan, clock(client)))||
     (mineRevision !== null && (watchMineCombat(client).revision !== mineRevision || clock(client) >= fresh.reward.rewardResetTime ||
       dispatchReservationReason(client,settings,group,action.buildingId)))||
     action.intent&&!mineChaseWindow(client,p)||group==='limitedBoss'&&!action.returning&&(clock(client)>=state.boss?.todayEndTs||clock(client)>=state.open.activityEndTs)||action.kind==='limitedBossStage'&&(!p.predeploy||clock(client)>=action.start)||action.kind==='limitedBoss'&&clock(client)<action.start
@@ -478,17 +477,18 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
    const own=await read(client,'MyFleets'),fleet=own.fleets?.find(f=>f.buildingId===action.buildingId),arrived=action.kind==='limitedBossStage'&&fleet?.state===1&&fleet.cityId===action.cityId;
    if(!fleet||!(action.kind==='limitedBossStage'?arrived||fleet.state===2&&fleet.targetCityId===action.cityId:atTarget(fleet,action.grid)))
     throw Error('派遣目标尚未回读确认');
-   const details=ledger.keyRecords()[key].details;
+   const details=ledger.keyRecord(key).details;
    ledger.resolveKey(key,true,{...(action.kind==='limitedBoss'?limitedBossDeparture(fleet,details):details),
     ...(action.kind==='chipMine'&&sailingToMine(fleet,action.grid)&&positive(fleet.moveStartTs)?{outboundStartTs:fleet.moveStartTs}:{}),
     observed:true,active:!arrived});
   }
   else if(action.kind==='chipMineRecall'){
    const [own,origin] = await Promise.all([read(client,'MyFleets'), read(client,'ChipMine',{gridId:action.grid})]);
-   const fleets = own?.fleets?.filter(f=>f.buildingId===action.buildingId), occupied = origin?.occupiedPositions;
-   if (!allowed() || fleets?.length !== 1 || !Array.isArray(occupied) ||
-       occupied.filter(pos=>pos?.player).length !== origin.occupiedNum ||
-       !mineReturnObserved(fleets[0], action.grid, occupied.some(pos => pos?.player?.fleetId === action.buildingId)))
+   const fleets = own?.fleets?.filter(f=>f.buildingId===action.buildingId);
+   const mine = fresh.mines.find(row=>row.gridId===action.grid);
+   const slots = validateMineSlots(origin, mine?.color===3);
+   if (!allowed() || fleets?.length !== 1 || !mine || !slots.occupancyComplete || slots.capacity !== mine.capacity ||
+       !mineReturnObserved(fleets[0], action.grid, slots.occupiedPositions.some(pos => pos.player.fleetId === action.buildingId)))
     throw Error('本人舰队或原矿位尚未回读确认撤离');
    ledger.confirm(ticket);
   }

@@ -13,7 +13,7 @@ const rows=(c,n)=>c?.tables?.[n]?.data??[];
 export async function claimOnce(client,{ledger,key,title,request,body={},response='GotRewardResponse',enabled,verify=hasReward,report,details={},beforeSend}){
  if(!enabled())return false;
  if(!ledger){report({label:title,skipped:true,reason:'领取记录不可用'});return false;}
- if(ledger.hasKey(key)){report({label:title,skipped:true,status:ledger.keyRecords()[key].confirmed?'confirmed':'pending',reason:ledger.keyRecords()[key].confirmed?'该领取记录已确认，等待服务器状态同步':'前次领取结果待确认，未重复提交'});return false;}
+ if(ledger.hasKey(key)){const confirmed=ledger.keyRecord(key).confirmed;report({label:title,skipped:true,status:confirmed?'confirmed':'pending',reason:confirmed?'该领取记录已确认，等待服务器状态同步':'前次领取结果待确认，未重复提交'});return false;}
  const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{...details,kind:'freeReward',request}});
  if(!enabled()){ledger.cancel(ticket);return false;}
  try{const reply=await client.request(request,body,response,15000,{beforeSend});if(!await verify(reply))throw Error('服务器尚未确认领取成功');ledger.confirm(ticket);report({label:title,ok:true,status:'confirmed'});return reply;}
@@ -66,7 +66,7 @@ export async function claimLimitedFree(client,config,{player,enabled,ledger,repo
   const freeItems=candidates.map(cfg=>itemFor(state,cfg.id));
   if(freeItems.some(item=>!valid(item.gotTimes)))throw Error('限购领取次数未确认');
   const reset=valid(state.resetTime)&&state.resetTime>0?state.resetTime:'day'+dayOf(nowOf(client));
-  for(const item of freeItems){const key='limited-free:'+type+':'+reset+':'+item.id;if(item.gotTimes>0&&ledger.keyRecords()[key]?.confirmed===false)ledger.resolveKey(key,true);}
+  for(const item of freeItems){const key='limited-free:'+type+':'+reset+':'+item.id;if(item.gotTimes>0&&ledger.keyRecord(key)?.confirmed===false)ledger.resolveKey(key,true);}
   if(freeItems.every(item=>item.gotTimes>0)){report({label:'限购商城 · '+typeNames[type],skipped:true,reason:'当前免费礼包已领取'});continue;}
   for(const item of freeItems){
    if(item.gotTimes!==0||!enabled())continue;
@@ -147,7 +147,7 @@ export async function recruitWithSkipAds(client,config,{player,clientInfo,langua
    const before=(await client.request('RecruitInfoRequest',{},'RecruitInfoResponse'))?.[kind];if(!valid(before?.recruitTimes))throw Error('招募次数未确认');
    const unresolved=Object.entries(ledger.keyRecords()).filter(([savedKey,r])=>!r.confirmed&&r.details?.kind==='adRecruit'&&r.details.id===id&&savedKey.startsWith('ad-recruit:'+day+':'));
    for(const [savedKey,r]of unresolved)if(savedKey.startsWith('ad-recruit:'+day+':') && used===r.details.used+1 && (before.recruitTimes===r.details.recruitTimes+1 || valid(r.details.taskTimes)&&before.task?.times===r.details.taskTimes+1))ledger.resolveKey(savedKey,true);
-   if(unresolved.some(([savedKey])=>!ledger.keyRecords()[savedKey].confirmed)){report({label:title,skipped:true,reason:'前次广告准备或招募结果未确认，暂停后续次数'});break;}
+   if(unresolved.some(([savedKey])=>!ledger.keyRecord(savedKey).confirmed)){report({label:title,skipped:true,reason:'前次广告准备或招募结果未确认，暂停后续次数'});break;}
    const uniqueKey='ad-recruit:'+day+':'+id+':'+used;
    if(ledger.hasKey(uniqueKey)){report({label:title,skipped:true,reason:'前次免广告招募结果待核对，未重复提交'});break;}
    const target='effect:'+id;

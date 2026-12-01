@@ -160,6 +160,7 @@ await test('跨日释放的情报舰队可接新任务，原情报、材料和�
   let l = openLedger();
   const f = pirateAdvanceFixture(), id = '1远征船', playerId = '9007199254740993';
   Object.assign(f.player, { guildId:'1001007', worldId:world, playerId });
+  f.settings.factory.demandPriority = ['refugee'];
   Object.assign(f.settings.radar, { enabled:true, fleetIds:[id], types:['refugee','pirate'],
     allowMaterials:true, petrolReserve:0, dailyPetrolLimit:1000 });
   f.config.tables.ModuleOpenCfg.data.push({ moduleId:'联盟情报', playerLevel:16 });
@@ -197,10 +198,10 @@ await test('跨日释放的情报舰队可接新任务，原情报、材料和�
   assert.equal(l.snapshot().counters.radarPetrol ?? 0, 0);
   assert.equal(f.client.writes.length, 0, '汽油预留仍限制新派遣');
   fuel = 1000;
-  const preview = planRadarPreview(await readAllianceRadar(f.client,f.config,f.player), f.settings,l,f.client);
+  const preview = planRadarPreview(await readAllianceRadar(f.client,f.config,f.player,{settings:f.settings,ledger:l}), f.settings,l,f.client);
   assert.deepEqual(preview.actions.map(action => action.label), [id + ' → 情报 83']);
   assert.match(preview.notes.join('；'), /情报 81：前次请求已记录/);
-  assert.match(preview.notes.join('；'), /情报 82：未允许交付或材料不足/);
+  assert.match(preview.notes.join('；'), /情报 82：木材需 1，可用 0/);
   await run();
   assert.equal(f.client.writes.length, 1);
   assert.equal(l.pendingCounters().radarPetrol, 500);

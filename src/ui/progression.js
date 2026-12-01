@@ -8,7 +8,6 @@ const progressionViews = [
   { id: 'hero-raid', tab: 'stages', hub:'hero-raid-auto', path: '/api/hero-raid', render: renderHeroRaidProgress },
   { id: 'equipment', tab: 'heroes', path: '/api/hero-details', render: renderEquipment },
   { id: 'guild', tab: 'guild', path: '/api/guild', render: renderGuild },
-  { id: 'formation', tab: 'heroes', path: '/api/fleets/formation', render: renderFormations },
 ];
 const pendingProgression = new Set();
 const trialFailureOptions = new Map();
@@ -42,7 +41,7 @@ async function refreshProgression(only, { strict = false, interactive = false } 
     if(!box.childNodes.length)box.textContent='正在读取…';
     box.setAttribute('aria-busy','true');
     try {
-      const data=await call(view.path);
+      const data=await call(view.id==='snowball' && interactive ? view.path+'?plan=1' : view.path);
       if(!valid())return;
       const signature=JSON.stringify(data);
       const readError=view.id==='guild'&&(data.aidError||data.myAidError);
@@ -89,14 +88,15 @@ setInterval(()=>{if(!document.hidden&&(!$('tab-guild').classList.contains('hidde
 $('snowball-refresh').onclick=()=>refreshSnowballView();
 async function snowballAction(path, payload, button, confirmText){
   if(current==null||snapshot.paused||disconnected.has(current))return;
+  const account=current;
   const body=el('div');body.append(el('p','',confirmText));
   openConfirm('走江踏浪',[body],async()=>{
-    if(current==null||snapshot.paused||disconnected.has(current))throw Error('账号状态已变化，请刷新后再试');
+    if(current!==account||snapshot.paused||disconnected.has(account))throw Error('账号状态已变化，请刷新后再试');
     button.disabled=true;
-    const mark=(kind,text)=>{snowballLastStatus={kind,text,at:new Date().toLocaleTimeString('zh-CN',{hour12:false})};};
+    const mark=(kind,text)=>snowballLastStatuses.set(account,{kind,text,at:new Date().toLocaleTimeString('zh-CN',{hour12:false})});
     let result=null;
     try{result=await call(path,{method:'POST',body:JSON.stringify({...payload,confirm:true})});}
-    catch(error){mark('ok','操作未完成：'+error.message);if(current!=null)reportError(error);}
+    catch(error){mark('ok','操作未完成：'+error.message);if(current===account)reportError(error);}
     finally{
       if(result){
         if(result.failed===true)mark('failed',result.label||'本局失败');
@@ -104,7 +104,8 @@ async function snowballAction(path, payload, button, confirmText){
         else if(result.ended)mark('ended',result.scoreGain?('+'+result.scoreGain+' 分'):'');
         else mark('ok',(result.label||'已执行')+(result.scoreGain?'（+'+result.scoreGain+' 分）':''));
       }
-      if(current!=null){button.disabled=false;await refreshSnowballView();}
+      button.disabled=false;
+      if(current===account)await refreshSnowballView();
     }
   });
 }
@@ -134,15 +135,17 @@ function progressionAction(label, path, payload, account, reason, extraPayload, 
     finally {
       pendingProgression.delete(key);
       if (account === current) {
-        const view=path.includes('/guild/')?'guild':path.includes('/equipment/')?'equipment':path.includes('/fleets/')?'formation':path.includes('/hero-raid/')?'hero-raid':'trial';
+        const techUpgrade=path==='/api/guild/tech/upgrade';
+        const view=techUpgrade?'guild-tech':path.includes('/guild/')?'guild':path.includes('/equipment/')?'equipment':path.includes('/hero-raid/')?'hero-raid':'trial';
         if (path === '/api/guild/aid/claim') {
           button.textContent = '正在刷新领取状态…';
           delete $('guild-view').progressSnapshot;
-        } else {
+        } else if (!techUpgrade) {
           button.disabled = Boolean(reason);
           setLabel(label);
         }
         await refreshProgression(view);
+        if (techUpgrade) { button.disabled=Boolean(reason); setLabel(label); }
       }
     }
   };
@@ -931,7 +934,7 @@ function renderGuildMutual(box, state = {}, account) {
   const root = el('section', 'guild-mutual-panel');
   root.setAttribute('aria-label', '单次联盟互助');
   const heading = el('div', 'title-with-help');
-  const helpText = '使用单独保存的单次参数。赠送和领取显示本工具已确认的数量，求助今日累计读取游戏计数。两种模式共用额度及防重记录。';
+  const helpText = '求助次数来自游戏。领取按整批到账的物资份数累计，旧批次按已确认的求助编号统计。两种模式共用额度及防重记录。';
   const help = makeHelpTip('单次联盟互助', helpText);
   heading.append(el('h4', '', '单次联盟互助'), help);
   const status = el('div'), stats = el('dl', 'guild-mutual-stats'), notice = el('p', 'dim');
@@ -976,12 +979,13 @@ function renderGuildMutual(box, state = {}, account) {
     refresh.disabled = loading || manualBusy;
     const daily = data.daily ?? {};
     const gameCount = daily.askUsed == null || daily.askLimit == null ? '游戏求助待同步' : '游戏求助 ' + daily.askUsed + '/' + daily.askLimit + ' 次';
-    write(today, '赠送 ' + (daily.gifted ?? 0) + ' 次 · ' + gameCount + ' · 领取 ' + (daily.received ?? 0) + ' 份');
+    write(today, '赠送 ' + (daily.gifted ?? 0) + ' 次 · ' + gameCount + ' · 已确认领取 ' + (daily.received ?? 0) + ' 份');
     today.title = daily.askReason ?? '';
 
     const stored = data.lastResult ?? (data.startedAt ? data : null);
     const automatic = data.automatic;
-    const last = automatic && Date.parse(automatic.startedAt) > (Date.parse(stored?.startedAt) || 0) ? automatic : stored;
+    const sameRun = automatic?.runKey && automatic.runKey === stored?.runKey;
+    const last = automatic && (sameRun || Date.parse(automatic.startedAt) > (Date.parse(stored?.startedAt) || 0)) ? automatic : stored;
     const run = data.running ? data : automatic?.running ? automatic : last;
     const source = run?.trigger === 'active' ? '定时主动' : run?.trigger === 'passive' || run?.source === 'passive' ? '被动互助' : '';
     const phase = running ? data.stopping ? '停止中' : '运行中'
@@ -991,13 +995,13 @@ function renderGuildMutual(box, state = {}, account) {
     write(result, run ? [source, phase, !running && run.day ? run.day : '',
       '赠送 ' + resultCount(run.sent, run.options?.giftCount ?? run.giftCount, '件'),
       '发起求助 ' + (run.published ?? 0) + ' 次',
-      '领取 ' + resultCount(run.received, run.options?.claimCount ?? run.claimCount, '件')].filter(Boolean).join(' · ') : '尚未运行');
+      '已确认领取 ' + resultCount(run.received, run.options?.claimCount ?? run.claimCount, '件')].filter(Boolean).join(' · ') : '尚未运行');
     const unknown = data.pendingOperations ?? {};
     const waiting = [unknown.gifts ? '赠送 ' + unknown.gifts + ' 次' : '', unknown.asks ? '求助 ' + unknown.asks + ' 次' : '',
       unknown.claims ? '领取 ' + unknown.claims + ' 份' : ''].filter(Boolean);
     write(pending, waiting.join(' · ') || '无');
 
-    const reason = run?.reason ?? '';
+    const reason = (run?.reason ?? '').replace(/^今日求助额度已用完，本次还有 (\d+) 件未领取$/, '今日求助额度已用完，本次领取目标还有 $1 份缺少确认记录');
     const routine = /^(正在开启$|正在核对盟友、求助和库存$|已手动停止$|已发起|已赠给|已领取|已达到今日赠送目标|本次发起\/领取检查完成)/.test(reason);
     const detail = data.resultError || (!running && configured?.reason) ||
       (run?.interrupted ? '上次互助在控制台退出时中断，以上为退出前已保存的结果。' : run?.pending || run?.failed || !routine ? reason : '');
@@ -1135,43 +1139,10 @@ function renderGuild(box, data, account) {
   box.append(tabs, panel); draw(guildSelections.get(account) || 0);
 }
 
-function renderFormations(box, data, account) {
-  if (data.locked) { box.appendChild(el('p', 'dim', '角色 ' + data.requiredLevel + ' 级后开放')); return; }
-  if (!data.docks.length) { box.appendChild(el('p', 'dim', '尚未建成远征舰队')); return; }
-  for (const dock of data.docks) {
-    const row = el('div', 'fleet-formation-row'), header = el('div', 'fleet-formation-header');
-    const actions = el('div', 'fleet-formation-actions');
-    const button = (template, label) => {
-      const control = component(template);
-      control.setAttribute('aria-label', label + ' ' + dock.name);
-      control.title = label;
-      return control;
-    };
-    if (dock.saved) {
-      const view = button('ui-fleet-view', '查看编队');
-      view.onclick = () => openCurrentFleetLineup(account, dock.buildingId, view);
-      actions.append(view);
-    }
-    const edit = button('ui-fleet-edit', '编辑编队');
-    edit.disabled = Boolean(dock.editReason);
-    if (dock.editReason) edit.title = dock.editReason;
-    edit.onclick = () => openFleetFormationEditor(account, dock, edit);
-    actions.append(edit);
-    if (!dock.saved && !dock.reason && !dock.editReason && dock.previewKey) actions.append(progressionAction('保存这套首次编队 ' + dock.name,
-      '/api/fleets/formation', { buildingId: dock.buildingId, previewKey: dock.previewKey }, account, '', undefined, 'ui-fleet-save'));
-    header.append(el('strong', '', dock.name), actions);
-    row.append(header);
-    if (dock.heroes.length) row.append(el('p', '', (dock.saved ? '' : '首次编队预览 · ') + dock.heroes.map(h => h.name).join('、')));
-    const reason = dock.editReason || (dock.reason === '已有编队' ? '' : dock.reason) || (!dock.visible ? '世界地图尚未列出这支舰队' : '');
-    if (reason) row.append(el('p', 'dim', reason));
-    box.appendChild(row);
-  }
-}
-
 const guildTechSelections = new Map();
 function renderGuildTech(box,data,account){
  if(data.state!=='member'){box.textContent=data.reason||'科技信息未同步';return;}
- box.append(el('p','',data.balances.map(b=>b.name+' '+(b.value==null?'未同步':fmt(b.value))).join(' · ')),el('p','dim','已研究 '+data.learned+'/'+data.total+' 项 · 累计 '+data.totalLevels+' 级 · '+(data.stage?'赛季阶段 '+data.stage:'赛季阶段已全部开放')));
+ box.append(el('p','',data.balances.map(b=>b.name+' '+(b.value==null?'未同步':fmt(b.value))+(b.held?'（预占 '+(Number.isFinite(b.held)?fmt(b.held):'未同步')+'）':'')).join(' · ')),el('p','dim','已研究 '+data.learned+'/'+data.total+' 项 · 累计 '+data.totalLevels+' 级 · '+(data.stage?'赛季阶段 '+data.stage:'赛季阶段已全部开放')));
  const groups=[...new Set(data.rows.map(r=>r.type))];
  if(!groups.length)return;
  const tabs=el('div','config-subtabs segmented-tabs'),buttons=[],panels=[];
@@ -1217,9 +1188,12 @@ function renderGuildTech(box,data,account){
  };
  const rows=data.rows.filter(row=>row.type===type);
  wrap.append(table(['科技 / 效果','等级','升级费用','操作'],rows.map(row=>{
-  const name=el('div','',row.name);name.append(el('span','dim',row.effect));const action=el('div'),button=smallButton('升级');button.disabled=!row.canUpgrade;button.setAttribute('aria-label','升级'+row.name);
-  if(row.reason)button.title=row.reason;
-  button.onclick=()=>{if(current!==account||button.disabled)return;const body=el('div');body.append(el('p','',row.name+'：'+row.level+' → '+(row.level+1)+'级'),el('p','',row.itemName+'消耗 '+fmt(row.cost)),el('p','',row.nextEffect||''));openConfirm('升级科技',[body],async()=>{if(current!==account||snapshot.paused||disconnected.has(account))throw Error('账号状态已变化，请刷新后再试');button.disabled=true;try{await call('/api/guild/tech/upgrade',{method:'POST',body:JSON.stringify({techId:row.id,expectedLevel:row.level,maxCost:row.cost,confirm:true})});}finally{if(current===account){button.disabled=!row.canUpgrade;await refreshProgression('guild-tech');}}});};
+  const name=el('div','',row.name);name.append(el('span','dim',row.effect));
+  const action=el('div');
+  const button=progressionAction('升级','/api/guild/tech/upgrade',{
+    techId:row.id, expectedLevel:row.level, maxCost:row.cost,
+  },account,row.canUpgrade?'':row.reason||'当前不可升级');
+  button.setAttribute('aria-label','升级'+row.name);
   action.append(button);if(row.reason)action.append(el('span','dim',row.reason));return[name,row.level+'/'+(row.maxLevel??'?'),row.level>=row.totalMax?'—':fmt(row.cost)+' '+row.itemName,action];
  })));
  [...wrap.querySelectorAll('tbody tr')].forEach((r,i)=>{r.dataset.techState=JSON.stringify(rows[i]);});
@@ -1230,8 +1204,9 @@ function renderGuildTech(box,data,account){
 }
 
 const guildShipExpanded = new Set();
-let snowballLastStatus=null; // {kind:'failed'|'ok'|'ended'|'rejected', text, at}
+const snowballLastStatuses=new Map();
 function renderSnowball(box,data,account){
+ const snowballLastStatus=snowballLastStatuses.get(account);
  if(!data||typeof data!=='object'){box.textContent='盘面读取失败';return;}
  const d=data.detail??{};
  box.append(el('p','', '总分 '+fmt(d.totalScore??0)+' · 今日 '+fmt(d.todayScore??0)+' · 最佳 '+fmt(d.bestScore??0)
@@ -1310,6 +1285,7 @@ function renderSnowball(box,data,account){
  const rest2=(data.rest??[]).map(card0=>(card0.name==='女伙伴'?'秦璃':'李追远')+(card0.power||'?')).join('、');
  if(rest2)side.append(el('p','dim','预备队：'+rest2));
  side.append(el('p','side-title','状态'));
+ if(data.hasSession && data.recommendation)side.append(el('p','snow-note','下一步建议 · '+data.recommendation));
  if(!data.hasSession){
   if(snowballLastStatus?.kind==='failed')side.append(el('div','snow-alert','⚠ 本局失败（怪物突破）'+(snowballLastStatus.at?' · '+snowballLastStatus.at:'')));
   else side.append(el('div','snow-note','当前没有进行中的棋局；点「开新局」消耗体力开局。'));

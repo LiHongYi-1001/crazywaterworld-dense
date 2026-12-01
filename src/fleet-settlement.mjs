@@ -2,9 +2,15 @@ import { exactAutomationId } from './automation-policy.mjs';
 import { pirateFirstWaitMs } from './automation-settings.mjs';
 import { normalize } from './worlds.mjs';
 import { reconcilePirateFlights } from './pirates.mjs';
-import { cityDispatchDepartureAt, isFleetSpeed, settleFleetSpeeds } from './fleet-speed.mjs';
+import { cityDispatchDepartureAt, fleetSpeedKinds, hasPendingFleetSpeed, isFleetSpeed, settleFleetSpeeds } from './fleet-speed.mjs';
 
-const fleetKey = /^(?:radar-send|world-boss|world-boss-lineup|chip-mine|chip-combat|mine-recall|limited-boss|limited-stage|pirate-first|pirate-repeat|cityWar|cityMove|city-speed|fleet-speed|treasureRepair|treasureFollow|treasureSpeed|treasure|resource-field-send|resource-field-upgrade):(\d+):/;
+const fleetPrefixes = ['radar-send', 'world-boss', 'world-boss-lineup', 'chip-mine', 'chip-combat', 'mine-recall',
+  'limited-boss', 'limited-stage', 'pirate-first', 'pirate-repeat', 'cityWar', 'cityMove', 'city-speed', 'fleet-speed',
+  'treasureRepair', 'treasureFollow', 'treasureSpeed', 'treasure', 'resource-field-send', 'resource-field-upgrade'];
+const fleetKey = new RegExp('^(?:' + fleetPrefixes.join('|') + '):(\\d+):');
+const closedDispatchKinds = ['radarSend', 'worldBoss', 'chipMine', 'chipMineCombat', 'chipMineRecall',
+  'limitedBoss', 'limitedBossStage', 'treasureDispatch'];
+const pirateKinds = ['pirateFirst', 'pirateRepeat'];
 const repairKinds = new Set(['cityRepair', 'treasureRepair']);
 const integer = Number.isSafeInteger;
 const dayOf = (seconds) => Math.floor((seconds + 28800) / 86400);
@@ -186,6 +192,15 @@ export function outstandingFleets(records, worldId, { reconcileReleasedRadar = f
   });
 }
 
+const legacySettlementKeys = { treasureDispatch:'treasure', pirateFirst:'pirate-first', citySlot:'cityWar', treasureRepair:'treasureRepair' };
+
+export function readFleetSettlementRecords(ledger, worldId, kinds) {
+  if (kinds?.length === 0) return {};
+  const prefixes = kinds ? kinds.map(kind => legacySettlementKeys[kind]).filter(Boolean) : fleetPrefixes;
+  return ledger.keyRecords({ prefixes:prefixes.map(prefix => prefix + ':' + worldId + ':'),
+    kinds:kinds ?? fleetSpeedKinds, omitClosedKinds:closedDispatchKinds });
+}
+
 function personalBattleMatches(details, report) {
   const at = normalize(report?.createTime);
   if (!integer(at)) return false;
@@ -214,6 +229,46 @@ function pastCityWar(details, war, now) {
   const { startTime, endTime } = war ?? {};
   return (integer(startTime) && integer(endTime) && endTime > startTime && startTime > details.sentAt) ||
     (startTime === details.warStartTime && integer(endTime) && endTime > details.sentAt && now >= endTime);
+}
+
+const journeyKinds = new Set(['cityMove','cityDispatch','treasureDispatch','resourceFieldDispatch','radarSend',
+  'pirateFirst','pirateRepeat','worldBoss','chipMine','chipMineCombat','limitedBoss','limitedBossStage']);
+
+function observeFleetJourney(ledger,key,record,fleet,now,playerId) {
+  const d = record.details;
+  if (!record.confirmed || !fleet || !journeyKinds.has(d.kind) || d.active===false ||
+      d.playerId && playerId && d.playerId!==playerId ||
+      playerId && fleet.owner && exactAutomationId(fleet.owner.playerId)!==playerId) return;
+  const saved=d.journey??{}, green=integer(now)?now:undefined;
+  const positive = value=>integer(value)&&value>0;
+  const toGrid = d.targetGridIdx??d.grid??d.expected?.grid;
+  const toCity = d.cityId??d.expected?.cityId;
+  const actualFromCity = fleet.startCityId||fleet.cityId;
+  const onOutbound = positive(toGrid) ? fleet.targetGridIdx===toGrid : positive(toCity)&&fleet.targetCityId===toCity;
+  const track = (phase,route) => {
+    if (!saved[phase]) ledger.recordJourney?.(key,record.id,phase,route);
+  };
+  if (fleet.state===2) {
+    if (onOutbound && (!positive(d.moveStartTs) || fleet.moveStartTs===d.moveStartTs) &&
+        (!positive(d.sentAt) || !positive(fleet.moveStartTs) || fleet.moveStartTs>=d.sentAt)) {
+      track('outbound',{fromCityId:actualFromCity,cityId:fleet.targetCityId,
+        fromGrid:fleet.startGridIdx,toGrid:fleet.targetGridIdx,at:fleet.moveStartTs??green});
+    } else {
+      const originalGrid=saved.outbound?.fromGrid??d.startGridIdx;
+      const originalCity=saved.outbound?.fromCityId??d.fromCityId;
+      const returns=positive(toGrid)&&positive(originalGrid) ? fleet.startGridIdx===toGrid&&fleet.targetGridIdx===originalGrid :
+        positive(toCity)&&positive(originalCity)&&actualFromCity===toCity&&fleet.targetCityId===originalCity;
+      if (returns && (saved.outbound || positive(d.moveStartTs) || positive(d.arrivalConfirmedAt))) {
+        track('returning',{fromCityId:actualFromCity,cityId:fleet.targetCityId,fromGrid:fleet.startGridIdx,
+          toGrid:fleet.targetGridIdx,at:fleet.moveStartTs??green});
+      }
+    }
+  } else if (positive(toGrid) ? fleet.curGridIdx===toGrid : positive(toCity)&&fleet.cityId===toCity) {
+    track('arrived',{cityId:fleet.cityId,toGrid:fleet.curGridIdx,at:green});
+  } else if (fleetAtHome(fleet) && (saved.returning||saved.arrived||saved.outbound||d.observed||positive(d.moveStartTs))) {
+    track('returned',{fromCityId:saved.returning?.fromCityId,cityId:fleet.cityId,
+      fromGrid:saved.returning?.fromGrid,toGrid:fleet.curGridIdx,at:green});
+  }
 }
 
 export function cityWarFuel(bag) {
@@ -259,8 +314,10 @@ export function settleFleetSnapshot(
   { worldId, playerId, guildId, scenarioId, fleets, events, reports, kills, cargoUids, diamonds, resourceFields, now, readStartedAt, kinds, baseline, warOver = false, releaseMineReturns = false, cityWarRead }
 ) {
   if (!ledger?.keyRecords || !worldId || !Array.isArray(fleets)) return [];
-  const records = ledger.keyRecords(),
-    changes = settleFleetSpeeds(ledger, { worldId, playerId, fleets, diamonds, now, kinds, baseline });
+  const records = readFleetSettlementRecords(ledger, worldId, kinds?.filter(kind => !isFleetSpeed(kind)));
+  const changes = !kinds || kinds.some(isFleetSpeed)
+    ? settleFleetSpeeds(ledger, { worldId, playerId, fleets, diamonds, now, kinds, baseline }) : [];
+  let pirateHistory;
   for (const [key, r] of outstandingFleets(records, worldId, { reconcileReleasedRadar:true, reconcileExpiredCityWar:!!cityWarRead, now })) {
     const d = r.details;
     if (
@@ -272,6 +329,7 @@ export function settleFleetSnapshot(
       if (d.playerId !== playerId || d.scenarioId !== scenarioId || d.guildId && d.guildId !== guildId) continue;
       const matching = fleets.filter(f => f.buildingId === d.buildingId);
       const fleet = matching.length === 1 ? matching[0] : null;
+      observeFleetJourney(ledger,key,r,fleet,now,playerId);
       const fieldsKnown = Array.isArray(resourceFields) && resourceFields.every(f => integer(f?.gridIdx) && f.gridIdx >= 0)
         && new Set(resourceFields.map(f => f.gridIdx)).size === resourceFields.length;
       if (fieldsKnown && resourceFields.some(f => f.gridIdx === d.grid)) {
@@ -302,6 +360,7 @@ export function settleFleetSnapshot(
       home = fleetAtHome(fleet);
     if (d.manual && d.playerId && (playerId && d.playerId !== playerId
       || fleet.owner && exactAutomationId(fleet.owner.playerId) !== d.playerId)) continue;
+    observeFleetJourney(ledger,key,r,fleet,now,playerId);
     if (d.kind === 'chipMineRecall') {
       if (d.player === playerId && home && !fleet.targetGridIdx && (!d.intent || releaseMineReturns)) {
         ledger.resolveKey(key, true, { ...d, active: false });
@@ -373,17 +432,17 @@ export function settleFleetSnapshot(
       }
       if (r.confirmed && (home || first && d.active === false) && d.ownBattle && integer(d.battleAt)) {
         const matches = (reports ?? []).filter((report) => personalBattleMatches(d, report));
-        const competing = Object.values(recordsInWorld(records, worldId)).filter(
-          (other) =>
-            ['pirateFirst','pirateRepeat'].includes(other.details?.kind) &&
-            other.details.type === d.type &&
-            other.details.level === d.level &&
-            Math.abs(other.details.battleAt - d.battleAt) <= 2
-        );
+        if (matches.length === 1) {
+          pirateHistory ??= Object.values(recordsInWorld(ledger.keyRecords({ kinds:pirateKinds,
+            prefixes:['pirate-first:' + worldId + ':'] }), worldId));
+        }
+        const competing = pirateHistory?.filter((other) => pirateKinds.includes(other.details?.kind) &&
+          other.details.type === d.type && other.details.level === d.level &&
+          Math.abs(other.details.battleAt - d.battleAt) <= 2);
         if (
           matches.length === 1 &&
           (d.kind==='pirateRepeat'||!matches[0].win) &&
-          competing.length === 1 &&
+          competing?.length === 1 &&
           exactAutomationId(matches[0].uid)
         ) {
           ledger.resolveKey(key, true, {
@@ -447,7 +506,10 @@ export function settleFleetSnapshot(
       const arrived = [1, 3, 5].includes(fleet.state) && fleet.cityId === d.cityId;
       const moving = fleet.state === 2 && fleet.targetCityId === d.cityId;
       if (!r.confirmed && (arrived || moving)) {
-        ledger.resolveKey(key, true);
+        const evidence = moving ? { ...d,moveStartTs:fleet.moveStartTs,
+          fromCityId:fleet.startCityId || d.fromCityId } : { ...d,arrivalConfirmedAt:now };
+        if (ledger.resolveKey(key, true, evidence, {expectedPendingId:r.id}) === false) continue;
+        observeFleetJourney(ledger,key,{...r,confirmed:true,details:evidence},fleet,now,playerId);
         changes.push({ key, reason: '确认舰队派遣' });
       }
       if (arrived || r.confirmed && [1, 3, 4, 5].includes(fleet.state)) {
@@ -494,6 +556,8 @@ export function settleFleetSnapshot(
           : departureAt !== null ? { ...d, playerId: d.playerId ?? playerId, moveStartTs: departureAt }
           : arrived ? { ...d, arrivalConfirmedAt: now } : undefined;
         if (ledger.resolveKey(key, true, evidence, d.kind === 'cityDispatch' ? { expectedPendingId: r.id } : undefined) === false) continue;
+        if (d.kind==='cityDispatch' && (departureAt!==null || arrived))
+          observeFleetJourney(ledger,key,{...r,confirmed:true,details:evidence},fleet,now,playerId);
         confirmed = true;
         changes.push({ key, reason: '确认城战或维修' });
       }
@@ -504,11 +568,11 @@ export function settleFleetSnapshot(
     }
   }
   if (changes.length && (!kinds || kinds.includes('worldBoss'))) {
-    const updated = ledger.keyRecords();
+    const updated = ledger.keyRecords({ kinds:['worldBossBatch', 'worldBoss'] });
     for (const [key, record] of Object.entries(updated)) {
       if (record.confirmed || record.details?.kind !== 'worldBossBatch' || !key.startsWith('world-boss:' + worldId + ':')) continue;
       if (Object.values(updated).some(child => child.confirmed && child.details?.kind === 'worldBoss' && child.details.batchKey === key))
-        ledger.resolveKey(key,true);
+        ledger.resolveKey(key, true);
     }
   }
   return changes;
@@ -573,6 +637,10 @@ async function completionReports(client, worldId, records) {
 }
 
 const checking = new WeakMap();
+export function fleetRecoveryNeeded(ledger, owner) {
+  return Object.keys(ledger.keyRecords({ kinds:['worldBossLineup'] })).length > 0 || hasPendingFleetSpeed(ledger, owner);
+}
+
 export async function checkFleetSettlement(client, player, ledger, { afterPush = false, releaseMineReturns = false } = {}) {
   const worldId = exactAutomationId(player?.worldId),
     owner = exactAutomationId(player?.playerId);
@@ -587,9 +655,9 @@ export async function checkFleetSettlement(client, player, ledger, { afterPush =
     return checkFleetSettlement(client, player, ledger, { releaseMineReturns });
   }
   const expiredSpeeds = settleFleetSpeeds(ledger, { worldId, playerId: owner });
-  const baseline = ledger.keyRecords(), clock = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000),
+  const baseline = readFleetSettlementRecords(ledger, worldId), clock = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000),
     outstanding = outstandingFleets(baseline, worldId, { reconcileReleasedRadar:true, reconcileExpiredCityWar:true, now:clock() });
-  reconcilePirateFlights(client,baseline,worldId);
+  reconcilePirateFlights(client, ledger.keyRecord, worldId);
   if (!outstanding.length) return expiredSpeeds;
   const job = (async () => {
     const kinds = new Set(outstanding.map(([, record]) => record.details.kind));
@@ -631,13 +699,13 @@ export async function checkFleetSettlement(client, player, ledger, { afterPush =
     const snapshot = {
       worldId, playerId: owner, guildId: exactAutomationId(player.guildId), fleets: own.fleets, events: radarEvents(radar?.radarInfo), kills: pirate?.records,
       scenarioId: player.scenarioId || 1, resourceFields: fields?.info?.fields,
-      diamonds: ruby?.length === 1 ? ruby[0].amount : null,
+      diamonds: ruby?.length === 1 ? normalize(ruby[0].amount) : null,
       cargoUids: cargoIds && cargoIds.every(Boolean) && new Set(cargoIds).size === cargoIds.length ? cargoIds : null,
       now, readStartedAt, baseline, releaseMineReturns,
       cityWarRead:{ client, war:Array.isArray(war?.declarations) ? war : null, fuel:cityWarFuel(bag) },
     };
     const changes = [...expiredSpeeds, ...settleFleetSnapshot(ledger, snapshot)];
-    reconcilePirateFlights(client, ledger.keyRecords(), worldId);
+    reconcilePirateFlights(client, ledger.keyRecord, worldId);
     const needReport = outstanding
       .map(([, r]) => r)
       .filter((r) => {
@@ -657,7 +725,7 @@ export async function checkFleetSettlement(client, player, ledger, { afterPush =
     catch { return changes; }
     if (reports.length && sameOwner() && client.connected !== false) {
       changes.push(...settleFleetSnapshot(ledger, { ...snapshot, reports, kinds: ['pirateFirst', 'pirateRepeat', 'worldBoss'] }));
-      reconcilePirateFlights(client, ledger.keyRecords(), worldId);
+      reconcilePirateFlights(client, ledger.keyRecord, worldId);
     }
     return changes;
   })();

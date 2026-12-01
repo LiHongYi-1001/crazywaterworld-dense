@@ -38,13 +38,25 @@ function moduleRequire(name) {
   return emptyHelpers;
 }
 
+let cachedProtocol;
+
 export function loadProtocol(bundlePath, reportSource, previous) {
-  let source;
-  const src = readProtocolSource(bundlePath, value => { source = value; });
-  if (reportSource || previous) {
-    source = { ...source, signature: createHash('sha256').update(JSON.stringify(source)).update(src).digest('hex') };
-    reportSource?.(source);
-    if (previous?.source?.signature === source.signature) return previous.protocol;
+  const cached = cachedProtocol;
+  let source, identity;
+  const src = readProtocolSource(bundlePath, (info, stamp) => { source = info; identity = stamp; }, cached?.identity);
+  if (src === null) {
+    reportSource?.({ ...cached.source });
+    return previous?.source?.signature === cached.source.signature ? previous.protocol : cached.protocol;
+  }
+  source = { ...source, signature: createHash('sha256').update(JSON.stringify(source)).update(src).digest('hex') };
+  reportSource?.({ ...source });
+  if (cached?.source.signature === source.signature) {
+    cachedProtocol = { ...cached, source, identity };
+    return previous?.source?.signature === source.signature ? previous.protocol : cached.protocol;
+  }
+  if (previous?.source?.signature === source.signature) {
+    if (previous.protocol) cachedProtocol = { protocol:previous.protocol, source, identity };
+    return previous.protocol;
   }
   const collector = { outer: null, target: null };
 
@@ -101,6 +113,7 @@ export function loadProtocol(bundlePath, reportSource, previous) {
 
   const protocol = exports.protocol;
   if (!protocol) throw new Error('protocol table not exported');
+  cachedProtocol = { protocol, source, identity };
   return protocol;
 }
 

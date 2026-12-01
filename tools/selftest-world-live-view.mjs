@@ -1,6 +1,6 @@
 // 实时地图只读表达：时间位置推算、官方默认名称、汽油记账和城战数据。
 import assert from 'node:assert/strict';import vm from 'node:vm';
-import {mapMotionPosition} from '../src/world-map-geometry.mjs';
+import {mapMotionPosition,mapPosition} from '../src/world-map-geometry.mjs';
 import {readWorldOverview} from '../src/world-overview.mjs';
 import { readChipMineOverview } from '../src/chip-mine-overview.mjs';
 import {commentsEighteenFixture} from './fixtures/comments-eighteen.mjs';
@@ -54,6 +54,32 @@ await test('舰队归队位置和待确认派遣限制分开显示',async()=>{
  assert.equal(view.fleets[0].dispatchNote,'占田结果待核对');
  assert.equal(view.fleets[0].task,'空闲');
 });
+await test('世界地图按矿区格位标记硅矿，区分个人与公共矿位，只读矿区列表',async()=>{
+ const f=await commentsEighteenFixture(), player={...f.player,worldId:'2003001001'};
+ const mines=[{gridId:76690,color:3,positionNum:0,occupiedNum:10},
+  {gridId:70913,color:4,positionNum:16,occupiedNum:16},{gridId:82432,color:5,positionNum:7,occupiedNum:7}];
+ f.responses.ChipMineListRequest={chipMines:mines};
+ const load=(role=player)=>readWorldOverview(f.client,f.config,role,f.settings,ledger,{mapLoader:async()=>f.map});
+ const view=await load(), points=view.points.filter(point=>point.layer==='chipMine');
+ assert.deepEqual(points.map(point=>[point.grid,point.x,point.y]),mines.map(mine=>{
+  const position=mapPosition(f.map,mine.gridId);
+  return [mine.gridId,position.x,position.y];
+ }));
+ assert.deepEqual(points.map(point=>point.name),['初等硅矿','中等硅矿','高等硅矿']);
+ assert.match(points[0].detail,/个人矿位$/);
+ assert.match(points[1].detail,/公共矿位 · 空位 0\/16$/);
+ assert.equal(view.layers.chipMine,'已同步');
+ assert.deepEqual(f.reads.filter(row=>row.name.startsWith('ChipMine')).map(row=>row.name),['ChipMineListRequest']);
+
+ f.responses.ChipMineListRequest.chipMines=[...mines,mines[1],{gridId:f.map.width*f.map.height,color:4}];
+ const partial=await load();
+ assert.deepEqual(partial.points.filter(point=>point.layer==='chipMine').map(point=>point.grid),[76690,82432]);
+ assert.equal(partial.layers.chipMine,'部分硅矿点位未同步');
+ f.reads.length=0;
+ const closed=await load({...player,level:1});
+ assert.equal(closed.points.some(point=>point.layer==='chipMine'),false);
+ assert.equal(f.reads.some(row=>row.name.startsWith('ChipMine')),false);
+});
 await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟回退主城并保留真实倒计时', async () => {
  const now=Math.floor(Date.now()/1000), rewardInfo={myRewardTimes:8,maxRewardTimes:36,rewardResetTime:now+7200};
  const player={level:42,worldId:'2003001001',worldOpenTime:now-86400,playerId:'123',guildId:'2003001001',nickname:'模拟本人',scenarioId:1};
@@ -61,10 +87,10 @@ await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟�
  const config={tables:{ModuleOpenCfg:table([{moduleId:'世界',playerLevel:18}]),GameplayOpenCfg:table([{gameplay:'芯片',openDays:[0,0,1,1]}]),
   ChipMineCfg:table([{qualityIndex:3,name:'初等硅矿'},{qualityIndex:5,name:'高等硅矿'}]),
   '1_CityCfg':table([{guildIndex:2,name:'出生主城'}])}};
- const requests=[];let concurrent=0;
+ const requests=[];let concurrent=0, publicIndex=6, publicCount=1;
  const client={connected:true,async request(name,body){
   requests.push(name);
-  if(name==='ChipMineListRequest')return {chipMines:[{gridId:23,color:5},{gridId:21,color:3}]};
+  if(name==='ChipMineListRequest')return {chipMines:[{gridId:23,color:5,positionNum:6,occupiedNum:publicCount},{gridId:21,color:3}]};
   if(name==='ChipMineRewardRequest')return {rewardInfo};
   if(name==='AllGuildAbstractionRequest')return {guilds:[{id:'1002',name:'旧名称'},{id:'2002',name:'重号联盟'}]};
   if(name==='MyFleetsRequest')return {fleets:[{buildingId:'1远征船',state:5,curGridIdx:21,chipWar:{rewardTs:now+600},durability:900,maxDura:1000},
@@ -73,22 +99,25 @@ await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟�
    assert.equal(++concurrent,1,'无矿区编号的回包不能并发读取'); await Promise.resolve(); concurrent--;
    const player=body.gridId===21?{nickname:'模拟本人',guildIdx:1,fleetId:'1远征船',rewardTimes:2,power:'9007199254740993'}
      :{nickname:'矿位玩家',guildIdx:2,rewardTimes:1,power:18000};
-   return {positionNum:body.gridId===21?10:6,occupiedNum:1,occupiedPositions:[{index:body.gridId===21?12:2,player}],
+   return {positionNum:body.gridId===21?0:6,occupiedNum:body.gridId===21?51:publicCount,occupiedPositions:[{index:body.gridId===21?12:publicIndex,player}],
      rewardInfo,fightTimes:2,maxFightTimes:30};
   }
   assert.fail('概览调用非预期协议 ' + name);
  }};
  const dispatch=(index,buildingId,confirmed,override={})=>({confirmed,details:{kind:'chipMine',world:player.worldId,
   player:player.playerId,active:true,grid:23,buildingId,expected:{index},...override}});
- const records={current:dispatch(0,'2远征船',true),pending:dispatch(1,'3远征船',false),
+ const records={current:dispatch(1,'2远征船',true),pending:dispatch(6,'3远征船',false),
   returned:dispatch(3,'3远征船',true),otherRole:dispatch(4,'2远征船',false,{player:'124'}),
   otherWorld:dispatch(5,'2远征船',false,{world:'2003001002'})};
  const view=await readChipMineOverview(client,config,player,()=>true,{keyRecords:()=>records});
  assert.deepEqual(view.dispatches,[
-  {grid:23,index:0,fleetId:'2远征船',status:'已派遣'},
-  {grid:23,index:1,fleetId:'3远征船',status:'待确认'},
+  {grid:23,index:1,fleetId:'2远征船',status:'已派遣'},
+  {grid:23,index:6,fleetId:'3远征船',status:'待确认'},
  ]);
  assert.deepEqual(view.mines.map(mine=>[mine.id,mine.capacity,mine.occupied]),[[21,3,1],[23,6,1]]);
+ assert.deepEqual(view.mines[1].slotIndexes,[1,2,3,4,5,6]);
+ assert.equal(view.mines[1].numberingVerified,true);
+ assert.deepEqual([view.mines[1].slots[0].displayIndex,view.mines[1].slots[0].index],[5,6]);
  assert.equal(view.mines[1].slots[0].guild,'出生主城');
  assert.equal(view.mines[0].slots[0].power,'9007199254740993');
  assert.equal(view.fleets[0].times,2);
@@ -99,6 +128,15 @@ await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟�
  const blocked=await readChipMineOverview(client,config,{...player,worldId:'2002001001'});
  assert.match(blocked.reason,/第 2 赛季尚未开放/);
  assert.equal(requests.length,6,'关闭赛季不派发硅矿读取');
+ publicIndex=92; publicCount=2;
+ const partial=await readChipMineOverview(client,config,player,()=>true,{keyRecords:()=>records});
+ assert.deepEqual(partial.mines[1].slotIndexes,[92,null,null,null,null,null]);
+ assert.equal(partial.mines[1].numberingVerified,false);
+ assert.equal(partial.mines[1].slots[0].displayIndex,0);
+ assert.equal(partial.mines[1].slots[0].index,92);
+ assert.equal(partial.mines[1].occupancyComplete,false);
+ assert.match(partial.mines[1].vacancyReason,/矿位明细有 1 条占用/);
+ assert.deepEqual(partial.dispatches,[]);
 });
 await test('己方与其他行军都有起终点时间；静止舰队不生成虚构征程',async()=>{
  const f=await commentsEighteenFixture(),d=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map});assert.equal(d.fleets[0].journey,null);assert(d.fleets[1].journey.from);assert.equal(d.fleets[2].journey.to,'万吨货轮');

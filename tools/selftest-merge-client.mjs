@@ -40,4 +40,18 @@ await test('背景读取在取得时隙前作废，原请求照常结算',async(
   assert.deepEqual(await original,{ok:true});
  }finally{f.client.stop();}
 });
+await test('角色归属失效后拦截下一包，已发请求正常接收回执',async()=>{
+ const f=fixture();
+ try {
+  let authorized=true;
+  f.client.authorizeSend=()=>authorized;
+  const original=f.client.request('ExistingRequest',{},'ExistingResponse',1000);
+  authorized=false;
+  await assert.rejects(f.client.request('NextRequest',{},'NextResponse',1000), { code:'REQUEST_NOT_SENT', notSent:true });
+  assert.equal(f.client.sendSeqNo,2);
+  assert.deepEqual(f.sent.map(row=>row.name),['ExistingRequest']);
+  f.reply('ExistingResponse',{ok:true});
+  assert.deepEqual(await original,{ok:true});
+ } finally { f.client.stop(); }
+});
 console.log('PASS merge client: '+passed+' cases');

@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { warForgeFixture, warForgeSettings } from './fixtures/war-forge.mjs';
 import { createUsageLedger, defaultSettings, validateSettings, importAutomationSettings } from '../src/automation-settings.mjs';
+import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { closeSQLiteUsageStorage } from '../src/usage-ledger-sqlite.mjs';
 import { watchCityWarSpeed, repairSpeedQuote, readCityWarSpeed, planCityWarSpeed, runCityWarSpeed } from '../src/city-war-speed.mjs';
+import { planManualFleetSpeed, readFleetSpeedStatus, runFleetSpeed } from '../src/fleet-speed.mjs';
 import { runLoop } from '../src/loop.mjs';
 import { createFleetScanSchedule, fleetScanView } from '../src/fleet-scan-schedule.mjs';
 import { reserveCityWarFleets, runCityWar } from '../src/city-war.mjs';
@@ -67,7 +70,7 @@ function fixture(kind = 'march', seconds = 512, knownMinutes = true, withSource 
   const ledger = createUsageLedger('模拟城战', { file, now:() => wall });
   Object.assign(f, { settings, fleet, watcher, ledger, reopen: () => createUsageLedger('模拟城战', { file, now: () => wall }),
     advance(seconds) { f.client.serverClockOffsetMs = (f.client.serverClockOffsetMs || 0) + seconds * 1000; wall += seconds * 1000; },
-    read: () => readCityWarSpeed(f.client, f.protocol, f.config, f.player, settings, { mapLoader:f.mapLoader }),
+    read: () => readCityWarSpeed(f.client, f.protocol, f.config, f.player, settings, { mapLoader:f.mapLoader, ledger }),
     run: extra => runCityWarSpeed(f.client, f.protocol, f.config, f.player, { getSettings:() => settings, ledger, mapLoader:f.mapLoader, ...extra }),
   });
   if (withSource) recordCitySpeedSource(f, fleet);
@@ -99,7 +102,88 @@ function startCityWarReturn(f, targetCityId = 3) {
   Object.assign(f.fleet, { state: 2, cityId: 2, targetCityId, moveStartTs: now, moveEndTs: now + 130 });
 }
 
+function nativeReturnRepair({ from = 2, to = 1, battle = true, queued = false, repairDelay = 0, oldWar = false, withDispatch = true } = {}) {
+  const f = fixture('repair', 180, true, false), now = f.now();
+  const { fleet, player } = f;
+  const { startTime, endTime } = f.state.war;
+  const guildId = String(player.guildId);
+  if (withDispatch) {
+    const ticket = cityDispatchTicket(f, { fromCityId:1, worldId:String(player.worldId), guildId,
+      warStartTime:oldWar ? startTime - 86400 : startTime, warEndTime:oldWar ? endTime - 86400 : endTime });
+    f.ledger.confirm(ticket);
+  }
+  const owner = { playerId:player.playerId, guildId:player.guildId };
+  const fields = { owner, autoFight:{ isOn:true, todayTimes:4 }, durability:800 };
+  const push = (name, fields) => f.client.emit('message', { name, body:{ fleets:[{ buildingId:fleet.buildingId, ...fields }] } });
+  if (queued) push('SCMyFleetUpdate', { ...fields, state:f.protocol.FleetState.QUEUING, cityId:from });
+  if (battle) push('SCMyFleetUpdate', { ...fields, state:f.protocol.FleetState.BATTLING, cityId:from });
+  f.advance(3);
+  push('MyFleetsResponse', { ...fields, state:2, cityId:from, targetCityId:to, moveStartTs:now + 3, moveEndTs:now + 63 });
+  f.advance(60 + repairDelay);
+  push('SCMyFleetUpdate', { ...fields, state:1, cityId:to });
+  const startTs = now + 63 + repairDelay;
+  Object.assign(fleet, fields, { state:4, cityId:to, repairing:{ startTs, endTs:startTs + 180, endDura:fleet.maxDura } });
+  push('SCMyFleetUpdate', fleet);
+  return f;
+}
+
+function cityBattleReport(f) {
+  return { uid:'9007199254743201', type:2, win:true, received:true, scenarioId:1,
+    createTime:f.fleet.repairing.startTs - 60, cityWar:{ buildingId:f.fleet.buildingId, cityId:2, isAttack:true } };
+}
+
+function serveBattleReports(f, reports, beforeReply) {
+  const read = f.client.request;
+  f.client.request = async (name, body, ...rest) => {
+    if (name !== 'CampaignReportsRequest') return read(name, body, ...rest);
+    const type = f.protocol.CampaignReportsResponse;
+    const offset = body.pageNo * 10;
+    const page = type.decode(type.encode({ total:reports.length, reports:reports.slice(offset, offset + 10) }).finish());
+    beforeReply?.();
+    f.client.emit('message', { name:'CampaignReportsResponse', body:page });
+    return page;
+  };
+  // 游戏的新战报通知没有正文，具体内容通过本人战报列表取得。
+  f.client.emit('message', { name:'SCNewCampaignReport', body:{} });
+}
+
 try {
+  await test('手动行军和维修使用本人舰队状态及全局钻石配额', async () => {
+    for (const kind of ['march','repair']) {
+      const f = fixture(kind, 110, true, false);
+      Object.assign(f.settings.cityWar, { enabled:false, repairSpeedUp:false, dispatchSpeedUp:false, fleetIds:[] });
+      Object.assign(f.settings.resources, { allowDiamonds:false, diamondDailyLimit:30 });
+      const snapshot = { ...await readFleetSpeedStatus(f.client), worldId:String(f.player.worldId), playerId:String(f.player.playerId) };
+      const buildingId = f.fleet.buildingId;
+      const quote = planManualFleetSpeed(snapshot, f.config, f.settings, f.ledger, buildingId);
+      assert.equal(quote.step.cost, kind === 'repair' ? 20 : 30);
+      assert.equal(f.client.writes.length, 0);
+      assert.equal(f.ledger.snapshot().counters.diamonds ?? 0, 0);
+      const result = await runFleetSpeed(f.client, quote.step, { config:f.config, settings:f.settings, snapshot, ledger:f.ledger, allowed:()=>true });
+      assert.equal(result.status, 'confirmed');
+      assert.equal(f.client.writes.length, 1);
+      assert.deepEqual(f.ledger.confirmedCounters(), { diamonds:quote.step.cost });
+      const exhausted = planManualFleetSpeed(snapshot, f.config, f.settings, f.ledger, buildingId);
+      assert.match(exhausted.reason, /今日钻石使用额度/);
+    }
+  });
+  await test('手动航程结果未核对时共用原防重键和钻石预留', async () => {
+    const f = fixture('march', 150, true, false);
+    f.mode = 'unknown';
+    const snapshot = { ...await readFleetSpeedStatus(f.client), worldId:String(f.player.worldId), playerId:String(f.player.playerId) };
+    const get = () => planManualFleetSpeed(snapshot, f.config, f.settings, f.ledger, f.fleet.buildingId);
+    const { step } = get();
+    const result = await runFleetSpeed(f.client, step, { config:f.config, settings:f.settings, snapshot, ledger:f.ledger, allowed:()=>true });
+    assert.equal(result.status, 'unknown');
+    assert.equal(f.ledger.pendingCounters().diamonds, step.cost);
+    assert.match(get().reason, /前次舰队加速结果待确认/);
+    assert.equal(f.client.writes.length, 1);
+    f.ruby -= step.cost;
+    f.fleet.moveEndTs -= 30;
+    await checkFleetSettlement(f.client, f.player, f.ledger);
+    assert.equal(f.ledger.confirmedCounters().diamonds, step.cost);
+    assert.equal(f.ledger.pendingCounters().diamonds ?? 0, 0);
+  });
   await test('旧配置继承往返开关和秒数，新配置保留各航段自己的值', () => {
     const old = defaultSettings();
     for (const key of ['repairSpeedUp','repairSpeedUpWaitSeconds','dispatchSpeedUp','dispatchTargetSeconds','fleetSpeedLimits','returnSpeedUp','returnTargetSeconds']) delete old.cityWar[key];
@@ -181,6 +265,180 @@ try {
     f.ledger.updateKeyDetails(uniqueKey, { ...details, repairStart });
     await f.run();
     assert.deepEqual(f.client.writes, []);
+  });
+  await test('城战原路返航或从后续战斗城返航，原生维修按同批次加速', async () => {
+    for (const from of [2, 3]) {
+      const f = nativeReturnRepair({ from, battle:from !== 2 });
+      const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+      assert.equal(plan.actions.length, 1);
+      assert.equal(plan.actions[0].request, 'SpeedUpRepairRequest');
+      assert.deepEqual(f.client.writes, []);
+      const result = await f.run();
+      assert.deepEqual(result.results.map(row => row.status), ['confirmed']);
+      assert.deepEqual(f.client.writes.map(row => row.name), ['SpeedUpRepairRequest']);
+      assert.equal(f.ledger.confirmedCounters().diamonds, 30);
+    }
+  });
+  await test('同场本人城战战报与异城返航维修吻合，有无控制台派遣都能按同一报价确认一次', async () => {
+    for (const withDispatch of [true, false]) {
+      const f = nativeReturnRepair({ to:3, withDispatch, battle:false });
+      serveBattleReports(f, [cityBattleReport(f)]);
+      const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+      assert.deepEqual(plan.actions.map(step => [step.buildingId, step.request, step.cost]), [['1远征船', 'SpeedUpRepairRequest', 30]]);
+      assert.equal(f.client.writes.length, 0);
+      assert.equal(f.ledger.snapshot().counters.diamonds ?? 0, 0);
+      assert.deepEqual((await f.run()).results.map(entry => entry.status), ['confirmed']);
+      await f.run();
+      assert.deepEqual(f.client.writes.map(step => step.name), ['SpeedUpRepairRequest']);
+      assert.equal(f.ledger.confirmedCounters().cityWarDiamonds, 30);
+    }
+  });
+  for (const change of ['跨过城战截止','本队已经修好']) {
+    await test('补读战报期间' + change + '，预览及挂机同步跳过', async () => {
+      for (const mode of ['预览','挂机']) {
+        const f = nativeReturnRepair({ to:3, withDispatch:false, battle:false });
+        if (change === '跨过城战截止') f.state.war.endTime = f.now() + 2;
+        let replies = 0;
+        serveBattleReports(f, [cityBattleReport(f)], () => {
+          if (++replies !== 1) return;
+          if (change === '跨过城战截止') {
+            f.advance(3);
+          } else {
+            Object.assign(f.fleet, { state:f.protocol.FleetState.IDLE, durability:f.fleet.maxDura, repairing:null });
+            f.client.emit('message', { name:'SCMyFleetUpdate', body:{ fleets:[f.fleet] } });
+          }
+        });
+        if (mode === '预览') {
+          const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+          assert.deepEqual(plan.actions.map(step => step.request), [], change);
+          if (change === '跨过城战截止') assert.match(plan.notes.join(' '), /城战时段/);
+        } else {
+          assert.deepEqual((await f.run()).results, [], change);
+        }
+        assert.ok(replies > 0, '测试期间必须实际进入战报读取');
+        assert.deepEqual(f.client.writes, []);
+        assert.equal(f.ledger.pendingCounters().diamonds ?? 0, 0);
+        assert.equal(f.ledger.confirmedCounters().diamonds ?? 0, 0);
+      }
+    });
+  }
+  await test('两队都在维修，补读战报时另一队修好，只预览和加速仍在维修的舰队', async () => {
+    const f = nativeReturnRepair({ to:3, withDispatch:false, battle:false });
+    const other = f.state.fleets[1];
+    f.settings.cityWar.fleetIds.push(other.buildingId);
+    Object.assign(other, { state:4, durability:1000,
+      repairing:{ startTs:f.now() - 10, endTs:f.now() + 35, endDura:other.maxDura } });
+    recordCitySpeedSource(f, other);
+    let replies = 0;
+    serveBattleReports(f, [cityBattleReport(f)], () => {
+      replies++;
+      Object.assign(other, { state:f.protocol.FleetState.IDLE, durability:other.maxDura, repairing:null });
+      f.client.emit('message', { name:'SCMyFleetUpdate', body:{ fleets:[other] } });
+    });
+    const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+    assert.ok(replies > 0);
+    assert.deepEqual(plan.actions.map(step => step.buildingId), ['1远征船']);
+    assert.deepEqual(f.client.writes, []);
+    assert.deepEqual((await f.run()).results.map(entry => entry.status), ['confirmed']);
+    assert.deepEqual(f.client.writes.map(row => row.body.buildingId), ['1远征船']);
+    assert.equal(f.ledger.confirmedCounters().diamonds, 30);
+  });
+  await test('原生异城返航的战报、起终点和实扣钻石在隔离 SQLite 重开后仍可核对', async () => {
+    const f = nativeReturnRepair({ to:3, withDispatch:false, battle:false });
+    const report = cityBattleReport(f), repairStartedAt = f.fleet.repairing.startTs;
+    serveBattleReports(f, [report]);
+    const file = path.join(folder, 'native-repair.json');
+    fs.writeFileSync(file, JSON.stringify({ version:1, accounts:{} }));
+    prepareUsageLedgerSQLite(file);
+    activateUsageLedgerSQLite(file);
+    try {
+      const open = () => createUsageLedger('模拟城战', { file });
+      assert.deepEqual((await f.run({ ledger:open() })).results.map(entry => entry.status), ['confirmed']);
+      closeSQLiteUsageStorage(file);
+      const confirmations = open().consumptionEvents({ scope:'cityWar' }).filter(row => row.phase === 'confirmed');
+      assert.equal(confirmations.length, 1);
+      const { business } = confirmations[0];
+      assert.equal(business.reportId, report.uid);
+      assert.equal(business.source, '挂机');
+      assert.deepEqual([business.buildingId, business.fromCityId, business.cityId], ['1远征船', 2, 3]);
+      assert.deepEqual([business.reportedAt, business.returnStartedAt, business.repairStartedAt],
+        [report.createTime, report.createTime, repairStartedAt]);
+      assert.deepEqual([business.quotedCost, business.actualCost], [{ id:'RUBY', count:30 }, { id:'RUBY', count:30 }]);
+    } finally { closeSQLiteUsageStorage(file); }
+  });
+  await test('原生返航缺少对应战报、战报归属不符或维修时间不符时跳过', async () => {
+    for (const problem of ['无战报','其他队','其他城','其他场景','同秒两份战报','同秒两座城','上场战报','之后的战报','维修起点错开','原生委任已关','返航记录已断开']) {
+      const f = nativeReturnRepair({ to:3, withDispatch:false, battle:false, repairDelay:problem === '维修起点错开' ? 1 : 0 });
+      const report = cityBattleReport(f);
+      if (problem === '其他队') report.cityWar.buildingId = '2远征船';
+      if (problem === '其他城') report.cityWar.cityId = 1;
+      if (problem === '其他场景') report.scenarioId++;
+      if (problem === '上场战报') report.createTime = f.state.war.startTime - 1;
+      if (problem === '之后的战报') report.createTime = f.fleet.repairing.startTs + 1;
+      if (problem === '维修起点错开') report.createTime--;
+      if (problem === '原生委任已关') f.fleet.autoFight.isOn = false;
+      if (problem === '返航记录已断开') f.client.emit('close');
+      const reports = problem === '无战报' ? [] : [report];
+      if (problem === '同秒两座城') reports.push({ ...report, uid:'9007199254743202', cityWar:{ ...report.cityWar, cityId:1 } });
+      if (problem === '同秒两份战报') {
+        const newer = Array.from({ length:9 }, (_, index) => ({ uid:String(5000 + index), type:1,
+          createTime:report.createTime + 10 - index, received:true }));
+        reports.unshift(...newer);
+        reports.push({ ...report, uid:'9007199254743202' });
+      }
+      serveBattleReports(f, reports);
+      assert.deepEqual(planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger).actions, [], problem);
+      await f.run();
+      assert.deepEqual(f.client.writes, [], problem);
+    }
+  });
+  await test('提前一秒的战报需要匹配本队实际战斗，单独的排队推送不够', async () => {
+    for (const battle of [false, true]) {
+      const f = nativeReturnRepair({ to:3, withDispatch:false, queued:true, battle });
+      const report = cityBattleReport(f);
+      report.createTime--;
+      serveBattleReports(f, [report]);
+      const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+      assert.equal(plan.actions.length, battle ? 1 : 0);
+    }
+  });
+  await test('维修钻石预占后，回读同队空闲或出现已确认、未决巨轮维修时都不再发送', async () => {
+    for (const change of ['同城同耐久但已空闲','巨轮维修已确认','巨轮维修未决']) {
+      const f = nativeReturnRepair({ to:3, withDispatch:false, battle:false });
+      serveBattleReports(f, [cityBattleReport(f)]);
+      const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+      assert.equal(plan.actions.length, 1);
+      let calls = 0;
+      f.beforeSend = () => {
+        calls++;
+        assert.equal(f.ledger.pendingCounters().diamonds, plan.actions[0].cost);
+        if (change === '同城同耐久但已空闲') {
+          const idle = { ...f.fleet, state:f.protocol.FleetState.IDLE, repairing:null };
+          f.client.emit('message', { name:'MyFleetsResponse', body:{ fleets:[idle] } });
+          return;
+        }
+        const start = f.fleet.repairing.startTs;
+        const ticket = f.ledger.reserve({}, {}, {}, { uniqueKey:'treasureRepair:' + f.player.worldId + ':1',
+          details:{ kind:'treasureRepair', buildingId:f.fleet.buildingId, worldId:String(f.player.worldId),
+            playerId:String(f.player.playerId), sentAt:start, repairStart:start } });
+        if (change === '巨轮维修已确认') f.ledger.confirm(ticket);
+      };
+      await f.run();
+      assert.equal(calls, 1, change);
+      assert.deepEqual(f.client.writes, [], change);
+      assert.equal(f.ledger.pendingCounters().diamonds ?? 0, 0, change);
+      assert.equal(f.ledger.confirmedCounters().diamonds ?? 0, 0, change);
+    }
+  });
+  await test('脱离该次返航、跨场城战和未核实的出发城均不接管维修', async () => {
+    for (const options of [{ repairDelay:1 }, { oldWar:true }, { from:3, battle:false }]) {
+      const f = nativeReturnRepair(options);
+      const plan = planCityWarSpeed(await f.read(), f.config, f.settings, f.ledger);
+      assert.match(plan.notes.join(' '), /归属未确认/);
+      assert.deepEqual(plan.actions, []);
+      await f.run();
+      assert.deepEqual(f.client.writes, []);
+    }
   });
   await test('无关城池推送不取消维修预览、复核和发送', async () => {
     const f = fixture('repair', 35);
@@ -284,22 +542,28 @@ try {
     assert.throws(() => validateSettings(f.settings), error => !!error.fields?.['cityWar.fleetSpeedLimits']);
   });
   await test('维修临界点等待两秒后省一档费用，自然到期不耗钻', async () => {
-    for (const [seconds, cost] of [[121,20],[61,10]]) {
-      const f = fixture('repair', seconds);
-      const before = await f.run();
+    const realNow = Date.now, started = realNow();
+    Date.now = () => started;
+    try {
+      for (const [seconds, cost] of [[121,20],[61,10]]) {
+        const f = fixture('repair', seconds);
+        const before = await f.run();
+        assert.equal(f.client.writes.length, 0);
+        assert(before.nextCheckAt <= Date.now() + 2100);
+        f.advance(2);
+        await f.run();
+        assert.equal(f.client.writes.length, 1);
+        assert.equal(f.ledger.snapshot().counters.diamonds, cost);
+        assert.equal(f.ledger.confirmedCounters().cityWarDiamonds, cost);
+        await f.run();
+        assert.equal(f.client.writes.length, 1);
+      }
+      const f = fixture('repair', 3);
+      await f.run();
       assert.equal(f.client.writes.length, 0);
-      assert(before.nextCheckAt <= Date.now() + 2100);
-      f.advance(2);
-      await f.run();
-      assert.equal(f.client.writes.length, 1);
-      assert.equal(f.ledger.snapshot().counters.diamonds, cost);
-      assert.equal(f.ledger.confirmedCounters().cityWarDiamonds, cost);
-      await f.run();
-      assert.equal(f.client.writes.length, 1);
+    } finally {
+      Date.now = realNow;
     }
-    const f = fixture('repair', 3);
-    await f.run();
-    assert.equal(f.client.writes.length, 0);
   });
   await test('未知累计费率预留上界，扣钻和维修确认后只记实际消费', async () => {
     const f = fixture('repair', 119, false);

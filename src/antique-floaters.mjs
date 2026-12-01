@@ -27,7 +27,7 @@ export async function collectAntiqueFloaters(client,config,{enabled,report,ledge
   for(const id of state.seen.keys())if(!items.some(x=>x.id===id))state.seen.delete(id);
   const item=items.find(x=>(state.denied.get(x.id)??0)<=now());if(!item)return;
   const key='antique-floater:'+createHash('sha256').update(item.id).digest('hex').slice(0,20);
-  const record=ledger.keyRecords()[key];
+  const record=ledger.keyRecord(key);
   if(record && !record.confirmed){skip('前次藏品宝箱打捞结果待确认，暂停此类宝箱重试');return;}
   if(record?.confirmed)ledger.releaseCompletedKey(key);
   if(!state.seen.has(item.id))state.seen.set(item.id,now());

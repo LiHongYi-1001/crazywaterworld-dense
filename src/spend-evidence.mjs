@@ -134,12 +134,12 @@ export function factoryDeferralAlreadyQueued(evidence, data) {
     .some(job => job.productId === evidence.verify.productId) === true;
 }
 
-function petQueue(data, roomIds) {
+export function petProductionSnapshot(data, roomIds = []) {
   if (!unique(data?.building, row => identifier(row?.buildingId) ? row.buildingId : null)) return null;
   const rooms = data.building.filter(row => roomIds.length ? roomIds.includes(row.buildingId)
     : row.buildingId.endsWith('宠物培育室') && row.level > 0);
   if (!rooms.length || (roomIds.length && roomIds.length !== rooms.length)
-    || rooms.some(row => !Array.isArray(row.petBreed?.breedQ) || !Array.isArray(row.petBreed?.maturePets))) return null;
+    || rooms.some(row => !integer(row.level, 1) || !Array.isArray(row.petBreed?.breedQ) || !Array.isArray(row.petBreed?.maturePets))) return null;
   const jobs = rooms.flatMap(row => row.petBreed.breedQ.map(job => ({ ...job, room: row.buildingId })));
   const mature = rooms.flatMap(row => row.petBreed.maturePets.map(pet => ({ ...pet, room: row.buildingId })));
   if (!unique(jobs, job => integer(job.idx) ? job.idx : null)
@@ -160,7 +160,7 @@ function feedProgress(data, uid) {
 function observe({ request, probe, body, verify }, data) {
   if (probe === 'CargoShips') return shipSnapshot(data, body.shipIndex ?? body.index);
   if (request === 'FinishWorkerOrderRequest') return residentSnapshot(data, body.index);
-  if (request === 'PetBreedRequest' || request === 'PetFeedRequest') return petQueue(data, verify.roomIds ?? []);
+  if (request === 'PetBreedRequest' || request === 'PetFeedRequest') return petProductionSnapshot(data, verify.roomIds ?? []);
   if (request === 'PetUpgradeFeedRequest') return feedProgress(data, verify.petUid);
   if (request === 'ClickGoldRequest') return data?.info?.paidTimes ?? (data?.info ? 0 : null);
   if (isHero(request)) {
@@ -263,10 +263,20 @@ export async function captureSpendEvidence(client, step, costs, { waterSnapshot 
     verify.nativeSameProduct = building.factory.autoProductId === body.productId
       && (data.autoProduceForever || data.autoProduceEndTime > Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000));
   }
-  if (request === 'PetFeedRequest' && !before.jobs.some(job => job.idx === body.jobIdx && job.startTime > 0
-    && job.finishTime === verify.finishTime)) return null;
+  if (request === 'PetFeedRequest') {
+    const job = before.jobs.find(row => row.idx === body.jobIdx);
+    if (!job || !integer(job.startTime, 1) || job.finishTime !== verify.finishTime
+      || (verify.room != null && job.room !== verify.room)
+      || (verify.startTime != null && job.startTime !== verify.startTime)
+      || (verify.petId != null && job.petId !== verify.petId)
+      || !Array.isArray(job.feedRequirements)
+      || !sameCosts(job.feedRequirements.map(item => ({ id: item?.id, num: item?.num })), costs)
+      || job.finishTime <= (Date.now() + (client.serverClockOffsetMs || 0)) / 1000) return null;
+  }
   if (request === 'PetUpgradeFeedRequest' && (before.grade !== verify.grade || before.fed !== verify.fed)) return null;
-  if (request === 'MuseumSpeedUpExploreRequest' && (!integer(before.startTime, 1) || before.endTime !== verify.endTime)) return null;
+  if (request === 'MuseumSpeedUpExploreRequest' && (!integer(before.startTime, 1) || before.endTime !== verify.endTime
+    || verify.startTime != null && verify.startTime !== before.startTime
+    || verify.progress != null && data.exploreStages.find(stage => stage.stageId === body.stageId)?.progress !== verify.progress)) return null;
   if (Object.hasOwn(tools, request) && (!integer(before.level, 1) || before.level !== verify.level
     || (before.enhance ?? 0) !== verify.progress)) return null;
   const weaponField = Object.hasOwn(exclusiveUpgradeFields, request) ? exclusiveUpgradeFields[request] : null;

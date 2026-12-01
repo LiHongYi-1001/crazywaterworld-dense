@@ -54,5 +54,8 @@
     "@tailwindcss/cli": "^4.3.3",
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.3"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "12.9.0"
   }
 }

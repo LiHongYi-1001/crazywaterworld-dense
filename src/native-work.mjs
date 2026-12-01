@@ -167,7 +167,7 @@ export async function setNativeWork(client,protocol,config,player,ledger,quoted,
   if(fresh.blocked)throw Error('工厂正在施工，等待状态稳定后再试');
   if(value?(!fresh.active||!fresh.options.some(row=>row.id===value)):!fresh.canStop)throw Error('原生权益或选项未确认');
   const key='native-work:'+createHash('sha256').update(JSON.stringify([...fresh.actor,kind,buildingId])).digest('hex');
-  const prior=ledger.keyRecords()[key];
+  const prior=ledger.keyRecord(key);
   if(prior){
     if(!prior.confirmed && prior.details?.target!==target)throw Error('上次原生开关结果待确认');
     if(!prior.confirmed)ledger.resolveKey(key,true);

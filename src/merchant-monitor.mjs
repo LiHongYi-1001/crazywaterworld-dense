@@ -14,7 +14,7 @@ export function merchantMonitorSeconds(settings) {
 
 export function merchantUsesMonitor(options) {
   return options?.shareOnArrival === true || options?.enabled === true &&
-    (['optimized','wholeCargo'].includes(options.packing) || options.allowSpeed &&
+    (options.closeAndOvernight || ['optimized','wholeCargo'].includes(options.packing) || options.allowSpeed &&
       (['race','full','finalCargo'].includes(options.mode) || options.mode !== 'stable' &&
         (options.guardLastPointer || options.eveningVoyage || positive(options.speedUpIntelPorts))));
 }
@@ -22,7 +22,7 @@ export function merchantUsesMonitor(options) {
 export function watchMerchant(client) {
   if (watchers.has(client)) return watchers.get(client);
   const listeners = new Set();
-  let nextAt = 0, event = null, cityId = null, market = null, ports = new Set(), dirty = false, revision = 0;
+  let nextAt = 0, continuationAt = 0, event = null, cityId = null, market = null, ports = new Set(), dirty = false, revision = 0;
   let attached = false;
   let race = null;
   const arrival = (ship, scope) => ship?.guildIdx === scope.guildIdx && ship.cargo?.moveToCityId === scope.destination
@@ -49,11 +49,11 @@ export function watchMerchant(client) {
       if (positive(body?.cityId) && (body.cityId === cityId || ports.has(body.cityId))) invalidate('已知港口商情已变化');
     } else if (name === 'SCAllActivity' && eventKey(body?.trade) !== eventKey(event)) {
       event = body?.trade ? { period: body.trade.period, startTime: body.trade.startTime, endTime: body.trade.endTime } : null;
-      cityId = null; market = null; ports.clear(); race = null;
+      cityId = null; market = null; ports.clear(); race = null; continuationAt = 0;
       invalidate('海商王活动期次或时间已变化');
     }
   };
-  const onClose = () => { event = null; cityId = null; market = null; ports.clear(); race = null; invalidate('连接已关闭'); };
+  const onClose = () => { event = null; cityId = null; market = null; ports.clear(); race = null; continuationAt = 0; invalidate('连接已关闭'); };
   const attach = () => {
     if (attached) return;
     client.on?.('message', onMessage); client.on?.('close', onClose); attached = true;
@@ -70,16 +70,24 @@ export function watchMerchant(client) {
       return () => { listeners.delete(listener); if (!listeners.size) detach(); };
     },
     get nextCheckAt() { return nextAt; },
+    get continuationAt() { return continuationAt; },
     get revision() { return revision; },
     due(time = nowOf(client)) { return nextAt <= time; },
     defer(until) {
       if (Number.isFinite(until)) nextAt = Math.max(nowOf(client) + 1, Math.ceil(until));
+      continuationAt = 0;
       dirty = false;
+    },
+    afterConfirmedTrade(time) {
+      if (!positive(time)) return;
+      continuationAt = time + 1;
+      nextAt = nextAt > time ? Math.min(nextAt,continuationAt) : continuationAt;
+      notify('成交已回读确认');
     },
     invalidate,
     observe(input = {}) {
       const time = valid(input.time) ? input.time : nowOf(client);
-      if (eventKey(event) !== eventKey(input.event)) { market = null; ports.clear(); }
+      if (eventKey(event) !== eventKey(input.event)) { market = null; ports.clear(); continuationAt = 0; }
       event = input.event ? { period: input.event.period, startTime: input.event.startTime, endTime: input.event.endTime } : null;
       const cargo = input.state?.cargo;
       const options = input.settings?.merchant ?? input.settings;
@@ -106,6 +114,7 @@ export function watchMerchant(client) {
           && positive(good.price) && valid(good.stock)).map(good => ({ goodsId: good.goodsId, price: good.price, stock: good.stock })) };
       }
       const deadlines = [time + merchantMonitorSeconds(input.settings)];
+      if (continuationAt > time) deadlines.push(continuationAt);
       if (positive(cargo?.moveEndTime) && cargo.moveEndTime > time) deadlines.push(cargo.moveEndTime);
       if (positive(event?.startTime) && event.startTime > time) deadlines.push(event.startTime);
       if (positive(event?.endTime) && event.endTime > time) deadlines.push(event.endTime);

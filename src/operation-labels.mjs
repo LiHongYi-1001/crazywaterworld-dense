@@ -43,7 +43,7 @@ export const operationLabels = {
   '/api/accounts/douyin-login/save': '保存抖音角色',
   '/api/accounts/douyin-login/cancel': '取消抖音扫码',
   '/api/connect': '连接游戏', '/api/disconnect': '断开连接',
-  '/api/capture': '读取采集状态', '/api/capture/start': '开始采集账号', '/api/capture/stop': '停止采集',
+  '/api/capture': '读取旧采集恢复状态', '/api/capture/recover': '恢复旧采集环境',
   '/api/overview': '刷新总览', '/api/heroes': '查看英雄', '/api/heroes/run': '执行英雄养成',
   '/api/hero-details': '读取英雄详细', '/api/hero-details/upgrade': '手动英雄养成',
   '/api/world/fields/upgrade-plan': '读取资源田更新方案', '/api/world/fields/upgrade': '手动更新资源田',

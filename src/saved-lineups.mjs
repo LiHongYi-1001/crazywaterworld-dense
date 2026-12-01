@@ -57,6 +57,20 @@ export function formationSignature(formation) {
   return JSON.stringify([normalized.presetId, normalized.petUid, positions]);
 }
 
+export function expeditionFormations(presets, ids) {
+  if (!Array.isArray(ids) || ids.length > 2 || new Set(ids).size !== ids.length) throw Error('请选择最多两个不同的远征阵容');
+  const formations = ids.map(id => {
+    const preset = presets?.find(row => row.id === id);
+    if (!preset) throw Error('远征阵容预设已变化，请重新选择');
+    const formation = normalizeFormation(preset.formation);
+    if (formation.heroPositions.length > 5) throw Error('远征单队最多五名英雄');
+    return { name:preset.name, formation };
+  });
+  const members = formations.flatMap(row => row.formation.heroPositions.map(slot => slot.heroId));
+  if (new Set(members).size !== members.length) throw Error('主力与后备阵容不能使用同一英雄');
+  return formations;
+}
+
 export function validateLineupSettings(group = {}) {
   fields(group, ['presets', 'mainlinePresetId', 'trialPresets'], '阵容设置');
   const source = group.presets === undefined ? [] : group.presets;
@@ -107,18 +121,20 @@ function description(template, values = []) {
 export function getLineupCatalog(config, roster = []) {
   const heads = new Map(rows(config, 'HeadImageCfg').map(head => [head.heroId, head.icon]));
   const views = new Map(rows(config, 'UnitViewCfg').map(view => [view.id, view.resId]));
-  const equipped = new Map(roster.map(hero => [hero.heroId, hero.skinId]));
+  const owned = new Map(roster.map(hero => [hero.heroId, hero]));
   const skins = new Map(rows(config, 'HeroSkinCfg')
-    .filter(skin => Number.isSafeInteger(skin.skinId) && skin.skinId > 0 && equipped.get(skin.heroId) === skin.skinId)
+    .filter(skin => Number.isSafeInteger(skin.skinId) && skin.skinId > 0 && owned.get(skin.heroId)?.skinId === skin.skinId)
     .map(skin => [skin.heroId, skin.headId]));
   const items = new Map(rows(config, 'ItemCfg').map(item => [item.id, item]));
-  const heroes = rows(config, 'HeroCfg').map(hero => ({
-    heroId: hero.id, name: hero.name || hero.id,
-    career: hero.career ?? '', faction: hero.faction ?? '', quality: hero.quality ?? '',
-    // Use the caller's configuration snapshot. heroIcon() uses global config.
-    icon: iconEntry(skins.get(hero.id)) ?? (views.has(hero.id) ? iconEntry('hero_head_' + views.get(hero.id)) : null)
-      ?? iconEntry(heads.get(hero.id)) ?? iconEntry(items.get(hero.id + '碎片')?.pic),
-  }));
+  const heroes = rows(config, 'HeroCfg').map(hero => {
+    const member = owned.get(hero.id);
+    return { heroId:hero.id, name:member?.showName || hero.name || hero.id,
+      career:hero.career ?? '', faction:hero.faction ?? '', quality:hero.quality ?? '',
+      // Use the caller's configuration snapshot. heroIcon() uses global config.
+      icon:iconEntry(skins.get(hero.id)) ?? (views.has(hero.id) ? iconEntry('hero_head_' + views.get(hero.id)) : null)
+        ?? iconEntry(heads.get(hero.id)) ?? iconEntry(items.get(hero.id + '碎片')?.pic),
+      ...(member ? { level:member.level ?? 0, star:member.star ?? 0, power:toNumber(member.power ?? 0) } : {}) };
+  });
   const positions = rows(config, 'FormationTypePositionCfg');
   const definitions = positions.length ? [{ id: 1, name: '基础阵型' }, ...rows(config, 'FormationTypeUnlockCfg')] : [];
   const formations = definitions.map(definition => ({
@@ -131,13 +147,31 @@ export function getLineupCatalog(config, roster = []) {
   return { heroes, formations };
 }
 
-export async function readCurrentFleetLineup(client, config, buildingId) {
-  const { building } = await client.request('OnWaterRequest', {}, 'OnWaterResponse');
+export function getLineupPets(config, petList) {
+  const breeds = new Map(rows(config, 'PetBreedCfg').map(pet => [pet.petId, pet]));
+  const species = new Map(rows(config, 'PetSpeciesCfg').map(pet => [pet.spId, pet]));
+  return requireList(petList, '海兽列表').map(pet => {
+    const uid = uidText(pet.uid);
+    if (!uid) throw new Error('海兽编号无效');
+    const breed = breeds.get(pet.petId);
+    const definition = species.get(breed?.spId);
+    const quality = breed?.quality ?? '';
+    const star = pet.star ?? 0, level = pet.level ?? 0;
+    if (!Number.isSafeInteger(star) || star < 0 || !Number.isSafeInteger(level) || level < 0) throw new Error('海兽星级或等级无效');
+    const speciesName = definition?.name || pet.petId;
+    const details = [qualityNames[quality] || quality, star + '星', level + '级'].filter(Boolean).join(' · ');
+    return { uid, petId:pet.petId, quality, star, level, name:speciesName + '（' + details + '）', icon:iconEntry(definition?.icon) };
+  });
+}
+
+export async function readCurrentFleetLineup(client, config, buildingId, snapshot) {
+  const { building } = snapshot ?? await client.request('OnWaterRequest', {}, 'OnWaterResponse');
   const docks = Array.isArray(building) ? building.filter(row => row.buildingId === buildingId && row.level > 0) : [];
   if (docks.length !== 1 || !docks[0].fleet) throw Error('未确认当前舰队数据，请刷新后再查看');
   const raw = docks[0].fleet.formation;
   if (!raw || Array.isArray(raw.heroPositions) && !raw.heroPositions.length) return { formation:null };
   const formation = normalizeFormation(raw);
+  if (snapshot) return { formation, preview:snapshot.preview };
   const reply = await client.request('AllHeroRequest', {}, 'AllHeroResponse').catch(() => null);
   return { formation, preview:getLineupCatalog(config, Array.isArray(reply?.heroes) ? reply.heroes : []) };
 }
@@ -159,25 +193,12 @@ export async function readLineupEditor(client, config, player, { includeRecommen
   const heroes = roster.map(hero => {
     const definition = heroConfig.get(hero.heroId);
     if (!definition) throw new Error('缺少英雄配置 ' + hero.heroId);
-    return { ...definition, name: hero.showName || definition.name, level: hero.level ?? 0, star: hero.star ?? 0, power: toNumber(hero.power ?? 0) };
+    return definition;
   });
   const positions = rows(config, 'FormationTypePositionCfg');
   if (!positions.length || !rows(config, 'FormationHeroNumCfg').length) throw new Error('缺少阵型站位或人数配置');
   const formations = catalog.formations.map(definition => ({ ...definition, unlocked: unlocked.has(definition.presetId) }));
-  const breeds = new Map(rows(config, 'PetBreedCfg').map(pet => [pet.petId, pet]));
-  const species = new Map(rows(config, 'PetSpeciesCfg').map(pet => [pet.spId, pet]));
-  const pets = petList.map(pet => {
-    const uid = uidText(pet.uid);
-    if (!uid) throw new Error('海兽编号无效');
-    const breed = breeds.get(pet.petId);
-    const definition = species.get(breed?.spId);
-    const quality = breed?.quality ?? '';
-    const star = pet.star ?? 0, level = pet.level ?? 0;
-    if (!Number.isSafeInteger(star) || star < 0 || !Number.isSafeInteger(level) || level < 0) throw new Error('海兽星级或等级无效');
-    const speciesName = definition?.name || pet.petId;
-    const details = [qualityNames[quality] || quality, star + '星', level + '级'].filter(Boolean).join(' · ');
-    return { uid, petId: pet.petId, quality, star, level, name: speciesName + '（' + details + '）', icon: iconEntry(definition?.icon) };
-  });
+  const pets = getLineupPets(config, petList);
   const capacity = rows(config, 'FormationHeroNumCfg').reduce((maximum, row) =>
     player?.mainlineStage > row.mainlineStage ? Math.max(maximum, row.heroNum) : maximum, 0);
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('无法确认当前可上阵人数');

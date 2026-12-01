@@ -2,6 +2,7 @@ import {read,table,clock,dayOf,natural,positive,digest,waiting,hasReward,itemBal
 import {exactAutomationId,resourceReserve} from './automation-policy.mjs';
 import {activityTaskEnabled} from './activity-automation.mjs';
 import {advanceRoundBlocker,dailyAdvanceRound} from './advance-rounds.mjs';
+import {reconcileHeroRaidChallenge} from './hero-raid.mjs';
 const current=(client,id)=>Array.isArray(client.heroRaids)?client.heroRaids.find(s=>s.raidId===id):null;
 export async function readHeroRaidAuto(client,config,player,settings,records={}){
  if(!activityTaskEnabled(settings,'heroRaidAuto.enabled'))return{actions:[],notes:['英雄活动自动挂机总开关已关闭'],states:[]};
@@ -31,11 +32,14 @@ export async function readHeroRaidAuto(client,config,player,settings,records={})
    }
   }
   if(p.challenge&&p.targetStage>0){
+   let blocked=false,journal;
+   try{journal=await reconcileHeroRaidChallenge(client,id,state,'挂机');}
+   catch(error){if(error.code!=='VERIFICATION_PENDING')throw error;blocked=true;notes.push(definition.name+' '+error.message);}
    const stages=table(config,'HeroRaidStageCfg').filter(r=>r.raidId===id).sort((a,b)=>a.stageId-b.stageId),passed=state.passedStage;
    if(!natural(passed)||passed&&!stages.some(r=>r.stageId===passed))throw Error('限时英雄副本进度与配置不符');
    const next=stages.find(r=>r.stageId>passed),index=next?stages.indexOf(next)+1:0;
-   if(next&&index<=p.targetStage){const failures=Object.values(records).filter(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.fingerprint===fingerprint&&!r.details.won).length;
-    if(Object.values(records).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.won))notes.push(definition.name+' 上次通关已确认，等待服务器进度推送，不重复挑战');
+   if(!blocked&&next&&index<=p.targetStage){const failures=Object.values(records).filter(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.fingerprint===fingerprint&&!r.details.won).length;
+    if(journal?.handled([id,state.startTime,next.stageId].join(':'))||Object.values(records).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.won))notes.push(definition.name+' 上次通关已确认，等待服务器进度推送，不重复挑战');
     else if(failures<p.maxFailures)actions.push({...base,kind:'battle',request:'HeroRaidChallengeRequest',response:'HeroRaidChallengeResponse',stageId:next.stageId,fingerprint,before:passed,label:definition.name+' 第'+index+'关',costs:[]});else notes.push(definition.name+' 本阵容失败已达上限，等待实际养成变化');
    }
   }

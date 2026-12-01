@@ -127,6 +127,9 @@ function renderProductionPreview(data) {
   const result = clear($('production-preview-result'));
   const clock = offset => productionSnapshotClock.format((data.snapshotTime + offset) * 1000);
   const items = rows => rows.map(row => row.name + ' ×' + fmt(row.quantity)).join('、');
+  const blockText = row => row.kind === 'gathering' ? row.name + '待采集 ' + fmt(row.missingQuantity) + ' 件'
+    : [row.name, row.reason, row.missingQuantity ? '缺 ' + fmt(row.missingQuantity) : ''].filter(Boolean).join(' · ');
+  const planBlocks = (data.blockedOrders ?? []).filter(row => !row.orderId);
   const recipes = new Map((data.materialRecipes ?? []).map(row => [row.itemId,row]));
   if (data.factoryPlan) renderFactoryProduction(result,data.factoryPlan);
   if (data.queueDeferrals?.length) {
@@ -157,12 +160,18 @@ function renderProductionPreview(data) {
     })));
     result.append(detail);
   }
-  const demandRows = data.orders.map(order => ({
-    priority: order.priority,
-    cells: [order.label || order.source, [items(order.shortage), order.opens === false ? '齐料后仍需等待人口或开工额度' : order.opens ? '预计齐料可开工' : ''].filter(Boolean).join(' · ') || '—',
-      order.completedAt === 0 ? (order.shortage.length ? '待领取' : '库存齐套') : order.completedAt == null ? '暂无排程'
-        : !data.canShowTiming ? '加成待核对' : clock(order.completedAt)],
-  }));
+  if (planBlocks.length) result.append(el('p','dim production-preview-note','整份计划 · ' + [...new Set(planBlocks.map(blockText))].join('；')));
+  const demandRows = data.orders.map(order => {
+    const blocks = order.blocks ?? [];
+    const shortage = order.shortage.filter(row => !blocks.some(block => block.itemId === row.itemId && block.missingQuantity === row.quantity));
+    const notes = [items(shortage), ...new Set(blocks.map(blockText)),
+      order.opens === false ? '齐料后仍需等待人口或开工额度' : order.opens ? '预计齐料可开工' : ''];
+    const waiting = blocks.length && blocks.every(block => block.kind === 'gathering');
+    const completion = order.completedAt === 0 ? (order.shortage.length ? '待领取' : '库存齐套')
+      : order.completedAt == null ? waiting ? '待采集' : blocks.some(block => !block.incomplete) ? '当前无法齐套' : '暂无排程'
+        : !data.canShowTiming ? '加成待核对' : clock(order.completedAt);
+    return { priority:order.priority, cells:[order.label || order.source, notes.filter(Boolean).join(' · ') || '—', completion] };
+  });
   for (const item of data.skipped ?? []) {
     demandRows.push({ priority: item.priority ?? Infinity, cells: [item.label || '需求', item.reason, '—'] });
   }
@@ -174,10 +183,7 @@ function renderProductionPreview(data) {
     demandRows.sort((a, b) => a.priority - b.priority);
     result.append(table(['需求', '缺口与限制', '预计齐套'], demandRows.map(row => row.cells)));
   }
-  const reasons = new Set(data.reasons ?? []);
-  for (const item of data.blockedOrders ?? []) {
-    if (item.itemId) reasons.add(item.name + ' · ' + item.reason + (item.missingQuantity ? ' · 缺 ' + fmt(item.missingQuantity) : ''));
-  }
+  const reasons = new Set((data.reasons ?? []).filter(reason => !(data.blockedOrders ?? []).some(block => block.reason === reason)));
   if (data.orders.some(row => row.completedAt > 0) && !data.canShowTiming) reasons.add('当前加成或队列计时未读齐，已隐藏受影响的时间。');
   for (const reason of reasons) result.append(el('p', 'dim production-preview-note', reason));
   if (!data.timeline.length) return;

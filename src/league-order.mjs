@@ -27,9 +27,9 @@ export function leagueOrderState(config, player, info) {
   return { role, settle:info.settleTime, teams, signatures, token };
 }
 
-function powerOrder(own, rival) {
+function powerOrder(own, rival, keepOrder) {
   let best;
-  for (const order of orders[own.length]) {
+  for (const order of keepOrder ? orders[own.length].slice(0, 1) : orders[own.length]) {
     const wins = order.filter((index, slot) => own[index - 1] > rival[slot]).length;
     const moves = order.filter((index, slot) => index !== slot + 1).length;
     if (!best || wins > best.wins || wins === best.wins && moves < best.moves) best = { order, wins, moves };
@@ -37,14 +37,18 @@ function powerOrder(own, rival) {
   return best;
 }
 
-export async function compareLeagueOrders(client, config, player, info, candidates) {
+export async function compareLeagueOrders(client, config, player, info, candidates, {
+  aboveCap = [], requiredWins = Infinity, allowFallbackMoves = true,
+} = {}) {
   let lineup;
   try { lineup = leagueOrderState(config,player,info); }
   catch (error) { return { reason:error.message, pending:true }; }
-  if (!candidates.length) return { reason:'当前没有符合战力条件的对手' };
+  if (!candidates.length && !aboveCap.length) return { reason:'当前没有符合战力条件的对手', compared:0, total:0 };
   const end = Date.now() + 6000;
   const read = (name, body) => client.request(name+'Request', body, name+'Response',
     Math.max(1, Math.min(2500, end-Date.now()))).then(rewardData);
+  let attempts = 0;
+  const unique = rows => [...new Map(rows.map(row => [exactAutomationId(row.playerId), row])).entries()].filter(([id]) => id);
   try {
     const roster = (await read('AllHero',{})).heroes;
     const power = new Map((roster ?? []).map(hero => [hero.heroId,hero.power]));
@@ -53,20 +57,30 @@ export async function compareLeagueOrders(client, config, player, info, candidat
       return values.every(positive) ? values.reduce((sum, n) => sum+n,0) : null;
     });
     if (!own.every(positive)) return { reason:'本方分队战力待同步', pending:true };
-    let best = null, compared = 0;
-    const eligible = [...new Map(candidates.map(row => [exactAutomationId(row.playerId), row])).entries()].filter(([id]) => id);
-    for (const [id, row] of eligible.slice(0, 5)) {
-      if (Date.now() >= end) break;
-      const response = await read('LeagueOtherFormation',{ playerId:automationWireId(id) }).catch(()=>null);
-      const rival = response?.formation?.map(team => team.power);
-      if (rival?.length !== own.length || !rival.every(positive)) continue;
-      compared++;
-      const proposal = { ...powerOrder(own,rival), id, name:row.nickname, own, rival, token:lineup.token, signatures:lineup.signatures };
-      if (!best || proposal.wins > best.wins || proposal.wins === best.wins && proposal.moves < best.moves) best = proposal;
-      if (best.wins === own.length && !best.moves) break;
+    const scan = async (eligible, keepOrder = false) => {
+      let best = null, compared = 0;
+      for (const [id, row] of eligible) {
+        if (attempts >= 5 || Date.now() >= end) break;
+        attempts++;
+        const response = await read('LeagueOtherFormation',{ playerId:automationWireId(id) }).catch(()=>null);
+        const rival = response?.formation?.map(team => team.power);
+        if (rival?.length !== own.length || !rival.every(positive)) continue;
+        compared++;
+        const proposal = { ...powerOrder(own,rival,keepOrder), id, name:row.nickname, own, rival, token:lineup.token, signatures:lineup.signatures };
+        if (!best || proposal.wins > best.wins || proposal.wins === best.wins && proposal.moves < best.moves) best = proposal;
+        if (best.wins === own.length && !best.moves) break;
+      }
+      return { best, compared, total:eligible.length };
+    };
+    const result = await scan(unique(candidates));
+    if (aboveCap.length && (!result.best || result.best.wins < requiredWins)) {
+      if (result.compared !== result.total)
+        return { ...result, reason:'总战力筛选线内分队战力尚未全部核对，暂缓超线争平', pending:true };
+      result.fallback = await scan(unique(aboveCap), !allowFallbackMoves);
     }
-    return best ? { best, compared, total:eligible.length }
-      : { reason:'对手分队战力待同步', pending:true };
+    if (!result.best && (!result.fallback?.best) && (result.total || result.fallback?.total))
+      return { ...result, reason:'对手分队战力待同步', pending:true };
+    return result;
   } catch { return { reason:'分队战力读取未完成', pending:true }; }
 }
 
@@ -92,7 +106,7 @@ async function writeOrder(client, config, player, original, order, allowed) {
 
 // 与主阵容的恢复规则一致，只恢复本工具切换过且后来未被改动的完整队序。
 export async function recoverLeagueOrder(client, config, player, ledger, allowed = () => client.connected) {
-  const key = orderKey(player), record = ledger.keyRecords()[key];
+  const key = orderKey(player), record = ledger.keyRecord(key);
   if (!record) return;
   if (!allowed()) throw Error('积分赛队序待恢复');
   const current = leagueOrderState(config,player,await readLeagueInfo(client));
@@ -104,7 +118,7 @@ export async function recoverLeagueOrder(client, config, player, ledger, allowed
     await writeOrder(client,config,player,current,order,allowed);
   }
   // 赛期变化或完整阵容不再匹配时保留游戏中的新阵容。
-  if (ledger.keyRecords()[key]?.id === record.id) ledger.cancel({ id:record.id });
+  if (ledger.keyRecord(key)?.id === record.id) ledger.cancel({ id:record.id });
 }
 
 function reserveOrder(ledger, player, original, order, restore) {

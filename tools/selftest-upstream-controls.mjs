@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -150,6 +151,7 @@ try {
   });
   const {saveStore}=await import('../src/accounts.mjs');
   saveStore({version:1,activeId:'controls-a',accounts:['controls-a','controls-b'].map(id=>({id,label:'隔离测试',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false}}))});
+  await bindConsoleFixtureGuests();
   const {createConsole}=await import('../src/server.mjs');app=createConsole({port:0});const origin=await app.listen();
   async function call(route,account='controls-a',body){const res=await fetch(origin+'/api/'+route+'?account='+account,body?{method:'POST',body:JSON.stringify(body)}:{});return {status:res.status,data:await res.json()};}
   await test('活动开关按账号独立保存，旧版本冲突不覆盖，子设置保持不变',async()=>{

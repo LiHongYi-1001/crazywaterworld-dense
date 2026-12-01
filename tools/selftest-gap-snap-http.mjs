@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {EventEmitter} from 'node:events';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'cw-snap-http-'));process.env.CW_DATA_DIR=directory;const {saveStore}=await import('../src/accounts.mjs');const {createConsole}=await import('../src/server.mjs');const {GameClient}=await import('../src/client.mjs');const {loadConfig}=await import('../src/config.mjs');
-let logins=0;const original=GameClient.prototype.connect;GameClient.prototype.connect=async()=>{logins++;throw Error('本测试禁止登录游戏');};saveStore({activeId:'fixture',accounts:[{id:'fixture',label:'测试',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:false}}]});const app=createConsole({port:0});await app.listen();const origin='http://127.0.0.1:'+app.server.address().port;
+let logins=0;const original=GameClient.prototype.connect;GameClient.prototype.connect=async()=>{logins++;throw Error('本测试禁止登录游戏');};saveStore({activeId:'fixture',accounts:[{id:'fixture',label:'测试',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:false}}]});
+await bindConsoleFixtureGuests();
+const app=createConsole({port:0});await app.listen();const origin='http://127.0.0.1:'+app.server.address().port;
 const api=async(route,body)=>{const response=await fetch(origin+route+'?account=fixture',body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{});return{status:response.status,body:await response.json()};};let count=0;const test=async(name,fn)=>{await fn();count++;console.log('通过：'+name);};
 try{
  await test('无已连接会话时读取盘面失败但不自动登录',async()=>{const r=await api('/api/snap');assert.equal(r.status,400);assert.equal(logins,0);});

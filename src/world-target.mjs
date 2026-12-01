@@ -1,11 +1,11 @@
-import {readTreasureLoot,planTreasureLoot,treasureTypeRestriction} from './treasure-loot.mjs';
-import {readCityWar,planCityWar,cityWarEnabled,cityWarReservedFleets,cityWarTargetSelected,eligibleWarFleets} from './city-war.mjs';
+import {readTreasureLoot,readTreasurePlanRecords,planTreasureLoot,treasureTypeRestriction} from './treasure-loot.mjs';
+import {readCityWar,readCityWarPlanRecords,planCityWar,cityWarEnabled,cityWarReservedFleets,cityWarTargetSelected,eligibleWarFleets} from './city-war.mjs';
 import {cityWarSettingsForWindow} from './city-war-assignment.mjs';
 import {readAllianceRadar} from './alliance-radar.mjs';
 import {planRadarPreview,pendingPetrol} from './dispatch-preview.mjs';
 import {inspectHunt} from './pirates.mjs';
 import {selectPirateAdvance} from './pirate-advance.mjs';
-import {fleetRecordReason,dispatchReservationReason,fleetDispatchView} from './fleet-availability.mjs';
+import {fleetRecordReason,readFleetPlanRecords,dispatchReservationReason,fleetDispatchView} from './fleet-availability.mjs';
 import {readWorldBoss} from './world-boss.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {readMapParticipants} from './world-map-participants.mjs';
@@ -16,7 +16,8 @@ export async function readWorldTarget(client,protocol,config,player,settings,led
  if(!['cities','treasure','radar','pirates','boss','fleets','fields'].includes(layer)||typeof key!=='string'||key.length>100)throw Error('地图目标无效');
  const view={checkedAt:Math.floor(Date.now()/1000),actions:[],notes:[],fleets:[],fuel:null,cost:null};
  if(['cities','treasure'].includes(layer))view.participants=await readMapParticipants(client,protocol,config,player,{layer,key});
- const blocked=(task,id)=>fleetRecordReason(ledger.keyRecords(),id,exactAutomationId(player.worldId))||dispatchReservationReason(client,settings,task,id);
+ const worldId=exactAutomationId(player.worldId);
+ const blocked=(task,id,records)=>fleetRecordReason(records,id,worldId)||dispatchReservationReason(client,settings,task,id);
  let reserved=[];
  if(cityWarEnabled(settings)&&settings.cityWar.reserveDuringWar&&['treasure','radar','pirates','boss'].includes(layer)){
   const war=await readCityWar(client,protocol,config,player,settings.cityWar);reserved=war.reason?eligibleWarFleets(settings.cityWar):cityWarReservedFleets(war,settings);
@@ -32,14 +33,15 @@ export async function readWorldTarget(client,protocol,config,player,settings,led
  if(layer==='pirates'){
   const state=await inspectHunt(client,config,player),target=state.view.targets.find(t=>'pirate-'+String(t.uid)===key);
   view.fuel=state.view.fuel;view.cost=state.view.fuelPerFleet;
-  for(const f of state.view.fleets)f.reason||=(!settings.pirateHunt.fleetIds.includes(f.buildingId)?'未选择此舰队':'')||blocked('pirateHunt',f.buildingId)||(reserved.includes(f.buildingId)?'城战时段预留':'');
+  const keys=readFleetPlanRecords(ledger,worldId,state.view.fleets.map(f=>f.buildingId));
+  for(const f of state.view.fleets)f.reason||=(!settings.pirateHunt.fleetIds.includes(f.buildingId)?'未选择此舰队':'')||blocked('pirateHunt',f.buildingId,keys)||(reserved.includes(f.buildingId)?'城战时段预留':'');
   view.fleets=state.view.fleets;
   if(!target)view.notes.push('此目标不是当前可首杀的下一等级，或目标已变化');
   else{const picked=selectPirateAdvance({...state,view:{...state.view,targets:[target]}},settings.pirateHunt,{spent:pirateSpent,pendingFuel:pendingPetrol(ledger)});view.notes.push(picked.reason||'目标符合当前首杀配置');if(!picked.reason)view.actions.push({label:picked.fleet.name+' → '+target.name,costs:[{id:'汽油',num:picked.cost}]});}
   return view;
  }
  if(layer==='radar'){
-  const state=await readAllianceRadar(client,config,player);state.events=state.events.filter(e=>'radar-'+String(e.uid??e.eventId)===key);
+  const state=await readAllianceRadar(client,config,player,{settings,ledger,protocol});state.events=state.events.filter(e=>'radar-'+String(e.uid??e.eventId)===key);
   if(!state.events.length){view.notes.push('目标情报已变化或不在当前列表');return view;}
   const plan=planRadarPreview(state,settings,ledger,client,{cityReservedFleetIds:reserved});Object.assign(view,{...plan,fuel:state.fuel,cost:state.cost,fleets:plan.fleets.map(f=>({...f,name:f.buildingId}))});return view;
  }
@@ -51,8 +53,9 @@ export async function readWorldTarget(client,protocol,config,player,settings,led
    if(reason)view.notes.push(reason);
   }
   const task=settings.treasure.follow?'follow':'treasure';
-  const unavailableFleets=Object.fromEntries(settings.treasure.fleetIds.map(id=>[id,blocked(task,id)]));
-  const plan=planTreasureLoot(state,config,settings,{usage:ledger.snapshot(),keys:ledger.keyRecords(),pendingFuel:pendingPetrol(ledger),reservedFleetIds:reserved,unavailableFleets});
+  const keys=readTreasurePlanRecords(ledger,state,settings);
+  const unavailableFleets=Object.fromEntries(settings.treasure.fleetIds.map(id=>[id,blocked(task,id,keys)]));
+  const plan=planTreasureLoot(state,config,settings,{usage:ledger.snapshot(),keys,pendingFuel:pendingPetrol(ledger),reservedFleetIds:reserved,unavailableFleets});
   return {...view,...plan,notes:[...view.notes,...plan.notes],cost:state.fuelPerFleet};
  }
  const id=Number(key.replace(/^city-/,''));
@@ -68,6 +71,6 @@ export async function readWorldTarget(client,protocol,config,player,settings,led
  else if(defence&&!selectedByFleet(defence))view.notes.push('此城市不在已保存的防守目标范围');
  state.targets=target?[target]:[];
  state.defenceTargets=defence?[defence]:[];
- const plan=planCityWar(state,settings,{usage:ledger.snapshot(),keys:ledger.keyRecords(),pendingPetrol:pendingPetrol(ledger)});
+ const plan=planCityWar(state,settings,{usage:ledger.snapshot(),keys:readCityWarPlanRecords(ledger,state,settings),pendingPetrol:pendingPetrol(ledger)});
  return {...view,...plan,cityActions,notes:[...view.notes,...plan.notes],cost:target?.petrol??defence?.petrol??null};
 }

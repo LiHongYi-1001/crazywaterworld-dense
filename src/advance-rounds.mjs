@@ -37,9 +37,9 @@ export function dailyAdvanceRound(ledger, runs, player, activity, target, oncePe
   const usage = ledger.snapshot();
   const day = usage.day, counter = counterName(scope);
   const checkpointKey = activity==='pirate' ? 'pirate-round:'+scope+':'+day : null;
-  const checkpoint=checkpointKey && ledger.keyRecords?.()[checkpointKey]?.details;
+  const checkpoint=checkpointKey && ledger.keyRecord?.(checkpointKey)?.details;
   const opened=checkpointKey && (usage.counters?.[counter]??0)>0 &&
-    (checkpoint?.started || Object.values(ledger.keyRecords?.()??{}).some(row=>
+    (checkpoint?.started || Object.values(ledger.keyRecords?.({kinds:['pirateFirst'],details:{'advanceRound.scope':scope,'advanceRound.day':day}})??{}).some(row=>
       row.details?.kind==='pirateFirst'&&row.details.advanceRound?.scope===scope&&row.details.advanceRound.day===day));
   let run = runs.get(scope);
   if (run?.day !== day) {
@@ -71,7 +71,7 @@ export function dailyAdvanceRound(ledger, runs, player, activity, target, oncePe
     saveProgress(progress) {
       if (!checkpointKey || !current() || !run.started) return;
       const details={kind:'pirateRoundProgress',scope,day,started:true,progress};
-      const records=ledger.keyRecords();
+      const records=ledger.keyRecords({ kinds:['pirateRoundProgress'], details:{scope} });
       if(JSON.stringify(records[checkpointKey]?.details)===JSON.stringify(details))return;
       if (records[checkpointKey]) ledger.updateKeyDetails(checkpointKey,details);
       else ledger.confirm(ledger.reserve({}, {}, {}, {uniqueKey:checkpointKey,details}));

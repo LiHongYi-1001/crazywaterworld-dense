@@ -78,7 +78,7 @@ export async function checkedAction(
   const recordOutcome = async outcome => {
     try { await onOutcome?.(outcome); } catch { /* 历史展示写入失败不改变消费结果。 */ }
   };
-  const records = Object.entries(ctx.ledger.keyRecords());
+  const records = Object.entries(ctx.ledger.keyRecords({ details:scope == null ? {} : {scope}, unconfirmedOnly:true }));
   for (const [key, record] of records) {
     if (record.confirmed || record.details?.superseded || record.details?.scope !== scope) continue;
     if (!matches(record.details.expected, before, record.details.before))

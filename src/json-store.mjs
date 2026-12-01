@@ -34,6 +34,24 @@ export function readJson(file, fallback) {
   }
 }
 
+export function cachedFileReader(file, load) {
+  let cached;
+  const identity = () => {
+    try {
+      const info = fs.statSync(file, { bigint:true, throwIfNoEntry:false });
+      return info?.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null;
+    } catch { return null; }
+  };
+  return () => {
+    const stamp = identity();
+    if (stamp !== null && cached?.stamp === stamp) return cached.value;
+    cached = undefined;
+    const value = load();
+    if (stamp !== null && identity() === stamp) cached = { stamp, value };
+    return value;
+  };
+}
+
 /** @param {string} file @param {unknown} value */
 export function atomicJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });

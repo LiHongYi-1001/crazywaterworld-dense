@@ -48,6 +48,8 @@ export const ARENA_REWARD_LIMIT = 10;
 const arenaDay = client => beijingDay(Date.now() + (client.serverClockOffsetMs || 0));
 const arenaRewardKey = ({ roleId, day, used }) => 'arena-reward:' + roleId + ':' + day + ':' + used;
 const arenaOptions = settings => ({
+  mode: settings?.dailies?.arenaMode ?? 'daily',
+  fastClimb: settings?.dailies?.arenaFastClimb === true,
   target: settings?.dailies?.arenaTarget ?? 'weakest',
   maxPowerPercent: settings?.dailies?.arenaMaxPowerPercent ?? 0,
   keepTickets: settings?.dailies?.arenaKeepTickets ?? 0,
@@ -219,9 +221,14 @@ export const DAILY_DRIVERS = {
     id: 1005,
     title: '竞技场战斗',
     probes: [['ArenaInfoRequest', {}]],
-    evaluate({ task, probe, arenaTickets, arenaReward, arenaBudget, arenaUsage, arenaLedger, settings }) {
+    evaluate({ task, probe, arenaTickets, arenaReward, arenaBudget, arenaUsage, arenaLedger, arenaClimb, now, player, settings }) {
       const options=arenaOptions(settings),tracked=arenaBudget??arenaUsage;
-      const sweepRecords=tracked&&arenaLedger?.keyRecords ? Object.values(arenaLedger.keyRecords()).filter(row=>
+      const arena = probe('ArenaInfoRequest');
+      const climbUntil = arenaClimb ? arena?.bonusEndTime : null;
+      if (arenaClimb && (!Number.isSafeInteger(climbUntil) || climbUntil <= 0))
+        return { status:'waiting', reason:'赛季冲榜截止时间待同步' };
+      if (arenaClimb && now >= climbUntil) return { status:'waiting', reason:'赛季冲榜时段已结束' };
+      const sweepRecords=!arenaClimb&&tracked&&arenaLedger?.keyRecords ? Object.values(arenaLedger.keyRecords({ kinds:['arenaSweep'] })).filter(row=>
         row.details?.kind==='arenaSweep'&&row.details.roleId===tracked.roleId&&row.details.day===tracked.day) : null;
       const sweepUsed=sweepRecords?.length??Infinity;
       const canSweep=sweepUsed<options.sweepLimit&&!!tracked?.roleId&&Number.isSafeInteger(tracked.used);
@@ -234,7 +241,7 @@ export const DAILY_DRIVERS = {
         }
         if (used === null || !roleId) return { status: 'blocked', reason: '今日竞技场挑战次数未确认' };
         const challengeUsed=arenaReward?used:Math.max(0,used-(sweepRecords?.filter(row=>row.confirmed).length??0));
-        if (!challengeBlock&&challengeUsed>=limit) challengeBlock=arenaReward&&limit===ARENA_REWARD_LIMIT
+        if (!challengeBlock&&challengeUsed>=limit) challengeBlock=!arenaClimb&&arenaReward&&limit===ARENA_REWARD_LIMIT
           ? '今日奖励挑战次数已打满' : '已达到今日竞技场挑战上限（'+challengeUsed+'/'+limit+'）';
         if (!arenaLedger) return { status: 'blocked', reason: '竞技场挑战记录不可用' };
       }
@@ -244,9 +251,9 @@ export const DAILY_DRIVERS = {
       if (!Number.isSafeInteger(arenaTickets) || arenaTickets < 0) return { status: 'blocked', reason: '挑战券数量未确认' };
       if (arenaTickets === 0) return { status: 'waiting', reason: '竞技场挑战券不足' };
       if (arenaTickets <= options.keepTickets) return { status: 'waiting', reason: '竞技场挑战券已达保留量 ' + options.keepTickets + ' 张' };
-      const arena = probe('ArenaInfoRequest');
       const ownId = exactAutomationId(arena?.myself?.id), rank = arena?.myself?.rankNo;
-      if (!ownId || !Number.isSafeInteger(rank) || rank < 1 || !Array.isArray(arena.challenges)) {
+      if (!ownId || arenaClimb && player && ownId !== exactAutomationId(player.playerId) ||
+          !Number.isSafeInteger(rank) || rank < 1 || !Array.isArray(arena.challenges)) {
         return { status: 'blocked', reason: '竞技场排名或对手未确认' };
       }
       const ranked = new Map();
@@ -258,7 +265,8 @@ export const DAILY_DRIVERS = {
       let candidates = [...ranked.entries()].sort(([,a], [,b]) => a.rankNo - b.rankNo)
         .filter(([id,row], index) => id !== ownId && row.rankNo <= rank && (rank <= 10 || index >= 3))
         .map(([,row]) => ({ row, power: exactAutomationId(row.power) }));
-      let wait = '当前没有可正常挑战的对手';
+      if (arenaClimb) candidates = candidates.filter(({ row }) => row.rankNo < rank);
+      let wait = arenaClimb ? '暂无可提升排名的对手' : '当前没有可正常挑战的对手';
       if(challengeBlock)candidates=[];
       if (options.maxPowerPercent > 0 && candidates.length) {
         const ownPower = exactAutomationId(arena.myself.power);
@@ -278,7 +286,7 @@ export const DAILY_DRIVERS = {
         wait='没有已核对的低排名扫荡目标';
       }
       if(!candidates.length)return{status:'waiting',reason:wait};
-      if (options.target === 'weakest') candidates.sort((a, b) => {
+      if (!arenaClimb && options.target === 'weakest') candidates.sort((a, b) => {
         if (a.power === b.power) return 0;
         if (!a.power || !b.power) return a.power ? -1 : 1;
         return BigInt(a.power) < BigInt(b.power) ? -1 : 1;
@@ -291,7 +299,8 @@ export const DAILY_DRIVERS = {
         response: 'ArenaChallengeResponse',
         cost: '竞技场次数',
         costs: [{ id: 'ARENA_POINT', num: 1 }],
-        note: `挑战排名第 ${target.rankNo} 位` + (power ? ' · 战力 ' + BigInt(power).toLocaleString('zh-CN') : ''),
+        note: `${arenaClimb ? '冲榜挑战' : '挑战'}第 ${target.rankNo} 位` + (power ? ' · 战力 ' + BigInt(power).toLocaleString('zh-CN') : ''),
+        ...(arenaClimb ? { arenaClimbUntil:climbUntil } : {}),
         ...(arenaReward ? { arenaReward } : {}),
         ...(arenaBudget ? { arenaBudget } : {}),
       }] };
@@ -402,23 +411,21 @@ function lockedReason(feature) {
 }
 
 // 只读调研：跑一遍前置请求，给出每个日常任务能不能做、要发什么。
-export async function surveyDailies(client, protocol, { config = null, player = null, timeout = 8000, includeTask = () => true, probeGift = true, idle = false, settings = null, arenaRewards = false, readArena = false, arenaLedger, applyArenaDailyLimit = false, shopSeparate = false } = {}) {
+export async function surveyDailies(client, protocol, { config = null, player = null, timeout = 8000, includeTask = () => true, probeGift = true, idle = false, settings = null, arenaRewards = false, arenaClimb = false, readArena = false, arenaLedger, applyArenaDailyLimit = false, shopSeparate = false } = {}) {
   const daily = await client.request('DailyTaskInfoRequest', {}, 'DailyTaskInfoResponse', timeout);
   const tasks = (daily.dailyTask ?? []).filter(task => includeTask(task.id)).map((task) => describeDailyTask(task, config));
   const unfinished = id => tasks.some(task => task.id === id && task.progress < task.targetProgress);
-  const rewardMode = arenaRewards && includeTask(1005);
-  const sweepMode=applyArenaDailyLimit&&includeTask(1005)&&arenaOptions(settings).sweepLimit>0;
-  const configuredLimit = applyArenaDailyLimit ? arenaOptions(settings).dailyLimit : -1;
-  const arenaLimit = rewardMode ? Math.min(ARENA_REWARD_LIMIT, configuredLimit < 0 ? Infinity : configuredLimit)
-    : configuredLimit < 0 ? null : configuredLimit;
-  if ((rewardMode||sweepMode) && !tasks.some(task => task.id === 1005)) tasks.push({ id:1005,title:TASK_TITLES[1005],...(sweepMode&&!rewardMode?{progress:0,targetProgress:0}:{}) });
+  const climbRequested = arenaClimb && includeTask(1005);
+  const rewardRequested = arenaRewards && includeTask(1005);
+  const sweepRequested = applyArenaDailyLimit && includeTask(1005) && arenaOptions(settings).sweepLimit>0;
+  const probeArena = climbRequested || rewardRequested || sweepRequested || readArena;
   const itemList = !idle || unfinished(1002) ? await client.request('AllItemRequest', {}, 'AllItemResponse', timeout) : null;
   const items = new Map();
   for (const item of itemList?.items ?? []) {
     const id = item.itemId ?? item.id;
     items.set(id, (items.get(id) ?? 0) + Number(item.num ?? item.count ?? 0));
   }
-  const resourceList = !idle || rewardMode || sweepMode || readArena || unfinished(1005) || unfinished(1006) || (!shopSeparate && unfinished(1007)) ? await client.request('AllResourceRequest', {}, 'AllResourceResponse', timeout) : null;
+  const resourceList = !idle || probeArena || unfinished(1005) || unfinished(1006) || (!shopSeparate && unfinished(1007)) ? await client.request('AllResourceRequest', {}, 'AllResourceResponse', timeout) : null;
   const ruby = Number((resourceList?.list ?? []).find((entry) => entry.res === RUBY)?.amount ?? 0);
   const arenaTickets = normalize(resourceList?.list?.find(entry => entry.res === 5)?.amount);
 
@@ -444,7 +451,7 @@ export async function surveyDailies(client, protocol, { config = null, player = 
   };
   for (const driver of Object.values(DAILY_DRIVERS)) {
     if (shopSeparate && driver.id === 1007) continue;
-    if (!(driver.id === 1005 && (rewardMode || sweepMode || readArena)) && !unfinished(driver.id)) continue;
+    if (!(driver.id === 1005 && probeArena) && !unfinished(driver.id)) continue;
     for (const [name, body, shouldProbe] of driver.probes ?? []) {
       if (shouldProbe && !shouldProbe(probe)) continue;
       const key = `${name}|${JSON.stringify(body)}`;
@@ -454,6 +461,15 @@ export async function surveyDailies(client, protocol, { config = null, player = 
   }
   const now = (Date.now() + (client.serverClockOffsetMs || 0)) / 1000;
   const arenaInfo = probe('ArenaInfoRequest'), count = arenaInfo?.dailyChallengeTimes;
+  const cutoff = arenaInfo?.bonusEndTime;
+  const climbMode = climbRequested && (!Number.isSafeInteger(cutoff) || cutoff <= 0 || now < cutoff);
+  const rewardMode = rewardRequested || climbMode;
+  const sweepMode = sweepRequested && !climbMode;
+  const configuredLimit = applyArenaDailyLimit ? arenaOptions(settings).dailyLimit : -1;
+  const arenaLimit = climbMode ? (configuredLimit < 0 ? ARENA_REWARD_LIMIT : configuredLimit)
+    : rewardMode ? Math.min(ARENA_REWARD_LIMIT, configuredLimit < 0 ? Infinity : configuredLimit)
+    : configuredLimit < 0 ? null : configuredLimit;
+  if ((rewardMode||sweepMode) && !tasks.some(task => task.id === 1005)) tasks.push({ id:1005,title:TASK_TITLES[1005],...(sweepMode&&!rewardMode?{progress:0,targetProgress:0}:{}) });
   const roleId = exactAutomationId(arenaInfo?.myself?.id);
   const arena = { used: roleId && Number.isSafeInteger(count) && count >= 0 ? count : null, roleId, day: arenaDay(client) };
   const evaluations = [];
@@ -476,7 +492,7 @@ export async function surveyDailies(client, protocol, { config = null, player = 
     try {
       const arenaBudget = task.id === 1005 && arenaLimit !== null ? { ...arena, limit: arenaLimit } : null;
       const result = driver.evaluate({ task, probe, items, ruby, arenaTickets, arenaReward, arenaBudget,
-        arenaUsage: applyArenaDailyLimit ? arena : null, arenaLedger, now, config, player, settings });
+        arenaUsage: applyArenaDailyLimit ? arena : null, arenaLedger, arenaClimb:task.id===1005&&climbMode, now, config, player, settings });
       verdict = task.id === 1005 ? result : normalize(result);
     } catch (error) {
       verdict = { status: 'error', reason: error.message };
@@ -494,8 +510,9 @@ export async function surveyDailies(client, protocol, { config = null, player = 
   }
   const gold = probe('ClickGoldInfoRequest')?.info;
   const freeLimit = config?.tables?.OfflineParamCfg?.data?.find(row => row.paramName === '免费点金次数')?.paramValue;
-  return { daily, tasks: evaluations, chests: planChests(daily, config), gift, ruby, arenaTickets, arena,
+  return { daily, tasks: evaluations, chests: planChests(daily, config), gift, ruby, arenaTickets, arena, arenaInfo, player,
     arenaSettings: arenaOptions(settings), arenaRewardMode: rewardMode, arenaLimit, applyArenaDailyLimit, config,
+    arenaClimbRequested:climbRequested, arenaRewardRequested:rewardRequested,
     freeRecruitAt: probe('RecruitInfoRequest')?.hero?.freeEndTimeSeconds,
     freeGoldAt: freeLimit > 0 && gold?.freeTimes >= freeLimit ? gold.resetTime : undefined,
   };
@@ -532,6 +549,7 @@ export async function runDailies(client, protocol, survey, { allowMutate = false
       const sweep=action.request==='ArenaSweepRequest',arena=action.request==='ArenaChallengeRequest'||sweep;
       const reward = action.arenaReward, budget = action.arenaBudget ?? reward;
       const allowed = () => allowAction(entry.task.id, action) && (!budget || arenaDay(client) === budget.day)
+        && (!action.arenaClimbUntil || Date.now() + (client.serverClockOffsetMs || 0) < action.arenaClimbUntil * 1000)
         && (!arena || JSON.stringify(arenaOptions(getSettings())) === arenaSettings);
       let arenaTicket, actionNote = action.note;
       if (!allowPaid && action.costs?.some(item => item.id === 'RUBY' && item.num > 0)) {
@@ -542,13 +560,15 @@ export async function runDailies(client, protocol, survey, { allowMutate = false
         let sweptFrom;
         if (arena) {
           const fresh = await surveyDailies(client, protocol, {
-            config: config ?? survey.config, timeout, settings: getSettings(), includeTask: id => id === 1005,
-            idle: true, probeGift: false, arenaRewards: Boolean(reward), readArena: true, arenaLedger, applyArenaDailyLimit: survey.applyArenaDailyLimit,
+            config: config ?? survey.config, player:survey.player, timeout, settings: getSettings(), includeTask: id => id === 1005,
+            idle: true, probeGift: false, arenaRewards:survey.arenaRewardRequested ?? Boolean(reward), readArena: true, arenaLedger, applyArenaDailyLimit: survey.applyArenaDailyLimit,
+            arenaClimb:survey.arenaClimbRequested ?? Boolean(action.arenaClimbUntil),
           });
           const checked = fresh.tasks.find(row => row.task.id === 1005);
           const freshAction = checked?.actions?.[0], target = freshAction?.body;
           if (!allowed() || fresh.daily.dailyResetTime !== survey.daily.dailyResetTime ||
               checked?.task.progress !== entry.task.progress || freshAction?.request!==action.request || target?.rank !== action.body.rank ||
+              freshAction?.arenaClimbUntil !== action.arenaClimbUntil ||
               (survey.arena?.roleId && fresh.arena.roleId !== survey.arena.roleId) ||
               exactAutomationId(target?.challengeId) !== exactAutomationId(action.body.challengeId) ||
               (budget && (fresh.arena.roleId !== budget.roleId || fresh.arena.day !== budget.day || fresh.arena.used !== budget.used))) {
@@ -604,6 +624,31 @@ export async function runDailies(client, protocol, survey, { allowMutate = false
     // 服务端的完成数是异步落库的，动作刚发完就问会读到旧值。
     await new Promise((resolve) => setTimeout(resolve, 1000));
     results.push(...await claimDailies(client, protocol, { config: config ?? survey.config, timeout, onStep, settings }));
+  }
+  return results;
+}
+
+// 冲榜每轮最多三场。每场后重读排名、次数和券，等待尚未同步的战报入账。
+export async function runArenaClimbFollowup(client, protocol, survey, initial, options) {
+  const action = survey.tasks.find(row=>row.task.id===1005)?.actions?.[0];
+  if (!action?.arenaClimbUntil || !action.arenaBudget) return [];
+  let last = initial.find(row=>row.id===1005 && row.request==='ArenaChallengeRequest');
+  const results = [];
+  for (let offset=1; offset<3; offset++) {
+    const result = last?.body;
+    if (!last?.ok || !result?.isWin || !Number.isSafeInteger(result.oldRankNo) ||
+        !Number.isSafeInteger(result.rankNo) || result.rankNo < 1 || result.rankNo >= result.oldRankNo ||
+        !options.allowAction(1005, action) || JSON.stringify(arenaOptions(options.getSettings())) !== JSON.stringify(survey.arenaSettings)) break;
+    const fresh = await surveyDailies(client, protocol, { config:survey.config, player:survey.player, includeTask:id=>id===1005,
+      settings:options.getSettings(), idle:true, probeGift:false, arenaClimb:true, arenaRewards:survey.arenaRewardRequested,
+      applyArenaDailyLimit:true, arenaLedger:options.arenaLedger });
+    const next = fresh.tasks[0]?.actions?.[0];
+    if (next?.arenaClimbUntil !== action.arenaClimbUntil || fresh.arena.roleId !== survey.arena.roleId ||
+        fresh.daily.dailyResetTime !== survey.daily.dailyResetTime || fresh.arena.used !== survey.arena.used + offset ||
+        fresh.arenaInfo?.myself?.rankNo !== result.rankNo) break;
+    const round = await runDailies(client, protocol, fresh, { ...options, claimRewards:false });
+    results.push(...round);
+    last = round[0];
   }
   return results;
 }

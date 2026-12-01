@@ -23,7 +23,7 @@ function roleOf(player) {
 }
 
 function runtime(client) {
-  if (!runtimes.has(client)) runtimes.set(client, { tokens:new Map(), inFlight:false, sweepRetry:new Map() });
+  if (!runtimes.has(client)) runtimes.set(client, { tokens:new Map(), inFlight:false, sweeping:new Set() });
   return runtimes.get(client);
 }
 
@@ -37,7 +37,8 @@ function tradeCycle(view) {
 }
 
 function pendingTrades(ledger, role, shop) {
-  return Object.entries(ledger?.keyRecords() ?? {}).filter(([, r]) => !r.confirmed && !r.expired
+  const details=shop?{role,shop}:{role};
+  return Object.entries(ledger?.keyRecords({kinds:['shopTrade'],details,pendingOnly:true}) ?? {}).filter(([, r]) => !r.confirmed && !r.expired
     && r.details?.kind === 'shopTrade' && r.details.role === role && (!shop || r.details.shop === shop));
 }
 
@@ -101,7 +102,7 @@ function budgetIssue(view, player, trade, settings, ledger, automatic) {
   const role = roleOf(player);
   if (view.shop.id === 'ad' && !adRewardsEnabled(settings)) return AD_MASTER_OFF;
   if (pendingForTrade(ledger,role,view,trade)) return '前次货架操作结果待核对';
-  if (view.shop.id === 'ad' && Object.values(ledger.keyRecords()).some(record => {
+  if (view.shop.id === 'ad' && Object.values(ledger.keyRecords({kinds:['adShop'],details:{id:trade.id,day:dayOf(view.checkedAt)},unconfirmedOnly:true})).some(record => {
     const d = record.details;
     return !record.confirmed && d?.kind === 'adShop' && d.id === trade.id && d.day === dayOf(view.checkedAt) && trade.used <= d.used;
   })) return '前次广告商店领取结果待核对';
@@ -185,50 +186,71 @@ export async function readShopTradingView(client, config, player, shop, settings
     refresh:view.refresh ? { ...view.refresh, ...issue('refresh',0) } : null, pending, quoteValidForMs:Math.max(0,until-Date.now()) };
 }
 
-function sweepWindow(shop, policy, role, now, counters) {
+const sweepRetrySeconds = [30, 120, 300, 900, 1800];
+const sweepSnapshot = ledger => ledger.snapshot({ includeFactoryTasks:false, shopSweepRetries:true });
+const sweepTime = seconds => new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23',
+}).format(seconds*1000);
+
+function sweepWindow(shop, policy, role, now, usage) {
   const dayStart = dayOf(now)*86400-28800;
   const minute = Math.min(...policy.times);
   const at = dayStart + minute*60, key = sweepCounter('Slot',role,shop,minute);
   if (now < at) return { key:null, at };
-  return counters[key] ? { key:null, at:at+86400 } : { key, at };
+  if (usage.counters[key]) return { key:null, at:at+86400 };
+  const retry = usage.shopSweepRetries?.[key];
+  if (retry?.failures > sweepRetrySeconds.length)
+    return { key:null, at:at+86400, reason:'本时点补查次数已用完 · ' + retry.reason };
+  if (retry?.at > now) {
+    if (dayOf(retry.at) !== dayOf(now)) return { key:null, at:at+86400, reason:retry.reason + ' · 本日已无补查时间' };
+    return { key:null, at:retry.at, reason:retry.reason + ' · 下次检查 ' + sweepTime(retry.at) };
+  }
+  return { key, at, failures:retry?.failures ?? 0 };
 }
 
 export function nextShopSweepAt(client, player, settings, ledger) {
   if (!ledger || !client?.connected || !hasScheduledShopSweep(settings)
     || !exactAutomationId(player?.worldId) || !exactAutomationId(player?.playerId)) return Infinity;
-  const now = clock(client), role = roleOf(player), counters = ledger.snapshot().counters;
-  const retry = runtime(client).sweepRetry;
+  const now = clock(client), role = roleOf(player), usage = sweepSnapshot(ledger);
   const deadlines = scheduledShops.flatMap(({id}) => {
     const policy = scheduledPolicy(settings,id);
     if (!policy) return [];
-    const { key, at } = sweepWindow(id,policy,role,now,counters);
-    const delayed = retry.get(id);
-    return [Math.max(at, key && delayed?.key === key ? delayed.at : 0)];
+    const slot = sweepWindow(id,policy,role,now,usage);
+    return [slot.key && runtime(client).sweeping.has(slot.key) ? now+30 : slot.at];
   });
   return Math.min(...deadlines)*1000 - (client.serverClockOffsetMs ?? 0);
 }
 
 export function planShopSweep(view, player, settings, ledger) {
   const shop = view.shop.id, policy = scheduledPolicy(settings,shop);
-  const skip = reason => ({ actions:[], notes:[reason] });
+  const skip = (reason, retryable = false) => ({ actions:[], notes:[reason], ...(retryable ? { retryable:true } : {}) });
   if (!policy) return skip('定时扫货未开启');
   if (view.reason) return skip(view.reason);
-  const role = roleOf(player), { counters } = ledger.snapshot();
-  const window = sweepWindow(shop,policy,role,view.checkedAt,counters);
-  if (!window.key) return skip('下次扫货 ' + new Intl.DateTimeFormat('zh-CN', {
-    timeZone:'Asia/Shanghai', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23',
-  }).format(window.at*1000));
-  if (pendingTrades(ledger,role,shop).some(([, row]) => applies(row.details,view)))
-    return skip('前次货架操作结果待核对');
+  const role = roleOf(player), usage = sweepSnapshot(ledger), { counters } = usage;
+  const window = sweepWindow(shop,policy,role,view.checkedAt,usage);
+  if (!window.key) return skip(window.reason ?? '下次扫货 ' + sweepTime(window.at));
+  if (pendingTrades(ledger,role,shop).some(([, {details}]) => applies(details,view) || dayOf(details.at) === dayOf(view.checkedAt)))
+    return skip('前次货架操作结果待核对', true);
   const notes = [];
   for (const rule of policy.rules) {
-    const product = view.products.find(row => matchingRule(rule,row));
-    if (!product || product.soldOut) {
-      notes.push(rule.itemId + (product ? '已售罄' : '当前货架无此商品'));
+    const product = view.products.find(row => row.id === rule.id);
+    if (product && !product.rewardKnown) return skip(rule.itemId + ' · 商品资料未完整同步', true);
+    if (!product || !matchingRule(rule,product)) {
+      notes.push(rule.itemId + '当前货架无此商品');
+      continue;
+    }
+    if (product.soldOut) {
+      notes.push(rule.itemId + '已售罄');
       continue;
     }
     const remaining = rule.quantity - (counters[quantityCounter(role,shop,rule)] ?? 0);
     if (remaining <= 0) continue;
+    if (!product.price || !whole(product.used) || !whole(product.limit) || (!product.unlimited && product.remaining == null))
+      return skip(rule.itemId + ' · 商品价格或限购未完整同步', true);
+    if (product.vipLevel > 0 && !whole(player.vip?.vipLevel)) return skip(rule.itemId + ' · VIP 等级待同步', true);
+    if (!view.stock || (product.price.count > 0 && !product.currency))
+      return skip(rule.itemId + ' · 交易所需库存或余额未同步', true);
+    if (view.checkedAt >= expiry(view)) return skip('货架已到更新时间，等待同步最新货架', true);
     try {
       const one = makeTrade(view,player,'buy',product.id,1);
       const issue = budgetIssue(view,player,one,settings,ledger,true);
@@ -251,19 +273,20 @@ export async function runShopSweeps(client, config, player, { getSettings, ledge
   const saved = getSettings();
   if (!allowed() || !ledger || !hasScheduledShopSweep(saved)
     || !exactAutomationId(player?.worldId) || !exactAutomationId(player?.playerId)) return;
-  const role = roleOf(player), retry = runtime(client).sweepRetry;
+  const role = roleOf(player), epoch = client.connectionEpoch, sweeping = runtime(client).sweeping;
   for (const { id, name } of scheduledShops) {
     const policy = scheduledPolicy(saved,id);
     if (!policy || !allowed() || getSettings() !== saved) continue;
     const now = clock(client), day = dayOf(now);
-    const { key } = sweepWindow(id,policy,role,now,ledger.snapshot().counters);
-    const delayed = retry.get(id);
-    if (!key || (delayed?.key === key && delayed.at > now)) continue;
-    const active = () => allowed() && getSettings() === saved && roleOf(player) === role && dayOf(clock(client)) === day
-      && sweepWindow(id,policy,role,clock(client),{}).key === key;
+    const usage = sweepSnapshot(ledger), { key, failures } = sweepWindow(id,policy,role,now,usage);
+    if (!key || sweeping.has(key)) continue;
+    const minute = Math.min(...policy.times);
+    const sameSlot = () => getSettings() === saved && exactAutomationId(player?.worldId) + ':' + exactAutomationId(player?.playerId) === role
+      && dayOf(clock(client)) === day && Math.min(...(scheduledPolicy(saved,id)?.times ?? [])) === minute;
+    const active = () => allowed() && client.connectionEpoch === epoch && sameSlot();
     const log = entry => report({ shop:id, label:name+'商店扫货', ...entry });
-    retry.set(id,{ key, at:now+30 });
-    let retryAfter = 0, traded = false;
+    sweeping.add(key);
+    let retryEntry = null, more = false, traded = false;
     try {
       let view = await readShopCatalog(client,config,player,id);
       if (!active()) continue;
@@ -271,25 +294,41 @@ export async function runShopSweeps(client, config, player, { getSettings, ledge
       for (let attempt = 0; attempt < 5 && active(); attempt++) {
         const plan = planShopSweep(view,player,saved,ledger), action = plan.actions[0];
         if (!action) {
-          if (!traded || !plan.notes.includes('本日设定的商品份数已完成'))
-            log({ skipped:true, reason:plan.notes.join(' · ') });
+          const event = { skipped:true, reason:plan.notes.join(' · ') };
+          if (plan.retryable) retryEntry = event;
+          else if (!traded || !plan.notes.includes('本日设定的商品份数已完成')) log(event);
           break;
         }
         const result = await executeShopTrade(client,config,player,action,{
           getSettings,ledger,allowed:active,automatic:true,
         });
-        log({ status:result.status, ok:result.status==='confirmed', note:result.label, reason:result.reason });
+        const event = { status:result.status, ok:result.status==='confirmed', note:result.label, reason:result.reason };
+        if (result.status === 'pending' || result.notSent) retryEntry = event;
+        else log(event);
         if (result.status !== 'confirmed') break;
         view = result.view;
         traded = true;
-        if (attempt === 4) retryAfter = 30;
+        if (attempt === 4) more = true;
       }
-    } catch (error) { log({ skipped:true, reason:error.message }); }
-    if (!active()) continue;
-    if (retryAfter) retry.set(id,{ key, at:clock(client)+retryAfter });
-    else {
-      retry.delete(id);
-      if (!ledger.snapshot().counters[key]) ledger.confirm(ledger.reserve({ [key]:1 },{ [key]:1 }));
+    } catch (error) {
+      const event = { skipped:true, reason:error.message || '本店数据未完整同步' };
+      if (error.sweepBlocked) log(event);
+      else retryEntry = event;
+    } finally { sweeping.delete(key); }
+    if (!sameSlot()) {
+      if (retryEntry) log(retryEntry);
+      continue;
+    }
+    if (retryEntry) {
+      const reason = retryEntry.reason || '前次货架操作结果待核对';
+      const count = failures + 1, delay = sweepRetrySeconds[count-1];
+      const at = delay ? clock(client) + delay : 0;
+      ledger.deferShopSweep(key,usage.day,{ failures:count, at, reason:reason.slice(0,300) });
+      const next = !delay ? '本时点补查次数已用完' : dayOf(at) !== day ? '本日已无补查时间' : '下次补查 ' + sweepTime(at);
+      log({ ...retryEntry, reason:reason + ' · ' + next });
+    } else if (active()) {
+      if (more) ledger.deferShopSweep(key,usage.day,{ failures, at:clock(client)+30, reason:'已确认五笔，等待续查剩余清单' });
+      else if (!sweepSnapshot(ledger).counters[key]) ledger.confirm(ledger.reserve({ [key]:1 },{ [key]:1 }));
     }
   }
 }
@@ -324,9 +363,8 @@ function reconcileView(ledger, role, view) {
   const settled = [];
   for (const [key, { id, details }] of pendingTrades(ledger,role,view.shop.id)) {
     if (!observed(details,view)) continue;
-    ledger.confirm({ id });
-    ledger.releaseCompletedKey(key);
-    settled.push(details.label);
+    if (ledger.resolveKey(key,true,undefined,{expectedPendingId:id,releaseCompleted:true,observation:'shop-state'}))
+      settled.push(details.label);
   }
   return settled;
 }
@@ -380,8 +418,8 @@ export async function executeShopTrade(client, config, player, input, { getSetti
     if (trade.dan > 0) {
       const league = await read(client,'LeagueInfo');
       const playerId = exactAutomationId(league?.mine?.playerId);
-      if ((playerId && playerId !== exactAutomationId(player.playerId)) || !whole(league?.dan) || league.dan < trade.dan)
-        throw Error('当前积分赛段位未满足购买条件');
+      if ((playerId && playerId !== exactAutomationId(player.playerId)) || !whole(league?.dan)) throw Error('当前积分赛段位待同步');
+      if (league.dan < trade.dan) throw Object.assign(Error('当前积分赛段位未满足购买条件'), { sweepBlocked:true });
     }
     if (shop === 'ad') {
       adGrant = await adAccess(client,config.tables,{player,clientInfo,language,getSettings,ledger});
@@ -403,8 +441,20 @@ export async function executeShopTrade(client, config, player, input, { getSetti
     const label = view.shop.name + '商店 · ' + (operation === 'refresh' ? '刷新货架'
       : trade.rewards.map(row=>row.name+' ×'+row.count).join('、'));
     const details = { kind:'shopTrade', role, shop, operation, productId:id, cycle:tradeCycle(view), resetAt:view.nextRefreshTime,
-      used:trade.used, quantity, price:trade.price, offer:trade.offer, changes, balances,label,at:view.checkedAt };
+      used:trade.used, quantity, price:trade.price, offer:trade.offer, changes, balances,label,at:view.checkedAt,
+      origin:automatic ? '挂机' : '手动',
+      request:operation==='refresh' ? 'DiscountShopRefreshRequest' : shop==='discount' ? 'DiscountShopBuyRequest'
+        : shop==='ad' ? 'GotAdvRewardRequest' : 'BuyShopProductRequest' };
     quotaKey = 'shop-trade:'+role+':'+shop+':'+details.cycle+':'+operation+':'+id;
+    // 兼容旧账本在确认后、释放商品键前退出。新货架计数必须已经包含此前购买的份数。
+    if (sweeping) {
+      const previous = ledger.keyRecord(quotaKey), old = previous?.details;
+      if (previous?.confirmed && !previous.expired && old?.kind === 'shopTrade' && old.role === role && old.shop === shop
+        && old.cycle === details.cycle && old.operation === 'buy' && old.productId === id && whole(old.used) && whole(old.quantity) && old.quantity > 0) {
+        if (trade.used < old.used + old.quantity) throw Error('已确认交易的购买份数尚未体现在当前货架，稍后再查');
+        ledger.releaseCompletedKey(quotaKey,{expectedRecordId:previous.id});
+      }
+    }
     const diamonds = trade.price.id === 'RUBY' ? trade.price.count : 0;
     const counters = { ...sweep?.counters, ...(diamonds ? { diamonds, ...(automatic && !sweeping ? {discountShopDiamonds:diamonds} : {}) } : {}) };
     if (automatic && quote.fallback) counters.discountFallback = 1;
@@ -414,14 +464,12 @@ export async function executeShopTrade(client, config, player, input, { getSetti
     const beforeSend = () => current() && (!adGrant || adAccessValid(adGrant))
       && clock(client) < expiry(view) && ledger.snapshot().day === ticket.day;
     let reply;
+    request = details.request;
     if (operation === 'refresh') {
-      request = 'DiscountShopRefreshRequest';
       reply = await client.request(request,{},'DiscountShopResponse',8000,{beforeSend});
     } else if (shop === 'discount') {
-      request = 'DiscountShopBuyRequest';
       reply = rewardData(await client.request(request,{id},'DiscountShopBuyResponse',8000,{beforeSend}));
     } else {
-      request = shop === 'ad' ? 'GotAdvRewardRequest' : 'BuyShopProductRequest';
       await client.sendWatch(request,shop==='ad'?{id}:{type:view.shop.type,id,num:quantity},{window:600,beforeSend});
     }
     if (!current()) throw Error('连接或账号已变化，等待交易结果核对');
@@ -430,15 +478,15 @@ export async function executeShopTrade(client, config, player, input, { getSetti
       after = await readShopCatalog(client,config,player,shop);
       if (!current() || !observed(details,after)) throw Error('服务器商品、奖励或扣款尚未同时确认');
     }
-    ledger.confirm(ticket);
-    try { ledger.releaseCompletedKey(quotaKey); } catch { /* 确认的用量已入账。 */ }
+    if (!ledger.resolveKey(quotaKey,true,undefined,{expectedPendingId:ticket.id,releaseCompleted:true,
+      observation:after ? 'shop-state' : 'shop-receipt'})) throw Error('交易凭据已变化，等待重新核对');
     return sweeping ? { status:'confirmed',label,view:after } : { status:'confirmed',label };
   } catch (error) {
     if (!ticket) throw error;
     if (error.notSent || error.prompt && error.request === request) {
       ledger.cancel(ticket);
       if (shop === 'ad' && isAdNotFinished(error)) coolAd(client,'shop:'+id);
-      return { status:'rejected',reason:error.message };
+      return { status:'rejected',reason:error.message, ...(error.notSent ? { notSent:true } : {}) };
     }
     return { status:'pending',reason:error.message };
   } finally {

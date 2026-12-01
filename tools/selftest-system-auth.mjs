@@ -13,6 +13,8 @@ fs.writeFileSync(path.join(directory, 'accounts.json'), JSON.stringify({ version
   { id: 'fixture', label: '隔离账号', url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: false } },
 ] }));
 const originalAccounts = fs.readFileSync(path.join(directory, 'accounts.json'), 'utf8');
+const { createAccountOwnership, GUEST_OWNER } = await import('../src/account-ownership.mjs');
+createAccountOwnership(directory).bindLegacy('fixture', GUEST_OWNER);
 const { GameClient } = await import('../src/client.mjs');
 let connects = 0; const originalConnect = GameClient.prototype.connect;
 GameClient.prototype.connect = async () => { connects++; throw Error('测试禁止连接游戏'); };
@@ -52,6 +54,24 @@ async function endsWithAuth(stream) {
   try { assert.match(await stream.ended, /auth-required/); } finally { clearTimeout(timeout); stream.abort.abort(); }
 }
 try {
+  await test('认证文件只在版本变化时重读，调用方修改副本不影响缓存', () => {
+    const fixture = openAuthStore(path.join(directory,'file-cache-fixture'));
+    const readFile = fs.readFileSync;
+    let reads = 0;
+    fs.readFileSync = function(file, ...args) {
+      if (file === fixture.file) reads++;
+      return readFile.call(this,file,...args);
+    };
+    try {
+      const view = fixture.read();
+      view.audit.push({action:'修改返回值'});
+      assert.deepEqual(fixture.read().audit,[]);
+      assert.equal(reads,1);
+      fixture.update(data => { data.audit.push({at:new Date(0).toISOString(), actor:'fixture', action:'替换文件', target:''}); });
+      assert.equal(fixture.read().audit[0].action,'替换文件');
+      assert.equal(reads,3);
+    } finally { fs.readFileSync = readFile; }
+  });
   await test('默认关闭，业务可访问，系统管理仍需要登录，游戏账号不变', async () => {
     const status = await request('/api/auth/status');assert.equal(status.data.enabled, false);assert.equal(status.data.initialized, false);
     assert.equal((await request('/')).status, 200);
@@ -78,6 +98,20 @@ try {
     admin = await login('admin');
     assert.equal((await request('/api/system/users', { session: admin })).data.users.length, 1);
   });
+  await test('登录保护关闭时仍校验已登录写操作，撤销会话不能按访客继续写', async () => {
+    const route = '/api/accounts/active', body = { id: 'fixture', confirm: true };
+    assert.equal((await request('/api/auth/status')).data.enabled, false);
+    const source = await request(route, { method: 'POST', session: admin, origin: 'http://other.invalid', body });
+    assert.equal(source.status, 403);
+    assert.match(source.data.error, /请求来源不匹配/);
+    const csrf = await request(route, { method: 'POST', session: admin, csrf: false, body });
+    assert.equal(csrf.status, 403);
+    assert.match(csrf.data.error, /登录校验已失效/);
+    const expired = await login('admin');
+    assert.equal((await request('/api/auth/logout', { method: 'POST', session: expired, body: {} })).status, 200);
+    assert.equal((await request(route, { method: 'POST', session: expired, body })).status, 401);
+    assert.equal((await request(route, { method: 'POST', body })).status, 200);
+  });
   await test('开启即时生效，已建立匿名日志流关闭', async () => {
     const anonymous = await stream();
     assert.equal((await request('/api/system/settings', { method: 'POST', session: admin, body: { enabled: true } })).status, 200);
@@ -102,7 +136,6 @@ try {
     assert.equal((await request('/api/accounts', { session: admin })).status, 200);
     const added = await request('/api/system/users', { method: 'POST', session: admin, body: { username: 'member', displayName: '测试用户', password, role: 'member' } });
     assert.equal(added.status, 201); member = await login('member');
-    const { createAccountOwnership } = await import('../src/account-ownership.mjs');
     createAccountOwnership(directory).bindLegacy('fixture', member.id);
     assert.equal((await request('/api/accounts', { session: member })).status, 200);
     assert.equal((await request('/api/system/users', { session: member })).status, 403);
@@ -201,6 +234,36 @@ try {
       now += 12 * 3600000 + 1;assert.equal((await request('/api/accounts', { target, session: s })).status, 401);
       assert.equal((await request('/api/accounts', { target, session: admin })).status, 401);
     } finally { auth.close();server.closeAllConnections();await new Promise(resolve => server.close(resolve)); }
+  });
+  await test('延迟授权绑定到发起设备，退出只撤销该会话', async () => {
+    const auth = createSystemAuth(directory), captures = [], revoked = [];
+    const server = http.createServer((req, res) => {
+      void auth.intercept(req, res).then(done => {
+        if (done) return;
+        return auth.run(req, res, () => {
+          const permit = auth.captureSession();
+          const index = captures.push(permit) - 1;
+          permit.onRevoke(() => revoked.push(index));
+          res.end('ok');
+        });
+      }).catch(error => auth.reject(req, res, error));
+    });
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const target = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const a = await login('admin', target, true), b = await login('admin', target, true);
+      for (const session of [a, b])
+        assert.equal((await request('/fixture-auth-task', { method: 'POST', target, origin: target, session, body: {} })).status, 200);
+      assert.equal(captures[0].owner, captures[1].owner);
+      assert.notEqual(captures[0].key, captures[1].key);
+      assert.equal((await request('/api/auth/logout', { method: 'POST', target, origin: target, session: a, body: {} })).status, 200);
+      assert.throws(captures[0].check, { status: 401 });
+      assert.doesNotThrow(captures[1].check);
+      assert.deepEqual(revoked, [0]);
+      auth.close();
+      assert.throws(captures[1].check, { status: 401 });
+      assert.deepEqual(revoked, [0, 1]);
+    } finally { auth.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   });
   await test('记住密码跨认证实例有效，退出及取消记住可撤销，期限绝对到期', async () => {
     let now = Date.now(), auth = createSystemAuth(directory, {now:() => now});

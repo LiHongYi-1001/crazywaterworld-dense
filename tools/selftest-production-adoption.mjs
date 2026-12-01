@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createUsageLedger, defaultSettings, validateSettings } from '../src/automation-settings.mjs';
-import { planWorld, runWorld } from '../src/world.mjs';
+import { planManualResidentOrder, planWorld, runWorld } from '../src/world.mjs';
+import { residentProductionDetail } from '../src/production-snapshot.mjs';
 import { createProductionTiming } from '../src/production-timing.mjs';
 import { readProductionBonusAudit } from '../src/production-bonus-audit.mjs';
 import { factoryPriorityDeferral, productionAdvice } from '../src/production-dispatch.mjs';
@@ -69,6 +70,40 @@ function fixture() {
   const queued=()=>plan().actions.filter(step=>step.request==='StartFactoryProduceRequest');
   return {recipes,config,settings,building,survey,stock,plan,queued};
 }
+test('居民缺料详情按订单身份复用实际排程，队列中的缺料18分钟后齐套', () => {
+  const {config,settings,survey,building} = fixture();
+  Object.assign(settings.factory,{demandPriority:['resident'],cooperateNative:false,demandFirst:true,produce:true,keepStock:0});
+  Object.assign(settings.resident,{enabled:true,reroll:false,minExp:0,skipCrops:false});
+  const order = {workerName:'测试居民',index:5,orderKey:'resident-fixture-5',requirements:[{id:'高级丙',num:1}]};
+  survey.orders = [order]; survey.autoProduceForever = false;
+  building.factory.autoProductId = '';
+  building.factory.factoryQ = [{idx:0,productId:'高级丙',finishTime:1180}];
+  const plan = planWorld(survey,{config,settings,enabled:key=>['startProduce','finishOrder'].includes(key),jointPreview:true});
+  const {decision} = planManualResidentOrder(survey,order,{config,settings});
+  const inspect = (target=order) => residentProductionDetail(survey,target,decision,plan,settings,id=>id);
+  const detail = inspect();
+  assert.equal(detail.readyAt-detail.snapshotTime,1080);
+  assert.deepEqual(detail.sources.map(s=>[s.buildingId,s.id,s.status,s.quantity]),[['1材料厂','高级丙','在产',1]]);
+  assert.equal(inspect({...order,orderKey:'replacement'}).readyAt,null,'相同槽位、不同身份不能借用旧排程时间');
+  plan.jointProduction.canShowTiming = false;
+  assert.equal(inspect().readyAt,null);
+  assert.match(inspect().reason,/待核对/);
+});
+test('无订单时同厂两个常规补库品可排在长作业后面的空位', () => {
+  const f=fixture();
+  f.recipes.forEach((recipe,index)=>{recipe.produceTime=300+index*90;});
+  Object.assign(f.settings.factory,{enabled:true,produce:true,keepStock:2,demandFirst:true,cooperateNative:false,demandPriority:['factory']});
+  Object.assign(f.survey,{autoProduceForever:false,factorySlots:5});
+  f.building.factory.autoProductId='';
+  f.building.factory.factoryQ=[{idx:0,productId:'高级丙',finishTime:3700}];
+  for (const [id,num] of [['高级丙',50],['低级甲',1],['低级乙',1]]) f.stock.set(id,num);
+  const plan=planWorld(f.survey,{config:f.config,settings:f.settings,enabled:kind=>kind==='startProduce',jointPreview:true});
+  assert.deepEqual(plan.jointProduction.timeline.map(job=>[job.kind,job.itemId]),[['restock','低级甲'],['restock','低级乙']]);
+  assert.deepEqual(plan.actions.map(action=>[action.request,action.body.productId]),[
+    ['StartFactoryProduceRequest','低级甲'],['StartFactoryProduceRequest','低级乙'],
+  ]);
+  assert.deepEqual(f.building.factory.factoryQ,[{idx:0,productId:'高级丙',finishTime:3700}]);
+});
 test('老设置接受新增缺省，补库跨过触发线继续到目标，游戏原生工厂保留自身队列', () => {
   const f = fixture(), rule = { buildingId:f.building.buildingId, productId:'高级丙', trigger:0, target:4 };
   f.survey.player = { ...f.survey.player, worldId:2002001001, playerId:100 };
@@ -283,6 +318,19 @@ test('同厂实测覆盖全局公式，原生满仓换产不阻断联合计划',
   assert(result.timeline.some(job=>job.itemId==='高级丙'));
   assert(result.notes.some(note=>note.includes('原生补货')));
 });
+test('投喂待确认只在命中候选配方或需求时暂停估算工期', () => {
+  const f = fixture();
+  const timing = createProductionTiming({ config:f.config, ...f.survey.productionTiming, serverNow:100 });
+  const orders = [{ source:'cargo', requirements:[{ id:'高级丙', num:1 }] }];
+  const reason = '海兽培育投喂材料待确认';
+  const preview = material => productionAdvice(f.survey, f.recipes, orders, f.settings, timing, f.config,
+    { preview:true, pendingPetMaterials:new Map([[material,reason]]) });
+  const blocked = preview('原料');
+  assert.equal(blocked.status,'incomplete');
+  assert.deepEqual(blocked.timeline,[]);
+  assert.deepEqual(blocked.reasons,[reason]);
+  assert(preview('无关材料').timeline.some(job => job.itemId === '高级丙'));
+});
 test('工厂升级期间已解锁需求参与拟排和计算，下一级配方等待升级', () => {
   const f=fixture();
   f.building.buildStartTime=50;f.building.buildFinishTime=1200;
@@ -312,6 +360,55 @@ test('联合排产只读结果提供逐单缺口、批次用料和耗时依据',
   f.building.level = 2;
   assert.match(get().skipped[0].reason, /等级|高级丙/);
   assert.equal(f.building.factory.factoryQ.length, 0);
+});
+test('订单公共缺口单列，缺料单旁的现货单仍可齐套', () => {
+  const settings = defaultSettings();
+  Object.assign(settings.factory,{produce:false,keepStock:0,demandPriority:['resident']});
+  settings.resident.enabled = true;
+  const survey = {serverNow:100,stock:new Map([['现货',1]]),stockCap:50,factories:[],buildings:[]};
+  const records = [
+    {source:'resident',label:'缺木材单',requirements:[{id:'现货',num:1},{id:'木材',num:3}]},
+    {source:'resident',label:'现货单',requirements:[{id:'现货',num:1}]},
+  ];
+  const plan = productionAdvice(survey,[],records,settings,{},{tables:{ItemCfg:{data:[{id:'木材',type:'原料'}]}}},{preview:true});
+  assert.deepEqual(plan.orders[1].shortage,[]);
+  assert.equal(plan.orders[1].completedAt,0);
+  assert.equal(plan.orders[0].completedAt,null);
+  assert.equal(plan.orders[0].blocks.find(row=>row.itemId==='木材').kind,'gathering');
+  assert(plan.blockedOrders.some(row=>row.itemId==='木材' && !row.orderId));
+});
+test('资源页本轮计划保留可交现货单，同时显示另一单待采集', () => {
+  const f=fixture();
+  Object.assign(f.settings.factory,{demandPriority:['resident'],keepStock:0,cooperateNative:false});
+  f.config.tables.ItemCfg={data:[{id:'塑料',type:'原料'}]};
+  f.survey.orders=[
+    {index:1,workerName:'现货',requirements:[{id:'低级甲',num:1}]},
+    {index:2,workerName:'待补',requirements:[{id:'塑料',num:3}]},
+  ];
+  const plan=planWorld(f.survey,{config:f.config,settings:f.settings,jointPreview:true,
+    enabled:kind=>['startProduce','finishOrder'].includes(kind)});
+  assert.equal(plan.jointProduction.orders.find(row=>row.label.includes('现货')).completedAt,0);
+  assert.equal(plan.jointProduction.orders.find(row=>row.label.includes('待补')).blocks[0].kind,'gathering');
+  assert.deepEqual(plan.actions.filter(row=>row.kind==='finishOrder').map(row=>row.body.index),[1]);
+});
+test('待采集只用实料排可行批次，单批超仓和在途争用保留明确状态', () => {
+  const recipe = {id:'面包',itemId:'面包',outputQuantity:1,inputs:[{itemId:'塑料',quantity:30}],machineIds:['厂'],durationSeconds:60};
+  const orders = ['甲','乙'].map(id=>({id,requirements:[{itemId:'面包',quantity:1}]}));
+  const input = {complete:true,inventory:[{itemId:'塑料',quantity:50}],incoming:[],machines:[{id:'厂',availableAt:0}],
+    recipes:[recipe],orders,gatherableItemIds:['塑料'],rawMaterialCap:50};
+  const solve = model => optimizeProductionSchedule(model,{diagnoseOrders:true});
+  const plan = solve(input);
+  assert.equal(plan.status,'incomplete');
+  assert.equal(plan.timeline.length,1);
+  assert.deepEqual(plan.orderCompletions.map(row=>[row.orderId,row.completedAt]),[['甲',60]]);
+  assert.equal(plan.orderShortages.find(row=>row.orderId==='乙' && row.kind==='gathering').missingQuantity,10);
+  const oversized = solve({...input,recipes:[{...recipe,inputs:[{itemId:'塑料',quantity:51}]}]});
+  assert.equal(oversized.status,'infeasible');
+  assert.match(oversized.orderShortages[0].reason,/单批配方用量超过/);
+  const shared = solve({...input,inventory:[],recipes:[],incoming:[{itemId:'面包',quantity:1,readyAt:60}]});
+  assert.equal(shared.blockedOrders[0].missingQuantity,1);
+  assert.deepEqual(shared.orderShortages,[]);
+  assert.deepEqual(shared.orderCompletions,[]);
 });
 test('工厂技能及专属皮肤先并入提速，再扣减时，全厂皮肤按回包只计一次', () => {
   const config = { tables:{

@@ -1,7 +1,7 @@
-import {fleetRecordReason} from './fleet-availability.mjs';
+import {fleetRecordReason,readFleetPlanRecords} from './fleet-availability.mjs';
 import { inDailyWindows, nextDailyWindowStart } from './daily-time-windows.mjs';
-import { recordsInWorld, settleFleetSnapshot, treasureDeparture } from './fleet-settlement.mjs';
-import { fleetRepairMinutes, fleetSpeedOrigin, planFleetSpeed, runFleetSpeed, sameFleetSpeed, watchFleetSpeed } from './fleet-speed.mjs';
+import { readFleetSettlementRecords, recordsInWorld, settleFleetSnapshot, treasureDeparture } from './fleet-settlement.mjs';
+import { fleetRepairMinutes, fleetSpeedKeySelection, fleetSpeedOrigin, planFleetSpeed, runFleetSpeed, sameFleetSpeed, watchFleetSpeed } from './fleet-speed.mjs';
 // 万吨巨轮：读取实际状态后规划，派遣前再次核对；保存设置和预览均不发送游戏动作。
 import { treasureRewardFilter } from './treasure-reward-filter.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
@@ -78,7 +78,7 @@ function repeatFollowRecord(keys, snapshot, target, fleet, p) {
 function rememberFollow(ledger, snapshot, target, buildingId, record) {
   if (!target || !confirmedFollow(record) || !sameFollowShip(record, snapshot, target)) return;
   const { worldId } = snapshot, { uid } = target;
-  const key = treasureFollowKey(worldId, uid, buildingId), existing = ledger.keyRecords()[key];
+  const key = treasureFollowKey(worldId, uid, buildingId), existing = ledger.keyRecord(key);
   const details = { ...record.details, kind: 'treasureFollow', worldId, uid, buildingId };
   if (existing?.confirmed) {
     if (!sameFollowShip(existing, snapshot, target) || existing.details.followPlayerId !== details.followPlayerId || existing.details.followName !== details.followName)
@@ -397,6 +397,13 @@ function planTreasureSpeed(snapshot, config, settings, fleet, target, keys, used
   return { step: { ...step, label: fleetName(fleet.buildingId) + label } };
 }
 
+export function readTreasurePlanRecords(ledger, snapshot, settings) {
+  if (snapshot.reason || !treasureAutomationEnabled(settings) || !treasureCheckWindow(settings.treasure, snapshot.now).open) return {};
+  const { kinds, prefixes } = fleetSpeedKeySelection(snapshot);
+  return readFleetPlanRecords(ledger, snapshot.worldId, settings.treasure.fleetIds,
+    { kinds, prefixes:[...prefixes, 'treasureFollow:' + snapshot.worldId + ':'] });
+}
+
 export function planTreasureLoot(snapshot, config, settings, { usage = { counters: {} }, keys = {}, pendingFuel = 0,
   pendingDiamonds = 0, reservedFleetIds = [], unavailableFleets = {}, unavailableRepairSpeedFleets = unavailableFleets } = {}) {
   keys=recordsInWorld(keys,snapshot.worldId);
@@ -590,7 +597,7 @@ export function planTreasureLoot(snapshot, config, settings, { usage = { counter
 
 function reconcileKeys(snapshot, ledger, baseline) {
   if (snapshot.reason || !ledger?.keyRecords || !ledger.resolveKey) return;
-  for (const [key, record] of Object.entries(ledger.keyRecords())) {
+  for (const [key, record] of Object.entries(ledger.keyRecords({ prefixes:['treasure:', 'treasureFollow:'] }))) {
     const followed = /^treasureFollow:(\d+):(\d+):(\d+)$/.exec(key);
     if (followed && Number(followed[1]) === snapshot.worldId && !snapshot.allUids.includes(Number(followed[2]))) {
       if (record.confirmed) ledger.releaseCompletedKey(key);
@@ -637,17 +644,20 @@ export async function runTreasureLoot(client, protocol, config, player, { getSet
   const results = [];
   let check;
   try {
-    const baseline = ledger.keyRecords();
+    const baseline = readFleetSettlementRecords(ledger, exactAutomationId(player.worldId));
     const snapshot = await readTreasureLoot(client, protocol, config, player, { preferences: getSettings().treasure });
     if (integer(petrolCeiling)) snapshot.fuel = Math.min(snapshot.fuel, petrolCeiling);
     reconcileKeys(snapshot, ledger, baseline);
-    const pendingFuel = () => { const counters = ledger.pendingCounters?.() ?? {}; return (counters.treasurePetrol ?? 0) + (counters.cityWarPetrol ?? 0) + (counters.piratePetrol ?? 0) + (counters.radarPetrol ?? 0) + (counters.worldBossPetrol ?? 0) + (counters.chipMinePetrol ?? 0) + (counters.limitedBossPetrol ?? 0) + (counters.resourceFieldPetrol ?? 0); };
     const planFor = (view, settings) => {
       const unavailable = repairSpeed => Object.fromEntries((settings?.treasure?.fleetIds ?? [])
         .filter(id => !canUseFleet(id, repairSpeed)).map(id => [id, '舰队已预留给其他任务']));
+      const pending = ledger.pendingCounters?.() ?? {};
+      const pendingFuel = (pending.treasurePetrol ?? 0) + (pending.cityWarPetrol ?? 0) + (pending.piratePetrol ?? 0) +
+        (pending.radarPetrol ?? 0) + (pending.worldBossPetrol ?? 0) + (pending.chipMinePetrol ?? 0) +
+        (pending.limitedBossPetrol ?? 0) + (pending.resourceFieldPetrol ?? 0);
       return planTreasureLoot(view, config, settings, {
-        usage: ledger.snapshot(), keys: ledger.keyRecords(), pendingFuel: pendingFuel(),
-        pendingDiamonds: ledger.pendingCounters?.().diamonds ?? 0, reservedFleetIds,
+        usage: ledger.snapshot(), keys: readTreasurePlanRecords(ledger, view, settings), pendingFuel,
+        pendingDiamonds: pending.diamonds ?? 0, reservedFleetIds,
         unavailableFleets: unavailable(false), unavailableRepairSpeedFleets: unavailable(true),
       });
     };
@@ -682,7 +692,7 @@ export async function runTreasureLoot(client, protocol, config, player, { getSet
       const watcher = speed ? watchFleetSpeed(client) : null;
       const speedVersion = watcher?.version, epoch = client.connectionEpoch;
       const fleetVersion = watcher?.fleetVersion(proposed.buildingId);
-      const freshBaseline = ledger.keyRecords();
+      const freshBaseline = readFleetSettlementRecords(ledger, snapshot.worldId);
        const fresh = await readTreasureLoot(client, protocol, config, player, { targetUid: needsTarget && !proposed.fallback ? proposed.targetUid : null, preferences: getSettings().treasure });
       reconcileKeys(fresh, ledger, freshBaseline);
       fresh.fuel = Math.min(fresh.fuel, remainingFuel);
@@ -746,7 +756,7 @@ export async function runTreasureLoot(client, protocol, config, player, { getSet
       const repair = step.kind === 'treasureRepair';
       const limits = repair ? { treasureRepairPetrol: current.treasure.dailyRepairPetrolLimit || undefined } : current.treasure.dailyDispatchLimit > 0 ? { treasureDispatches: current.treasure.dailyDispatchLimit } : {};
       const counters = repair ? { treasureRepairs: 1, treasureRepairPetrol: step.costs[0].num, treasurePetrol: step.costs[0].num } : { treasureDispatches: 1, treasurePetrol: step.costs[0].num };
-      const prior = ledger.keyRecords()[step.uniqueKey];
+      const prior = ledger.keyRecord(step.uniqueKey);
       if (!repair && (isPreviousShip(prior, fresh, target) ||
           canRepeat(prior, fresh.fleets.find(row => row.buildingId === step.buildingId), current.treasure))) ledger.releaseCompletedKey(step.uniqueKey);
       const details = { kind: step.kind, buildingId: step.buildingId, uid: step.targetUid,
@@ -777,7 +787,7 @@ export async function runTreasureLoot(client, protocol, config, player, { getSet
           else if (confirmedFleet.state === 4 && integer(confirmedFleet.repairing?.startTs, details.sentAt))
             ledger.updateKeyDetails(step.uniqueKey, { ...details, repairStart: confirmedFleet.repairing.startTs });
           ledger.confirm(ticket);
-          if (!repair) rememberFollow(ledger, fresh, target, step.buildingId, ledger.keyRecords()[step.uniqueKey]);
+          if (!repair) rememberFollow(ledger, fresh, target, step.buildingId, ledger.keyRecord(step.uniqueKey));
           entry = { step, ok: true, status: 'confirmed', note: repair ? '服务器已确认普通维修，完成后再检查巨轮' : '服务器已确认舰队前往该巨轮' };
         }
         else entry = { step, ok: true, sent: true, status: 'unknown', note: '请求已发送，结果待确认；保留预算并锁定舰队' };

@@ -20,6 +20,11 @@ function refreshSeasonView() {
   const params = new URLSearchParams({ account, view });
   void call('/api/season/view?' + params, undefined, { quiet:true }).then(data => {
     if (!active() || seasonRequest !== request) return;
+    if (view === 'team') {
+      status.textContent = data.status;
+      renderSeasonTeam(data,result,() => active() && seasonRequest === request,refreshSeasonView);
+      return;
+    }
     status.textContent = data.season ? '第 ' + data.season + ' 赛季' : '赛季编号待同步';
     if (view === 'overview') {
       result.append(table(['项目','当前'], [

@@ -73,10 +73,14 @@ assert.equal(merchantTradeStage({expected,before},{...before,cargo:{...cargo,cit
 
 const rankProtocol={RankType:{PLAYER_POWER:1},RankRequest:{},RankResponse:{},PrivateChatListRequest:{},PrivateChatListResponse:{}};
 const picker=await readWorldPlayerChoices({request:async request=>request==='RankRequest'
-  ?{rankData:[{playerId:'124',nickname:'战力榜角色'}],maxPage:3}
-  :{chats:[{peer:{playerId:'125',nickname:'联系人'}}]}},rankProtocol,{},player,()=>true);
+  ?{rankData:[{playerId:'124',nickname:'战力榜角色',rankValue:'9007199254741993'},
+    {playerId:'125',nickname:'战力榜中的联系人',rankValue:800}],maxPage:3}
+  :{chats:[{peer:{playerId:'125',nickname:'联系人'}},{peer:{playerId:'126',nickname:'无战力联系人'}}]}},rankProtocol,{},player,()=>true);
 assert.equal(picker.rankPages,3);
 assert.equal(picker.members.find(row=>row.id==='125').source,'私聊联系人');
+assert.equal(picker.members.find(row=>row.id==='125').power,'800');
+assert.equal(picker.members.find(row=>row.id==='124').power,'9007199254741993');
+assert.equal(picker.members.find(row=>row.id==='126').power,null);
 
 const arena={myself:{id:'123',rankNo:6,power:100},challenges:[{id:'124',rankNo:7,power:110}]};
 const arenaPrefs={dailies:{arenaSweepLower:true,arenaSweepLimit:1}};

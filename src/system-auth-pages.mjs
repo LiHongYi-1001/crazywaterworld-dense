@@ -117,6 +117,9 @@ work($('login'),async()=>{
  message('');submit.textContent='登录中…';
  try {
   await api('/api/auth/login','POST',{username:$('username').value,password:$('password').value,remember:$('remember').checked});
+  try {
+   const notices=new BroadcastChannel('cw-system-identity');notices.postMessage(null);notices.close();
+  } catch { try { localStorage.setItem('cw-system-identity-changed',Date.now()+':'+Math.random()); } catch {} }
   $('password').value='';location.replace(next);
  } finally { submit.textContent='登录'; }
 });
@@ -214,8 +217,8 @@ work($('edit'),async()=>{const body={role:$('edit-role').value,enabled:$('edit-e
 $('cancel-edit').onclick=()=>closeDialog('edit-dialog');
 $('revoke').onclick=async()=>{try{await api('/api/system/users/'+editing+'/revoke','POST',{});closeDialog('edit-dialog');message('该用户全部会话已退出');await load();}catch(e){report(e);}};
 $('delete').onclick=async()=>{if(!confirm('确认删除这个系统用户？不会删除游戏账号。'))return;try{await api('/api/system/users/'+editing,'DELETE',{});closeDialog('edit-dialog');message('用户已删除');await load();}catch(e){report(e);}};
-$('logout').onclick=async()=>{try{await api('/api/auth/logout','POST',{});if(state.enabled){document.body.replaceChildren();location.replace('/login');}else window.systemAuth.changeIdentity();}catch(e){report(e);}};
-work($('password-form'),async()=>{await api('/api/auth/password','POST',{currentPassword:$('current-password').value,password:$('own-password').value});if(state.enabled){document.body.replaceChildren();location.replace('/login?next=%2Fsystem');}else window.systemAuth.changeIdentity();});
+$('logout').onclick=async()=>{try{await api('/api/auth/logout','POST',{});if(state.enabled)window.systemAuth.expire();else window.systemAuth.changeIdentity();}catch(e){report(e);}};
+work($('password-form'),async()=>{await api('/api/auth/password','POST',{currentPassword:$('current-password').value,password:$('own-password').value});if(state.enabled)window.systemAuth.expire(true);else window.systemAuth.changeIdentity();});
 load().catch(e=>message(e.message,true));
 setInterval(async()=>{try{const s=await api('/api/auth/status');if(s.authenticated!==state?.authenticated||s.initialized!==state?.initialized)await load();}catch{/* 下次轮询再次检查认证状态。 */}},5000);
 `;

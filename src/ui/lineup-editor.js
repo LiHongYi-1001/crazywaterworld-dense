@@ -38,6 +38,21 @@ function lineupPortrait(hero, size) {
   return portrait;
 }
 
+function paintLineupHero(card, hero, deployed) {
+  const stats = Number.isSafeInteger(hero.level) && Number.isSafeInteger(hero.star)
+    ? hero.level + '级·' + hero.star + '星' : '等级星级待同步';
+  const portrait = lineupPortrait(hero, 32);
+  if (deployed) {
+    card.classList.add('is-deployed');
+    portrait.append(el('span', 'lineup-hero-deployed', '上阵'));
+  }
+  card.setAttribute('aria-description', stats + (deployed ? '，已上阵' : ''));
+  const name = el('span', 'lineup-hero-name', hero.name);
+  name.title = hero.name;
+  card.append(portrait, name, el('small', 'dim', stats));
+  return portrait;
+}
+
 const lineupPositionKey = ({ x, y }) => `${x},${y}`;
 
 function paintLineupBoard(board, positions, heroPositions, heroes, createSlot) {
@@ -137,8 +152,9 @@ function lineupGuidePanel(data, applyGuide) {
   return panel;
 }
 
-function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEditor) {
-  const editorTitle = fleetEditor?.title ?? (preset ? '编辑阵容' : '新建阵容');
+function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEditor) {
+  const fleetEditor = gameEditor?.fleet;
+  const editorTitle = gameEditor?.title ?? (preset ? '编辑阵容' : '新建阵容');
   const heroes = new Map(data.heroes.map(hero => [hero.heroId, hero]));
   const formations = new Map(data.formations.map(formation => [formation.presetId, formation]));
   const initial = data.formations.find(formation => formation.unlocked);
@@ -198,17 +214,17 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
   const roster = el('div', 'lineup-roster');
   rosterSection.append(rosterTools, roster); editor.append(workspace, rosterSection);
   const name = el('input'); name.required = true; name.maxLength = 60; name.value = stored?.name ?? preset?.name ?? '';
-  const save = component('ui-primary-button'); save.type = 'submit'; save.textContent = fleetEditor ? '保存编队' : '保存阵容'; save.classList.add('lineup-save');
+  const save = component('ui-primary-button'); save.type = 'submit'; save.textContent = gameEditor ? '保存游戏阵容' : '保存阵容'; save.classList.add('lineup-save');
   const cancel = lineupEditorButton('取消'); cancel.onclick = closeLineupEditor;
   const footerActions = el('div', 'lineup-footer-actions'); footerActions.append(save, cancel);
-  if (fleetEditor) shell.footer.classList.add('lineup-fleet-footer');
+  if (gameEditor) shell.footer.classList.add('lineup-fleet-footer');
   else shell.footer.append(lineupEditorField('阵容名称', name));
   shell.footer.append(footerActions);
   const modeButton = lineupEditorButton('推荐阵容');
-  if (!fleetEditor) shell.actions.prepend(modeButton);
+  if (!gameEditor) shell.actions.prepend(modeButton);
 
   function showGuides(open) {
-    if (open && !inGuides) editorScroll = shell.body.scrollTop;
+    if (open && !inGuides) editorScroll = roster.scrollTop;
     inGuides = open;
     shell.title.textContent = open ? '推荐阵容' : editorTitle;
     modeButton.textContent = open ? '返回编辑' : '推荐阵容';
@@ -216,11 +232,12 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
     guides.hidden = !open;
     shell.footer.hidden = open;
     lineupEditorMessage('');
-    shell.body.scrollTop = open ? 0 : editorScroll;
+    if (open) shell.body.scrollTop = 0;
+    else roster.scrollTop = editorScroll;
     shell.title.focus({ preventScroll: true });
   }
 
-  const guides = fleetEditor ? null : lineupGuidePanel(data, entry => {
+  const guides = gameEditor ? null : lineupGuidePanel(data, entry => {
     draft.presetId = entry.draft.presetId;
     draft.heroPositions = structuredClone(entry.draft.heroPositions);
     formation.value = String(draft.presetId);
@@ -292,6 +309,7 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
 
   function paintRoster() {
     const focused = roster.contains(document.activeElement) ? document.activeElement.dataset.hero : null;
+    const scrollTop = roster.scrollTop;
     clear(roster);
     const query = search.value.trim().toLocaleLowerCase();
     const used = new Set(draft.heroPositions.map(slot => slot.heroId));
@@ -300,15 +318,7 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
       const card = el('button', 'lineup-hero'); card.type = 'button'; card.dataset.hero = hero.heroId;
       card.setAttribute('aria-pressed', String(selectedHero === hero.heroId));
       card.setAttribute('aria-label', '选择英雄 ' + hero.name);
-      const deployed = used.has(hero.heroId);
-      const stats = hero.level + '级·' + hero.star + '星';
-      const portrait = lineupPortrait(hero, 32);
-      if (deployed) {
-        card.classList.add('is-deployed');
-        portrait.append(el('span', 'lineup-hero-deployed', '上阵'));
-      }
-      card.setAttribute('aria-description', [stats, deployed ? '已上阵' : ''].filter(Boolean).join('，'));
-      card.append(portrait, el('span', 'lineup-hero-name', hero.name), el('small', 'dim', stats));
+      const portrait = paintLineupHero(card, hero, used.has(hero.heroId));
       draggable(card, hero.heroId, portrait);
       card.onclick = () => {
         if (selectedPosition) return placeHero(hero.heroId, selectedPosition);
@@ -319,10 +329,10 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
       if (focused === hero.heroId) card.focus({ preventScroll: true });
     }
     if (!roster.childElementCount) roster.append(el('p', 'dim lineup-roster-empty', '没有符合条件的英雄'));
+    roster.scrollTop = scrollTop;
   }
 
   function paint() {
-    const scrollTop = shell.body.scrollTop;
     const definition = formations.get(draft.presetId);
     const positions = definition?.positions ?? draft.heroPositions.map(slot => slot.pos);
     paintLineupBoard(board, positions, draft.heroPositions, heroes, (position, placement) => {
@@ -346,7 +356,6 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
     remove.hidden = !draft.heroPositions.some(slot => slot.heroId === selectedHero);
     save.disabled = !definition?.unlocked || !draft.heroPositions.length;
     paintRoster();
-    shell.body.scrollTop = scrollTop;
   }
 
   formation.onchange = () => {
@@ -368,16 +377,16 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
     selectedHero = null;
     lineupEditorMessage(''); paint();
   };
-  search.oninput = career.onchange = paintRoster;
+  search.oninput = career.onchange = () => { roster.scrollTop = 0; paintRoster(); };
   search.onkeydown = event => { if (event.key === 'Enter') event.preventDefault(); };
   shell.form.onsubmit = async event => {
     event.preventDefault();
     if (inGuides || lineupSaving || save.disabled) return;
-    if (!fleetEditor && !name.value.trim()) { lineupEditorMessage('请填写阵容名称', true); name.focus(); return; }
+    if (!gameEditor && !name.value.trim()) { lineupEditorMessage('请填写阵容名称', true); name.focus(); return; }
     save.disabled = cancel.disabled = shell.close.disabled = modeButton.disabled = name.disabled = true;
     shell.body.inert = true;
-    lineupEditorMessage(fleetEditor ? '正在保存编队…' : '正在保存阵容…');
-    if (fleetEditor) await fleetEditor.save({ presetId:draft.presetId, heroPositions:draft.heroPositions });
+    lineupEditorMessage(gameEditor ? '正在保存游戏阵容…' : '正在保存阵容…');
+    if (gameEditor) await gameEditor.save({ ...draft, petUid:fleetEditor ? '0' : pet.value });
     else await writeLineup('save', { id: preset?.id, name: name.value.trim(),
       formation: { ...draft, petUid: pet.value } }, '已保存阵容');
     cancel.disabled = shell.close.disabled = modeButton.disabled = name.disabled = false;
@@ -393,10 +402,11 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, fleetEdi
     shell.title.focus({ preventScroll: true });
   }
   paint();
+  if (!inGuides) roster.scrollTop = editorScroll;
   if (stored && !startInGuides) lineupEditorMessage('已恢复未保存草稿');
   return () => {
     const formation = { ...draft, petUid: pet.value };
     if (name.value === (preset?.name ?? '') && JSON.stringify(formation) === JSON.stringify(initialFormation)) return null;
-    return { name: name.value, formation, scrollTop: inGuides ? editorScroll : shell.body.scrollTop };
+    return { name: name.value, formation, scrollTop: inGuides ? editorScroll : roster.scrollTop };
   };
 }

@@ -47,7 +47,7 @@ export async function serviceCatcherPhysics(client,config,ctx){
  const beforeSend=()=>{if(!allowed()||dayOf(clock(client))!==day||digest(currentWindow())!==digest(event))throw Object.assign(Error('捞月开局已撤销'),{notSent:true});return true;};
  try{
   const reply=await client.request('CatcherStartRequest',action.body,'CatcherStartResponse',15000,{beforeSend}),scene=createCatcherScene(config,action.body.stage,reply.rewardItem,seed),result=solveCatcherScene(scene);replayCatcherScene(scene,result);
-  const details={...ledger.keyRecords()[newKey].details,phase:'playing',scene,result,startedAtMs:Date.now()+(client.serverClockOffsetMs||0)};ledger.updateKeyDetails(newKey,details);owners.set(client,{key:newKey,socket:client.socket});
+  const details={...ledger.keyRecord(newKey).details,phase:'playing',scene,result,startedAtMs:Date.now()+(client.serverClockOffsetMs||0)};ledger.updateKeyDetails(newKey,details);owners.set(client,{key:newKey,socket:client.socket});
   const state=await read(client,'CatcherInfo',{activityId:automationWireId(event.id)});if(state.currentStage!==action.body.stage||await itemBalance(client,'活动26中秋_捞月钩')!==action.stock-1)throw Error('物理新局或捞月钩实际扣减未确认');ledger.confirm(ticket);
   return serviceCatcherPhysics(client,config,{...ctx,finishOnly:true,expectedKey:newKey});
  }catch(error){const rejected=error.notSent||error.prompt&&error.request==='CatcherStartRequest';if(rejected)ledger.cancel(ticket);report({label:label.label,ok:false,status:rejected?'rejected':'unknown',error:error.message});return true;}

@@ -107,6 +107,23 @@ export async function testResidentHttp(app) {
   assert(updated.data.factoryDay);
   stockCount--;
 
+  const materialsRoute = row => 'world/order/materials?index=' + row.index + '&orderKey=' + encodeURIComponent(row.orderKey);
+  stockCount = 0;
+  reads.length = 0;
+  const missing = await request(materialsRoute(second));
+  assert.equal(missing.status,200,missing.data.error);
+  assert.equal(missing.data.orderKey,second.orderKey);
+  assert.equal(missing.data.status,'missing');
+  assert.deepEqual(missing.data.materials.map(r => [r.id,r.required,r.available,r.reserved,r.shortage]),[['烤鱼',3,0,0,3]]);
+  assert.equal(missing.data.readyAt,null);
+  assert(missing.data.reason);
+  assert.equal(reads.filter(name => name === 'AllItemRequest').length,1,'单笔齐料时间、缺口与预留来自同一库存');
+  for (const name of ['AppointInfoRequest','AntiqueAttrSummaryRequest','AllAntiqueRequest','EnvSkinListRequest','MyFleetsRequest']) assert(!reads.includes(name));
+  for (const name of ['orders','timeline','factoryDay','factoryPlan','bonusAudit','materialRecipes']) assert(!(name in missing.data));
+  stockCount = 3;
+  assert.equal((await request(materialsRoute(second))).data.status,'ready','库存变化后详情重新核对');
+  assert.deepEqual(writes,[],'查看缺料没有提交订单，也不实际排产');
+
   const startRead = () => {
     const block = { enter: gate(), release: gate() };
     onNextRead = block;
@@ -141,6 +158,7 @@ export async function testResidentHttp(app) {
   assert.equal((await submit(second)).status, 400, '已提交的同一把 key 即使状态推送未到也不能重放');
 
   orders[0] = { ...orders[0], textId: 99 };
+  assert.equal((await request(materialsRoute(first))).status,400,'同一槽位的新订单不能使用旧订单的排产详情');
   assert.equal((await submit(first)).status, 400, '同槽已换一份需求相同的订单，不可使用旧 key');
   const refreshed = await request('world');
   const current = refreshed.data.orders[0];

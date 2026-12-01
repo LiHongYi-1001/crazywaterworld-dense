@@ -18,10 +18,24 @@ const { loadAutomationSettings, saveAutomationSettings, settingsFile } = await i
 const { createConsole } = await import('../src/server.mjs');
 const connected = new Set();let connects = 0;
 Object.defineProperty(GameClient.prototype, 'connected', { get() { return connected.has(this); } });
-GameClient.prototype.connect = async function () { connects++;connected.add(this);return { playerInfo: { playerId: 10000 + connects, worldId: 9001, level: 5 } }; };
+const backupBirthWorld = 9008;
+const backupRoleId = '9007199254740997';
+const backupCredentialId = 'backup-test';
+GameClient.prototype.connect = async function (login) {
+  connects++;
+  connected.add(this);
+  this.fixtureBackupRole = [backupCredentialId, 'backup-role-other-channel'].includes(login?.eworldParams?.openId);
+  return { playerInfo:this.fixtureBackupRole
+    ? { playerId:backupRoleId, bornWorldId:backupBirthWorld, worldId:9009, level:5 }
+    : { playerId:10000 + connects, worldId:9001, level:5 } };
+};
 GameClient.prototype.send = () => {};
-GameClient.prototype.request = async name => ({ EmailBoxRequest: { email: [] },
-  OnWaterRequest: { building: [] }, AllItemRequest: { items: [] } })[name] ?? {};
+GameClient.prototype.request = async function (name) {
+  if (name === 'GameWorldListRequest' && this.fixtureBackupRole) return { recentWorlds:[{
+    worldId:backupBirthWorld, roleInfo:{ id:backupRoleId, worldId:9009, level:5, nickname:'隔离核验角色' },
+  }] };
+  return ({ EmailBoxRequest:{ email:[] }, OnWaterRequest:{ building:[] }, AllItemRequest:{ items:[] } })[name] ?? {};
+};
 GameClient.prototype.sendWatch = async () => ({});
 GameClient.prototype.stop = function () { connected.delete(this);this.stopping = true; };
 const tasks = Object.fromEntries(automationTasks.map(task => [task.key, task.key === 'mail']));
@@ -33,7 +47,20 @@ saveStore({ version: 1, activeId: 'legacy', accounts: [game('legacy', '既有账
 const ownership = createAccountOwnership(directory, loadStore().accounts);
 const alphaId = openAuthStore(directory).read().users[0].id;
 ownership.bindLegacy('legacy', alphaId);
-const app = createConsole({ port: 0 });const base = await app.listen();
+let nextScanFixtureId = 0;
+function scanner(source, openId) {
+  const state = { id:'ownership-scan-' + ++nextScanFixtureId, phase:'cancelled', expiresAt:Date.now() + 60_000 };
+  return {
+    status:() => ({ ...state }),
+    async start() { state.phase = 'captured'; return this.status(); },
+    takeCredential:() => ({ ...game(openId), source }),
+    async cancel() { state.phase = 'cancelled'; },
+    async close() { state.phase = 'cancelled'; },
+  };
+}
+const app = createConsole({ port:0, alipayLoginFactory:() => scanner('alipay', backupCredentialId),
+  wechatLoginFactory:() => scanner('wechat', 'backup-role-other-channel') });
+const base = await app.listen();
 let alpha, beta, passed = 0;
 async function req(route, { actor, method = 'GET', body } = {}) {
   const headers = { origin: base, 'content-type': 'application/json' };
@@ -47,6 +74,25 @@ async function login(username) {
   return { id: r.data.user.id, csrf: r.data.csrf, cookie: r.headers.get('set-cookie').split(';')[0] };
 }
 async function importGames(actor, accounts) { return req('/api/accounts/import', { actor, method: 'POST', body: { confirm: true, backup: { version: 1, accounts } } }); }
+function seedOwned(owner, accounts) {
+  const store = loadStore();
+  ownership.claim(accounts.map(account => account.id), owner, store.accounts, { accounts });
+  store.accounts.push(...accounts);
+  saveStore(store);
+}
+async function scanRoles(actor, channel) {
+  const prefix = '/api/accounts/' + channel + '-login/';
+  const started = await req(prefix + 'start', { actor, method:'POST', body:{ confirm:true } });
+  assert.equal(started.status,200,JSON.stringify(started.data));
+  const id = started.data.id;
+  for (let tries = 0; tries < 100; tries++) {
+    const status = await req(prefix + 'status?id=' + id, { actor });
+    assert.equal(status.status,200,JSON.stringify(status.data));
+    if (status.data.phase === 'captured') return { id, prefix, ...status.data };
+    await sleep(10);
+  }
+  assert.fail('扫码角色没有完成离线核验');
+}
 const ids = async actor => (await req('/api/accounts', { actor })).data.accounts.map(a => a.id);
 async function test(label, fn) { await fn();passed++;console.log('通过：' + label); }
 async function until(fn, label) { for(let i=0;i<240;i++){if(fn())return;await sleep(50);}assert.fail(label); }
@@ -55,9 +101,9 @@ try {
   const user = await req('/api/system/users', { actor: alpha, method: 'POST', body: { username: 'beta', displayName: '测试乙', role: 'member', password } });assert.equal(user.status, 201);beta = await login('beta');
   await test('既有账号绑定管理员，一名系统用户可添加多个游戏账号，访客独立', async () => {
     assert.deepEqual(await ids(alpha), ['legacy']);assert.deepEqual(await ids(beta), []);assert.deepEqual(await ids(), []);
-    assert.equal((await importGames(alpha, [game('a1'), game('a2')])).status, 200);
-    assert.equal((await importGames(beta, [game('b1'), game('b2')])).status, 200);
-    assert.equal((await importGames(undefined, [game('guest1')])).status, 200);
+    seedOwned(alpha.id, [game('a1'), game('a2')]);
+    seedOwned(beta.id, [game('b1'), game('b2')]);
+    seedOwned(GUEST_OWNER, [game('guest1')]);
     assert.deepEqual(await ids(alpha), ['legacy','a1','a2']);assert.deepEqual(await ids(beta), ['b1','b2']);assert.deepEqual(await ids(), ['guest1']);
     assert.equal(ownership.ownerOf('guest1'), GUEST_OWNER);assert.equal(ownership.ownerOf('a1'), alpha.id);assert.equal(ownership.ownerOf('b1'), beta.id);
   });
@@ -100,6 +146,9 @@ try {
     assert.equal((await req('/api/accounts/phone-login/save',{actor:beta,method:'POST',body:{confirm:true,id:'foreign-pending'}})).status,403);
     assert.equal((await req('/api/accounts/phone-login/cancel',{actor:beta,method:'POST',body:{id:'foreign-pending'}})).status,403);
     assert.equal((await req('/api/capture/stop',{actor:beta,method:'POST',body:{confirm:true}})).status,403);
+    for (const actor of [alpha,beta,undefined])
+      assert.equal((await req('/api/capture/start',{actor,method:'POST',body:{confirm:true}})).status,403);
+    assert.equal(connects,0);
   });
   await test('礼包核对不登录，兑换入口校验清单与当前草稿一致', async () => {
     const start = connects, payload = {accounts:['a1'],codes:'已核对码'};
@@ -204,6 +253,19 @@ try {
     } finally {fs.writeFileSync(ownership.file,saved);}
     assert.deepEqual(await ids(beta),['b1','b2']);
   });
+  await test('归属文件缺单条时角色不可见，其他角色和显式访客继续可用', async () => {
+    const saved = fs.readFileSync(ownership.file);
+    try {
+      const partial = JSON.parse(saved);
+      delete partial.owners.b2;
+      fs.writeFileSync(ownership.file,JSON.stringify(partial));
+      assert.deepEqual(await ids(beta), ['b1']);
+      assert.deepEqual(await ids(), ['guest1']);
+      assert.equal((await req('/api/accounts/credential?account=b2&reveal=1',{actor:beta})).status,403);
+      assert.equal((await req('/api/accounts/credential?account=b2&reveal=1')).status,403);
+      assert.equal((await importGames(beta,[game('b2')])).status,403);
+    } finally { fs.writeFileSync(ownership.file,saved); }
+  });
   await test('账号备份支持勾选及配置预览，跨用户受限，已有配置须单独确认', async () => {
     const post = (route, body, actor = alpha) => req('/api/accounts/'+route,{actor,method:'POST',body});
     const subset = await post('export',{ids:['a1'],includeSettings:true});
@@ -216,8 +278,12 @@ try {
     assert.equal(plain.status,200);
     assert(plain.data.accounts.every(account=>!account.settings));
     backup.accounts[0].settings.settings.loop.everySeconds=97;
-    const newId='alipay:backup-test';
-    backup.accounts.push({...game('backup-test'),id:newId,source:'alipay',settings:structuredClone(backup.accounts[0].settings)});
+    const newId='alipay:' + backupCredentialId;
+    const newRole=game(backupCredentialId,'待核对备份角色');
+    newRole.login.worldId=backupBirthWorld;
+    newRole.login.eworldParams.token='unverified-backup-token-only';
+    newRole.login.eworldParams.sign='unverified-backup-sign-only';
+    backup.accounts.push({...newRole,id:newId,source:'alipay',settings:structuredClone(backup.accounts[0].settings)});
     const before=loadAutomationSettings('a1'), accountFile=fs.readFileSync(path.join(directory,'accounts.json'),'utf8');
     const preview = () => post('import',{preview:true,backup});
     const apply = (token,restoreIds=[]) => post('import',{confirm:true,backup,previewToken:token,restoreIds});
@@ -229,18 +295,94 @@ try {
     assert.equal(loadAutomationSettings(newId).revision,0);
     assert.equal((await post('import',{preview:true,backup},beta)).status,403);
     assert.equal((await post('import',{confirm:true,backup})).status,400);
-    assert.deepEqual((await apply(first.data.previewToken)).data,{added:1,skipped:1,settingsRestored:1});
+    assert.deepEqual((await apply(first.data.previewToken)).data,{added:1,skipped:1,settingsRestored:0});
     assert.equal(loadAutomationSettings('a1').revision,before.revision);
+    assert.equal(loadAutomationSettings(newId).revision,0);
+    assert.equal(ownership.ownerOf(newId),null);
+    assert.equal(loadStore().accounts.some(row=>row.id===newId),false);
+    assert.doesNotMatch(fs.readFileSync(path.join(directory,'accounts.json'),'utf8'),/unverified-backup-(token|sign)/);
+    assert((await req('/api/accounts',{actor:alpha})).data.pendingAccounts.some(row=>row.label===newRole.label));
+    assert(!(await req('/api/accounts',{actor:beta})).data.pendingAccounts.some(row=>row.label===newRole.label));
+    assert.equal((await req('/api/accounts/credential?account='+newId+'&reveal=1',{actor:alpha})).status,403);
+    assert.equal((await importGames(beta,[{...newRole,id:newId,source:'alipay'}])).status,200);
+    const verified = await scanRoles(alpha,'alipay');
+    assert.equal(verified.roles.length,1);
+    const reply = await req(verified.prefix+'save', { actor:alpha, method:'POST',
+      body:{ confirm:true,id:verified.id,role:verified.roles[0].id } });
+    assert.equal(reply.status,200,JSON.stringify(reply.data));
     assert.equal(loadAutomationSettings(newId).settings.loop.everySeconds,97);
     assert.equal(ownership.ownerOf(newId),alpha.id);
     assert.equal(loadStore().accounts.find(row=>row.id===newId).source,'alipay');
-    assert.equal(loadStore().accounts.find(row=>row.id===newId).automation.paused,true);
+    assert.equal(loadStore().accounts.find(row=>row.id===newId).roleId,backupRoleId);
+    assert.equal(loadStore().accounts.find(row=>row.id===newId).login.eworldParams.token,'fixture-token');
+    assert.equal((await importGames(beta,[{...newRole,id:newId,source:'alipay'}])).status,403);
     const stale = await preview();
     saveAutomationSettings('a1',before.settings,{revision:before.revision});
     assert.equal((await apply(stale.data.previewToken,['a1'])).status,400);
     const fresh = await preview();
     assert.deepEqual((await apply(fresh.data.previewToken,['a1'])).data,{added:0,skipped:2,settingsRestored:1});
     assert.equal(loadAutomationSettings('a1').settings.loop.everySeconds,97);
+  });
+  await test('服务端回包确认同一真实角色时禁止异主跨渠道登记', async () => {
+    const conflicted = await scanRoles(beta,'wechat');
+    assert.deepEqual(conflicted.roles,[]);
+    assert.doesNotMatch(JSON.stringify(conflicted),/隔离核验角色|fixture-token|fixture-sign/);
+    assert.equal(ownership.ownerOf('backup-role-other-channel'),null);
+    assert.equal(loadStore().accounts.some(row=>row.id==='backup-role-other-channel'),false);
+  });
+  await test('已确认角色的归属缺失或与身份索引冲突时，既不自动转移也不影响其他角色', async () => {
+    const id = 'alipay:' + backupCredentialId;
+    const proof = { roleId:backupRoleId, bornWorldId:String(backupBirthWorld) };
+    assert.deepEqual(ownership.confirmedRoleOf(id),proof);
+    const saved = fs.readFileSync(ownership.file);
+    try {
+      for (const wrongOwner of [undefined,beta.id]) {
+        const partial = JSON.parse(saved);
+        if (wrongOwner) partial.owners[id] = wrongOwner;
+        else delete partial.owners[id];
+        fs.writeFileSync(ownership.file,JSON.stringify(partial));
+        assert.equal(ownership.confirmedRoleOf(id),null);
+        assert.throws(()=>ownership.roleAccount(proof,beta.id),{status:403});
+        assert.throws(()=>ownership.roleAccount(proof,alpha.id),{status:403});
+        assert.deepEqual(await ids(alpha),['a1','a2']);
+        assert.deepEqual(await ids(beta),['b1','b2']);
+        assert.deepEqual(await ids(),['guest1']);
+      }
+    } finally { fs.writeFileSync(ownership.file,saved); }
+  });
+  await test('重新连接回包必须匹配已保存身份，旧档案没有角色编号时也适用', async () => {
+    const id = 'alipay:' + backupCredentialId;
+    const originalStore = loadStore(), legacy = structuredClone(originalStore);
+    delete legacy.accounts.find(row=>row.id===id).roleId;
+    saveStore(legacy);
+    const connect = GameClient.prototype.connect, send = GameClient.prototype.send;
+    const rejected = [];
+    try {
+      let changedPlayer;
+      GameClient.prototype.connect = async function (login) {
+        const response = await connect.call(this,login);
+        if (login?.eworldParams?.openId !== backupCredentialId) return response;
+        rejected.push(this);
+        return { ...response,playerInfo:{ ...response.playerInfo,...changedPlayer } };
+      };
+      GameClient.prototype.send = function (name, body) {
+        assert(!rejected.includes(this),'角色不匹配的连接不能发送游戏请求');
+        return send.call(this,name,body);
+      };
+      for (const player of [{ playerId:'9007199254740998',bornWorldId:undefined },{ bornWorldId:9007 }]) {
+        changedPlayer = player;
+        const result = await req('/api/connect?account='+id,{actor:alpha,method:'POST',body:{}});
+        assert.equal(result.status,400,JSON.stringify(result.data));
+        assert.match(result.data.error,/角色.*不一致/);
+        assert.equal(app.sessions.get(id).player,null);
+      }
+      assert(rejected.every(client=>!connected.has(client)));
+      assert.deepEqual(ownership.confirmedRoleOf(id),{ roleId:backupRoleId,bornWorldId:String(backupBirthWorld) });
+    } finally {
+      GameClient.prototype.connect = connect;
+      GameClient.prototype.send = send;
+      saveStore(originalStore);
+    }
   });
   await test('复制角色配置只覆盖本用户勾选的角色，旧预览和写入失败均保留原记录', async () => {
     const source = 'copy-source', targets = ['copy-target', 'copy-fresh'];
@@ -249,7 +391,7 @@ try {
       ...game(id, '账号 ' + (i+1)),
       lastSeen:{ nickname:'角色 ' + (i+1), worldId:2002006000+i, at:new Date().toISOString() },
     }));
-    assert.equal((await importGames(alpha, roles)).status, 200);
+    seedOwned(alpha.id, roles.map(role=>({ ...role,automation:{ ...role.automation,paused:true } })));
     await ids(alpha);
     const sourceSettings = loadAutomationSettings(source).settings;
     sourceSettings.loop.everySeconds = 83;
@@ -325,6 +467,74 @@ try {
     const gift = await req('/api/gift-codes/accounts', { actor:alpha });
     assert.deepEqual(gift.data.accounts.filter(row => row.automatic).map(row => row.id), [source, ...targets]);
   });
+  await test('按模块复制逐角色预览真实差异，只改所选参数，旧选择和旧版本都不能提交', async () => {
+    const source = 'copy-source', targetIds = ['copy-target', 'copy-fresh'];
+    const changeRules = id => [{ id, itemId:'招募卡', quantity:id + 1 }];
+    const sourceEntry = loadAutomationSettings(source);
+    Object.assign(sourceEntry.settings.shopSweep.arena, { enabled:true, times:[1320], budgets:{ ARENA_POINT:8000 }, rules:changeRules(8) });
+    saveAutomationSettings(source, sourceEntry.settings, {revision:sourceEntry.revision});
+    const originals = targetIds.map((id,i) => {
+      const prev = loadAutomationSettings(id);
+      Object.assign(prev.settings.shopSweep.arena, { enabled:Boolean(i), times:[70+i], budgets:{ ARENA_POINT:200+i }, rules:changeRules(2+i) });
+      prev.settings.resources.allowDiamonds = false;
+      prev.settings.resources.diamondDailyLimit = 300+i;
+      prev.settings.lineups.presets = []; prev.settings.lineups.mainlinePresetId = '';
+      prev.settings.reconnect.intervalMinutes = 15+i;
+      return saveAutomationSettings(id,prev.settings,{revision:prev.revision});
+    });
+    await req('/api/gift-codes/automatic?account='+targetIds[0], {actor:alpha,method:'POST',body:{confirm:true,enabled:false}});
+    const route = '/api/accounts/copy-settings?account=' + source;
+    const post = body => req(route,{actor:alpha,method:'POST',body});
+    const payload = async () => {
+      const { data } = await req(route,{actor:alpha});
+      assert(data.fields.includes('shopSweep.arena.rules') && !data.fields.includes('shopSweep.arena'));
+      return {mode:'fields',fields:['shopSweep.arena.rules'],sourceVersion:data.source.version,
+        targets:targetIds.map(id=>({id,version:data.targets.find(row=>row.id===id).version}))};
+    };
+    const baseline = () => [settingsFile(),path.join(directory,'gift-code-auto.json')].map(file=>fs.readFileSync(file,'utf8'));
+    let body = await payload(), prev = baseline();
+    const connectsBefore = connects;
+    const dry = await post({...body,preview:true});
+    assert.equal(dry.status,200,dry.data.error);
+    for (const [i, row] of dry.data.targets.entries()) {
+      assert.equal(row.id,targetIds[i]);
+      assert.deepEqual(row.changes,[{key:body.fields[0],before:changeRules(2+i),after:changeRules(8)}]);
+    }
+    assert.deepEqual(baseline(),prev);
+    assert.equal((await post({...body,confirm:true})).status,400);
+    assert.equal((await post({...body,fields:['shopSweep.arena.budgets'],confirm:true,previewKey:dry.data.previewKey})).status,400);
+    assert.equal((await post({sourceVersion:body.sourceVersion,targets:body.targets,confirm:true,previewKey:dry.data.previewKey})).status,400);
+    assert.equal((await post({...body,fields:['__proto__.unsafe'],preview:true})).status,400);
+    assert.equal((await post({...body,targets:[{id:'b1',version:'unowned'}],preview:true})).status,403);
+    assert.deepEqual(baseline(),prev);
+    saveAutomationSettings(targetIds[1],originals[1].settings,{revision:originals[1].revision});
+    prev = baseline();
+    assert.equal((await post({...body,confirm:true,previewKey:dry.data.previewKey})).status,400);
+    assert.deepEqual(baseline(),prev);
+    const outdated = await payload(), validated = await post({...outdated,preview:true});
+    const latestSource = loadAutomationSettings(source);
+    saveAutomationSettings(source,latestSource.settings,{revision:latestSource.revision});
+    prev=baseline();
+    assert.equal((await post({...outdated,confirm:true,previewKey:validated.data.previewKey})).status,400);
+    assert.deepEqual(baseline(),prev);
+    body = await payload();
+    const fresh = await post({...body,preview:true});
+    const saved = await post({...body,previewKey:fresh.data.previewKey,confirm:true});
+    assert.equal(saved.status,200,saved.data.error);
+    assert.deepEqual(saved.data.ids,targetIds);
+    for (const [i,id] of targetIds.entries()) {
+      const expected = structuredClone(originals[i].settings);
+      expected.shopSweep.arena.rules = changeRules(8);
+      assert.deepEqual(loadAutomationSettings(id).settings,expected);
+    }
+    assert.equal(baseline()[1],prev[1],'模块复制保留各自的自动兑换设置');
+    const noChange = await payload(), noChanges = await post({...noChange,preview:true});
+    assert(noChanges.data.targets.every(row=>row.changes.length===0));
+    prev=baseline();
+    assert.equal((await post({...noChange,confirm:true,previewKey:noChanges.data.previewKey})).data.copied,0);
+    assert.deepEqual(baseline(),prev);
+    assert.equal(connects,connectsBefore);
+  });
   await test('配置快照按角色隔离，只写历史并返回可载入的草稿', async () => {
     const read = () => req('/api/settings?account=a1', {actor:alpha});
     const before = (await read()).data;
@@ -351,7 +561,7 @@ try {
       assert(index >= 0);
       this.fixtureRole = index;
       connects++; connected.add(this);
-      return { playerInfo:{ playerId:players[index], worldId:9013, level:17, nickname:'角色' + index } };
+      return { playerInfo:{ playerId:players[index], bornWorldId:entry, worldId:9013, level:17, nickname:'角色' + index } };
     };
     GameClient.prototype.request = async function (name) {
       if (name !== 'GameWorldListRequest' || !Number.isInteger(this.fixtureRole)) return originalRequest.call(this,name);
@@ -360,7 +570,7 @@ try {
     };
     const post = (url, body) => req(url,{actor:alpha,method:'POST',body:{confirm:true,...body}});
     try {
-      assert.equal((await importGames(alpha,[game(id,'原角色')])).status,200);
+      seedOwned(alpha.id,[game(id,'原角色')]);
       const first = await post('/api/accounts/pause?account='+id,{paused:false,start:true});
       assert.equal(first.status,200,first.data.error);
       const list = await req('/api/worlds?account='+id,{actor:alpha});
@@ -402,6 +612,25 @@ try {
     } finally {
       GameClient.prototype.connect = originalConnect;
       GameClient.prototype.request = originalRequest;
+    }
+  });
+  await test('中断的跨文件归属提交按账号档案恢复，其他角色不受影响', async () => {
+    const betaIds = await ids(beta);
+    for (const published of [false,true]) {
+      const store = loadStore();
+      const account = game('interrupted-' + published);
+      const proof = { id:account.id, bornWorldId:'9081', roleId:published ? '9081002' : '9081001' };
+      assert.throws(() => ownership.commit({ ids:[account.id], owner:alpha.id, existing:store.accounts, accounts:[account],
+        proofs:[proof], publish() {
+          if (published) saveStore({ ...store, accounts:[...store.accounts, account] });
+          throw Error('模拟提交中断');
+        } }), /模拟提交中断/);
+      assert.equal(ownership.ownerOf(account.id),null);
+      assert.deepEqual(await ids(beta),betaIds);
+      createAccountOwnership(directory).recover(() => loadStore().accounts);
+      assert.equal(ownership.ownerOf(account.id),published ? alpha.id : null);
+      if (!published) ownership.assertClaim([account.id], beta.id, loadStore().accounts, { accounts:[account], proofs:[proof] });
+      assert.deepEqual(await ids(beta),betaIds);
     }
   });
 } finally {

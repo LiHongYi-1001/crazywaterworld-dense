@@ -1,4 +1,5 @@
 import { exactAutomationId } from './automation-policy.mjs';
+import { sceneVerification } from './scene-verification.mjs';
 
 const ES_READ = 1, ES_NEW = 2;
 const pendingByClient = new WeakMap();
@@ -38,40 +39,61 @@ function confirmMail(targets, mailbox) {
   }).length;
 }
 
-export async function claimMail(client, { enabled = () => true, timeout = 8000 } = {}) {
+export async function claimMail(client, { enabled = () => true, timeout = 8000, source = '挂机' } = {}) {
   const allowed = () => client.connected !== false && enabled();
   if (!allowed()) return skip('邮件领取已暂停');
   let state = pendingByClient.get(client);
   if (state?.busy) return skip('邮件领取正在核对');
   if (!state) pendingByClient.set(client, state = {});
+  const journal = sceneVerification(client,'mail','mailbox',source);
   state.busy = true;
   try {
     const before = await readMailbox(client, allowed, timeout);
     if (!before || !allowed()) return skip('邮件领取已暂停');
-    if (state.pending) {
-      if (confirmMail(state.pending, before) !== state.pending.length) return skip('前次邮件领取待回读确认', 'waiting');
-      const processed = state.pending.length;
+    const saved = journal?.pending()[0], pending = saved?.targets ?? state.pending;
+    if (pending) {
+      if (confirmMail(pending, before) !== pending.length) return skip('前次邮件领取待回读确认', 'waiting');
+      const processed = pending.length;
+      await journal?.transition(saved,'confirmed',{source:'邮箱列表回读',result:processed+' 封已处理'});
       state.pending = null;
       return { taskKey: 'mail', label: `已回读确认前次 ${processed} 封邮件`, ok: true, status: 'confirmed', processed };
     }
     const targets = [...before].map(([id, mail]) => ({ id, unread: mail.status === ES_NEW, attachment: !!mail.attachment && mail.got !== true }))
       .filter(row => row.unread || row.attachment);
     if (!targets.length) return { ...skip('当前没有未读邮件或未领附件', 'empty'), scanned: before.size };
-    state.pending = targets;
-    try { await client.sendWatch(request, { all: true }, { window: 400, beforeSend: allowed }); }
+    const ticket = await journal?.prepare({ request,label,targets,target:targets.length+' 封邮件' });
+    if (!journal) state.pending = targets;
+    try {
+      await client.sendWatch(request, { all: true }, { window: 400, beforeSend: allowed });
+      await journal?.transition(ticket,'sent');
+    }
     catch (error) {
-      if (error.notSent) { state.pending = null; return skip('邮件领取已暂停'); }
-      if (error.prompt && error.request === request) { state.pending = null; throw error; }
+      if (error.notSent) {
+        await journal?.transition(ticket,'canceled',{source:'发送前取消'});
+        state.pending = null; return skip('邮件领取已暂停');
+      }
+      if (error.prompt && error.request === request) {
+        await journal?.transition(ticket,'rejected',{source:'服务器明确拒绝'});
+        state.pending = null; throw error;
+      }
+      await journal?.transition(ticket,'unknown',{source:'邮件领取回包未确认'}).catch(()=>{});
     }
     try {
       const after = await readMailbox(client, () => client.connected !== false, timeout);
       const confirmed = after ? confirmMail(targets, after) : 0;
-      if (confirmed !== targets.length) return unknown(`已核对 ${confirmed}/${targets.length} 封，等待下次读取邮箱`);
+      if (confirmed !== targets.length) {
+        await journal?.transition(ticket,'unknown',{source:'邮箱列表回读',result:`已核对 ${confirmed}/${targets.length} 封`});
+        return unknown(`已核对 ${confirmed}/${targets.length} 封，等待下次读取邮箱`);
+      }
+      await journal?.transition(ticket,'confirmed',{source:'邮箱列表回读',result:targets.length+' 封已处理'});
       state.pending = null;
       const attachments = targets.filter(row => row.attachment).length;
       return { taskKey: 'mail', label: `邮件已确认处理 ${targets.length} 封（附件 ${attachments} 封）`, ok: true, status: 'confirmed', sent: true,
         processed: targets.length, attachments, scanned: before.size };
-    } catch (error) { return unknown(error.message); }
+    } catch (error) {
+      await journal?.transition(ticket,'unknown',{source:'邮箱状态未完整返回'}).catch(()=>{});
+      return unknown(error.message);
+    }
   } finally {
     state.busy = false;
     if (!state.pending) pendingByClient.delete(client);

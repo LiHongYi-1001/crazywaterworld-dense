@@ -1,6 +1,7 @@
 import {catcherWindow} from './catcher-auto.mjs';
 import {activityTaskEnabled} from './activity-automation.mjs';
 import {readWelfareProgression,welfareProgressionMatched} from './welfare-progression.mjs';
+import {claimGrowthFreePack,growthFreePreview} from './growth-free-packs.mjs';
 import {weekChipTierKey} from './week-chip.mjs';
 import {read,table,clock,dayOf,natural,positive,digest,waiting,itemBalance,hasReward,moduleOpen} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
@@ -24,8 +25,19 @@ async function catcherPass(client,config){
  const event=catcherWindow(client);if(!event)return{notes:['双节捞月战令当前未开放']};const state=await read(client,'BattlePass',{type:9}),tiers=table(config,'NationalDayBattlePassCfg');if(!positive(state.endTime)||state.endTime<=clock(client)||!natural(state.score)||!Array.isArray(state.got)||!tiers.length)return{notes:['捞月战令配置或进度未确认']};
  const eligible=tiers.filter(t=>t.reqScore<=state.score).map(t=>{const got=state.got.find(r=>r.id===t.rwdId);return{id:t.rwdId,free:!!t.freeReward?.length&&!got?.freeGot,paid:state.activePay===true&&!!t.payReward?.length&&!got?.payGot};}).filter(t=>t.free||t.paid);return{event,state,eligible,notes:eligible.length?[]:['捞月战令暂无已达标未领档位']};
 }
-export async function readWelfareExtras(client,config,player,settings){
+export async function readWelfareExtras(client,config,player,settings,{ledger,churnOnly=false,includeGrowth=true}={}){
  const p=settings.welfareExtras,actions=[],notes=[];
+ if(includeGrowth){const chain=growthFreePreview(client,config,player,settings,ledger);actions.push(...chain.actions);notes.push(...chain.notes);}
+ if(churnOnly){
+  try{
+   const churn=await readWelfareProgression(client,config,player,{...settings,welfareExtras:{churnTasks:p.churnTasks,churnFreePacks:p.churnFreePacks}});
+   actions.push(...churn.actions);notes.push(...churn.notes);
+  }catch(error){notes.push('回归活动状态读取失败 · '+error.message);}
+  const used=ledger?.snapshot().counters.welfareExtraActions??0,remaining=Math.max(0,p.dailyLimit-used);
+  if(!p.enabled)notes.push('补充福利总开关未开启');
+  else if(!remaining)notes.push('补充福利今日额度已用完');
+  return {actions:p.enabled?actions.slice(0,remaining):[],notes};
+ }
  if(p.monthCard){const state=await read(client,'MonthCard');if(!Array.isArray(state.cardItem)||state.cardItem.some(c=>![1,2].includes(c.type)||!natural(c.endTime)||typeof c.gotDailyReward!=='boolean'))throw Error('月卡每日领取状态未完整返回');for(const card of state.cardItem)if(card.endTime>clock(client)&&!card.gotDailyReward)actions.push({kind:'month',request:'MonthCardDailyRewardRequest',body:{type:card.type},cardType:card.type,endTime:card.endTime,label:'领取'+(card.type===1?'普通':'高级')+'月卡每日奖励',costs:[]});if(!actions.length)notes.push('当前月卡未生效或今日已领取');}
  if(p.skinActivity&&activityTaskEnabled(settings,'welfareSkin')){const state=client.skinActivity;if(!state||!positive(state.activeId)||!positive(state.startTime)||!positive(state.endTime)||clock(client)<state.startTime||clock(client)>=state.endTime)notes.push('皮肤活动本次连接尚未同步有效窗口');else{const cfg=table(config,'ActivitySkinCfg').find(r=>r.activeId===state.activeId),event={startTime:state.startTime,endTime:state.endTime};if(cfg&&typeof state.gotFree==='boolean'&&!state.gotFree&&cfg.freeReward?.length)actions.push({kind:'skinFree',request:'SkinActiveGotFreeRequest',response:'GotRewardResponse',body:{activeId:state.activeId},event,label:'皮肤活动免费礼包',costs:[]});if(p.skinPaidDaily&&state.paid&&natural(state.gotDay)){const day=dayOf(clock(client))-dayOf(state.startTime)+1,tiers=table(config,'ActivitySkinDailyCfg').filter(r=>r.activeId===state.activeId&&r.day>state.gotDay&&r.day<=day);if(tiers.length)actions.push({kind:'skinDaily',request:'SkinActiveGotDailyRequest',response:'SkinActiveGotDailyResponse',body:{activeId:state.activeId},target:Math.min(...tiers.map(r=>r.day)),event,label:'领取已购买皮肤活动的已开放日奖励',costs:[]});}}}
 
@@ -53,11 +65,12 @@ async function matched(client,config,e){
 }
 export async function serviceWelfareExtras(client,config,{player,getSettings,ledger,enabled,report}){
  const settings=getSettings(),p=settings.welfareExtras;if(!p?.enabled||!ledger||!enabled())return;const actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)];if(actor.some(v=>!v))return;const base='welfare-extra:'+actor.join(':'),ctx={report,label:'补充福利'},day=dayOf(clock(client));
- for(const[key,r]of Object.entries(ledger.keyRecords())){if(r.confirmed||r.details?.scope!==base)continue;
+ if(await claimGrowthFreePack(client,config,{player,getSettings,ledger,enabled,report}))return;
+ for(const[key,r]of Object.entries(ledger.keyRecords({details:{scope:base},unconfirmedOnly:true}))){if(r.confirmed||r.details?.scope!==base)continue;
   if((!['season','month'].includes(r.details.expected.kind)||r.details.day===day)&&await matched(client,config,r.details.expected)){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次福利领取或耗币进度');}return waiting(ctx,'前次补充福利结果待核实，暂停新领取和耗币');}
- const plan=await readWelfareExtras(client,config,player,settings),action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'当前无已确认可领福利');
+ const plan=await readWelfareExtras(client,config,player,settings,{includeGrowth:false}),action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'当前无已确认可领福利');
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().welfareExtras===p&&p.enabled&&dayOf(clock(client))===day&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':')&&(!action.event||clock(client)<action.event.endTime||clock(client)<action.event.end)&&(!action.endTime||clock(client)<action.endTime)&&(action.kind!=='snapPass'||digest(snapWindow(client))===digest(action.event))&&(action.kind!=='catcherPass'||digest(catcherWindow(client))===digest(action.event))&&(!['skinFree','skinDaily'].includes(action.kind)||client.skinActivity?.activeId===action.body.activeId&&client.skinActivity.startTime===action.event.startTime);
- const fresh=await readWelfareExtras(client,config,player,settings);if(!allowed()||digest(fresh.actions[0])!==digest(action))return waiting(ctx,'福利资格、活动或库存已变化');
+ const fresh=await readWelfareExtras(client,config,player,settings,{includeGrowth:false});if(!allowed()||digest(fresh.actions[0])!==digest(action))return waiting(ctx,'福利资格、活动或库存已变化');
  const key=action.kind==='chipMilestone'?weekChipTierKey(actor,action.event,action.body.round,action.body.taskId)
    :base+':'+digest([day,action,ledger.snapshot().counters.welfareExtraActions??0]);let ticket;
  try{ticket=ledger.reserve({welfareExtraActions:1,...(action.kind==='wheel'?{welfareWheelCoins:1}:{})},{welfareExtraActions:p.dailyLimit,...(action.kind==='wheel'?{welfareWheelCoins:p.wheelDailyCoins}:{})},{},{uniqueKey:key,details:{scope:base,day,expected:action}});}catch(error){return waiting(ctx,error.message);}

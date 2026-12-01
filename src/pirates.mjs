@@ -123,7 +123,7 @@ export function reconcilePirateFlights(client, records, worldId) {
   for(const flight of session.pending.values()){
     if(flight.repeat||flight.world!==world||!flight.reservationId)continue;
     const key='pirate-first:'+world+':'+flight.type+':'+flight.level+':'+flight.uid;
-    const record=records?.[key],d=record?.details;
+    const record=typeof records==='function'?records(key):records?.[key],d=record?.details;
     if(!record||record.expired||record.id!==flight.reservationId||d?.kind!=='pirateFirst'
       ||String(d.world)!==world||d.buildingId!==flight.buildingId||d.uid!==flight.uid||d.type!==flight.type||d.level!==flight.level)continue;
     if(record.confirmed&&['won','lost'].includes(d.outcome))

@@ -4,6 +4,7 @@
 import { displayMaterial } from './config.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stageFailureLimit } from './stages.mjs';
+import { boundUsageLedger,conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
 const nowOf = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
 
@@ -78,7 +79,29 @@ async function confirmProgress(readState, stageId, deadlineMs) {
   return false;
 }
 
+export async function reconcileHeroRaidChallenge(client,raidId,state,source='手动') {
+  const journal = sceneVerification(client,'heroRaid',raidId+':'+(state.startTime??0),source);
+  const saved = journal?.pending()[0];
+  if (saved) {
+    if (!(state.passedStage>=saved.stageId)) throw Object.assign(Error('该关上次结果待确认，未重复挑战'),
+      {code:'VERIFICATION_PENDING',notSent:true});
+    await journal.transition(saved,'confirmed',{source:'活动副本进度回读',result:'已通关'});
+  }
+  const usage = journal && source==='手动' ? boundUsageLedger(client) : null;
+  if (usage) {
+    const scope = `hero-raid-auto:${journal.world}:${journal.player}:${raidId}:${state.startTime}`;
+    for (const [key, row] of Object.entries(usage.keyRecords({prefixes:[scope+':'],details:{'expected.kind':'battle'},unconfirmedOnly:true}))) {
+      if (!(state.passedStage>=row.details.expected.stageId))
+        throw Object.assign(Error('挂机副本上次战果待确认，未重复挑战'),{notSent:true,code:'VERIFICATION_PENDING'});
+      usage.resolveKey(key,true);
+    }
+  }
+  return journal;
+}
+
 async function sendHeroRaidBattle(client, raidId, stageId, state, { readState, enabled, signal, executeBattle }) {
+  const journal = await reconcileHeroRaidChallenge(client,raidId,state);
+  const request = 'HeroRaidChallengeRequest';
   const { startTime, finishTime, passedStage } = state;
   const allowed = () => {
     if (signal?.aborted || !enabled() || client.connected === false) return false;
@@ -86,14 +109,25 @@ async function sendHeroRaidBattle(client, raidId, stageId, state, { readState, e
     return !!live && live.startTime === startTime && live.finishTime === finishTime && live.passedStage === passedStage
       && (!startTime || time >= startTime) && (!finishTime || time < finishTime);
   };
-  let attempted = false;
+  let attempted = false, ticket;
   try {
-    return await executeBattle(() => {
+    const reply = await executeBattle(async () => {
       if (!allowed()) throw Object.assign(new Error('账号、活动时段或关卡进度已变化，未发送挑战'), { notSent: true });
+      ticket = await journal?.prepare({request,label:'限时英雄副本挑战',target:'关卡 '+stageId,raidId,stageId,startTime},
+        {guardKey:[raidId,startTime,stageId].join(':'),guardUntil:finishTime*1000});
       attempted = true;
-      return client.request('HeroRaidChallengeRequest', { raidId, stageId }, 'HeroRaidChallengeResponse', 15000, { beforeSend: allowed });
+      return client.request(request, { raidId, stageId }, 'HeroRaidChallengeResponse', 15000, { beforeSend: allowed });
     }, { signal, enabled: allowed });
+    if (reply?.raidId!==raidId || reply?.stageId!==stageId) {
+      await journal?.transition(ticket,'unknown',{source:'挑战回包关卡不符'});
+      markUnknown(client,stageId);
+      throw Error('挑战回包不匹配，结果待核对');
+    }
+    await journal?.transition(ticket,'sent',{source:'限时副本挑战回执'});
+    return {reply,journal,ticket};
   } catch (error) {
+    if (ticket) await journal.transition(ticket,conclusivelyUnsent(error,request)?(error.notSent?'canceled':'rejected'):'unknown',
+      {source:'限时副本战果核对'});
     if (!attempted || error.notSent || error.lineupRestorePending) {
       if (attempted && error.lineupRestorePending && !error.notSent
         && (error.lineupBattleResult?.raidId !== raidId || error.lineupBattleResult?.stageId !== stageId)) markUnknown(client, stageId);
@@ -126,28 +160,26 @@ export async function runHeroRaidStages(client, config, raidId, { maxFailures = 
       if (state.finishTime && now >= state.finishTime) return { done: true, reason: '活动已结束' };
       const before = Number.isSafeInteger(state.passedStage) ? state.passedStage : -1;
       if (before < 0 || (before && before < stages[0].stageId) || (before && !stages.some(stage => stage.stageId === before))) throw new Error('通关进度无效，停止重试');
+      await reconcileHeroRaidChallenge(client,raidId,state);
       const next = stages.find(stage => stage.stageId > Math.max(before, localPassed));
       if (!next) return { done: true, reason: definition.name + '已全部通关' };
       if (unknownBlocked(client, next.stageId)) return { done: true, reason: `第 ${ordinal(stages, next.stageId)} 关上次结果待确认，等服务器进度同步后再开启` };
       signal?.throwIfAborted();
       if (!enabled()) throw new Error('账号已暂停，未发送挑战');
-      let reply;
+      let battle;
       try {
-        reply = await sendHeroRaidBattle(client, raidId, next.stageId, state, { readState, enabled, signal, executeBattle });
+        battle = await sendHeroRaidBattle(client, raidId, next.stageId, state, { readState, enabled, signal, executeBattle });
       } catch (error) {
         if (error.notSent && !error.lineupRestorePending) return { done: true, reason: '账号、活动时段或关卡进度已变化，未发送挑战' };
         throw error;
       }
-      if (reply?.raidId !== raidId || reply?.stageId !== next.stageId) {
-        markUnknown(client, next.stageId);
-        throw new Error('挑战回包不匹配，结果待核对，已停止');
-      }
-      return { stage: next.stageId, index: ordinal(stages, next.stageId), rewardGiven: reply.reward != null };
+      return { ...battle,stage:next.stageId,index:ordinal(stages,next.stageId),rewardGiven:battle.reply.reward!=null };
     });
     if (sent.done) return { wins, failures, reason: sent.reason };
     // 推送进度确认放在账号队列外等待，不阻塞其他自动化。
     let won = sent.rewardGiven;
     if (!won) won = await confirmProgress(readState, sent.stage, confirmMs);
+    await sent.journal?.transition(sent.ticket,'confirmed',{source:'限时副本挑战回执与进度回读',result:won?'已通关':'未通关',guard:won});
     if (lastStage !== sent.stage) failures = 0;
     lastStage = sent.stage;
     if (won) { wins++; failures = 0; localPassed = Math.max(localPassed, sent.stage); }
@@ -167,18 +199,15 @@ export async function challengeHeroRaidOnce(client, config, raidId, readState, e
   if (state.finishTime && now >= state.finishTime) throw new Error(definition.name + '活动已结束');
   const before = Number.isSafeInteger(state.passedStage) ? state.passedStage : -1;
   if (before < 0 || (before && !stages.some(stage => stage.stageId === before))) throw new Error('通关进度无效，稍后再试');
+  await reconcileHeroRaidChallenge(client,raidId,state);
   const next = stages.find(stage => stage.stageId > Math.max(before, stages[0].stageId - 1));
   if (!next) return definition.name + '已全部通关';
   if (expectedStage != null && next.stageId !== expectedStage) throw new Error('副本进度已变化，请刷新后再挑战');
   if (unknownBlocked(client, next.stageId)) throw new Error('该关上次结果待确认，等服务器进度同步后再挑战');
   if (!enabled()) throw new Error('账号状态已变化，取消挑战');
-  const reply = await sendHeroRaidBattle(client, raidId, next.stageId, state, { readState, enabled, executeBattle });
-  if (reply?.raidId !== raidId || reply?.stageId !== next.stageId) {
-    markUnknown(client, next.stageId);
-    throw new Error('挑战回包不匹配，结果待核对');
-  }
-  if (reply.reward != null) return definition.name + '第 ' + ordinal(stages, next.stageId) + ' 关已通关';
-  const confirmed = await confirmProgress(readState, next.stageId, 3000);
+  const {reply,journal,ticket} = await sendHeroRaidBattle(client, raidId, next.stageId, state, { readState, enabled, executeBattle });
+  const confirmed = reply.reward != null || await confirmProgress(readState,next.stageId,3000);
+  await journal?.transition(ticket,'confirmed',{source:'限时副本挑战回执与进度回读',result:confirmed?'已通关':'未通关',guard:confirmed});
   return definition.name + '第 ' + ordinal(stages, next.stageId) + ' 关' + (confirmed ? '已通关' : '未通关');
 }
 

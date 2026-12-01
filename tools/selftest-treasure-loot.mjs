@@ -1,5 +1,6 @@
 // 巨轮专项：虚构游戏响应与隔离本地接口，不读取真实凭据、不连接或操作游戏。
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultSettings, validateSettings, createUsageLedger, saveAutomationSettings, loadAutomationSettings, exportAutomationSettings, importAutomationSettings, nativeTaskValues, settingsCatalog } from '../src/automation-settings.mjs';
@@ -1078,6 +1079,7 @@ try {
     process.env.CW_DATA_DIR = directory;
     const { saveStore, DATA_DIR } = await import('../src/accounts.mjs'); assert.equal(DATA_DIR, directory);
     saveStore({ activeId: '巨轮甲', accounts: ['巨轮甲', '巨轮乙'].map(id => ({ id, label: id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: true } })) });
+    await bindConsoleFixtureGuests();
     const { createConsole } = await import('../src/server.mjs'); const app = createConsole({ port: 0 }); await app.listen();
     const origin = 'http://127.0.0.1:' + app.server.address().port;
     const api = async (account, route, body) => { const res = await fetch(origin + route + '?account=' + encodeURIComponent(account), body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); return { status: res.status, body: await res.json() }; };

@@ -1,6 +1,6 @@
 import {watchTreasureTravel} from './treasure-follow.mjs';
-import {fleetRecordReason,reserveDispatch} from './fleet-availability.mjs';
-import { cityWarFuel, recordsInWorld, settleFleetSnapshot } from './fleet-settlement.mjs';
+import {fleetRecordReason,readFleetPlanRecords,reserveDispatch} from './fleet-availability.mjs';
+import { cityWarFuel, readFleetSettlementRecords, recordsInWorld, settleFleetSnapshot } from './fleet-settlement.mjs';
 import { cityDispatchDepartureAt, watchFleetSpeed } from './fleet-speed.mjs';
 // 进攻按原生额度接续。防守开战接管须单独开启，并逐队核对原生委任。
 import { exactAutomationId } from './automation-policy.mjs';
@@ -319,6 +319,12 @@ export async function refreshCityWarReservations(client, protocol, config, playe
   reserveCityWarFleets(client, p, snapshot.reason ? snapshot : planCityWar(snapshot, settings), ids);
 }
 
+export function readCityWarPlanRecords(ledger, snapshot, settings) {
+  const current = cityWarSettingsForWindow(settings, snapshot);
+  const fleetIds = snapshot.inWindow && !snapshot.reason && cityWarEnabled(current) ? current.cityWar.fleetIds : [];
+  return readFleetPlanRecords(ledger, snapshot.worldId, fleetIds, { prefixes:['cityWar:' + snapshot.worldId + ':'] });
+}
+
 export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys = {}, pendingPetrol = 0, fleetBlocker } = {}) {
   keys=recordsInWorld(keys,snapshot.worldId);
   settings = cityWarSettingsForWindow(settings, snapshot);
@@ -331,7 +337,10 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
   if (!p) return plan;
   for (const id of p.fleetIds) {
     const fleet = snapshot.fleets.find(row => row.buildingId === id);
-    plan.fleets.push({ buildingId: id, role: cityWarFleetRole(p, id), name: nameOf(id), state: fleet ? stateName(fleet) : '未取得', used: fleet?.autoFight?.todayTimes ?? null,
+    const native = fleet?.autoFight;
+    plan.fleets.push({ buildingId: id, role: cityWarFleetRole(p, id), name: nameOf(id), state: fleet ? stateName(fleet) : '未取得',
+      nativeOn: native && Object.hasOwn(native, 'isOn') && typeof native.isOn === 'boolean' ? native.isOn : null,
+      used: native && Object.hasOwn(native, 'todayTimes') && integer(native.todayTimes) ? native.todayTimes : null,
       limit: snapshot.nativeLimit, durability: fleet?.durability, maxDura: fleet?.maxDura, reason: fleet ? fleetGate(fleet, snapshot) : '未取得舰队状态' });
   }
   if (!cityWarEnabled(settings)) plan.notes.push('城战接续未开启');
@@ -513,7 +522,8 @@ export async function runCityWar(client, protocol, config, player, { getSettings
   const results = [];
   try {
     const read = async () => {
-      const baseline = ledger.keyRecords(), readStartedAt = ledger.reservationNow?.(), epoch = client.connectionEpoch;
+      const baseline = readFleetSettlementRecords(ledger, exactAutomationId(player.worldId)),
+        readStartedAt = ledger.reservationNow?.(), epoch = client.connectionEpoch;
       const snapshot = await readCityWar(client, protocol, config, player, getSettings()?.cityWar, { mapLoader });
       if (client.connected && epoch === client.connectionEpoch && enabled())
         reconcile(snapshot, ledger, baseline, {client,war:snapshot,fuel:snapshot.fuel}, readStartedAt);
@@ -524,7 +534,7 @@ export async function runCityWar(client, protocol, config, player, { getSettings
     snapshot.attackDura = attackDura;
     const pending = () => { const p = ledger.pendingCounters(); return (p.cityWarPetrol ?? 0) + (p.treasurePetrol ?? 0) + (p.piratePetrol ?? 0) + (p.radarPetrol ?? 0) + (p.worldBossPetrol ?? 0) + (p.chipMinePetrol ?? 0) + (p.limitedBossPetrol ?? 0) + (p.resourceFieldPetrol ?? 0); };
     const makePlan = (base, settings = getSettings()) => planCityWar(base, settings, {
-      usage:ledger.snapshot(), keys:ledger.keyRecords(), pendingPetrol:pending(), fleetBlocker,
+      usage:ledger.snapshot(), keys:readCityWarPlanRecords(ledger, base, settings), pendingPetrol:pending(), fleetBlocker,
     });
     const fleetAvailable = id => !fleetBlocker?.(id) && canUseFleet(id);
     let plan = makePlan(snapshot), takeoverConfirmed = false;
@@ -608,12 +618,12 @@ export async function runCityWar(client, protocol, config, player, { getSettings
           if (allowed) sendStartedAt = now;
           return allowed;
         } });
-        const baseline = ledger.keyRecords();
+        const baseline = readFleetSettlementRecords(ledger, fresh.worldId);
         const after = await client.request('MyFleetsRequest', {}, 'MyFleetsResponse', 8000);
         if (!sameConnection()) throw Error('连接或角色已变化，等待核对城战派遣状态');
         departureConfirmed = confirmDeparture();
         reconcile({ ...fresh, now: nowOf(client), fleets: after.fleets ?? [], reason: '' }, ledger, baseline);
-        const record = ledger.keyRecords()[step.uniqueKey];
+        const record = ledger.keyRecord(step.uniqueKey);
         const confirmed = !record || record.confirmed;
         entry = { step, ok: confirmed, sent: true, status: confirmed ? 'confirmed' : 'unknown',
           note: confirmed ? (step.kind === 'cityRepair' ? '服务器已确认维修状态或耐久增加' : '服务器已确认舰队前往城战目标') : '请求已发送，结果待确认；保留汽油和舰队锁定' };

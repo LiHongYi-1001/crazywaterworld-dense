@@ -4,8 +4,10 @@ import {mapDimensions,mapPosition,mapRegions} from './world-map-geometry.mjs';
 import { loadMapAsset } from './world.mjs';
 import { normalize } from './worlds.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
-import { fleetRecordReason, dispatchReservationReason, fleetDispatchView } from './fleet-availability.mjs';
+import { fleetRecordReason, dispatchReservationReason, fleetDispatchView, readFleetOccupancyRecords } from './fleet-availability.mjs';
 import { worldGuildNames } from './world-guild-names.mjs';
+import { clock } from './activity-actions.mjs';
+import { mineOpeningReason } from './world-extras.mjs';
 
 const mapBases = new WeakMap();
 function overviewMapBase(map, config, worldId, scenario, cityCfg) {
@@ -34,10 +36,11 @@ function overviewMapBase(map, config, worldId, scenario, cityCfg) {
 // 只读概览：静态资源只提供位置，归属和状态仅取本次服务器返回。
 export async function readWorldOverview(client,config,player,settings,ledger,{mapLoader=loadMapAsset,pirateSpent=0}={}) {
  const scenario=player.scenarioId||1,notes=[],layers={};
- const get=async(name,body={})=>{try{return await client.request(name,body,name.replace(/Request$/,'Response'),8000);}catch{notes.push(({WorldInfoRequest:'城池',MyFleetsRequest:'舰队',AllItemRequest:'资源库存',MyResFieldsRequest:'本人资源田',TreasureLootListRequest:'巨轮',AllPirateRequest:'海盗',RadarInfoRequest:'情报',WorldBossInfoRequest:'世界Boss',AllGuildAbstractionRequest:'联盟名称',WarDeclarationRequest:'城战宣战'})[name]+'未同步');return null;}};
- const [map,world,own,bag,fields,treasure,pirates,radar,boss,guildList,war]=await Promise.all([
-  mapLoader(scenario,config?.resources).catch(()=>null),get('WorldInfoRequest',{screenCenter:{x:0,y:0}}),get('MyFleetsRequest'),get('AllItemRequest'),get('MyResFieldsRequest'),get('TreasureLootListRequest'),get('AllPirateRequest'),get('RadarInfoRequest'),get('WorldBossInfoRequest'),get('AllGuildAbstractionRequest'),get('WarDeclarationRequest')]);
- const now=Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000),points=[],routes=[];
+ const mineReason=mineOpeningReason(config,player,clock(client));
+ const get=async(name,body={})=>{try{return await client.request(name,body,name.replace(/Request$/,'Response'),8000);}catch{notes.push(({WorldInfoRequest:'城池',MyFleetsRequest:'舰队',AllItemRequest:'资源库存',MyResFieldsRequest:'本人资源田',TreasureLootListRequest:'巨轮',AllPirateRequest:'海盗',RadarInfoRequest:'情报',WorldBossInfoRequest:'世界Boss',AllGuildAbstractionRequest:'联盟名称',WarDeclarationRequest:'城战宣战',ChipMineListRequest:'硅矿列表'})[name]+'未同步');return null;}};
+ const [map,world,own,bag,fields,treasure,pirates,radar,boss,guildList,war,mineList]=await Promise.all([
+  mapLoader(scenario,config?.resources).catch(()=>null),get('WorldInfoRequest',{screenCenter:{x:0,y:0}}),get('MyFleetsRequest'),get('AllItemRequest'),get('MyResFieldsRequest'),get('TreasureLootListRequest'),get('AllPirateRequest'),get('RadarInfoRequest'),get('WorldBossInfoRequest'),get('AllGuildAbstractionRequest'),get('WarDeclarationRequest'),mineReason?null:get('ChipMineListRequest')]);
+ const now=clock(client),points=[],routes=[];
  const pos=grid=>mapPosition(map,grid);
  const add=(layer,key,name,grid,detail,extra={})=>{const at=pos(grid);if(at && (['cities','fields'].includes(layer)||grid>0))points.push({layer,key,name,grid,...at,detail,...extra});};
 
@@ -91,8 +94,27 @@ export async function readWorldOverview(client,config,player,settings,ledger,{ma
  if(!Array.isArray(owned))notes.push('本人资源田归属未同步');
  const ownedFields=new Set(Array.isArray(owned)?owned.map(row=>row.gridIdx):[]);
  for(const {point,city} of base.fields)points.push({...point,detail:(ownedFields.has(point.grid)?'本人已占领':'归属未同步')+' · '+city});
- const dispatch=fleetDispatchView(client,settings,ledger,own?.fleets??[],exactAutomationId(player.worldId));
- const records=recordsInWorld(ledger.keyRecords(),exactAutomationId(player.worldId)),guild=exactAutomationId(player.guildId);
+ const mines=Array.isArray(mineList?.chipMines)?mineList.chipMines:null;
+ const mineNames=new Map((config.tables.ChipMineCfg?.data??[]).map(row=>[row.qualityIndex,row.name]));
+ const mineGrids=new Map();
+ for (const mine of mines??[]) {
+  const grid=mine?.gridId;
+  mineGrids.set(grid,(mineGrids.get(grid)??0)+1);
+ }
+ const beforeMines=points.length;
+ for (const mine of mines??[]) {
+  const grid=mine?.gridId,name=mineNames.get(mine?.color);
+  if (mineGrids.get(grid)!==1 || grid<=0 || !pos(grid) || typeof name!=='string' || !name.trim()) continue;
+  const personal=mine.color===3,capacity=mine.positionNum,used=mine.occupiedNum;
+  const knownCount=!personal&&Number.isSafeInteger(capacity)&&capacity>0&&capacity<=100&&Object.hasOwn(mine,'occupiedNum')
+    &&Number.isSafeInteger(used)&&used>=0&&used<=capacity;
+  const detail=['矿区 '+grid,personal?'个人矿位':'公共矿位',knownCount?'空位 '+(capacity-used)+'/'+capacity:''].filter(Boolean).join(' · ');
+  add('chipMine','chip-mine-'+grid,name,grid,detail);
+ }
+ layers.chipMine=mineReason||(!mines||!map?'未同步':points.length-beforeMines===mines.length?'已同步':'部分硅矿点位未同步');
+ const ownFleets=own?.fleets??[];
+ const records=recordsInWorld(readFleetOccupancyRecords(ledger,worldId,ownFleets.map(f=>f.buildingId)),worldId),guild=exactAutomationId(player.guildId);
+ const dispatch=fleetDispatchView(client,settings,ledger,ownFleets,worldId,records);
  const home=cityCfg.find(c=>guild&&c.guildIndex===Number(BigInt(guild)%1000n));
  const fleets=(own?.fleets??[]).map(raw=>{
   const f=normalize({...raw,state:raw.state,durability:raw.durability,maxDura:raw.maxDura,curGridIdx:raw.curGridIdx,cityId:raw.cityId,startGridIdx:raw.startGridIdx,targetGridIdx:raw.targetGridIdx,moveStartTs:raw.moveStartTs,moveEndTs:raw.moveEndTs,startCityId:raw.startCityId,targetCityId:raw.targetCityId});
@@ -140,7 +162,7 @@ export async function readWorldOverview(client,config,player,settings,ledger,{ma
  budgets.push({name:'Boss首战今日',limit:0,used:counters.worldBossPetrol??0,pending:pending.worldBossPetrol??0,remaining:null});
  const targetPoint=(grid,uid,preferred)=>{
   if(uid){const ship=points.find(p=>p.layer==='treasure'&&p.key==='treasure-'+String(uid));if(ship)return ship;}
-  for(const layer of [preferred,'boss','radar','treasure','pirates','cities','fields'].filter(Boolean)){const point=points.find(p=>p.layer===layer&&p.grid===grid);if(point)return point;}
+  for(const layer of [preferred,'boss','radar','treasure','pirates','cities','chipMine','fields'].filter(Boolean)){const point=points.find(p=>p.layer===layer&&p.grid===grid);if(point)return point;}
   return null;
  };
  for(const f of fleets){const raw=own?.fleets.find(r=>r.buildingId===f.id),grid=raw?.state===2?raw.targetGridIdx:raw?.curGridIdx;

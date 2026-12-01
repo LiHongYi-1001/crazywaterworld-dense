@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { readLedgerJson, writeLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
 import { accountKey, dataDirectory } from './automation-settings.mjs';
 import { normalizeFormation, formationSignature } from './saved-lineups.mjs';
 
@@ -50,7 +51,7 @@ function identity(role) {
 }
 
 function readStore() {
-  const store = readJson(runtimeFile(), { version: 1, accounts: {} });
+  const store = readLedgerJson(runtimeFile(), { version: 1, accounts: {} });
   if (store?.version !== 1 || !store.accounts || typeof store.accounts !== 'object' || Array.isArray(store.accounts)) {
     throw new Error('阵容恢复记录格式异常，已停止换阵');
   }
@@ -75,14 +76,14 @@ export function readLineupRuntime(accountId) {
 }
 
 function updateRecord(accountId, transactionId, change) {
-  return withFileLock(runtimeFile(), () => {
+  return withLedgerLock(runtimeFile(), () => {
     const store = readStore();
     const current = recordFor(store, accountId);
     if ((current?.transactionId ?? null) !== transactionId) throw new Error('阵容恢复记录已变化，请刷新后重试');
     const next = change(current);
     if (next) store.accounts[accountId] = next;
     else delete store.accounts[accountId];
-    atomicJson(runtimeFile(), store);
+    writeLedgerJson(runtimeFile(), store);
     return next;
   });
 }
@@ -122,10 +123,24 @@ function wireFormation(formation) {
   return { ...formation, petUid: { low: Number(BigInt.asIntN(32, uid)), high: Number(uid >> 32n), unsigned: false } };
 }
 
-async function saveFormation(client, formation, beforeSend) {
+async function saveFormation(client, formation, beforeSend, enabled = () => true) {
   await client.request('SaveFormationRequest', { module: 1, formation: wireFormation(formation) }, 'SaveFormationResponse', 8000, { beforeSend });
+  if (!enabled()) throw new Error('角色连接已变化，请重新读取阵容');
   const current = await readFormation(client);
   if (formationSignature(current) !== formationSignature(formation)) throw new Error('服务端尚未确认目标阵容');
+}
+
+export async function saveSharedGameFormation(client, formation, { beforeSend, enabled }) {
+  try {
+    await saveFormation(client, formation, beforeSend, enabled);
+  } catch (error) {
+    if (error.notSent || error.prompt && error.request === 'SaveFormationRequest') throw error;
+    const after = enabled() ? await readFormation(client).catch(() => null) : null;
+    if (!after || formationSignature(after) !== formationSignature(formation)) {
+      throw new Error('游戏阵容保存结果待确认，请刷新后查看');
+    }
+  }
+  if (!enabled()) throw new Error('角色连接已变化，请重新读取阵容');
 }
 
 async function recover(client, { accountId, role, resolution = 'auto', expectedTransactionId, onPhase, canRestore = () => client.connected !== false }) {

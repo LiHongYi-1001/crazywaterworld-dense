@@ -71,7 +71,7 @@ export function stagePanel() {
       </CardContent>
     </Card>
     <Card id="manual-world-boss">
-      <CardHeader className="trial-section-header"><CardTitle>世界 Boss 手动挑战</CardTitle><Button id="world-boss-refresh" variant="outline" size="sm" type="button" aria-label="刷新世界 Boss 状态">刷新</Button></CardHeader>
+      <CardHeader className="trial-section-header"><CardTitle className="title-with-help">世界 Boss 手动挑战<HelpTip title="世界 Boss 临时阵容">使用预设时，可从空闲舰队借用英雄。先安排互换，再用空闲英雄补位。相关舰队返航后统一恢复出战前阵容。</HelpTip></CardTitle><Button id="world-boss-refresh" variant="outline" size="sm" type="button" aria-label="刷新世界 Boss 状态">刷新</Button></CardHeader>
       <CardContent><div id="world-boss-view" className="progression-view" aria-live="polite" /></CardContent>
     </Card>
     <Card id="manual-pirate-hunt">

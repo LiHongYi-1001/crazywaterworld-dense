@@ -109,7 +109,7 @@ export async function runRadarRewards(client, protocol, player, snapshot, { ledg
     }
     const after = await readEventList(client, fresh).catch(() => null);
     if (after && allowed()) settleRadarBatches(client, after, { [key]: { id: ticket.id, details } }, ledger, report);
-    if (!ledger.keyRecords()[key]?.confirmed) report({ label: batchLabel, status: 'pending', reason: '等待游戏更新情报列表' });
+    if (!ledger.keyRecord(key)?.confirmed) report({ label: batchLabel, status: 'pending', reason: '等待游戏更新情报列表' });
     return;
   }
   for (const event of plan.items) {

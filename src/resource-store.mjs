@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const RESOURCE_DIRECTORY = path.resolve(import.meta.dirname, '../work/cdn/resources');
-export const RESOURCE_APP_VERSION = '1.14.5';
+export const RESOURCE_APP_VERSION = '1.15.1';
 export const resourceToken = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
 export const resourceAppVersion = value => typeof value === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value);
 export const resourceRelease = (version, appVersion) => resourceAppVersion(appVersion)

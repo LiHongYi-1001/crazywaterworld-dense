@@ -1,10 +1,56 @@
-import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import{loadProtocol}from '../src/proto.mjs';import{defaultSettings,createUsageLedger}from '../src/automation-settings.mjs';import{serviceHeroExtraGrowth}from '../src/hero-extra-growth.mjs';
+import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import{loadProtocol}from '../src/proto.mjs';import{defaultSettings,createUsageLedger}from '../src/automation-settings.mjs';import{readHeroExtraGrowth,serviceHeroExtraGrowth}from '../src/hero-extra-growth.mjs';
 const p=loadProtocol(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-hero-extra-'));let total=0;async function test(name,fn){await fn();console.log('通过：'+name);total++;}
-function setup(){const settings=defaultSettings();Object.assign(settings.heroExtra,{enabled:true,heroIds:['目标英雄'],skillAdvance:true,skillTarget:1,dailyLimit:3});const player={worldId:'2002001001',playerId:'9007199254740993',level:50},hero={heroId:'目标英雄',level:50,power:1000,star:25,skillLevels:[5,1,1],skillUpgrades:[0],exclusive:{level:1,star:0}},other={...structuredClone(hero),heroId:'名单外'},stock={技能进阶石:10,初级专武材料:10,橙专武升星石:10,目标英雄碎片:8};const table=data=>({data}),config={tables:{ModuleOpenCfg:table([{moduleId:'英雄专武',playerLevel:30}]),HeroCfg:table([{id:'目标英雄',quality:'ORANGE'}]),HeroSkillAdvanceCfg:table([{heroId:'目标英雄',skillLv:1,season:2}]),HeroSkillAdvanceCostCfg:table([{level:1,advanceCosts:[['技能进阶石',1]]}]),ExclusiveShowCfg:table([{heroId:'目标英雄'}]),ExclusiveStarCfg:table([{star:0,unlockLv:50},{star:1,unlockLv:52,heroStar:25,piece:5,cost:[['橙专武升星石',1],['红专武升星石',1]]}]),ExclusiveUpgradeCfg:table([{level:2,heroStar:15,cost:[['初级专武材料',2],['中级专武材料',2]]}]),HeroStarCfg:table([{star:26,consumeOra:4}])}};let writes=[],reports=[],mode='',hook=null;const client={connected:true,request:async name=>{if(name==='AllHeroRequest')return p.AllHeroResponse.decode(p.AllHeroResponse.encode({heroes:[hero,other]}).finish());if(name==='AllItemRequest')return{items:Object.entries(stock).map(([itemId,num])=>({itemId,num}))};throw new Error('未声明请求 '+name);},sendWatch:async(name,body,opts)=>{p[name].decode(p[name].encode(body).finish());hook?.();assert.equal(opts.beforeSend(),true);writes.push({name,body});if(mode==='unknown')throw new Error('未知');if(name==='HeroSkillUpgradeRequest'){hero.skillUpgrades[0]++;stock.技能进阶石--;}if(name==='HeroExclusiveLevelUpRequest'){hero.exclusive.level++;stock.初级专武材料-=2;}if(name==='HeroExclusiveStarUpRequest'){hero.exclusive.star++;stock.目标英雄碎片-=5;stock.橙专武升星石--;}}},ledger=createUsageLedger('qa',{file:path.join(dir,Math.random()+'.json')});return{settings,hero,other,stock,writes,reports,ledger,player,mode:v=>mode=v,hook:v=>hook=v,run:()=>serviceHeroExtraGrowth(client,config,{player,getSettings:()=>settings,ledger,enabled:()=>true,report:r=>reports.push(r)})};}
+function setup(){const settings=defaultSettings();Object.assign(settings.heroExtra,{enabled:true,heroIds:['目标英雄'],skillAdvance:true,skillTarget:1,dailyLimit:3});const player={worldId:'2002001001',playerId:'9007199254740993',level:50},hero={heroId:'目标英雄',level:50,power:1000,star:25,skillLevels:[5,1,1],skillUpgrades:[0],exclusive:{level:1,star:0}},other={...structuredClone(hero),heroId:'名单外'},stock={技能进阶石:10,初级专武材料:10,橙专武升星石:10,目标英雄碎片:8};const table=data=>({data}),config={tables:{ModuleOpenCfg:table([{moduleId:'英雄专武',playerLevel:30}]),HeroCfg:table([{id:'目标英雄',quality:'ORANGE'}]),HeroSkillAdvanceCfg:table([{heroId:'目标英雄',skillLv:1,season:2}]),HeroSkillAdvanceCostCfg:table([{level:1,advanceCosts:[['技能进阶石',1]]}]),ExclusiveShowCfg:table([{heroId:'目标英雄'}]),ExclusiveStarCfg:table([{star:0,unlockLv:50},{star:1,unlockLv:52,heroStar:25,piece:5,cost:[['橙专武升星石',1],['红专武升星石',1]]}]),ExclusiveUpgradeCfg:table([{level:2,heroStar:15,cost:[['初级专武材料',2],['中级专武材料',2]]}]),HeroStarCfg:table([{star:26,consumeOra:4}])}};let reads=[],writes=[],reports=[],mode='',hook=null;const client={connected:true,request:async name=>{reads.push(name);if(name==='AllHeroRequest')return p.AllHeroResponse.decode(p.AllHeroResponse.encode({heroes:[hero,other]}).finish());if(name==='AllItemRequest')return{items:Object.entries(stock).map(([itemId,num])=>({itemId,num}))};throw new Error('未声明请求 '+name);},sendWatch:async(name,body,opts)=>{p[name].decode(p[name].encode(body).finish());hook?.();assert.equal(opts.beforeSend(),true);writes.push({name,body});if(mode==='unknown')throw new Error('未知');if(name==='HeroSkillUpgradeRequest'){hero.skillUpgrades[0]++;stock.技能进阶石--;}if(name==='HeroExclusiveLevelUpRequest'){hero.exclusive.level++;stock.初级专武材料-=2;}if(name==='HeroExclusiveStarUpRequest'){hero.exclusive.star++;stock.目标英雄碎片-=5;stock.橙专武升星石--;}}},ledger=createUsageLedger('qa',{file:path.join(dir,Math.random()+'.json')});return{settings,hero,other,stock,writes,reports,ledger,player,client,config,reads,mode:v=>mode=v,hook:v=>hook=v,run:()=>serviceHeroExtraGrowth(client,config,{player,getSettings:()=>settings,ledger,enabled:()=>true,report:r=>reports.push(r)})};}
 await test('指定英雄技能进阶，名单外不动，达目标停止',async()=>{const f=setup();await f.run();await f.run();assert.equal(f.writes.length,1);assert.equal(f.hero.skillUpgrades[0],1);assert.equal(f.other.skillUpgrades[0],0);assert.equal(f.writes[0].body.heroId,'目标英雄');});
 await test('普通技能未达5级、赛季不足或材料保留均不进阶',async()=>{for(const kind of ['skill','season','keep']){const f=setup();if(kind==='skill')f.hero.skillLevels=[4];if(kind==='season')f.player.worldId='2001001001';if(kind==='keep')f.settings.heroExtra.keepMaterials=10;await f.run();assert.equal(f.writes.length,0);}});
 await test('专武升级只到目标且按品质选择实际成本',async()=>{const f=setup();Object.assign(f.settings.heroExtra,{skillAdvance:false,exclusiveLevel:true,exclusiveLevelTarget:2});await f.run();await f.run();assert.equal(f.hero.exclusive.level,2);assert.equal(f.stock.初级专武材料,8);assert.equal(f.writes.length,1);});
 await test('专武升星先保留英雄升星碎片，独立关闭后可用专属碎片',async()=>{const f=setup();Object.assign(f.settings.heroExtra,{skillAdvance:false,exclusiveStar:true,exclusiveStarTarget:1});await f.run();assert.equal(f.writes.length,0);f.settings.heroes.star=false;await f.run();assert.equal(f.hero.exclusive.star,1);assert.equal(f.writes[0].body.universal,false);});
 await test('未知结果保留次数，确认进度后才解除待核',async()=>{const f=setup();f.mode('unknown');await f.run();f.mode('');await f.run();assert.equal(f.writes.length,1);assert.equal(f.ledger.snapshot().counters.heroExtraActions,1);f.hero.skillUpgrades[0]=1;await f.run();assert.equal(Object.values(f.ledger.keyRecords()).filter(r=>!r.confirmed).length,0);});
 await test('读取门后撤销不发并释放当日次数',async()=>{const f=setup();f.hook(()=>f.settings.heroExtra={...f.settings.heroExtra});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.heroExtraActions,0);});
+await test('专项按名单顺序模拟共享库存，一轮只排一项，独立名单和沿用名单都生效', async () => {
+  const f=setup();
+  f.config.tables.HeroCfg.data.push({...f.config.tables.HeroCfg.data[0],id:f.other.heroId});
+  f.config.tables.HeroSkillAdvanceCfg.data.push({...f.config.tables.HeroSkillAdvanceCfg.data[0],heroId:f.other.heroId});
+  f.config.tables.HeroSkillAdvanceCostCfg.data[0].advanceCosts=[['技能进阶石',5]];
+  f.stock.技能进阶石=5;
+  f.settings.heroExtra.heroIds=[f.other.heroId,f.hero.heroId];
+  f.settings.heroExtra.dailyLimit=1;
+  const preview=()=>readHeroExtraGrowth(f.client,f.config,f.player,f.settings,f.ledger);
+  const first=await preview();
+  assert.deepEqual(first.actions.map(a=>a.heroId),[f.other.heroId]);
+  assert.equal(f.reads.filter(n=>n==='AllItemRequest').length,1);
+  assert.match(first.later[0].reason,/技能进阶石还差 5/);
+  assert.match(first.later[0].reason,/额度已用完/);
+  assert.equal(f.writes.length,0);
+  f.settings.heroExtra.useHeroList=true;
+  f.settings.heroes.heroIds=[f.hero.heroId,f.other.heroId];
+  assert.deepEqual((await preview()).actions.map(a=>a.heroId),[f.hero.heroId]);
+  await f.run();
+  assert.deepEqual(f.writes.map(row=>row.body.heroId),[f.hero.heroId]);
+  assert.equal(f.ledger.snapshot().counters.heroExtraActions,1);
+  f.stock.技能进阶石=50;
+  assert.equal((await preview()).actions.length,0);
+  await f.run();
+  assert.equal(f.writes.length,1);
+  f.settings.heroExtra.enabled=false;
+  assert.equal((await preview()).actions.length,0);
+});
+await test('普通养成依名单升级、分配万能碎片和技能书；均衡升级仍先补低等级', async () => {
+  const {planHeroes}=await import('../src/heroes.mjs');
+  const {settings,hero,other,config}=setup(), ids=[other.heroId,hero.heroId];
+  config.tables.HeroCfg.data.push({...config.tables.HeroCfg.data[0],id:other.heroId});
+  const pref=settings.heroes;
+  Object.assign(pref,{heroIds:ids,targetLevel:3,keepExp:0});
+  for(const h of [hero,other])Object.assign(h,{level:1,star:1,skillLevels:[1],power:h===hero?1000:10});
+  for(const h of config.tables.HeroCfg.data)h.universalItemId='万能';
+  config.tables.HeroUpgradeCfg={data:[1,2,3].map(level=>({level,exp:2,reqPlayerLv:1}))};
+  config.tables.HeroStarCfg={data:[1,2].map(star=>({star,maxSkillLevel:[2],consumeOra:1}))};
+  config.tables.HeroSkillUpCfg={data:[{level:2,quality:'ORANGE',costArr:[['技能书',1]]}]};
+  const plan=()=>planHeroes({heroes:[hero,other],config,settings,playerLevel:50,itemNum:id=>({'英雄经验':4,'技能书':1,'万能':1}[id]??0)}).steps;
+  assert.deepEqual(plan().map(row=>[row.heroId,row.kind]),['level','star','skill'].map(kind=>[other.heroId,kind]));
+  pref.levelOrder='balanced';
+  assert.deepEqual(plan().filter(row=>row.kind==='level').map(row=>row.heroId),ids);
+  other.level=2;
+  assert.deepEqual(plan().filter(row=>row.kind==='level').map(row=>row.heroId),[hero.heroId,other.heroId]);
+});
 console.log(total+'组英雄专项养成通过');

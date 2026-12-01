@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createTraceLog, formatTraceMessage, redactLog, redactText } from '../src/trace-log.mjs';
 import { saveProtocolDiagnostic } from '../src/protocol-diagnostics.mjs';
 
@@ -21,8 +22,8 @@ for (const target of files) {
   const stat = fs.statSync(target);
   assert(stat.size > 0 && stat.size <= 1024, target + ' must stay within the size limit');
 }
-assert.match(fs.readFileSync(file, 'utf8'), /^c+$/m);
-assert.match(fs.readFileSync(file + '.1', 'utf8'), /^b+$/m);
+assert.equal(fs.readFileSync(file, 'utf8'), 'c'.repeat(700) + '\n');
+assert.equal(fs.readFileSync(file + '.1', 'utf8'), 'b'.repeat(700) + '\n');
 
 const oversized = path.join(dir, 'oversized.log');
 fs.writeFileSync(oversized, 'o'.repeat(4096));
@@ -43,6 +44,7 @@ fs.utimesSync(resume, 1, 1);
 fs.utimesSync(resume + '.1', 2, 2);
 const restarted = createTraceLog(resume, { maxBytes: 1024 });
 restarted.write('续写\n');
+await sleep(350);
 assert.equal(fs.readFileSync(resume, 'utf8'), '较旧\n');
 assert.equal(fs.readFileSync(resume + '.1', 'utf8'), '较新\n续写\n');
 restarted.write('汉字'.repeat(700) + '\n');
@@ -51,6 +53,36 @@ const capped = fs.readFileSync(restarted.current, 'utf8');
 assert(Buffer.byteLength(capped) <= 1024);
 assert.match(capped, /\[日志过长，已截断\]\n$/);
 assert(!capped.includes('\ufffd'));
+
+const batchedPath = path.join(dir, 'batched.log');
+const batched = createTraceLog(batchedPath);
+const messages = Array.from({length:2299}, (_,index) => `${index} 协议消息 ${'x'.repeat(208)}\n`);
+const rawWrite = fs.writeSync;
+let batchWrites = 0;
+try {
+  fs.writeSync = (...args) => { batchWrites++; return rawWrite(...args); };
+  for (const line of messages) batched.write(line);
+  await batched.close();
+} finally { fs.writeSync = rawWrite; }
+assert.equal(fs.readFileSync(batchedPath, 'utf8'), messages.join(''));
+assert(batchWrites < 20, '同一批短消息只应进行少量写入');
+
+const retryPath = path.join(dir, 'retry.log');
+const retry = createTraceLog(retryPath);
+retry.write('首条\n');
+let partiallyWritten = false;
+try {
+  fs.writeSync = (descriptor, buffer, offset, length) => {
+    if (partiallyWritten) throw Error('模拟短写后的临时故障');
+    partiallyWritten = true;
+    return rawWrite(descriptor, buffer, offset, Math.min(length,2));
+  };
+  assert.equal(retry.flush(), false);
+} finally { fs.writeSync = rawWrite; }
+retry.write('下一条\n');
+await retry.close();
+assert.equal(fs.readFileSync(retryPath, 'utf8'), '首条\n下一条\n');
+console.log(`短日志写入合并通过 ${messages.length} 条，实际写入 ${batchWrites} 次`);
 
 const payload = { fleets: [{ message: '模拟舰队'.repeat(160) }], auth_token: 'sensitive-value',
   note: '{"password":"private-value"}', receiptId: 9007199254740995n };

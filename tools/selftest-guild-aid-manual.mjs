@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createUsageLedger, defaultSettings, saveAutomationSettings } from '../src/automation-settings.mjs';
@@ -120,6 +121,21 @@ await check('未知发起保留记录，未核实不得重复发布', async () =
   const f=guildMutualFixture(),ctx=context(f);f.state.failure='askUnknown';assert.equal((await manualGuildAid(ctx,'ask',{itemId:'橡胶圈'})).pending,true);
   await assert.rejects(manualGuildAid(ctx,'ask',{itemId:'橡胶圈'}),/待确认/);assert.equal(f.state.writes.length,1);
 });
+await check('手动发起跨日归档旧单，回包丢失后用本日计数和新增求助确认', async () => {
+  const f=guildMutualFixture();
+  f.client.serverClockOffsetMs=-86400000;
+  const l=createUsageLedger('qa',{file:path.join(dir,'usage-'+serial+++'.json'),now:()=>Date.now()+f.client.serverClockOffsetMs});
+  const ctx=context(f,l);
+  f.state.failure='askUnknown';
+  assert.equal((await manualGuildAid(ctx,'ask',{itemId:'橡胶圈'})).pending,true);
+  const [old]=Object.keys(l.keyRecords());
+  f.client.serverClockOffsetMs=0;
+  f.state.failure='askAcceptedUnknown';
+  assert.equal((await manualGuildAid(ctx,'ask',{itemId:'橡胶圈'})).ok,true);
+  assert.equal(l.keyRecord(old).details.outcome,'unknown');
+  assert.equal(l.confirmedCounters().guildAidAsks,1);
+  assert.equal(f.state.writes.length,2);
+});
 await check('排队后取消在发送门拦截，不消耗次数', async () => {
   for(const action of ['gift','ask']){
     const f=guildMutualFixture(),ctx=context(f),method=action==='gift'?'request':'sendWatch',original=f.client[method];
@@ -140,6 +156,7 @@ await check('设定历史持久化、按账号隔离、保留姓名、最近20�
 });
 await check('HTTP保存不连接游戏；手动接口须确认，正常操作后GET立即看到最新列表', async () => {
   const f=guildMutualFixture();fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:'http',accounts:[{id:'http',label:'手动互助验证',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}},{id:'other',label:'另一账号',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}}]}));
+  await bindConsoleFixtureGuests();
   const {createConsole}=await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();const root='http://127.0.0.1:'+app.server.address().port;
   const post=(route,body)=>fetch(root+route,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   try{

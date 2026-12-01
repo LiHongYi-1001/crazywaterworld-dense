@@ -1,4 +1,13 @@
 import { recordsInWorld, settleFleetSnapshot } from './fleet-settlement.mjs';
+
+const worldTaskKinds = ['chipMine','chipMineCombat','limitedBoss','limitedBossStage'];
+const pirateTaskKinds = ['pirateFirst','pirateRepeat'];
+const finishedPirateOutcomes = ['won','lost'];
+const occupancySelection = {
+ activeKinds:['resourceFieldDispatch', ...worldTaskKinds, 'worldBoss', 'radarSend'],
+ pirateKinds:pirateTaskKinds, finishedOutcomes:finishedPirateOutcomes,
+};
+
 // 配置勾选只表示允许使用；实际占用依据舰队状态与持久化在途记录判断。
 export function fleetRecordReason(records,buildingId,worldId,{ignoreMineReturn=false}={}){
  for(const [key,r]of Object.entries(recordsInWorld(records??{},worldId))){
@@ -12,14 +21,35 @@ export function fleetRecordReason(records,buildingId,worldId,{ignoreMineReturn=f
    if(r.details.active&&r.details.intent)return '硅矿舰队返航方案尚待核对';
   }
   if(!r.confirmed)return '舰队有结果待确认的任务';
-  if(['chipMine','chipMineCombat','limitedBoss','limitedBossStage'].includes(r.details.kind)&&r.details.active!==false)return '舰队的世界专项任务尚未结束';
+  if(worldTaskKinds.includes(r.details.kind)&&r.details.active!==false)return '舰队的世界专项任务尚未结束';
   if(r.details.kind==='worldBoss'&&r.details.active!==false)return '舰队的世界Boss挑战尚未结束';
   if(r.details.kind==='worldBossLineup')return '世界Boss出战前的阵容尚待恢复';
   if(r.details.kind==='radarSend'&&r.details.active!==false)return '舰队的联盟情报尚未结束';
-  if(['pirateFirst','pirateRepeat'].includes(r.details.kind)&&!['won','lost'].includes(r.details.outcome))return '舰队的首杀战果尚未确认';
+  if(pirateTaskKinds.includes(r.details.kind)&&!finishedPirateOutcomes.includes(r.details.outcome))return '舰队的首杀战果尚未确认';
   if(key.startsWith('cityWar:'))return '舰队的城战任务尚未结束';
  }
  return '';
+}
+
+export function readFleetPlanRecords(ledger, worldId, buildingIds, { kinds = [], prefixes = [], fleetOccupancy } = {}) {
+ const fleetIds = [...new Set(buildingIds.filter(id => typeof id === 'string' && id))];
+ if (!fleetIds.length && !prefixes.length && !kinds.length) return {};
+ const names = [], legacyPrefixes = [...prefixes];
+ if (fleetIds.length) {
+  const world = worldId ? String(worldId) + ':' : '';
+  // 旧派遣和维修凭据可能只有键名带舰队编号。
+  legacyPrefixes.push('treasure:' + world);
+  if (!world) legacyPrefixes.push('cityWar:', 'treasureRepair:');
+  else for (const id of fleetIds) {
+   const number = /^([1-9]\d*)远征船$/.exec(id)?.[1];
+   if (number) names.push('cityWar:' + world + number, 'treasureRepair:' + world + number);
+  }
+ }
+ return ledger.keyRecords({ fleetIds, kinds, prefixes:legacyPrefixes, names, fleetOccupancy });
+}
+
+export function readFleetOccupancyRecords(ledger, worldId, buildingIds) {
+ return readFleetPlanRecords(ledger, worldId, buildingIds, { fleetOccupancy:occupancySelection });
 }
 
 // 同一连接共享城战时段预留和正在启动的手动首杀；不抢占在途任务。
@@ -28,13 +58,15 @@ export const dispatchLabels={maintenance:'战后维修',cityWar:'城战接续',p
 export function reconcileBossFleets(ledger,fleets,worldId){
  if(!Array.isArray(fleets))return;
  if(!worldId){
-   const worlds=new Set(Object.keys(ledger.keyRecords()).filter(k=>k.startsWith('world-boss:')).map(k=>k.split(':')[1]));
+   const worlds=new Set(Object.keys(ledger.keyRecords({prefixes:['world-boss:']})).map(k=>k.split(':')[1]));
    if(worlds.size!==1)return;
    [worldId]=worlds;
  }
  settleFleetSnapshot(ledger,{worldId,fleets,kinds:['worldBoss']});
 }
-export function fleetDispatchView(client,settings,ledger,fleets,worldId){
+export function fleetDispatchView(client,settings,ledger,fleets,worldId,records){
+ if(!fleets.length)return [];
+ const ledgerRecords=records??readFleetPlanRecords(ledger,worldId,fleets.map(f=>f.buildingId));
  const order=dispatchOrder(settings),time=Date.now();
  return fleets.map(f=>{
   const intents=order.filter(k=>{
@@ -46,7 +78,7 @@ export function fleetDispatchView(client,settings,ledger,fleets,worldId){
    return p.fleetIds?.includes(f.buildingId)||k==='worldBoss'&&!p.fleetIds?.length;
   });
   const held=[...(dispatchStates.get(client)??[])].filter(([,r])=>r.until>time&&r.ids.includes(f.buildingId)).map(([k])=>dispatchLabels[k]);
-  const reason=fleetRecordReason(ledger.keyRecords(),f.buildingId,worldId)|| (f.state!==1||f.curGridIdx||f.treasureLootUid||f.chipWar?.rewardTs?'舰队已有在途或驻守任务':'')
+  const reason=fleetRecordReason(ledgerRecords,f.buildingId,worldId)|| (f.state!==1||f.curGridIdx||f.treasureLootUid||f.chipWar?.rewardTs?'舰队已有在途或驻守任务':'')
     || dispatchReservationReason(client,settings,'overview',f.buildingId);
   return {buildingId:f.buildingId,intents:intents.map(k=>({key:k,label:dispatchLabels[k]})),reserved:held,reason,targetGrid:f.state===2?f.targetGridIdx:f.curGridIdx||null};
  });

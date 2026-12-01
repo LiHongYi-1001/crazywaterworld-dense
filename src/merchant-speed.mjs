@@ -1,6 +1,6 @@
 import { dayOf, natural, positive, table, windowOpen } from './activity-actions.mjs';
-import { merchantFinalTradingCutoff, merchantTiming } from './merchant-planner.mjs';
-import { exactAutomationId } from './automation-policy.mjs';
+import { merchantClosingWindow, merchantFinalTradingCutoff, merchantTiming } from './merchant-planner.mjs';
+import { visibleMerchantArrivals } from './merchant-competition.mjs';
 
 const pointer = '海商王加速';
 const clockLabel = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
@@ -27,18 +27,8 @@ export function merchantPointerIntel(config, event, radar, time, minimum) {
 const param = (config, key) => table(config, 'ActivityTradeCfg').find(row => row.key === key)?.value;
 
 function firstAllyArrival(state, actor, time) {
-  const self = exactAutomationId(actor?.playerId), guild = exactAutomationId(actor?.guildId);
-  if (!self || !guild || !Array.isArray(state.worldCargo)) return null;
-  const guildIdx = Number(BigInt(guild) % 1000n);
-  if (!guildIdx) return null;
-  let earliest = Infinity;
-  for (const other of state.worldCargo) {
-    const id = exactAutomationId(other?.playerId), cargo = other?.cargo;
-    if (id && id !== self && other.guildIdx === guildIdx && cargo?.moveToCityId === state.cargo.moveToCityId
-      && positive(cargo.cityId) && cargo.cityId !== cargo.moveToCityId && positive(cargo.moveStartTime)
-      && cargo.moveStartTime <= time && positive(cargo.moveEndTime) && cargo.moveEndTime > time)
-      earliest = Math.min(earliest,cargo.moveEndTime);
-  }
+  const earliest = Math.min(...visibleMerchantArrivals(state,actor,time)
+    .filter(row => row.moveToCityId === state.cargo.moveToCityId).map(row => row.moveEndTime));
   return Number.isFinite(earliest) ? earliest : null;
 }
 
@@ -89,6 +79,8 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
   const mode = settings.speedUpMode ?? 'profit';
   const finalCargo = mode === 'finalCargo';
   const evening = options.evening === true;
+  if (options.dailyClose && !merchantClosingWindow(config,event,time).active) return none('尚未进入当日收市窗口');
+  const closing = evening || options.dailyClose === true;
   const timing = merchantTiming(config, event, time);
   if (finalCargo && merchantFinalTradingCutoff(timing, event) === null) return none('指针留到本期最后一个交易时段');
   if (evening && merchantFinalTradingCutoff(timing, event) !== null) return none('本期最后交易日按结束时段核对航次');
@@ -100,7 +92,7 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
   const usedPointers = options.usedPointers ?? 0;
   const perPointer = Number(param(config, '海商王加速时长')) * 60;
   const guard = settings.guardLastPointer === true && positive(perPointer) && cargo.moveEndTime - time <= perPointer;
-  const arrivalMode = evening ? 'evening' : finalCargo ? 'finalCargo' : guard ? 'guard' : ['race','full'].includes(mode) ? mode : null;
+  const arrivalMode = closing ? 'evening' : finalCargo ? 'finalCargo' : guard ? 'guard' : ['race','full'].includes(mode) ? mode : null;
   const dailyRemaining = options.dailyRemaining ?? Number.MAX_SAFE_INTEGER;
   if (!['deadline', 'profit', 'race', 'full', 'finalCargo'].includes(mode) || !natural(discount) || discount >= 100 || !positive(threshold)
     || !natural(dailyRemaining)
@@ -142,7 +134,7 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
     // 本港特产不能按基准价假设盈利，来源港批次也不可出售。
     if (good.cityId === cargo.moveToCityId) continue;
     const knownPrice = knownQuotes.get(good.goodsId);
-    if (good.goodsId === ports[0].specGoodsId && !positive(knownPrice)) continue;
+    if (good.goodsId === ports[0].specGoodsId && (closing || !positive(knownPrice))) continue;
     // 亲自观察到的低价作为保守上限；即使到港已跨报价有效期，也不恢复为较高基准价。
     // 历史高价不抬高估值，所有目的港价格都仍是带风险折扣的估算。
     const basis = Math.min(cfg.unitPrice, knownQuotes.get(good.goodsId) ?? cfg.unitPrice);
@@ -171,7 +163,7 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
   if (!natural(have)) return wait('商会指针库存未同步');
   const available = Math.min(limit, Math.max(0, have - keep));
   if (!available) return wait('留足保留量或本航程用量上限后的商会指针不足');
-  if (evening) {
+  if (closing) {
     if (!profitableShortage) return wait('目的港紧缺货尚无盈利依据，保留指针');
     const latestArrival = deadline - saleSeconds - 1;
     if (cargo.moveEndTime <= latestArrival) return none('自然到港仍来得及成交，保留指针');
@@ -183,7 +175,7 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
     return { kind:'speed', useNum, have, deadline, afterEndTime, saleCount, saleSeconds, estimatedProfit, savedSeconds,
       evidenceExpiresAt:latestArrival, expected:{request:'TradeSpeedRequest',period:event.period,city:cargo.cityId,
         destination:cargo.moveToCityId,moveStartTime:cargo.moveStartTime,beforeEndTime:cargo.moveEndTime,
-        afterEndTime,useNum,accelerationReason:'evening',saleCount,saleSeconds,estimatedProfit,savedSeconds},
+        afterEndTime,useNum,accelerationReason:evening?'evening':'daily-close',saleCount,saleSeconds,estimatedProfit,savedSeconds},
       label:'海商王 · 使用商会指针 ×' + useNum + '，收盘前到港，预计可售 ' + saleCount + ' 批' };
   }
   if (arrivalMode) {

@@ -22,6 +22,18 @@ const call=(action,payload)=>runWeekOrder(f.client,cfg,settings,ledger,()=>true,
 const { order:initial, orderProgress }=await current();
 const quote={orderKey:initial.orderKey,itemId:'冲浪板',quantity:1,cost:320};
 assert.deepEqual(orderProgress,{delivered:29,total:32});
+const originalMaterials = order.order;
+order.order = [];
+const partial = await current();
+assert.equal(partial.order,null);
+assert.deepEqual(partial.orderProgress,orderProgress);
+order.order = originalMaterials;
+const repeated = order.gotRwdId[0];
+order.gotRwdId.push(repeated,repeated,999999);
+assert.deepEqual((await current()).orderProgress,orderProgress);
+order.gotRwdId.splice(-3);
+assert.deepEqual((await activityView(f.client,f.client.festivals,{ ...cfg, tables:{ ...cfg.tables, WeekOrderRwdCfg:{data:[]} } })).orderProgress,
+  { delivered:29, total:null });
 assert.equal(initial.materials[0].price,320);
 await assert.rejects(call('submit',quote),/未齐/);
 await assert.rejects(call('buy',{...quote,cost:1}),/报价/);

@@ -6,6 +6,7 @@ const categoriesByModule = {
   factory: { production:'工厂与农田' }, gather: { gather:'采集与打捞' }, forge: { forge:'装备自动锻造' },
   resident: { events:'居民订单、贸易港与随机事件' },
   pet: { seaBeast:'海兽培育与战备室' }, museum: { base:'博物馆与付费点金' },
+  homeland: { homeland:'家园' },
   'chip-mine': { mine:'硅矿采集' }, 'resource-field-upgrade': { resourceFields:'资源地' }, treasure: { treasure:'万吨巨轮' },
   radar: { radar:'联盟情报' }, 'pirate-hunt': { pirate:'海盗派遣' },
   cityWar: { alliance:'联盟城战' }, worldBoss: { boss:'世界Boss' }, 'fleet-dispatch': { fleet:'舰队与维修' },
@@ -49,11 +50,12 @@ const tasksByCategory = {
   orders:['weekMerchant','weekFactory'], events:['finishOrder','denyOrder','orderDaily','cargo','resident','resident.reroll','events'],
   pirate:['pirateRoutine','pirateHunt','pirateHunt.autoAdvance'], pirateSweep:['pirate','pirateSweep'], mine:['chipMine'], invasion:['limitedBoss'], boss:['worldBoss','worldBossRewards'],
   radar:['radar','联盟情报'], treasure:['treasure','万吨巨轮'], alliance:['cityWar','城战接续','guildWelfare','guildTitleReward','worldOnlineRewards'],
-  guildAid:['guildMutual'], guildShip:['guildShip'], guildRecruit:['guildRecruit'], guildFort:['guildFort'],
+  guildAid:['guildMutual'], guildShip:['guildShip'], guildRecruit:['guildRecruit'], guildFort:['guildFort'], guildTech:['guildTech'],
   fleet:['舰队战后维修'], forge:['forge','装备锻造'], heroes:['heroShowRewards'], heroSpecial:['heroExtra'],
   recruit:['freeRecruit','ticketRecruit','heroRecruitRewards','heroAdRecruit','heroTickets'],
   antiqueRecruit:['antiqueAdRecruit','freeAntiqueRecruit','antiqueRecruitRewards'],
   seaBeast:['pet','petRoom'], antiques:['antique'], antiqueTickets:['antiqueTickets'], appoint:['appoint'],
+  homeland:['homeland'],
   arena:['arena'], league:['leagueBattle','leagueCollect','leaguePassRewards'], trials:['trialAuto','trialSweep','trialPaidSweep','trialAdSweep'],
   expedition:['expedition'], heroRaid:['heroRaidAuto'], ultra:['ultra'], stages:['mainlineAuto'],
   welfare:['welfareExtras','limitedFreeGifts','vipDailyGift'],
@@ -82,6 +84,7 @@ const activityRules = [
   ['fishBook',/钓鱼图鉴/],
 ];
 const rules = [
+  ['homeland',/家园|\b(?:Homeland|DualCombine)\w*|工坊(?:体力|棋盘|棋子|订单|免费宝箱|奖励区)/],
   ...activityRules,
   ['idle',/^\s*(?:挂机第\s*\d+\s*轮结束|自动挂机(?:开始|结束|中止))/],
   ['codes',/礼包码|礼包兑换|GiftCode|\/api\/gift-codes/],
@@ -127,6 +130,7 @@ const rules = [
 export function classifyLog(message, extra = {}) {
   const key = String(extra?.taskKey ?? '').replace(/^schedule\./,'').replace(/\.enabled$/,'');
   const text = [message,extra?.feature,extra?.request,extra?.diagnostic].filter(Boolean).join(' ');
+  if (key.startsWith('homeland.') || extra?.module === 'homeland') return 'homeland';
   if (extra?.request === 'CollectBuildingProductRequest' || (key === 'collect' && /收取建筑产物/.test(message))) return 'building';
   const category = taskCategory.get(key);
   if(category && !['activity','weekly','welfare'].includes(category))return category;

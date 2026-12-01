@@ -13,11 +13,10 @@ import { fishOnce } from './fishing.mjs';
 import { upgradeFishingOnce } from './fishing-upgrade.mjs';
 import { baseMaterialLedger, executeBaseMaterialSpend, reconcileBaseMaterialSpends } from './base-material-settlement.mjs';
 import { rewardData } from './missing-rewards.mjs';
-import { captureSpendEvidence, confirmsSpend } from './spend-evidence.mjs';
 import { redShipSupplyDemand } from './guild-ship.mjs';
 import { guildShipActivityBlocker } from './activity-directory.mjs';
 import { clock, natural } from './activity-actions.mjs';
-import { museumMatchesTarget,museumTripQuote,museumBoothActions,settleMuseumTrip,finishMuseumBooth } from './museum-planning.mjs';
+import { museumMatchesTarget,planMuseumGuides,museumTripQuote,museumBoothActions,settleMuseumTrip,finishMuseumBooth } from './museum-planning.mjs';
 
 const rows = (config, name) => config?.tables?.[name]?.data ?? [];
 const quantities = list => (list ?? []).map(item => Array.isArray(item) ? { id: item[0], num: Number(item[1]) } : { id: item.id, num: Number(item.num) });
@@ -74,7 +73,7 @@ export function factoryDetailView(building, survey, config, productIcon) {
   return { queue, products };
 }
 
-export function baseCraftQueues(survey, config) {
+export function baseCraftQueues(survey, config, buildingIcon) {
   const result = { forge: [], breed: [] };
   const qualities = { BLUE: '蓝', PURPLE: '紫', ORANGE: '橙', RED: '红' };
   const equipment = new Map(rows(config, 'EquipCfg').map(row => [row.id, row]));
@@ -86,7 +85,7 @@ export function baseCraftQueues(survey, config) {
   const nameWithStar = (name, star) => name + (time(star) ? ' · ' + star + ' 星' : '');
   for (const building of survey.buildings ?? []) {
     if (building.type !== '装备厂' && building.type !== '宠物培育室') continue;
-    const row = { buildingId: building.buildingId, level: building.level,
+    const row = { buildingId: building.buildingId, level: building.level, icon: buildingIcon?.(building.type),
       state: building.level > 0 ? '' : building.buildFinishTime > survey.serverNow ? '建造中' : building.buildFinishTime > 0 ? '待竣工' : '未建成',
       jobs: [], capacity: null, used: null, mature: null,
       nativeAuto: typeof building.auto === 'boolean' ? building.auto : null };
@@ -488,18 +487,24 @@ export function planBaseAutomation(snapshot, config, settings, usage = {}, { led
       for (const row of rows(config, 'MuseumAchievementCfg')) if (!claimed.has(row.score) && Number(data.topPopularity ?? data.popularity ?? 0) >= row.score) {
         add({ kind: 'museumAchievement', setting: 'museum.enabled', request: 'MuseumClaimAchievementRequest', response: null, body: { popularityThreshold: row.score }, label: `领取博物馆人气 ${row.score} 成就` });
       }
-      let guides = Math.max(0, Math.min(free('博物馆加速'), pref.dailyGuideLimit - (usage.counters?.museumGuides ?? 0)));
       for (const stage of data.exploreStages ?? []) {
         if (!(stage.expedition?.endTime > 0)) continue;
         if (stage.expedition.endTime <= now) add({ kind:'museumComplete',setting:'museum.enabled',request:'MuseumCompleteExploreRequest',
           response:'MuseumCompleteExploreResponse',body:{stageId:stage.stageId},verify:{finish:stage.expedition.endTime},label:`领取地图 ${stage.stageId} 的探宝结果` });
-        else if (pref.useGuide && guides > 0 && (!pref.maps.length || pref.maps.includes(String(stage.stageId)))) {
-          const useNum = Math.min(guides, Math.ceil((stage.expedition.endTime - now) / 1800));
-          guides -= useNum;
+      }
+      if (pref.useGuide) {
+        const guides = Math.max(0, Math.min(free('博物馆加速'), pref.dailyGuideLimit - (usage.counters?.museumGuides ?? 0)));
+        const allocation = planMuseumGuides(config, data.exploreStages ?? [], pref, now, guides);
+        for (const reason of allocation.notes) note('museum', reason, 'museum.useGuide');
+        for (const {stage, useNum, savedSeconds} of allocation.selected) {
+          const last = savedSeconds - (useNum-1) * 1800;
+          const time = (last >= 60 ? Math.floor(last/60) + ' 分' : '') + (last%60 ? last%60 + ' 秒' : '');
+          const detail = useNum > 1 && last !== 1800 ? '前 ' + (useNum-1) + ' 本各省 30 分，末本省 ' + time : '每本省 ' + time;
           add({ kind: 'museumGuide', setting: 'museum.useGuide', request: 'MuseumSpeedUpExploreRequest', response: 'MuseumSpeedUpExploreResponse', body: { stageId: stage.stageId, useNum },
-            costs: [{ id: '博物馆加速', num: useNum }], counters: { museumGuides: useNum }, verify: { endTime: stage.expedition.endTime }, label: `地图 ${stage.stageId} 使用 ${useNum} 本探险指南` });
-        } else if (pref.useGuide && guides === 0 && (!pref.maps.length || pref.maps.includes(String(stage.stageId))))
-          note('museum', '探险指南库存、保留量或每日额度不足', 'museum.useGuide');
+            costs: [{ id: '博物馆加速', num: useNum }], counters: { museumGuides: useNum },
+            verify: { startTime:stage.expedition.startTime, endTime:stage.expedition.endTime, progress:stage.progress },
+            label: `地图 ${stage.stageId} 使用 ${useNum} 本探险指南 · ${detail}` });
+        }
       }
       const occupied = (data.exploreStages ?? []).filter(stage => stage.expedition?.endTime > 0);
       const maxTeams = Math.max(0, ...rows(config, 'MuseumExpeditionTeamCfg').filter(row => row.playerLevel <= (player?.level ?? 0)).map(row => row.teamCount));
@@ -568,7 +573,8 @@ export function planBaseAutomation(snapshot, config, settings, usage = {}, { led
       if (pref.claim && data.maturePets?.length && !claimPlanned) claimPlanned = add({ kind: 'petClaim', setting: 'pet.claim', request: 'GetMaturePetRequest', response: null, body: {}, verify: { matureBefore }, label: '领取已培育完成的海兽' });
       if (pref.feed) for (const job of data.breedQ ?? []) {
         const costs = quantities(job.feedRequirements);
-        if (job.finishTime > now && validCosts(costs)) add({ kind: 'petFeed', setting: 'pet.feed', request: 'PetFeedRequest', response: null, body: { jobIdx: job.idx }, costs, verify: { finishTime: job.finishTime }, label: `喂养培育队列 ${job.idx}` });
+        if (job.finishTime > now && validCosts(costs)) add({ kind: 'petFeed', setting: 'pet.feed', request: 'PetFeedRequest', response: null, body: { jobIdx: job.idx },
+          costs, verify: { room: room.buildingId, petId: job.petId, startTime: job.startTime, finishTime: job.finishTime }, label: `喂养培育队列 ${job.idx}` });
       }
       if (pref.breed && pref.species.length && !breedPlanned && matureBefore === 0 && queue.jobs < queue.capacity) {
         if (!(season > 0)) { note('pet', '海兽培育：无法确认当前赛季，本轮不开始培育', 'pet.breed'); continue; }
@@ -636,7 +642,7 @@ async function openDiveChest(client, config, step, { getSettings, settings, enab
   const keys = await balance();
   if (keys === null) return wait('保险箱钥匙库存未同步');
   if (!allowed()) return wait('钥匙开箱设置已变化或已暂停');
-  const pending = ledger.keyRecords()[diveChestRecord];
+  const pending = ledger.keyRecord(diveChestRecord);
   if (pending) {
     if (!pending.confirmed && !(keys < pending.details?.before)) {
       return wait('前次开箱待确认，未重复使用钥匙');
@@ -684,7 +690,7 @@ export async function runBaseAutomation(client, protocol, config, plan, { getSet
   let checkedDiveChest = false, petCleanupChecked = false;
   for (const step of plan.actions) {
     if (!enabled()) break;
-    let ticket = null, choiceTicket = null, prepared = false, sent = false, entry, petBefore=null, expectedPets=[], feedWater, feedEvidence;
+    let ticket = null, choiceTicket = null, prepared = false, sent = false, entry, petBefore=null, expectedPets=[], feedWater;
     try {
       const current = getSettings();
       const [group, key] = step.setting.split('.');
@@ -754,13 +760,16 @@ export async function runBaseAutomation(client, protocol, config, plan, { getSet
         if (!enabled() || current !== getSettings() || !getSettings().pet.enabled || !getSettings().pet[key]) throw new AutomationSkip('海兽操作设置已变化或已暂停');
       }
       if (beforeAction) await beforeAction(step);
-      if (step.kind !== 'museumStart') { ticket = await guard.before(step, { waterSnapshot:feedWater }); prepared = true; }
-      if (step.kind === 'petFeed' && !ticket?.spendKey) {
-        feedEvidence = await captureSpendEvidence(client, step, step.costs, { waterSnapshot:feedWater });
-        if (!feedEvidence) throw new AutomationSkip('海兽喂养身份或计时未确认');
+      if (step.kind === 'museumGuide') {
+        const p = current.museum, id = step.body.stageId;
+        if (p.maps.length && !p.maps.includes(String(id)) || p.guideTargetOnly !== false &&
+            !museumMatchesTarget(config,{stageId:id,progress:step.verify.progress},p.targetFragments))
+          throw new AutomationSkip('本次指南地图不符合当前目标，等待重新计算');
       }
+      if (step.kind !== 'museumStart') { ticket = await guard.before(step, { waterSnapshot:feedWater }); prepared = true; }
       if (!enabled()) { if (prepared) await guard.cancel(step, ticket); if(choiceTicket)ledger.cancel(choiceTicket); break; }
       const beforeSend = () => enabled() && current === getSettings() && (ticket?.beforeSend?.() ?? true) &&
+        (step.kind !== 'museumGuide' || step.verify.endTime-clock(client)-(step.body.useNum-1)*1800 >= Math.max(1,(current.museum.guideMinMinutes ?? 0)*60)) &&
         (step.kind !== 'museumRevenue' || (client.connected !== false && current.loop.world && current.museum.collectRevenue));
       const wireBody = step.kind === 'choiceEvent' ? { ...step.body, uid: automationWireId(step.body.uid) } : step.body;
       sent = step.kind !== 'museumStart';
@@ -806,15 +815,14 @@ export async function runBaseAutomation(client, protocol, config, plan, { getSet
           const after = normalize(await client.request('MuseumInfoRequest', {}, 'MuseumInfoResponse'));
           if (!after.claimedAchievements?.some(score => Number(score) === step.body.popularityThreshold)) throw new Error('服务器尚未确认博物馆成就已领取');
           entry = { step, ok: true, body: { claimed: step.body.popularityThreshold } };
-        } else if (!ticket?.spendKey && ['petClaim', 'petBreed', 'petFeed'].includes(step.kind)) {
+        } else if (!ticket?.spendKey && ['petClaim', 'petBreed'].includes(step.kind)) {
           const after = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
           if (!Array.isArray(after.building)) throw new Error('无法核对海兽培育状态');
           const rooms = petRooms(after.building, config);
           if (!rooms.length || rooms.some(room => !petQueue(room, config))) throw new Error('无法完整确认真实培育室队列，等待下次检查');
           const jobs = rooms.flatMap(b => b.petBreed.breedQ ?? []);
           const mature = rooms.reduce((sum, b) => sum + (b.petBreed.maturePets?.length ?? 0), 0);
-          const confirmed = step.kind === 'petClaim' ? mature < step.verify.matureBefore
-            : step.kind === 'petBreed' ? jobs.length > step.verify.queueBefore : confirmsSpend(client, feedEvidence, after);
+          const confirmed = step.kind === 'petClaim' ? mature < step.verify.matureBefore : jobs.length > step.verify.queueBefore;
           if (!confirmed) throw new Error('服务器尚未确认海兽操作结果');
           entry = { step, ok: true, body: { confirmed: true } };
         }

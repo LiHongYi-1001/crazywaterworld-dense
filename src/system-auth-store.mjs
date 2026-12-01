@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import { cachedFileReader } from './json-store.mjs';
 
 const derive = promisify(scrypt);
 const cost = { N: 65536, r: 8, p: 2, maxmem: 96 * 1024 * 1024 };
@@ -72,11 +73,14 @@ export function openAuthStore(directory) {
     write({ version: 1, enabled: false, users: [], audit: [] });
   }
   if (fs.existsSync(file) && !fs.existsSync(marker)) fs.writeFileSync(marker, '1\n', { flag: 'wx', mode: 0o600 });
-  const read = () => {
+  const readFresh = () => {
     try { return validate(JSON.parse(fs.readFileSync(file, 'utf8'))); }
     catch { throw new AuthError('系统认证数据不可用，请在本机检查；访问保护未放开', 503); }
   };
-  return { file, read, update(change) { const data = read(); change(data); write(data); return data; } };
+  const readCached = cachedFileReader(file, readFresh);
+  return { file, read:() => structuredClone(readCached()), update(change) {
+    const data = readFresh(); change(data); write(data); return data;
+  } };
 }
 export function audit(data, actor, action, target = '') {
   data.audit.push({ at: new Date().toISOString(), actor, action, target });

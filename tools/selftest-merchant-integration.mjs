@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,7 @@ import { createUsageLedger, defaultSettings, validateSettings, saveAutomationSet
 import { merchantActivity, readMerchantHistory, readMerchantPreview } from '../src/merchant-activity.mjs';
 import { buildActivityDirectory } from '../src/activity-directory.mjs';
 import { evaluateMerchantUpgrade } from '../src/merchant-upgrade.mjs';
+import { merchantTiming } from '../src/merchant-planner.mjs';
 import { merchantPointerIntel, planMerchantSpeed } from '../src/merchant-speed.mjs';
 import { seasonalFixture } from './fixtures/seasonal-suite.mjs';
 
@@ -362,6 +364,49 @@ try {
     assert.equal(f.state.trade.player.goods.length, 0);
   });
 
+  await test('开市首轮特产备货预览与实读执行一致，保留首趟等待并按到港实价出售', async () => {
+    const f = fixture();
+    const time = merchantTiming(f.config, f.window, f.now).tradeStartTime + 3;
+    f.client.serverClockOffsetMs = time * 1000 - Date.now();
+    const specialty = f.state.markets[10].specGoodsId;
+    const goods = f.config.tables.TradeGoodsCfg.data.find(row => row.goodsId === specialty);
+    const buyPrice = Math.floor(goods.unitPrice * 0.9);
+    Object.assign(f.state.markets[10].goods[0], { price:buyPrice, stock:0 });
+    for (const port of f.state.radar.radar) port.rareGoodsId = 0;
+    Object.assign(f.settings.merchant, { enabled:true, packing:'optimized', mode:'stable', allowSpeed:false,
+      firstTrip:'report' });
+    assert.deepEqual((await previewShare(f)).actions, []);
+    await f.run();
+    assert.deepEqual(f.state.writes, [], '等待有效商情时不直接买入');
+    Object.assign(f.settings.merchant, { firstTrip:'delay', firstWaitMinutes:15 });
+    await f.run();
+    assert.deepEqual((await previewShare(f)).actions, []);
+    assert.deepEqual(f.state.writes, [], '延时首趟不能提前买入');
+
+    f.settings.merchant.firstTrip = 'immediate';
+    const { actions:[purchase] } = await previewShare(f);
+    assert.deepEqual([purchase.kind,purchase.openingSpecialty,purchase.destination,purchase.referencePrice,purchase.discountedPrice],
+      ['buy',true,20,goods.unitPrice,buyPrice]);
+    await f.run();
+    assert.deepEqual(f.state.writes.map(row => row.name), ['TradeBuyRequest']);
+
+    const { actions:[depart] } = await previewShare(f);
+    assert.deepEqual([depart.kind,depart.openingSpecialty,depart.destination], ['move',true,20]);
+    f.state.onWrite = name => { if (name === 'TradeMove') assert.equal(f.state.trade.player.goods[0]?.goodsId,specialty); };
+    await f.run();
+    assert.deepEqual(f.state.writes.map(row => row.name), ['TradeBuyRequest','TradeMoveRequest']);
+    const cargo = f.state.trade.cargo;
+    f.client.serverClockOffsetMs = (cargo.moveEndTime + 1) * 1000 - Date.now();
+    Object.assign(cargo,{cityId:20,moveToCityId:0,moveEndTime:0});
+    const resale=f.state.markets[20].goods.find(row => row.goodsId === specialty);
+    resale.price=buyPrice;
+    await f.run();
+    assert.equal(f.state.writes.length,2,'到港平价时不出售');
+    resale.price=buyPrice+1;
+    await f.run();
+    assert.equal(f.state.writes.at(-1).name,'TradeSellRequest');
+  });
+
   await test('采购前复核备选商品的报缺港，商情撤下或更换时本轮不发送', async () => {
     for (const replacement of [false, true]) {
       const f = localFallbackFixture();
@@ -511,6 +556,25 @@ try {
     assert.equal(plan(at).kind,'none','自然到港能完成成交时留针');
   });
 
+  await test('收市共用逻辑不等同盟竞争，只消耗能赶上成交的最少指针', () => {
+    const close=Date.UTC(2026,10,23,14)/1000, time=close-1200;
+    const event={period:1,startTime:close-86400,endTime:close+86400*2};
+    const config={tables:{
+      ActivityTradeCfg:{data:[{key:'海商王贸易时间',value:'10-22'},{key:'海商王行驶时间',value:'120'},
+        {key:'海商王加速时长',value:'30'},{key:'海商王刷新时间',value:'10,16,20'}]},
+      TradeGoodsCfg:{data:[{goodsId:1,capacity:1,unitPrice:150}]},TradeShipCfg:{data:[{lv:1,capacity:100,profitMargin:0}]},
+    }};
+    const state={period:1,cargo:{cityId:10,moveToCityId:20,cargoLv:1,moveStartTime:close-5400,moveEndTime:close+30},
+      player:{goods:[{pid:1,cityId:10,goodsId:1,buyPrice:10,num:20}]}};
+    const radar={radar:[{cityId:20,specGoodsId:3,rareGoodsId:1}]},stock=new Map([['海商王加速',4]]);
+    const settings={autoSpeedUp:true,speedUpMode:'race',keepPointers:1,speedUpMinProfit:10};
+    const plan=()=>planMerchantSpeed(config,event,state,radar,stock,settings,time,{dailyClose:true,dailyRemaining:3});
+    assert.equal(plan().expected.accelerationReason,'daily-close');
+    assert.equal(plan().useNum,1);
+    state.cargo.moveEndTime=close-180;
+    assert.equal(plan().kind,'none');
+  });
+
   await test('有效紧缺港去重计入用针门槛，门槛不足时自然走商照常', async () => {
     const f=fixture(), release=Date.UTC(2026,10,5,7)/1000;
     const radar={radar:[{cityId:10,rareGoodsId:1001},{cityId:10,rareGoodsId:1001},{cityId:20,rareGoodsId:0}]};
@@ -595,6 +659,7 @@ try {
     const f = fixture();
     saveStore({ activeId: 'fixture', accounts: [{ id: 'fixture', label: '隔离账号', url: 'ws://invalid.invalid',
       login: {}, automation: { enabled: false, paused: false } }] });
+    await bindConsoleFixtureGuests();
     const app = createConsole({ port: 0 });
     await app.listen();
     const base = 'http://127.0.0.1:' + app.server.address().port;

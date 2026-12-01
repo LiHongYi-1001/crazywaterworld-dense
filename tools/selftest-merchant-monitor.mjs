@@ -126,18 +126,27 @@ try {
     off();
   });
 
-  await test('整船配货在一小时主循环间按60秒串行推进购货和出航', async () => {
+  await test('整船配货在一小时主循环间确认购货后下一秒串行推进出航', async () => {
     const f = integration();
     f.settings.merchant.packing = 'wholeCargo';
     f.reportHook(() => { if (f.state.writes.length >= 2) f.stop.aborted = true; });
     await f.run();
     assert.deepEqual(f.state.writes.map(row => row.name), ['TradeBuyRequest', 'TradeMoveRequest']);
-    assert.equal(f.sleeps[0], 60000);
+    assert.equal(f.sleeps[0], 1000);
     assert(wall - base < 3600000);
     assert(f.scheduled() >= 2);
   });
   await test('较快主循环仍遵守海商王due，读取失败按监控间隔重试', async () => {
     const fast = integration({ mainEveryMs: 10000 });
+    const request = fast.client.request;
+    fast.client.request = async (...args) => {
+      if (args[0] === 'TradeBuyRequest') {
+        assert.equal(fast.isScheduled(),true);
+        fast.state.writes.push({name:args[0],body:args[1]});
+        throw Error('购货结果尚无回读证据');
+      }
+      return request(...args);
+    };
     await fast.run();
     assert.equal(fast.state.writes.length, 1, '第二个十秒主轮不重复未到期的海商王检查');
     assert.equal(fast.state.writes[0].name, 'TradeBuyRequest');
@@ -169,7 +178,7 @@ try {
     f.reportHook(() => { if (f.state.writes.length >= 2) f.stop.aborted = true; });
     await f.run();
     assert.deepEqual(f.state.writes.map(row => row.name), ['TradeBuyRequest', 'TradeMoveRequest']);
-    assert.equal(wall - base, 10000, '推送提前检查，同时保留10秒节流');
+    assert.equal(wall - base, 1000, '确认成交的续查允许先于普通推送节流');
     assert(f.sleeps.length <= 3);
   });
   await test('到港期限短于监控周期时及时回读并出售', async () => {

@@ -84,19 +84,33 @@ process.env.CW_DATA_DIR = directory;
 const password = 'Local-fixture-only-2026';
 await initializeAdmin(directory, 'alpha', password);
 const { loadStore, saveStore } = await import('../src/accounts.mjs');
+const { createAccountOwnership } = await import('../src/account-ownership.mjs');
 const { createConsole } = await import('../src/server.mjs');
 const { createWechatLogin } = await import('../src/wechat-login.mjs');
 const { defaultSettings, loadAutomationSettings, saveAutomationSettings } = await import('../src/automation-settings.mjs');
 const controllers = [];
 let gameConnections = 0, roleReads = 0;
-GameClient.prototype.connect = async function () { gameConnections++; return { playerInfo: { level: 10 } }; };
+let holdRoleRead;
+function fixtureRoles(openId) {
+  const channel = ['fixture-same-channel-id', 'fixture-previous-douyin', 'fixture-previous-wechat', 'fixture-app'].indexOf(openId);
+  assert.notEqual(channel, -1);
+  const world = 2002001001 + channel * 10, role = 111 + channel * 10;
+  return [
+    {worldId:world, roleInfo:{ id:role, worldId:world + 1, nickname:'演练合服角色', level:21, power:3000 }},
+    {worldId:world + 2, roleInfo:{ id:role + 1, worldId:world + 2, nickname:'演练另一区服', level:11, power:1000 }},
+  ];
+}
+GameClient.prototype.connect = async function (login) {
+  gameConnections++;
+  this.fixtureOpenId = login.eworldParams.openId;
+  const [first] = fixtureRoles(this.fixtureOpenId);
+  return { playerInfo:{ ...first.roleInfo, bornWorldId:first.worldId } };
+};
 GameClient.prototype.request = async function (name) {
   assert.equal(name, 'GameWorldListRequest');
   roleReads++;
-  return {recentWorlds: [
-    {worldId: 2002001001, roleInfo: {id: 111, worldId: 2002001002, nickname: '演练合服角色', level: 21, power: 3000}},
-    {worldId: 2002001003, roleInfo: {id: 112, worldId: 2002001003, nickname: '演练另一区服', level: 11, power: 1000}},
-  ]};
+  if (holdRoleRead) await holdRoleRead;
+  return {recentWorlds:fixtureRoles(this.fixtureOpenId)};
 };
 GameClient.prototype.stop = function () {};
 saveStore({version:1,activeId:null,accounts:[]});
@@ -118,8 +132,14 @@ const douyinCredential = { ...credentials, source:'douyin', login:{ ...credentia
 const wechatCredential = { ...credentials, source:'wechat', login:{ ...credentials.login, eworldParams:{
   ...credentials.login.eworldParams, openId:'fixture-previous-wechat', token:'fixture-private-new-wechat',
 } } };
+const phoneCredential = { ...credentials, source:'phone', login:{ ...credentials.login, eworldParams:{
+  ...credentials.login.eworldParams, openId:'fixture-app',
+} } };
 let wechatPhase = 'waiting', qrClosed = 0;
 const app = createConsole({ port:0, alipayLoginFactory:() => scanFixture(credentials), douyinLoginFactory:() => scanFixture(douyinCredential),
+  phoneLoginFactory:() => ({
+    loginWithPassword:async () => ({}), gameLogin:async () => ({}), credential:() => structuredClone(phoneCredential),
+  }),
   wechatLoginFactory:() => createWechatLogin({ pollDelayMs:5,
     createQr:async () => ({ qrImage:qr, expiresAt:Date.now()+60_000, identityKey:'fixture-device',
       poll:async () => ({ phase:wechatPhase }), getLoginBuffer:async () => 'fixture-buffer', close:() => { qrClosed++; } }),
@@ -137,21 +157,36 @@ async function request(actor, route, body) {
 async function login(username) {
   const result = await request(null, '/api/auth/login', {username, password});
   assert.equal(result.status, 200);
-  return {cookie:result.headers.get('set-cookie').split(';')[0], csrf:result.data.csrf};
+  return {id:result.data.user.id, cookie:result.headers.get('set-cookie').split(';')[0], csrf:result.data.csrf};
+}
+function seedOwned(actor, account) {
+  const [first] = fixtureRoles(account.login.eworldParams.openId);
+  const verified = { ...account, roleId:String(first.roleInfo.id), login:{ ...account.login, worldId:first.worldId },
+    automation:{ enabled:false, paused:true, optInDefaults:true } };
+  const store = loadStore();
+  createAccountOwnership(directory).claim([verified.id], actor.id, store.accounts, {
+    accounts:[verified], proofs:[{ id:verified.id, roleId:verified.roleId, bornWorldId:String(first.worldId) }],
+  });
+  store.accounts.push(verified);
+  saveStore(store);
 }
 try {
   const alpha = await login('alpha');
   const created = await request(alpha, '/api/system/users', {username:'beta', displayName:'隔离用户', role:'member', password});
   assert.equal(created.status, 201);
   const beta = await login('beta');
+  const alphaSecond = await login('alpha');
   const started = await request(alpha, prefix+'start', {confirm:true});
   assert.equal(started.status, 200);
   const id = started.data.id;
   assert.equal((await request(beta, prefix+'status?id='+id)).status, 403);
   assert.equal((await request(beta, prefix+'cancel', {id})).status, 403);
   assert.equal((await request(beta, prefix+'save', {id,role:'forged',confirm:true})).status, 403);
+  assert.equal((await request(alphaSecond, prefix+'status?id='+id)).status, 403);
+  assert.equal((await request(alphaSecond, prefix+'cancel', {id})).status, 403);
+  assert.equal((await request(alphaSecond, prefix+'save', {id,role:'forged',confirm:true})).status, 403);
   assert.equal(gameConnections, 0);
-  console.log('通过：另一用户不能读取、取消或保存当前用户的扫码会话');
+  console.log('通过：另一用户和同用户的第二会话均不能读取、取消或保存原扫码会话');
 
   controllers[0].state.phase = 'captured';
   const first = await request(alpha, prefix+'status?id='+id);
@@ -168,19 +203,37 @@ try {
   assert.doesNotMatch(JSON.stringify(ready), /fixture-private|fixture-same-channel-id/);
   assert.equal(roleReads, 1);
   assert.deepEqual(loadStore().accounts, []);
+  const backupId = 'alipay:' + credentials.login.eworldParams.openId;
+  const imported = await request(alpha, '/api/accounts/import', {
+    confirm:true, backup:{ version:1, accounts:[{ ...credentials, id:backupId, label:'支付宝待确认备注',
+      login:{ ...credentials.login, worldId:2002001001 } }] },
+  });
+  assert.equal(imported.status, 200, imported.data.error);
+  const pending = (await request(alpha, '/api/accounts')).data;
+  assert.deepEqual(pending.accounts, []);
+  assert.equal(pending.pendingAccounts[0]?.label, '支付宝待确认备注');
+  assert.deepEqual((await request(beta, '/api/accounts')).data.pendingAccounts, []);
   assert.equal((await request(alpha, prefix+'save', {id,role:'forged',confirm:true})).status, 400);
   const saved = await request(alpha, prefix+'save', {id,role:ready.roles[0].id,confirm:true});
   assert.equal(saved.status, 200);
   const [account] = loadStore().accounts;
   assert.equal(account.id, 'alipay:' + credentials.login.eworldParams.openId);
+  assert.equal(account.label, '支付宝待确认备注');
   assert.equal(exactAutomationId(account.login.worldId), '2002001001');
   assert.equal(String(account.lastSeen.worldId), '2002001002');
   assert.equal(account.automation.enabled, false);
   assert.doesNotMatch(JSON.stringify(saved.data), /fixture-private/);
   assert.equal((await request(beta, '/api/accounts')).data.accounts.length, 0);
-  assert.equal((await request(alpha, prefix+'save', {id,role:ready.roles[0].id,confirm:true})).status, 400);
+  assert.deepEqual((await request(alpha, '/api/accounts')).data.pendingAccounts, []);
+  const beforeReplay = loadStore();
+  const replay = await request(alpha, prefix+'save', {id,role:ready.roles[0].id,confirm:true});
+  assert.equal(replay.status, 200);
+  assert.deepEqual(replay.data, saved.data);
+  assert.deepEqual(loadStore(), beforeReplay);
+  assert.equal((await request(alpha, prefix+'save', {id,role:ready.roles[1].id,confirm:true})).status, 409);
+  assert.equal((await request(alphaSecond, prefix+'save', {id,role:ready.roles[0].id,confirm:true})).status, 403);
   assert.equal(gameConnections, 1);
-  console.log('通过：扫码后先读角色，选定合服角色才保存，重复提交不再写入');
+  console.log('通过：选定合服角色后确认备份归属，重复提交原样返回且不再写入');
 
   const accountView = async () => (await request(alpha, '/api/accounts')).data.accounts.find(row => row.id === account.id);
   const labelRoute = '/api/accounts/label';
@@ -202,8 +255,7 @@ try {
     eworldParams:{ ...douyinCredential.login.eworldParams, token:'fixture-private-old-douyin' },
   } };
   const previousId = 'douyin:' + oldDouyin.login.eworldParams.openId;
-  const imported = await request(alpha, '/api/accounts/import', {confirm:true, backup:{version:1,accounts:[{...oldDouyin,id:previousId}]}});
-  assert.equal(imported.status, 200, imported.data.error);
+  seedOwned(alpha, { ...oldDouyin, id:previousId });
   const previousAutomation = loadStore().accounts.find(row => row.id === previousId).automation;
   const preferences = defaultSettings(); preferences.treasure.followMode = 'eachTime';
   const sameSettings = saveAutomationSettings(previousId, preferences, {revision:0});
@@ -237,13 +289,15 @@ try {
   assert.equal(douyinRows[0].login.eworldParams.token, douyinCredential.login.eworldParams.token);
   assert.deepEqual(douyinRows[0].automation, previousAutomation);
   assert.deepEqual(loadAutomationSettings(previousId), sameSettings);
-  assert.equal((await request(alpha, douyin+'save', {id:douyinId,role:douyinReady.roles[0].id,confirm:true})).status, 400);
+  const douyinReplay = await request(alpha, douyin+'save', {id:douyinId,role:douyinReady.roles[0].id,confirm:true});
+  assert.equal(douyinReplay.status, 200);
+  assert.deepEqual(douyinReplay.data, refreshedDouyin.data);
   console.log('通过：抖音扫码会话按系统用户隔离，旧抓包账号只更新凭证并保留原备注、开关和配置');
 
   const wechat = '/api/accounts/wechat-login/';
   const wechatId = wechatCredential.login.eworldParams.openId;
   const oldWechat = { ...wechatCredential, id:wechatId, source:'mitm', label:'微信原备注' };
-  assert.equal((await request(alpha, '/api/accounts/import', { confirm:true, backup:{version:1,accounts:[oldWechat]} })).status, 200);
+  seedOwned(alpha, oldWechat);
   const automaticGift = '/api/gift-codes/automatic?account=' + wechatId;
   assert.equal((await request(beta, automaticGift, { confirm:true, enabled:true })).status, 403);
   assert.equal((await request(alpha, automaticGift, { confirm:true, enabled:true })).data.automatic, true);
@@ -296,6 +350,56 @@ try {
   assert.equal(matching[0].automation.enabled, false);
   assert.doesNotMatch(JSON.stringify(refreshed.data), /fixture-private/);
   console.log('通过：微信扫码可取消重开、批量角色保存先核对归属和整批选项、原账号复用备注与配置');
+
+  const beforeRevoked = loadStore();
+  const reading = await request(alphaSecond, prefix+'start', {confirm:true});
+  assert.equal(reading.status, 200);
+  assert.notEqual(reading.data.id, id);
+  const lateController = controllers.at(-1);
+  let completeRead;
+  holdRoleRead = new Promise(resolve => { completeRead = resolve; });
+  try {
+    lateController.state.phase = 'captured';
+    assert.equal((await request(alphaSecond, prefix+'status?id='+reading.data.id)).data.phase, 'reading-roles');
+    assert.equal((await request(alphaSecond, '/api/auth/logout', {})).status, 200);
+    assert.equal(lateController.state.phase, 'cancelled');
+    assert.equal((await request(alpha, prefix+'status?id='+reading.data.id)).status, 403);
+  } finally {
+    completeRead();
+    holdRoleRead = undefined;
+  }
+  assert.equal((await request(alpha, prefix+'save', {id:reading.data.id,role:ready.roles[0].id,confirm:true})).status, 403);
+  assert.deepEqual(loadStore(), beforeRevoked);
+  console.log('通过：注销第二会话会取消读取，迟到回包无法保存或改变原会话的数据');
+
+  const phone = '/api/accounts/phone-login';
+  const phoneActor = await login('alpha');
+  const phoneBody = { confirm:true, phone:'fixture-app', password };
+  const preview = await request(phoneActor, phone, phoneBody);
+  assert.equal(preview.status,200,preview.data.error);
+  const selection = { confirm:true, id:preview.data.id, role:preview.data.roles[0].id };
+  assert.equal((await request(alpha, phone+'/save', selection)).status,403);
+  assert.equal((await request(beta, phone+'/cancel', { id:selection.id })).status,403);
+  const firstSave = await request(phoneActor, phone+'/save', selection);
+  assert.equal(firstSave.status,200,firstSave.data.error);
+  assert.deepEqual((await request(phoneActor, phone+'/save', selection)).data,firstSave.data);
+  const beforePhoneRevocation = loadStore();
+  const reads = roleReads;
+  let completePhoneRead;
+  holdRoleRead = new Promise(resolve => { completePhoneRead = resolve; });
+  try {
+    const latePhone = request(phoneActor, phone, phoneBody);
+    for (let tries = 0; tries < 40 && roleReads === reads; tries++) await delay(10);
+    assert.equal(roleReads,reads+1);
+    assert.equal((await request(phoneActor, '/api/auth/logout', {})).status,200);
+    completePhoneRead();
+    assert.equal((await latePhone).status,401);
+  } finally {
+    completePhoneRead();
+    holdRoleRead = undefined;
+  }
+  assert.deepEqual(loadStore(),beforePhoneRevocation);
+  console.log('通过：APP 登录按发起会话保存，重复保存幂等，撤销会话后的回包无法保存');
 } finally {
   await app.close();
   const target = fs.realpathSync(directory), root = fs.realpathSync(os.tmpdir());

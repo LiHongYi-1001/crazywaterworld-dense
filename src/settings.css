@@ -125,6 +125,10 @@
 .config-dispatch-sortable[data-drop=after]::after { bottom:-1px; }
 .config-dispatch-fold { border-bottom:1px solid var(--line); }
 .config-dispatch-fold > summary { padding:7px 0; }
+.config-merchant-presets { min-inline-size:0; padding:6px 8px; border:1px solid var(--line); border-radius:4px; }
+.config-merchant-presets > legend { padding-inline:3px; font-weight:600; }
+.config-merchant-preset-options { flex-wrap:wrap; gap:4px; }
+.config-merchant-preset-options > button[aria-pressed=true] { border-color:var(--teal); background:#e3f1ee; }
 
 .config-order-num { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
 .config-order-name { min-width:0; line-height:1.5; }
@@ -275,6 +279,9 @@
 .activity-hub-window { margin-top:5px; font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; }
 #activity-hub-progress { margin-top:7px; font-size:14px; font-weight:600; overflow-wrap:anywhere; }
 #activity-hub-detail[data-activity="week-merchant"]:has(#activity-hub-data .week-order-progress) #activity-hub-progress { display:none; }
+#activity-hub-military-ranking { border-bottom:0; padding-bottom:0; }
+.activity-hub-detail-header:has(#activity-hub-military-ranking[data-has-end-time=true]) #activity-hub-window[data-round-settlement],
+.activity-hub-detail-header:has(#activity-hub-military-ranking[data-has-mine=true]) :is(#activity-hub-progress,.activity-hub-reward-rank) { display:none; }
 .week-order-progress { margin:0 0 6px; font-weight:600; }
 .activity-hub-reward-status { margin:7px 0 0; color:var(--muted); }
 .activity-hub-reward-status > div { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:8px; }
@@ -290,6 +297,11 @@
 #activity-hub-data [data-slot="table-head"] { color:var(--ink); background:#f1f6f4; }
 #activity-hub-data [data-slot="table-cell"] { font-variant-numeric:tabular-nums; }
 .activity-order-status { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-block:0 6px; }
+.week-order-progress { margin:0 0 6px; }
+.week-order-progress progress { appearance:none; display:block; width:100%; height:4px; margin-top:4px; border:0; border-radius:4px; overflow:hidden; background:var(--line); }
+.week-order-progress progress::-webkit-progress-bar { background:var(--line); }
+.week-order-progress progress::-webkit-progress-value { background:var(--teal); }
+.week-order-progress progress::-moz-progress-bar { background:var(--teal); }
 .activity-order-source { display:grid; gap:1px; }
 .activity-order-source .dim { font-size:12px; }
 .activity-order-shortage { color:#8c4d1e; }

@@ -2,14 +2,14 @@ import {clock,dayOf,table,read,natural,positive,itemBalance,waiting,windowOpen} 
 import {createHash} from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { merchantPointerIntel, merchantSpeedMatches, planMerchantSpeed } from './merchant-speed.mjs';
-import { merchantFinalCargoWindow, merchantFinalTradingCutoff, merchantSettings, merchantTiming } from './merchant-planner.mjs';
+import { merchantClosingWindow, merchantFinalCargoWindow, merchantFinalTradingCutoff, merchantSettings, merchantTiming } from './merchant-planner.mjs';
 import { readMerchantJournal } from './merchant-journal.mjs';
 const param=(config,key)=>table(config,'ActivityTradeCfg').find(r=>r.key===key)?.value;
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 const pointer = '海商王加速';
 const actorKeys = ['worldId','playerId','guildId'];
-const enabledEvening = options => options?.enabled && options.allowSpeed && options.eveningVoyage &&
-  !['stable','finalCargo'].includes(options.mode) && positive(options.speedDailyLimit);
+const enabledEvening = options => options?.enabled && options.allowSpeed && positive(options.speedDailyLimit)
+  && (options.closeAndOvernight || options.eveningVoyage && !['stable','finalCargo'].includes(options.mode));
 
 export function merchantShipmentKey(goods) {
   return Array.isArray(goods) && goods.every(row=>natural(row?.pid) && positive(row.goodsId) && positive(row.cityId) && positive(row.buyPrice) && positive(row.num))
@@ -82,13 +82,21 @@ export function merchantArrivalPlan(config,cargo,time,options){
 }
 export async function readMerchantPointerAction(client, config, event, info, scope, settings, ledger, context = {}) {
   const options = settings?.merchant, time = clock(client);
+  const dailyClose = options?.closeAndOvernight === true && merchantClosingWindow(config,event,time).active;
   const skip = reason => ({ kind:'none',reason });
-  if (!options?.enabled || !options.allowSpeed || options.mode === 'stable' || !positive(options.speedDailyLimit))
+  if (!options?.enabled || !options.allowSpeed || options.mode === 'stable' && !dailyClose || !positive(options.speedDailyLimit))
     return skip('当前规则未允许使用商会指针');
   if (!info?.cargo || !(info.cargo.moveEndTime > time)) return skip('商船当前未在航行');
   const intel = merchantPointerIntel(config,event,context.radar,time,options.speedUpIntelPorts);
   if (intel?.reason) return {kind:'wait',reason:intel.reason,nextCheckAt:intel.releaseAt,waitFor:'intel'};
-  const records = Object.values(ledger?.keyRecords?.() ?? {}), cargo = info.cargo;
+  const records = Object.values(ledger?.keyRecords?.({ details:{ scope:[scope, 'merchant-advance:' + scope] } }) ?? {}), cargo = info.cargo;
+  const overnight = records.some(({confirmed,details:d}) => {
+    const move = d?.expected;
+    return confirmed && d.scope === scope && move?.request === 'TradeMoveRequest' && positive(move.overnightOpen)
+      && move.city === cargo.cityId && move.destination === cargo.moveToCityId
+      && Math.abs(cargo.moveStartTime - move.start) <= 3;
+  });
+  if (overnight) return skip('已确认隔夜航次，自然航行至下一交易日');
   const departure = records.findLast(({confirmed,details:d}) => {
     const e = d?.expected;
     return confirmed && d.scope === scope && e?.request === 'TradeMoveRequest' && e.accelerationReason === 'evening' &&
@@ -120,10 +128,10 @@ export async function readMerchantPointerAction(client, config, event, info, sco
   const model = ['optimized','wholeCargo'].includes(options.packing) || ['race','full','finalCargo'].includes(options.mode)
     || options.guardLastPointer && info.cargo.moveEndTime - time <= perPointer;
   const estimate = count => {
-    if (model || evening) return planMerchantSpeed(config,event,info,context.radar,new Map([[pointer,count]]),
+    if (model || evening || dailyClose) return planMerchantSpeed(config,event,info,context.radar,new Map([[pointer,count]]),
       { ...priceOptions,autoSpeedUp:true,keepPointers:options.keepSpeed,
-        speedUpMode:evening ? 'deadline' : ['race','full','finalCargo'].includes(options.mode)?options.mode:priceOptions.speedUpMode,
-        guardLastPointer:options.guardLastPointer },time,{ ...context,usedPointers,evening:!!evening,
+        speedUpMode:evening || dailyClose ? 'deadline' : ['race','full','finalCargo'].includes(options.mode)?options.mode:priceOptions.speedUpMode,
+        guardLastPointer:options.guardLastPointer },time,{ ...context,usedPointers,evening:!!evening,dailyClose,
         dailyRemaining:evening ? Math.min(dailyRemaining,Math.max(0,evening.useNum-usedPointers)) : dailyRemaining });
     const plan = merchantArrivalPlan(config,info.cargo,time,options);
     if (!plan || plan.count > dailyRemaining) return skip('正常到港或每日指针额度已不足');
@@ -137,9 +145,10 @@ export async function readMerchantPointerAction(client, config, event, info, sco
       counters:{merchantSpeedUsed:useNum}, limits:{merchantSpeedUsed:options.speedDailyLimit},
       expected:{...expected,kind:'speed',stockAfter:stock-useNum,end:Math.max(time,cargo.moveEndTime-useNum*perPointer),
         city:cargo.cityId,destination:cargo.moveToCityId,moveStartTime:cargo.moveStartTime,beforeEndTime:cargo.moveEndTime,useNum},
-      label, expiresAt:evidenceExpiresAt, ...(evening && {closing:closingDetails(candidate)}) };
+      label, expiresAt:evidenceExpiresAt, ...((evening || dailyClose) && {closing:closingDetails(candidate)}) };
   }
   if (evening) return {...candidate,waitFor:'evening'};
+  if (dailyClose) return candidate;
   if (!options.buySpeed || !positive(options.buySpeedDailyLimit) || !positive(options.dailyDiamondBudget)
     || !settings.resources?.allowDiamonds) return candidate;
   const price = table(config,'ItemPriceCfg').find(row=>row.itemId==='海商王加速')?.rubyPrice;
@@ -170,8 +179,8 @@ export function merchantTargetReached(options,state,ledger,scope,time){
   let baseline=0;
   if(options.targetPeriod==='day'){
     const key='merchant-baseline:'+scope+':'+dayOf(time);
-    let record=ledger?.keyRecords()[key];
-    if(!record){if(!ledger)throw new Error('无法保存海商王当日起始利润');const ticket=ledger.reserve({}, {}, {},{uniqueKey:key,details:{kind:'merchantBaseline',profit:state.player.profit}});ledger.confirm(ticket);record=ledger.keyRecords()[key];}
+    let record=ledger?.keyRecord(key);
+    if(!record){if(!ledger)throw new Error('无法保存海商王当日起始利润');const ticket=ledger.reserve({}, {}, {},{uniqueKey:key,details:{kind:'merchantBaseline',profit:state.player.profit}});ledger.confirm(ticket);record=ledger.keyRecord(key);}
     baseline=record.details.profit;
     if(!natural(baseline)||baseline>state.player.profit)throw new Error('海商王利润基线变化，请核对活动周期');
   }
@@ -179,12 +188,13 @@ export function merchantTargetReached(options,state,ledger,scope,time){
 }
 export function merchantFirstTrip(options,state,ledger,scope,time){
   if(!options?.enabled)return null;
-  const moves=Object.values(ledger?.keyRecords()??{}).some(r=>r.details?.scope===scope&&r.details.expected?.request==='TradeMoveRequest');
+  const moves=Object.values(ledger?.keyRecords({details:{scope,'expected.request':'TradeMoveRequest'}})??{})
+    .some(r=>r.details?.scope===scope&&r.details.expected?.request==='TradeMoveRequest');
   if(moves||state.player.goods?.length||state.cargo.moveToCityId||state.cargo.moveEndTime>time)return null;
   if(options.firstTrip==='delay'){
     if(!ledger)return '无法保存首趟等待起点';
-    const key='merchant-first:'+scope;let record=ledger.keyRecords()[key];
-    if(!record){const ticket=ledger.reserve({}, {}, {},{uniqueKey:key,details:{kind:'merchantFirst',start:time}});ledger.confirm(ticket);record=ledger.keyRecords()[key];}
+    const key='merchant-first:'+scope;let record=ledger.keyRecord(key);
+    if(!record){const ticket=ledger.reserve({}, {}, {},{uniqueKey:key,details:{kind:'merchantFirst',start:time}});ledger.confirm(ticket);record=ledger.keyRecord(key);}
     const until=record.details.start+options.firstWaitMinutes*60;
     if(time<until)return '首趟等待至 '+new Date(until*1000).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai'});
   }
@@ -219,7 +229,7 @@ export async function merchantExtras(client,config,ctx,event,info,scope,options,
         before, after, actionKey, attemptedAt, status, reason, actualDiamondSpent: status === 'confirmed' ? diamondCost : undefined });
     } catch { /* 历史记录失败不改变已核对的消费。 */ }
   };
-  for(const [key,record]of Object.entries(ctx.ledger.keyRecords())){
+  for(const [key,record]of Object.entries(ctx.ledger.keyRecords({ details:{scope:actionScope}, unconfirmedOnly:true }))){
     if(record.confirmed||record.details?.scope!==actionScope)continue;
     if(advanceMatch(record.details.expected,info,clock(client)) && await resourcesMatch(client,record.details.expected) && allowed()){
       await journalOutcome(record.details, key, 'confirmed', info);

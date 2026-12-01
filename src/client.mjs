@@ -55,13 +55,14 @@ export function isSeqNoInRange(seq, right) {
 }
 
 export class GameClient extends EventEmitter {
-  constructor({ url = DEFAULT_GATEWAY, protocol, login = null } = {}) {
+  constructor({ url = DEFAULT_GATEWAY, protocol, login = null, authorizeSend } = {}) {
     super();
     // 控制台会为每个连接挂多个 message/state 监听（推送缓存、舰队归队、活动同步、协议跟踪等），
     // 正常就超过EventEmitter默认10条上限；这里是预期用量，不是泄漏。监听随连接实例销毁。
     this.setMaxListeners(50);
     this.url = url;
     this.login = login;
+    this.authorizeSend = authorizeSend;
     this.protocol = protocol;
     // v71 lacks this unsolicited v74 update. Reward claims read their state
     // from DailyTaskInfoResponse, so they don't need to consume its payload.
@@ -147,6 +148,7 @@ export class GameClient extends EventEmitter {
       this.loginAbort = abort;
       socket.onopen = () => {
         try {
+          assertBeforeSend('LoginRequest', this.authorizeSend);
           this.emit('frame', { dir: 'out', name: 'LoginRequest', seq: this.sendSeqNo, bytes: frame });
           socket.send(frame);
         } catch (error) { cleanup(); reject(error); }
@@ -241,7 +243,10 @@ export class GameClient extends EventEmitter {
       throw Object.assign(error, { notSent: true, request: name });
     }
     this.emit('frame', { dir: 'out', name, seq, bytes: frame, body });
-    try { assertBeforeSend(name, beforeSend); }
+    try {
+      assertBeforeSend(name, this.authorizeSend);
+      assertBeforeSend(name, beforeSend);
+    }
     catch (error) { if (this.sendSeqNo === seq) this.sendSeqNo = previousSeq; throw error; }
     try { this.socket.send(frame); }
     finally { onSent?.(); }

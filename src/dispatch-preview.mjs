@@ -1,5 +1,5 @@
 import { fleetRecordReason, dispatchReservationReason } from './fleet-availability.mjs';
-import { resourceReserve } from './automation-policy.mjs';
+import { radarMaterialDecision } from './radar-materials.mjs';
 import { planRadarRewards } from './radar-rewards.mjs';
 import { radarDispatchKey, radarDispatchRetryable, radarAvailableStock } from './fleet-settlement.mjs';
 
@@ -25,8 +25,8 @@ export function planRadarPreview(snapshot, settings, ledger, client, {cityReserv
   if(e.state!==1||!p.enabled||!p.types.includes(e.fixed?'fixed':e.pirate?'pirate':e.refugee?'refugee':e.collectRes?'collect':'spy'))continue;
   const previous=records[radarDispatchKey(snapshot.world,e)];
   let reason=previous&&!radarDispatchRetryable(e,previous)?'前次请求已记录，等待核对':!idle.length?'没有空闲且符合条件的舰队':fuel-snapshot.cost<p.petrolReserve?'汽油库存低于保留量':p.dailyPetrolLimit>0&&used+snapshot.cost>p.dailyPetrolLimit?'每日情报预算不足':'';
-  const materials=e.refugee?.requirements??[];
-  if(materials.length&&(!p.allowMaterials||materials.some(x=>x.id==='RUBY'||!Number.isSafeInteger(x.num)||x.num<0||(stock.get(x.id)??0)-x.num<resourceReserve(settings,x.id))))reason||='未允许交付或材料不足';
+  const {requirements:materials,reason:materialReason}=radarMaterialDecision(snapshot,e,stock,settings);
+  reason||=materialReason;
   if(reason){notes.push('情报 '+e.eventId+'：'+reason);continue;}
   const fleet=idle.shift();fuel-=snapshot.cost;used+=snapshot.cost;
   for(const item of materials)stock.set(item.id,(stock.get(item.id)??0)-item.num);

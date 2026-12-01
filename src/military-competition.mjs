@@ -3,7 +3,7 @@ import { AutomationSkip, archivedFactorySpeedUpBlockReason, createActionGuard, e
 import { rankWindow, militaryScoreTiers } from './seasonal-activities.mjs';
 import { surveyWorld, planWorld, runWorldRound } from './world.mjs';
 import { baseDemands, planBaseAutomation, runBaseAutomation, surveyBaseAutomation } from './base-automation.mjs';
-import { readEquipmentForge, planEquipmentForge, runEquipmentForge } from './equipment-forge.mjs';
+import { readEquipmentForge, planEquipmentForge, readForgePlanRecords, runEquipmentForge } from './equipment-forge.mjs';
 import { readAntiqueUpgrade, planAntiqueUpgrade, runAntiqueUpgrade } from './antique-upgrade.mjs';
 import { readGuildRecruit, serviceGuildRecruit } from './guild-contributions.mjs';
 import { readInventoryReservations } from './inventory-reservations.mjs';
@@ -11,7 +11,7 @@ import { planHeroes, runHeroPlan } from './heroes.mjs';
 import { petRoomScope, readPetRoomTargets, servicePetRoomTargets } from './pet-room-targets.mjs';
 import { planMilitaryHeroRecruit, reconcileMilitaryHeroRecruit, runMilitaryHeroRecruit } from './military-hero-recruit.mjs';
 import { serviceCargo } from './cargo.mjs';
-import { planCityWar, readCityWar, runCityWar } from './city-war.mjs';
+import { planCityWar, readCityWar, readCityWarPlanRecords, runCityWar } from './city-war.mjs';
 import { cityWarFleetAssignments, cityWarScoringSettings } from './city-war-assignment.mjs';
 import { cityWarSpeedEnabled, planCityWarSpeed, readCityWarSpeed, runCityWarSpeed } from './city-war-speed.mjs';
 import { pendingPetrol } from './dispatch-preview.mjs';
@@ -100,9 +100,10 @@ function scoringSettings(source, kind, spending) {
   return settings;
 }
 
-function hasPendingPetRoom(keys, player) {
+function hasPendingPetRoom(ledger, player) {
   const scope = petRoomScope(player);
-  return scope && Object.values(keys).some(record => !record.confirmed && record.details?.scope === scope);
+  return scope && Object.values(ledger.keyRecords({ details:{scope}, unconfirmedOnly:true }))
+    .some(record => !record.confirmed && record.details?.scope === scope);
 }
 
 async function checkRecruitStock(client, config, player, settings, ledger, action) {
@@ -121,7 +122,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
   const spending = spendingForTheme(source, kind);
   const settings = result.settings = scoringSettings(source, kind, spending);
   const military = settings.military;
-  const usage = ledger.snapshot(), keys = ledger.keyRecords();
+  const usage = ledger.snapshot();
   const add = (actions, notes) => {
     result.notes.push(...notes);
     for (const step of actions) {
@@ -137,8 +138,10 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
       result.notes.push('请在「装备自动锻造」选择工厂');
     else {
       if (!settings.forge.claimOnly && !settings.forge.recipeIds.length) result.notes.push('请在「装备自动锻造」选择配方');
-      const plan = planEquipmentForge(forgeSnapshot ?? await readEquipmentForge(client, protocol, config, player), config, settings, {
-        usage, keys, militarySpeedUp:spending.accelerators || spending.diamonds ? spending : undefined,
+      const forge = forgeSnapshot ?? await readEquipmentForge(client, protocol, config, player);
+      const militarySpeedUp = spending.accelerators || spending.diamonds ? spending : undefined;
+      const plan = planEquipmentForge(forge, config, settings, {
+        usage, keys:readForgePlanRecords(ledger,forge,militarySpeedUp), militarySpeedUp,
         pendingDiamonds:ledger.pendingCounters().diamonds ?? 0,
       });
       result.factories = plan.factories;
@@ -148,7 +151,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
     if (!settings.antique.starQualities.length && !(settings.antique.suit && settings.antique.suitQualities.length))
       result.notes.push('请在「藏品养成」选择升星或已授权升级的套装品质');
     else {
-      const plan = planAntiqueUpgrade(await readAntiqueUpgrade(client, protocol, config, player), config, settings, { usage, keys });
+      const plan = planAntiqueUpgrade(await readAntiqueUpgrade(client, protocol, config, player), config, settings, { usage, keys:ledger.keyRecords() });
       add(plan.actions, plan.notes);
     }
   } else if (kind === 'hero') {
@@ -168,13 +171,16 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
   } else if (kind === 'city') {
     if (!settings.cityWar.fleetIds.length) result.notes.push('请在「联盟城战」选择舰队');
     else {
-      const city = await readCityWar(client, protocol, config, player, settings.cityWar, { mapLoader });
+      const withSpeed = cityWarSpeedEnabled(settings);
+      const city = withSpeed
+        ? await readCityWarSpeed(client, protocol, config, player, settings, { mapLoader, ledger })
+        : await readCityWar(client, protocol, config, player, settings.cityWar, { mapLoader });
       city.attackDura = table(config, 'WorldParamCfg').find(row => row.paramName === '攻城战消耗耐久')?.paramValue;
-      const plan = planCityWar(city, settings, { usage, keys, pendingPetrol:pendingPetrol(ledger),
+      const plan = planCityWar(city, settings, { usage, keys:readCityWarPlanRecords(ledger,city,settings), pendingPetrol:pendingPetrol(ledger),
         fleetBlocker:id => militaryCityFleetBlocker(client, settings, id) });
       add(plan.actions, plan.notes);
-      if (cityWarSpeedEnabled(settings) && !city.reason) {
-        const speed = planCityWarSpeed(await readCityWarSpeed(client, protocol, config, player, settings, { mapLoader }), config, settings, ledger);
+      if (withSpeed && !city.reason) {
+        const speed = planCityWarSpeed(city, config, settings, ledger);
         add(speed.actions, speed.notes);
       }
     }
@@ -205,7 +211,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
       const hasGradeTarget = room.advance && room.grades.some(row => row.target > 0);
       if (room.level && !hasLevelTarget) result.notes.push('请在「海兽战备室」设置目标等级');
       if (room.advance && !hasGradeTarget) result.notes.push('请在「海兽战备室」设置目标阶数');
-      if (hasPendingPetRoom(keys, player)) result.notes.push('前次海兽养成待确认，暂缓新的养成动作');
+      if (hasPendingPetRoom(ledger, player)) result.notes.push('前次海兽养成待确认，暂缓新的养成动作');
       else if (hasLevelTarget || hasGradeTarget) {
         if ((usage.counters?.petRoomActions ?? 0) >= room.dailyLimit) result.notes.push('今日海兽战备室养成已达每日次数上限');
         else {
@@ -274,9 +280,9 @@ export async function runMilitaryScoring(client, protocol, config, player, { get
     if (await reconcileMilitaryHeroRecruit(client, player, {ledger, enabled:sameActor, report})) return;
     return wait(state.reason);
   }
-  const pendingPetRoom = state.kind === 'pet' && settings.petRoom.enabled && hasPendingPetRoom(ledger.keyRecords(), player);
+  const pendingPetRoom = state.kind === 'pet' && settings.petRoom.enabled && hasPendingPetRoom(ledger, player);
   if (!actions.length) {
-    const pendingForgeSpeed = state.kind === 'forge' && Object.values(ledger.keyRecords()).some(({ details }) =>
+    const pendingForgeSpeed = state.kind === 'forge' && Object.values(ledger.keyRecords({ prefixes:['forgeSpeed:' + exactAutomationId(player.worldId) + ':'] })).some(({ details }) =>
       details?.forgeSpeed && details.worldId === exactAutomationId(player.worldId) && details.playerId === exactAutomationId(player.playerId));
     if (!pendingForgeSpeed && !pendingPetRoom && !pendingHeroRecruit) return wait(notes.join('；'));
   }

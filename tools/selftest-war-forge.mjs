@@ -1,5 +1,6 @@
 // 城战与锻造专项：隔离目录、虚构账号、真实协议编解码，无真实游戏连接。
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { warForgeFixture, warForgeSettings } from './fixtures/war-forge.mjs';
@@ -694,6 +695,21 @@ await check('真实登录协议VIP额度动态读取，未用完不接续，不�
   await warRun(f,s);assert(f.client.writes.length>0);
 
 });
+await check('城战预览按服务器逐队显示原生委任开关和次数，独立于等待策略', async () => {
+  const f = warForgeFixture(), s = warForgeSettings();
+  const [first, second] = f.state.fleets;
+  first.autoFight = { isOn:true, todayTimes:2 };
+  second.autoFight = { isOn:false, todayTimes:0 };
+  for (const count of [0, 3, -1]) {
+    s.cityWar.nativeCount = count;
+    const plan = await warPlan(f, s);
+    assert.deepEqual(plan.fleets.map(row => [row.nativeOn, row.used, row.limit]), [[true,2,4], [false,0,4]]);
+  }
+  delete first.autoFight;
+  second.autoFight = { isOn:false };
+  assert.deepEqual((await warPlan(f, s)).fleets.map(row => [row.nativeOn, row.used]), [[null,null], [false,null]]);
+  assert.equal(f.client.writes.length, 0);
+});
 await check('城战时间、开服、合服、联盟和有效宣战目标均需满足', async () => {
   const changes = [
     f => { f.state.war.startTime += 10000; f.state.war.endTime += 10000; },
@@ -937,6 +953,8 @@ await check('装备厂手动报价复用预算与批次锁，设置关闭时可�
   const {choices}=manualForgeOptions(await read(),f.config,s,u,buildingId);
   const choice=choices.find(row=>row.id==='1001');
   assert(choice);
+  assert.equal(choice.step.recipeType,'武器');
+  assert.equal(choice.step.recipeQuality,'BLUE');
   assert.equal(f.client.writes.length,0);
   f.state.materials['蓝武器材料']=1;
   assert.equal((await executeManualForge(f.client,f.protocol,f.config,f.player,s,u,buildingId,choice,()=>true)).results.length,0);
@@ -950,6 +968,71 @@ await check('装备厂手动报价复用预算与批次锁，设置关闭时可�
   assert.equal(collected.results[0].status,'confirmed');
   assert.deepEqual(f.client.writes.map(row=>row.name),['MakeEquipRequest','PickMadeEquipRequest']);
   assert.equal(s.forge.enabled,false);
+});
+await check('手动万能补足复核现场材料比例，报价期间库存增加也需重新查看',async()=>{
+  const f=warForgeFixture(),settings=warForgeSettings(),usage=ledger(),buildingId='1装备厂';
+  f.state.materials['蓝武器材料']=30;
+  const state=await forgeRead(f);
+  const result=manualForgeOptions(state,f.config,settings,usage,buildingId);
+  assert.equal(result.autoUniversal,false);
+  assert.deepEqual(result.recipes[0].material,{id:'蓝武器材料',need:40,count:30,usable:30});
+  assert.deepEqual(result.recipes[0].universal,{id:'蓝装材料自选包',count:100,usable:10});
+  const [choice]=result.choices;
+  assert.equal(choice.step.body.universal,true);
+  let reads=0;
+  f.beforeRead=name=>{if(name==='OnWaterRequest'&&++reads===2)f.state.materials['蓝武器材料']=35;};
+  const attempt=await executeManualForge(f.client,f.protocol,f.config,f.player,settings,usage,buildingId,choice,()=>true);
+  assert.equal(attempt.results.length,0);
+  assert.equal(f.client.writes.length,0);
+  assert.equal(settings.forge.universal,false);
+});
+await check('手动锻造材料进度覆盖部分补足和保留量，不能改变下单资格',async()=>{
+  const f=warForgeFixture(), settings=warForgeSettings(), usage=ledger(), buildingId='1装备厂';
+  const read=async()=>manualForgeOptions(await forgeRead(f),f.config,settings,usage,buildingId);
+  f.state.materials['蓝武器材料']=30;
+  f.state.materials['蓝装材料自选包']=7;
+  const incomplete=await read();
+  const recipe=incomplete.recipes.find(row=>row.id==='1001');
+  assert.deepEqual([recipe.material.usable,recipe.universal.usable],[30,7]);
+  assert.equal(incomplete.choices.some(row=>row.id===recipe.id),false);
+  settings.forge.universalReserve=2;
+  const reserved=(await read()).recipes.find(row=>row.id===recipe.id);
+  assert.deepEqual([reserved.universal.count,reserved.universal.usable],[7,5]);
+  settings.forge.materialReserve=5;
+  const dedicatedReserve=(await read()).recipes.find(row=>row.id===recipe.id);
+  assert.deepEqual([dedicatedReserve.material.usable,dedicatedReserve.universal.usable],[25,0]);
+  assert.equal(f.client.writes.length,0);
+});
+await check('手动锻造金币进度独立显示余额、未确认占用、保留量及预算限制', async () => {
+  const f=warForgeFixture(), settings=warForgeSettings(), usage=ledger(), buildingId='1装备厂';
+  const status=async()=>manualForgeOptions(await forgeRead(f),f.config,settings,usage,buildingId)
+    .recipes.find(row=>row.id==='1001');
+  f.state.materials['蓝武器材料']=30;
+  f.state.materials['蓝装材料自选包']=0;
+  f.state.gold=1900;
+  const short=await status();
+  assert.equal(short.gold,2000);
+  assert.match(short.reason,/材料不足/);
+  assert.deepEqual(short.goldStatus,{balance:1900,usable:1900,reason:'金币余额不足'});
+
+  f.state.gold=3000;
+  settings.forge.goldReserve=1200;
+  assert.deepEqual((await status()).goldStatus,{balance:3000,usable:1800,reason:'扣除保留量后金币不足'});
+  settings.forge.goldReserve=0;
+  const spent=usage.reserve({forgeGold:1000});
+  usage.confirm(spent);
+  settings.forge.dailyGoldLimit=2500;
+  assert.deepEqual((await status()).goldStatus,{balance:3000,usable:1500,reason:'今日锻造金币预算不足'});
+  settings.forge.dailyGoldLimit=100000;
+  const pending=usage.reserve({forgeGold:1500},{},{},{
+    uniqueKey:'forge:1001001:2',details:{costs:[{id:'GOLD',num:1500}]},
+  });
+  assert.deepEqual((await status()).goldStatus,{balance:3000,usable:1500,reason:'扣除未确认锻造占用后金币不足'});
+  usage.cancel(pending);
+  assert.deepEqual((await status()).goldStatus,{balance:3000,usable:3000,reason:''});
+  usage.reserve({forgeGold:1500},{},{},{uniqueKey:'forge:1001001:2'});
+  assert.deepEqual((await status()).goldStatus,{balance:3000,usable:null,reason:'金币可用量待核对'});
+  assert.equal(f.client.writes.length,0);
 });
 await check('锻造真实协议材料金币与配方赛季校验', async () => {
   const f=warForgeFixture(),s=warForgeSettings();let plan=await forgePlan(f,s);
@@ -1175,10 +1258,40 @@ await check('城战窗口内无有效目标不阻断巨轮，跨入有效窗口�
 });
 
 fs.writeFileSync(path.join(directory,'accounts.json'),JSON.stringify({version:1,activeId:'a',accounts:['a','b'].map(id=>({id,label:'城战锻造模拟'+id,url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}}))}));
+await bindConsoleFixtureGuests();
 const { createConsole } = await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();
 const base='http://127.0.0.1:'+app.server.address().port;
 const api=async(route,account='a',body)=>{const response=await fetch(base+'/api/'+route+'?account='+account,{method:body?'POST':'GET',body:body?JSON.stringify(body):undefined});return{status:response.status,data:await response.json()};};
 try {
+  await check('手动锻造接口按装备类型列库存，万能补足必须明确勾选且不改挂机设置',async()=>{
+    const account='b', before=await api('settings',account), session=app.sessions.get(account), f=warForgeFixture();
+    Object.assign(session,{client:f.client,player:f.player,paused:false});
+    f.state.materials['蓝武器材料']=30;
+    const route='equipment/forge/manual';
+    const response=await fetch(base+'/api/'+route+'?account='+account+'&buildingId='+encodeURIComponent('1装备厂'));
+    const quote=await response.json();
+    assert.equal(response.status,200,JSON.stringify(quote));
+    assert.equal(quote.autoUniversal,false);
+    assert.deepEqual(quote.recipes.filter(row=>row.type==='武器').map(row=>[row.quality,row.material.count,row.universal.count]),
+      [['BLUE',30,100],['PURPLE',400,0],['ORANGE',0,0]]);
+    const firstGrade=quote.recipes.find(row=>row.id==='1001');
+    assert.deepEqual([firstGrade.material.usable,firstGrade.universal.usable],[30,10]);
+    assert.deepEqual(firstGrade.goldStatus,{balance:100000,usable:100000,reason:''});
+    const selection='1001', payload={confirm:true,token:quote.token,selection};
+    assert.equal(quote.choices.find(row=>row.id===selection).universal,true);
+    const refused=await api(route,account,payload);
+    assert.equal(refused.status,400);
+    assert.match(JSON.stringify(refused.data),/允许万能材料补足/);
+    assert.equal(f.client.writes.length,0);
+    const execution=await api(route,account,{...payload,allowUniversal:true});
+    assert.equal(execution.status,200,JSON.stringify(execution.data));
+    assert.equal(execution.data.status,'confirmed');
+    assert.deepEqual(f.client.writes.map(row=>[row.name,row.body.universal]),[['MakeEquipRequest',true]]);
+    assert.equal(f.state.materials['蓝装材料自选包'],90);
+    const after=await api('settings',account);
+    assert.deepEqual(after.data.settings.forge,before.data.settings.forge);
+    assert.equal(after.data.revision,before.data.revision);
+  });
   await check('新设置API按账号隔离、保存不启动、只读预览不写游戏',async()=>{
     const before=fs.readFileSync(path.join(directory,'accounts.json'));const a=(await api('settings')).data;
     assert.equal(a.settings.cityWar.enabled,false);assert.equal(a.settings.forge.enabled,false);

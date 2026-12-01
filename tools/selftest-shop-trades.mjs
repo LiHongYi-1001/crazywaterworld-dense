@@ -11,6 +11,11 @@ import { claimAdShop } from '../src/ad-shop.mjs';
 import { activityTaskEnabled } from '../src/activity-automation.mjs';
 import { rewardSchedule } from '../src/reward-schedule.mjs';
 import { automationControlView, setAutomationControl } from '../src/automation-controls.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { createManualShopQueue } from '../src/manual-shop-queue.mjs';
+import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { closeSQLiteUsageStorage, sqliteLedgerPath } from '../src/usage-ledger-sqlite.mjs';
+import { registerSQLiteWriter } from '../src/sqlite-writers.mjs';
 
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'cw-shop-trades-'));
 const serverTime=Date.parse('2026-11-23T12:00:00+08:00')/1000;
@@ -87,6 +92,82 @@ function sweepHarness(f) {
 }
 
 try {
+  await test('手动商店在原操作回执核对后优先，重复请求和队列回退只扣费一次', async()=>{
+    const f=fixture(), item=(await f.view('arena')).products[0], queue=createManualShopQueue();
+    const input={shop:'arena',operation:'buy',id:item.id,quantity:1,quote:item.quote};
+    const events=[];
+    let settleEarlier, readyForCheckpoint;
+    const earlierReceipt=new Promise(resolve=>{settleEarlier=resolve;});
+    const continueRound=new Promise(resolve=>{readyForCheckpoint=resolve;});
+    let tail=(async()=>{
+      events.push('挂机请求已发');
+      await earlierReceipt;
+      events.push('挂机回执已核对');
+      await queue.checkpoint();
+      await continueRound;
+    })();
+    const enqueue=work=>tail=tail.then(work,work);
+    enqueue(()=>{events.push('后一项挂机');});
+    const buy=queue.schedule(enqueue,async()=>{
+      events.push('手动购买');
+      return f.act(input);
+    });
+    const duplicate=assert.rejects(queue.schedule(enqueue,()=>f.act(input)),/报价已失效/);
+    assert.deepEqual(events,['挂机请求已发']);
+    assert.deepEqual(f.state.writes,[]);
+    settleEarlier();
+    try {
+      assert.equal((await buy).status,'confirmed');
+      assert.deepEqual(events,['挂机请求已发','挂机回执已核对','手动购买']);
+    } finally { readyForCheckpoint(); }
+    await duplicate;
+    assert.deepEqual(f.state.writes,['BuyShopProductRequest']);
+    assert.equal(f.ledger.confirmedCounters().diamonds,20);
+  });
+  await test('手动优先检查点拒绝变化报价，未知回执保留一次共享额度', async()=>{
+    for (const stale of [true,false]) {
+      const f=fixture(), shop=stale?'discount':'arena', item=(await f.view(shop)).products[0], queue=createManualShopQueue();
+      const input={shop,operation:'buy',id:item.id,quantity:1,quote:item.quote};
+      let fallback;
+      const enqueue=work=>{fallback=work; return Promise.resolve();};
+      const result=queue.schedule(enqueue,()=>f.act(input));
+      const checked=stale ? assert.rejects(result,/价格.*变化/) : result;
+      if (stale) f.state.changed=true;
+      else f.state.ignoreStock=true;
+      await queue.checkpoint();
+      if (!stale) {
+        assert.equal((await checked).status,'pending');
+        assert.equal(f.ledger.pendingCounters().diamonds,20);
+        assert.equal((await f.view(shop)).products[0].quote,undefined);
+      } else await checked;
+      await fallback().catch(()=>{});
+      assert.deepEqual(f.state.writes,stale?[]:['BuyShopProductRequest']);
+    }
+  });
+  await test('排队过期的报价和其他商品回执均不能确认当前购买', async()=>{
+    const expired=fixture(), stale=(await expired.view('discount')).products[0];
+    const buy = (item, quote) => ({shop:'discount',operation:'buy',id:item,quantity:1,quote});
+    const expiredQueue=createManualShopQueue();
+    const scan=assert.rejects(expiredQueue.schedule(()=>Promise.resolve(),()=>expired.act(buy(stale.id,stale.quote))),/报价已失效/);
+    const now=Date.now;
+    try { Date.now=()=>now()+300001; await expiredQueue.checkpoint(); }
+    finally { Date.now=now; }
+    await scan;
+    assert.deepEqual(expired.state.writes,[]);
+
+    const f=fixture(), item=(await f.view('discount')).products[0], request=f.client.request;
+    f.client.request=async (name,...args)=>{
+      if (name!=='DiscountShopBuyRequest') return request(name,...args);
+      f.state.writes.push(name);
+      return {shopItem:{id:item.id+1},reward:{asset:[{id:'GOLD',num:10}]}};
+    };
+    const queue=createManualShopQueue();
+    const result=queue.schedule(()=>Promise.resolve(),()=>f.act(buy(item.id,item.quote)));
+    await queue.checkpoint();
+    assert.equal((await result).status,'pending');
+    assert.equal(f.ledger.confirmedCounters().diamonds??0,0);
+    assert.equal(f.ledger.pendingCounters().diamonds,20);
+  });
   await test('货架只汇总相关货币，重复币种合并并显示已确认零余额', async()=>{
     const f=fixture(), original=f.client.request;
     f.state.ruby=0;
@@ -104,6 +185,27 @@ try {
     ]);
     assert.deepEqual((await f.view('ad')).currencies,[]);
     assert.equal(f.state.writes.length,0);
+  });
+  await test('家园体力从资源编号 8 读取，货架用已确认余额计算购买份数', async()=>{
+    const id='DUAL_COMBINE_STAMINA', file=path.join(directory,'resource-8.json');
+    for (const rows of [[],[{id,show_name:'体力'}]]) {
+      fs.writeFileSync(file,JSON.stringify([[0,'ResourceCfg',{data:rows}]]));
+      const material=loadConfig({file}), f=fixture(), request=f.client.request;
+      const label=rows.length?'体力':'家园体力';
+      assert.equal(material.resourceId(8),id);
+      assert.equal(material.resourceName(8),label);
+      f.config.materialName=material.materialName;
+      f.client.request=async(name,body,...args)=>{
+        const result=await request(name,body,...args);
+        if (name==='AllResourceRequest') result.list.push({res:8,amount:6});
+        if (name==='ShopInfoRequest') result.product[0].price={id,num:3,type:1};
+        return result;
+      };
+      const view=await f.view('arena');
+      assert.deepEqual(view.currencies,[{id,name:label,count:6}]);
+      assert.equal(view.products[0].maxQuantity,2);
+      assert.deepEqual(f.state.writes,[]);
+    }
   });
   await test('五种通用商店数量受限，读取报价不扣款，购买消费只确认一次', async()=>{
     for(const shop of ['arena','guild','shuimu','league','vip']){
@@ -274,6 +376,125 @@ try {
     await sweep.run(reconnected,ledger);
     assert.deepEqual(f.state.writes,['BuyShopProductRequest']);
     assert(sweep.reports.some(row=>row.reason?.includes('结果待核对')));
+  });
+  await test('读货架超时不结清当日时点，SQLite 重开后按间隔续查并且只买一次', async()=>{
+    const f=fixture(), sweep=sweepHarness(f), file=f.ledgerFile;
+    f.settings.shopSweep.arena={enabled:true,times:[720],budgets:{RUBY:100},rules:[{id:7,itemId:'GOLD',quantity:1}]};
+    fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));
+    prepareUsageLedgerSQLite(file);activateUsageLedgerSQLite(file);
+    const open=()=>createUsageLedger('验证商店',{file,now:()=>Date.now()+f.client.serverClockOffsetMs});
+    let close=registerSQLiteWriter(sqliteLedgerPath(file),'usage');
+    try{
+      let reads=0;
+      const request=f.client.request;
+      f.client.request=async(name,...args)=>{
+        if(name==='ShopInfoRequest' && ++reads===1)throw Error('模拟货架读取超时');
+        return request(name,...args);
+      };
+      await sweep.run(f.client,open());
+      assert.equal(reads,1);assert.deepEqual(f.state.writes,[]);
+      assert(!Object.keys(open().snapshot().counters).some(key=>key.startsWith('shopSweepSlot_')));
+      await close();closeSQLiteUsageStorage(file);close=registerSQLiteWriter(sqliteLedgerPath(file),'usage');
+      const ledger=open(), reconnected={...f.client};
+      sweep.move(.25,reconnected);await sweep.run(reconnected,ledger);
+      assert.equal(reads,1);
+      assert(nextShopSweepAt(reconnected,f.player,f.settings,ledger)>Date.now());
+      sweep.move(1,reconnected);await sweep.run(reconnected,ledger);await sweep.run(reconnected,ledger);
+      assert.deepEqual(f.state.writes,['BuyShopProductRequest']);
+      assert.equal(ledger.confirmedCounters().diamonds,20);
+      assert.equal(ledger.consumptionEvents({scope:'shop'}).filter(row=>row.phase==='confirmed').length,1);
+    }finally{await close();closeSQLiteUsageStorage(file);}
+  });
+  await test('SQLite 重开后接续旧版已确认但未释放的同商品键，货架入账后仅买剩余一份',async()=>{
+    const f=fixture(), sweep=sweepHarness(f), file=f.ledgerFile;
+    f.settings.shopSweep.arena={enabled:true,times:[720],budgets:{RUBY:40},rules:[{id:7,itemId:'GOLD',quantity:2}]};
+    let stale=false;
+    const read=f.client.request;
+    f.client.request=async(name,...args)=>{
+      const value=await read(name,...args);
+      if(name==='ShopInfoRequest'){
+        value.product[0].limitBuyTimes=0; // 不限购商品每次协议只买一份。
+        if(stale)value.product[0].buyTimes=0;
+      }
+      return value;
+    };
+    fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));
+    prepareUsageLedgerSQLite(file);activateUsageLedgerSQLite(file);
+    const open=()=>createUsageLedger('测试旧确认键',{file,now:()=>serverTime*1000});
+    let close=registerSQLiteWriter(sqliteLedgerPath(file),'usage');
+    try{
+      const first=open(), before=await readShopCatalog(f.client,f.config,f.player,'arena');
+      const [one]=planShopSweep(before,f.player,f.settings,first).actions;
+      const interrupted={...first,resolveKey(key,successful,details,options){
+        assert.equal(successful,true);assert.equal(options.expectedPendingId,first.keyRecord(key).id);
+        first.confirm({id:options.expectedPendingId},null,{observation:options.observation});
+        throw Error('模拟旧版在确认落库后、释放商品键前退出');
+      }};
+      await executeShopTrade(f.client,f.config,f.player,one,{...f.context,ledger:interrupted,automatic:true});
+      assert.deepEqual(f.state.writes,['BuyShopProductRequest']);
+      assert.equal(first.confirmedCounters().diamonds,20);assert.equal(first.pendingCounters().diamonds??0,0);
+      await close();closeSQLiteUsageStorage(file);close=registerSQLiteWriter(sqliteLedgerPath(file),'usage');
+      const ledger=open(),client={...f.client};
+      const [[key,old]]=Object.entries(ledger.keyRecords({kinds:['shopTrade']}));
+      assert.equal(old.confirmed,true);
+      ledger.releaseCompletedKey(key,{expectedRecordId:'另一笔交易'});
+      assert.equal(ledger.keyRecord(key).id,old.id);
+      stale=true;await sweep.run(client,ledger);
+      assert.equal(f.state.writes.length,1);assert.equal(ledger.keyRecord(key).id,old.id);
+      stale=false;sweep.move(1,client);await sweep.run(client,ledger);await sweep.run(client,ledger);
+      assert.equal(ledger.keyRecord(key),undefined);
+      assert.deepEqual(f.state.writes,['BuyShopProductRequest','BuyShopProductRequest']);
+      assert.equal(ledger.confirmedCounters().diamonds,40);assert.equal(ledger.pendingCounters().diamonds??0,0);
+      const events=ledger.consumptionEvents({scope:'shop'}), confirmed=events.filter(row=>row.phase==='confirmed');
+      assert.equal(new Set(confirmed.map(row=>row.operationId)).size,2);
+      assert.deepEqual(confirmed.map(row=>[row.business.quantity,row.business.actualCost.count]),[[1,20],[1,20]]);
+      assert.equal(events.filter(row=>row.phase==='released').length,2);
+    }finally{await close();closeSQLiteUsageStorage(file);}
+  });
+  await test('回执丢失只核对原单，确认后继续下一商品，逐项遵守本店预算', async()=>{
+    const f=fixture(), sweep=sweepHarness(f), bought=[];
+    f.settings.shopSweep.arena={enabled:true,times:[720],budgets:{RUBY:40},rules:[{id:7,itemId:'GOLD',quantity:1},{id:8,itemId:'GOLD',quantity:2}]};
+    const request=f.client.request, used={7:0,8:0};
+    f.client.request=async(name,...args)=>{
+      const reply=await request(name,...args);
+      if(name==='ShopInfoRequest') reply.product=[7,8].map(id=>({...reply.product[0], id, buyTimes:used[id]}));
+      return reply;
+    };
+    f.client.sendWatch=async(name,{id,num},opts)=>{
+      assert.equal(name,'BuyShopProductRequest');assert.equal(opts.beforeSend(),true);
+      bought.push([id,num]);used[id]+=num;
+      if(id===7)throw Error('模拟已发送后失联');
+      f.state.gold+=10*num;f.state.ruby-=20*num;
+    };
+    await sweep.run();
+    assert.deepEqual(bought,[[7,1]]);assert.equal(f.ledger.pendingCounters().diamonds,20);
+    sweep.move(1);await sweep.run();
+    assert.deepEqual(bought,[[7,1]]);assert(sweep.reports.at(-1).reason.includes('结果待核对'));
+    f.state.gold+=10;f.state.ruby-=20;
+    sweep.move(4);await sweep.run();await sweep.run();
+    assert.deepEqual(bought,[[7,1],[8,1]]);
+    assert.equal(f.ledger.pendingCounters().diamonds??0,0);assert.equal(f.ledger.confirmedCounters().diamonds,40);
+  });
+  await test('库存读取失败有界补查，到上限保留未完成状态，次日独立计时', async()=>{
+    const f=fixture(), sweep=sweepHarness(f), request=f.client.request;
+    f.settings.shopSweep.arena={enabled:true,times:[720],budgets:{RUBY:80},rules:[{id:7,itemId:'GOLD',quantity:1}]};
+    const ledger=createUsageLedger('验证商店',{file:f.ledgerFile,now:()=>Date.now()+f.client.serverClockOffsetMs});
+    let failed=true, reads=0;
+    f.client.request=async(name,...args)=>{
+      if(name==='AllItemRequest'&&failed)throw Error('库存回读超时');
+      const view=await request(name,...args);
+      if(name==='ShopInfoRequest'){
+        reads++;view.nextRefreshTime=serverTime+2*86400;
+      }
+      return view;
+    };
+    for(const mins of [0,1,4,10,26,57,120]){sweep.move(mins);await sweep.run(f.client,ledger);}
+    assert.equal(reads,6);assert.deepEqual(f.state.writes,[]);
+    assert(!Object.keys(ledger.confirmedCounters()).some(k=>k.startsWith('shopSweepSlot_')));
+    const preview=planShopSweep(await readShopCatalog(f.client,f.config,f.player,'arena'),f.player,f.settings,ledger);
+    assert.match(preview.notes.join(' '),/补查次数已用完/);
+    failed=false;sweep.move(1440);await sweep.run(f.client,ledger);
+    assert.deepEqual(f.state.writes,['BuyShopProductRequest']);assert.equal(ledger.confirmedCounters().diamonds,20);
   });
   await test('定时扫货缺省或填 0 均不设本店日限，仍核对全局钻石额度', async()=>{
     for (const budgets of [{},{RUBY:0}]) {

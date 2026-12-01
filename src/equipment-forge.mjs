@@ -1,6 +1,6 @@
 import { cleanupAfterClaim, reconcileCleanup } from './claim-cleanup.mjs';
 // 正常装备锻造：读取配方和库存后下单，确认工厂状态，产出入库后才安排下一件。
-import { exactAutomationId, resourceReserve } from './automation-policy.mjs';
+import { exactAutomationId, pendingBaseMaterialSpends, resourceReserve } from './automation-policy.mjs';
 import { displayMaterial } from './config.mjs';
 import { SPEED_UP_ITEM, SPEED_UP_ITEM_TYPE, SPEED_UP_RUBY_TYPE, speedUpDiamondCost } from './world.mjs';
 
@@ -15,6 +15,12 @@ const claimKeyOf = (world, buildingId) => 'forgeClaim:' + world + ':' + forgeBui
 const speedKeyOf = (world, buildingId) => 'forgeSpeed:' + world + ':' + forgeBuilding.exec(buildingId)?.[1];
 const speedRequest = 'SpeedMakeEquipRequest';
 export const forgeEnabled = settings => settings?.forge?.enabled === true;
+
+export function readForgePlanRecords(ledger, snapshot, militarySpeedUp) {
+  // 开工预留的材料预算沿用当前账号下的全部未决锻造记录。
+  const keys = ledger.keyRecords({ prefixes:['forge:', 'forgeClaim:' + snapshot.worldId + ':', 'forgeSpeed:' + snapshot.worldId + ':'] });
+  return militarySpeedUp ? { ...keys, ...Object.fromEntries(pendingBaseMaterialSpends(ledger, snapshot)) } : keys;
+}
 
 function quantity(value) {
   if (integer(value)) return value;
@@ -68,7 +74,7 @@ export async function syncForgeAfterHandoff(client, protocol, config, player, le
   const epoch = client.connectionEpoch;
   const current = () => enabled() && client.connected && client.connectionEpoch === epoch
     && exactAutomationId(player?.worldId) === worldId && exactAutomationId(player?.playerId) === playerId;
-  const keys = ledger.keyRecords();
+  const keys = ledger.keyRecords({ prefixes:['forge:' + worldId + ':', 'forgeClaim:' + worldId + ':', 'forgeSpeed:' + worldId + ':'] });
   const records = Object.entries(keys).filter(([key, record]) =>
     (key.startsWith('forge:' + worldId + ':') || key.startsWith('forgeClaim:' + worldId + ':')) &&
     (record.details?.playerId == null || record.details.playerId === playerId));
@@ -148,7 +154,7 @@ export function releaseStaleEquipmentForge(snapshot, config, ledger, buildingId,
   const building = snapshot.buildings.find(row => row.buildingId === buildingId);
   if (!building) throw new Error('装备工厂尚未建成或未解锁');
   if (building.equipMaking) throw new Error('工厂仍有锻造批次，不能解除记录');
-  const keys = ledger.keyRecords(), key = keyOf(snapshot.worldId, buildingId), record = keys[key];
+  const keys = readForgePlanRecords(ledger, snapshot), key = keyOf(snapshot.worldId, buildingId), record = keys[key];
   if (keys[claimKeyOf(snapshot.worldId, buildingId)]) throw new Error('领取记录仍待核对，不能解除开工记录');
   if (keys[speedKeyOf(snapshot.worldId, buildingId)]) throw new Error('锻造加速仍待核对，不能解除开工记录');
   if (!record) return { status: 'absent', buildingId };
@@ -187,7 +193,8 @@ function planForgeSpeed(snapshot, config, settings, building, record, balances, 
     label:buildingId + '加速锻造 · ' + cost.num + (useNum ? ' 加速器' : ' 钻石') };
 }
 
-export function planEquipmentForge(snapshot, config, settings, { usage = { counters: {} }, keys = {}, militarySpeedUp, pendingDiamonds = 0 } = {}) {
+export function planEquipmentForge(snapshot, config, settings, { usage = { counters: {} }, keys = {}, militarySpeedUp,
+  pendingDiamonds = 0, includeMaterialBalances = false } = {}) {
   const p = settings?.forge;
   const plan = { actions: [], notes: [], factories: [], forgeLevel: snapshot.forgeLevel, gold: snapshot.gold, season: snapshot.season };
   if (!p) return plan;
@@ -201,6 +208,7 @@ export function planEquipmentForge(snapshot, config, settings, { usage = { count
       balances.set(cost.id, (balances.get(cost.id) ?? 0) - cost.num);
     }
   }
+  if (includeMaterialBalances) plan.materialBalances = new Map(balances);
   const used = usage.counters ?? {};
   const lockedMaterials = new Set(militarySpeedUp ? Object.values(keys).flatMap(record => {
     const data = record.details;
@@ -280,6 +288,7 @@ export function planEquipmentForge(snapshot, config, settings, { usage = { count
       const costs = [{ id: 'GOLD', num: gold[1] }, ...(normal ? [{ id: material[0], num: normal }] : []), ...(shortage ? [{ id: universal, num: shortage }] : [])];
       const action = { kind: 'forgeStart', request: 'MakeEquipRequest', body: { buildingId: id, makeId: recipe.makeId, universal: shortage > 0 },
         uniqueKey: keyOf(snapshot.worldId, id), buildingId: id, recipeId: recipe.makeId, costs, gold: gold[1],
+        recipeType:recipe.type, recipeQuality:quality, recipeIcon:recipe.icon,
         beforeFinishTime: making?.finishTime ?? 0, label: id + '锻造' + recipe.type + '（' + displayMaterial(config, material[0]) + '）' };
       plan.actions.push(action); view.reason = '可安排所选配方';
       for (const cost of costs) balances.set(cost.id, (balances.get(cost.id) ?? 0) - cost.num);
@@ -311,12 +320,12 @@ function forgeSpeedOutcome(snapshot, config, details) {
 }
 
 function reconcileForgeSpeeds(snapshot, config, ledger) {
-  for (const [key, record] of Object.entries(ledger.keyRecords())) {
+  for (const [key, record] of Object.entries(ledger.keyRecords({ prefixes:['forgeSpeed:' + snapshot.worldId + ':'] }))) {
     const data = record.details, speed = data?.forgeSpeed;
     if (data?.kind !== 'baseSpend' || data.evidence?.request !== speedRequest || data.worldId !== snapshot.worldId ||
       data.playerId !== snapshot.playerId || !forgeBuilding.test(speed?.buildingId) || key !== speedKeyOf(snapshot.worldId, speed.buildingId)) continue;
     if (record.confirmed) { ledger.releaseCompletedKey(key); continue; }
-    const startKey = keyOf(snapshot.worldId, speed.buildingId), start = ledger.keyRecords()[startKey];
+    const startKey = keyOf(snapshot.worldId, speed.buildingId), start = ledger.keyRecord(startKey);
     const outcome = speed.outcome ?? forgeSpeedOutcome(snapshot, config, speed);
     if (!outcome || (start && (start.id !== speed.startId || start.confirmed !== true || start.details?.kind !== 'forgeStart' ||
       start.details.buildingId !== speed.buildingId || start.details.makeId !== speed.makeId ||
@@ -337,10 +346,10 @@ function reconcile(snapshot, config, ledger, onStep) {
   const settled = new Map();
   if (snapshot.reason) return settled;
   reconcileForgeSpeeds(snapshot, config, ledger);
-  for (const [key, record] of Object.entries(ledger.keyRecords())) {
+  for (const [key, record] of Object.entries(ledger.keyRecords({ prefixes:['forge:' + snapshot.worldId + ':'] }))) {
     const data = record.details;
     if (data?.kind !== 'forgeStart' || !forgeBuilding.test(data.buildingId) || key !== keyOf(snapshot.worldId, data.buildingId)
-      || ledger.keyRecords()[speedKeyOf(snapshot.worldId, data.buildingId)]
+      || ledger.keyRecord(speedKeyOf(snapshot.worldId, data.buildingId))
       || !integer(data.makeId, 1) || !integer(data.beforeFinishTime) || !Array.isArray(data.beforeUids)) continue;
     const making = snapshot.buildings.find(row => row.buildingId === data.buildingId)?.equipMaking;
     if (making?.makeId !== data.makeId || !integer(making.finishTime, 1) || making.finishTime <= data.beforeFinishTime
@@ -354,7 +363,7 @@ function reconcile(snapshot, config, ledger, onStep) {
       ledger.updateKeyDetails(key, updated);
     }
   }
-  const keys = ledger.keyRecords();
+  const keys = readForgePlanRecords(ledger, snapshot);
   const products = observedProducts(snapshot, config, keys);
   for (const [key, product] of products) {
     const { details } = keys[key];
@@ -372,33 +381,85 @@ function reconcile(snapshot, config, ledger, onStep) {
   return settled;
 }
 
-function manualForgeSettings(settings, buildingId, recipeId) {
+function manualForgeSettings(settings, buildingId, recipeId, universal) {
   return {...settings, forge:{...settings.forge, enabled:true, decompose:false, buildingIds:[buildingId],
-    recipeIds:recipeId ? [String(recipeId)] : [], claimOnly:!recipeId}};
+    recipeIds:recipeId ? [String(recipeId)] : [], claimOnly:!recipeId, universal}};
 }
 
 const manualForgeSignature = step => JSON.stringify([
   step.kind, step.body, step.makeId, step.finishTime, step.costs, step.beforeFinishTime,
 ]);
 
+function manualForgeExactSplit(step, config, stock) {
+  if (!step.body.universal) return true;
+  const recipe = rows(config,'BuildingEquipMakeCfg').find(row=>row.makeId===step.recipeId);
+  const material = recipe?.costItem?.find(row=>row[0]!=='GOLD');
+  return material && step.costs.at(-1)?.num === Math.max(0,material[1]-(stock.get(material[0])??0));
+}
+
 export function manualForgeOptions(snapshot, config, settings, ledger, buildingId) {
   const building=snapshot.buildings.find(row=>row.buildingId===buildingId);
   if (snapshot.reason || !building || building.buildStartTime>0 || building.buildFinishTime>0)
-    return { choices:[], reason:snapshot.reason || '装备厂未建成或正在施工' };
-  const ids=building.equipMaking ? [null] : [...new Set(rows(config,'BuildingEquipMakeCfg').map(row=>row.makeId))].filter(id=>integer(id,1));
-  const choices=[], notes=new Set();
-  const options={usage:ledger.snapshot(),keys:ledger.keyRecords()};
+    return { choices:[], recipes:[], reason:snapshot.reason || '装备厂未建成或正在施工' };
+  const recipeRows=rows(config,'BuildingEquipMakeCfg');
+  const ids=building.equipMaking ? [null] : [...new Set(recipeRows.filter(row=>integer(row.season,1)&&row.season<=snapshot.season)
+    .map(row=>row.makeId))].filter(id=>integer(id,1));
+  const choices=[], recipes=[], notes=new Set();
+  const options={usage:ledger.snapshot({includeFactoryTasks:false}),keys:readForgePlanRecords(ledger,snapshot),includeMaterialBalances:true};
+  const {materialReserve,universalReserve,goldReserve,dailyGoldLimit}=settings.forge;
+  const goldBalance=integer(snapshot.gold)?snapshot.gold:null;
+  const goldSpent=options.usage.counters?.forgeGold??0;
+  const goldBudget=integer(goldSpent)&&integer(dailyGoldLimit)?Math.max(0,dailyGoldLimit-goldSpent):null;
   for (const recipeId of ids) {
-    const plan=planEquipmentForge(snapshot,config,manualForgeSettings(settings,buildingId,recipeId),options);
-    const step=plan.actions.find(row=>row.kind===(recipeId?'forgeStart':'forgeClaim'));
+    // 读取包含可选的万能补足报价，执行仍需要用户在弹窗单独授权。
+    const plan=planEquipmentForge(snapshot,config,manualForgeSettings(settings,buildingId,recipeId,true),options);
+    let step=plan.actions.find(row=>row.kind===(recipeId?'forgeStart':'forgeClaim'));
+    let reason=step?'':plan.factories[0]?.reason || plan.notes[0] || '';
+    if (step && !manualForgeExactSplit(step,config,snapshot.stock)) {
+      step=undefined;
+      reason='相关材料有未确认的锻造占用，暂不能核实万能补足数量';
+    }
     if (step) choices.push({id:recipeId?String(recipeId):'claim',recipeId,step});
-    else if(plan.factories[0]?.reason) notes.add(plan.factories[0].reason);
+    if(reason) notes.add(reason);
+    if (!recipeId) continue;
+    const recipe=recipeRows.find(row=>row.makeId===recipeId);
+    const cost=Array.isArray(recipe.costItem)?recipe.costItem:[];
+    const material=cost.find(row=>Array.isArray(row)&&typeof row[0]==='string'&&row[0]!=='GOLD');
+    const gold=cost.find(row=>row?.[0]==='GOLD')?.[1];
+    const quality=rows(config,'ItemCfg').find(row=>row.id===material?.[0])?.quality;
+    if (!material || !integer(material[1],1) || !integer(gold,1) || !quality) continue;
+    const pack=universalItems[quality];
+    const balance=plan.materialBalances, available=balance?.get(material[0])??0;
+    const normal= Math.min(material[1],Math.max(0,available));
+    const usable=balance?Math.min(material[1],Math.max(0,available-materialReserve)):null;
+    // 万能只补实际短缺。普通材料会先扣，不能用万能绕开普通材料保留量。
+    const universalUsable=balance?(available-normal>=materialReserve
+      ?Math.min(material[1]-normal,Math.max(0,(balance.get(pack)??0)-universalReserve)):0):null;
+    const goldAfterPending=balance?.get('GOLD');
+    const goldAfterReserve=Number.isSafeInteger(goldAfterPending)&&integer(goldReserve)
+      ?Math.max(0,goldAfterPending-goldReserve):null;
+    const goldUsable=goldBalance!==null&&goldAfterReserve!==null&&goldBudget!==null
+      ?Math.min(goldAfterReserve,goldBudget):null;
+    let goldReason='';
+    if (goldUsable===null) goldReason='金币可用量待核对';
+    else if (goldUsable<gold) {
+      if (goldBudget<goldAfterReserve) goldReason='今日锻造金币预算不足';
+      else if (goldBalance<gold) goldReason='金币余额不足';
+      else if (goldAfterPending<gold) goldReason='扣除未确认锻造占用后金币不足';
+      else goldReason='扣除保留量后金币不足';
+    }
+    recipes.push({id:String(recipeId),type:recipe.type,quality,icon:recipe.icon,reason,
+      material:{id:material[0],need:material[1],count:snapshot.stock.get(material[0])??0,usable},gold,
+      goldStatus:{balance:goldBalance,usable:goldUsable,reason:goldReason},
+      universal:pack?{id:pack,count:snapshot.stock.get(pack)??0,usable:universalUsable}:null});
   }
-  return {choices,reason:choices.length?'':([...notes].slice(0,3).join('；') || '当前没有可制作或领取的批次')};
+  const autoUniversal=settings.forge.universal === true;
+  const autoForge=settings.forge.enabled === true && !settings.forge.claimOnly;
+  return {choices,recipes,autoUniversal,autoForge,reason:choices.length?'':([...notes].slice(0,3).join('；') || '当前没有可制作或领取的批次')};
 }
 
 export function executeManualForge(client,protocol,config,player,settings,ledger,buildingId,choice,enabled) {
-  const manualSettings=manualForgeSettings(settings,buildingId,choice.recipeId);
+  const manualSettings=manualForgeSettings(settings,buildingId,choice.recipeId,choice.step.body.universal === true);
   return runEquipmentForge(client,protocol,config,player,{getSettings:()=>manualSettings,ledger,enabled,manual:choice.step});
 }
 
@@ -415,7 +476,7 @@ export async function runEquipmentForge(client, protocol, config, player, { getS
     const snapshot = await read();
     if (!enabled() || !sameRole(snapshot)) return { actions: [], results, notes: [] };
     reconcile(snapshot, config, ledger, report);
-    const planOptions = () => ({ usage:ledger.snapshot(), keys:ledger.keyRecords(), militarySpeedUp,
+    const planOptions = () => ({ usage:ledger.snapshot({includeFactoryTasks:false}), keys:readForgePlanRecords(ledger,snapshot,militarySpeedUp), militarySpeedUp,
       pendingDiamonds: militarySpeedUp ? ledger.pendingCounters().diamonds ?? 0 : 0 });
     const plan = planEquipmentForge(snapshot, config, getSettings(), planOptions());
     const balances = new Map(snapshot.stock);
@@ -423,13 +484,13 @@ export async function runEquipmentForge(client, protocol, config, player, { getS
       if (manual && manualForgeSignature(proposed)!==manualForgeSignature(manual)) continue;
       if (!enabled() || !forgeEnabled(getSettings()) || !client.connected) break;
       const settings = getSettings(), fresh = await read();
-      for (const [id, amount] of balances) fresh.stock.set(id, Math.min(fresh.stock.get(id) ?? 0, amount));
+      if (!manual) for (const [id, amount] of balances) fresh.stock.set(id, Math.min(fresh.stock.get(id) ?? 0, amount));
       const reviewed = planEquipmentForge(fresh, config, settings, planOptions());
       const step = reviewed.actions.find(action => action.uniqueKey === proposed.uniqueKey && action.kind === proposed.kind &&
         (action.kind !== 'forgeClaim' || (action.makeId === proposed.makeId && action.finishTime === proposed.finishTime)) &&
         (action.kind !== 'forgeSpeed' || (action.startId === proposed.startId && action.finishTime === proposed.finishTime)) &&
         JSON.stringify(action.body) === JSON.stringify(proposed.body) && JSON.stringify(action.costs) === JSON.stringify(proposed.costs));
-      if (!step || settings !== getSettings() || !enabled() || !sameRole(fresh)) continue;
+      if (!step || (manual && !manualForgeExactSplit(step,config,fresh.stock)) || settings !== getSettings() || !enabled() || !sameRole(fresh)) continue;
       const beforeSend = () => enabled() && sameRole(fresh) && settings === getSettings() && forgeEnabled(settings);
       if ((rejected.get(client)?.get(step.uniqueKey) ?? 0) > Date.now()) continue;
       if (beforeAction) await beforeAction(step);
@@ -445,7 +506,7 @@ export async function runEquipmentForge(client, protocol, config, player, { getS
             : cost.num <= Math.ceil(remaining / 60));
         };
         if (!beforeSpeed()) continue;
-        const start = ledger.keyRecords()[keyOf(fresh.worldId, buildingId)];
+        const start = ledger.keyRecord(keyOf(fresh.worldId, buildingId));
         if (start?.id !== startId || !start.confirmed || start.details?.finishTime !== finishTime) continue;
         const details = { kind:'baseSpend', worldId:fresh.worldId, playerId:fresh.playerId,
           materials:[cost.id], targets:['building:' + buildingId], evidence:{ request:speedRequest, probe:'OnWater', body:step.body },
@@ -530,7 +591,7 @@ export async function runEquipmentForge(client, protocol, config, player, { getS
         await client.sendWatch('MakeEquipRequest', step.body, { window: 600, beforeSend });
         const after = await read();
         if (enabled() && sameRole(fresh) && sameRole(after)) reconcile(after, config, ledger, report);
-        const record = ledger.keyRecords()[step.uniqueKey];
+        const record = ledger.keyRecord(step.uniqueKey);
         const confirmed = !record || record.confirmed;
         entry = { step, ok: confirmed, sent: true, status: confirmed ? 'confirmed' : 'unknown',
           note: confirmed ? '服务器已确认新的锻造任务' : '下单结果待确认，保留材料/金币预算并停止重复下单' };

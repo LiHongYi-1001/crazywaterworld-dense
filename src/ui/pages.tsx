@@ -251,24 +251,25 @@ export function heroesPage() {
     <Card>
       <CardHeader className="flex items-center justify-between hero-panel-header">
         <CardTitle className="whitespace-nowrap">阵容</CardTitle>
-        <div className="hero-panel-actions" role="group" aria-label="预设阵容操作" id="lineup-preset-actions">
-          <Button id="lineup-new" size="sm" disabled>新建阵容</Button>
-          <Button id="lineup-recommend" size="sm" variant="outline" disabled>推荐阵容</Button>
-          <Button id="lineup-capture" size="sm" variant="outline" disabled>保存当前阵容</Button>
-          <Button id="lineup-refresh" size="sm" variant="outline">刷新</Button>
-        </div>
       </CardHeader>
       <CardContent className="lineup-panel-content">
-        <div className="config-subtabs segmented-tabs" role="group" aria-label="阵容来源">
-          <button type="button" id="lineup-game-tab" aria-pressed="false">游戏阵容</button>
-          <button type="button" id="lineup-preset-tab" aria-pressed="true" aria-current="page">我的预设</button>
+        <div className="lineup-source-toolbar">
+          <div className="config-subtabs segmented-tabs" role="group" aria-label="阵容来源">
+            <button type="button" id="lineup-game-tab" aria-pressed="false" aria-controls="lineup-game-panel">游戏阵容</button>
+            <button type="button" id="lineup-preset-tab" aria-pressed="true" aria-current="page" aria-controls="lineup-preset-panel">我的预设</button>
+          </div>
+          <div className="hero-panel-actions" role="group" aria-label="预设阵容操作" id="lineup-preset-actions">
+            <Button id="lineup-new" size="sm" disabled>新建阵容</Button>
+            <Button id="lineup-recommend" size="sm" variant="outline" disabled>推荐阵容</Button>
+            <Button id="lineup-refresh" size="sm" variant="outline">刷新</Button>
+          </div>
+          <Button id="lineup-game-refresh" type="button" size="sm" variant="outline" hidden>刷新</Button>
         </div>
         <p id="lineup-status" className="dim" role="status" />
         <div id="lineup-recovery" />
-        <section id="lineup-game-panel" hidden>
-          <div className="bar"><label htmlFor="lineup-game-target">玩法</label><select id="lineup-game-target"><option value="shared">主线与试炼通用阵容</option></select>
-            <Button id="lineup-game-refresh" type="button" size="sm" variant="outline">刷新</Button></div>
-          <div id="lineup-game-view" aria-live="polite" />
+        <section id="lineup-game-panel" aria-label="游戏阵容" hidden>
+          <p id="lineup-game-status" className="dim" role="status" />
+          <div id="lineup-game-view" />
         </section>
         <div id="lineup-preset-panel">
         <div id="lineup-list" />
@@ -313,8 +314,25 @@ export function heroesPage() {
       </div>
       <div id="pet-reroll-results" aria-label="在岗海兽" />
     </Panel>
-    <Panel title="远征舰队编队" help="可查看舰队的当前编队，在主城空闲时编辑阵型与英雄站位。保存前会再次核对舰队状态和英雄占用。舰队状态可在总览查看。"><div id="formation-view" className="progression-view" aria-live="polite" /></Panel>
   </div>)
+}
+
+export function homelandPage() {
+  return renderToStaticMarkup(<Card>
+    <CardHeader>
+      <div className="bar" role="group" aria-label="家园入口">
+        <CardTitle id="homeland-title">家园</CardTitle>
+        <Button id="homeland-refresh" size="xs" variant="outline"><RefreshCw aria-hidden="true" />刷新家园</Button>
+        <Button id="homeland-buy-stamina" type="button" size="xs" variant="outline" disabled>钻石购买体力</Button>
+        <Button type="button" size="xs" variant="outline" data-menu-route="#config-group-homeland">挂机设置</Button>
+      </div>
+    </CardHeader>
+    <CardContent>
+      <p id="homeland-status" className="dim" role="status">尚未读取家园</p>
+      <div id="homeland-content" />
+      <template id="homeland-action-template"><Button type="button" size="xs" variant="outline" /></template>
+    </CardContent>
+  </Card>)
 }
 
 export function dailiesPage() {
@@ -356,10 +374,10 @@ export function accountPage() {
       <CardContent id="login-channel-body" className="login-channel-body">
       <div id="login-channel-choices" className="login-channel-choices" role="group" aria-label="选择登录渠道">
         <Button type="button" variant="outline" className="login-channel-choice" data-login-channel="wechat" aria-label="微信小游戏登录" aria-describedby="login-wechat-choice-help">
-          <MessageCircle aria-hidden="true" /><span><strong>微信小游戏</strong><small id="login-wechat-choice-help">扫码或电脑抓包</small></span>
+          <MessageCircle aria-hidden="true" /><span><strong>微信小游戏</strong><small id="login-wechat-choice-help">扫码后选区服角色</small></span>
         </Button>
         <Button type="button" variant="outline" className="login-channel-choice" data-login-channel="douyin" aria-label="抖音小游戏登录" aria-describedby="login-douyin-choice-help">
-          <Music2 aria-hidden="true" /><span><strong>抖音小游戏</strong><small id="login-douyin-choice-help">扫码或电脑抓包</small></span>
+          <Music2 aria-hidden="true" /><span><strong>抖音小游戏</strong><small id="login-douyin-choice-help">扫码后选区服角色</small></span>
         </Button>
         <Button type="button" variant="outline" className="login-channel-choice" data-login-channel="alipay" aria-label="支付宝扫码登录" aria-describedby="login-alipay-choice-help">
           <QrCode aria-hidden="true" /><span><strong>支付宝</strong><small id="login-alipay-choice-help">扫码后选区服角色</small></span>
@@ -369,18 +387,6 @@ export function accountPage() {
         </Button>
       </div>
       <div id="login-channel-step" hidden>
-        <div id="login-wechat-methods" className="login-methods" role="group" aria-label="微信登录方式" hidden>
-          <Button type="button" variant="outline" size="sm" data-wechat-method="scan" aria-pressed="true">手机扫码</Button>
-          <Button type="button" variant="outline" size="sm" data-wechat-method="capture" aria-pressed="false">电脑微信抓包</Button>
-        </div>
-        <div id="login-douyin-methods" className="login-methods" role="group" aria-label="抖音登录方式" hidden>
-          <Button type="button" variant="outline" size="sm" data-douyin-method="scan" aria-pressed="true">手机扫码</Button>
-          <Button type="button" variant="outline" size="sm" data-douyin-method="capture" aria-pressed="false">电脑抖音抓包</Button>
-        </div>
-        <div id="login-capture-actions" className="bar login-action-row" hidden>
-          <Button id="cap-start" type="button" hidden>开始微信抓包</Button>
-          <Button id="cap-douyin" type="button" hidden>开始抖音抓包</Button>
-        </div>
         <div id="login-wechat" className="login-scan-view" hidden>
           <p className="dim" id="wechat-hint" role="status">用手机微信授权后选择区服角色。</p>
           <img id="wechat-qr" className="alipay-qr" alt="微信扫码登录二维码" width="224" height="224" hidden />
@@ -454,11 +460,9 @@ export function accountPage() {
       </div>
       <div id="login-capture-status" hidden>
         <div className="bar">
-          <Button id="cap-stop" variant="destructive" type="button" hidden>停止抓包</Button>
           <Button id="cap-recover" variant="outline" type="button" hidden>恢复采集环境</Button>
           <span id="cap-hint" className="warn" role="status"></span>
         </div>
-        <div id="cap-box"></div>
       </div>
       </CardContent>
       <CardContent className="login-channel-footer" id="login-channel-footer" hidden>
@@ -475,7 +479,7 @@ export function accountPage() {
         <span className="dim">备份含登录凭证</span>
       </div>
     }>
-    <p id="login-capture-notice" className="dim" role="status" hidden>当前采集待处理，可打开「添加账号」查看。</p>
+    <p id="login-capture-notice" className="dim" role="status" hidden>旧采集环境待恢复，可打开「添加账号」查看。</p>
     <div id="accounts"></div>
     <dialog id="account-login-settings" aria-labelledby="account-login-settings-title">
       <form id="account-login-settings-form" className="account-login-settings-form">
@@ -519,13 +523,6 @@ export function generalPage() {
     <Panel title="系统管理" help="系统用户与游戏账号独立。首次在本机页面创建管理员；登录保护关闭时，用户管理仍需管理员登录。">
       <div className="system-management" dangerouslySetInnerHTML={{__html: systemManagementMarkup}} />
     </Panel>
-    <Panel title="登录设置" collapseId="general-reconnect-content" titleAfter={<span id="reconnect-account-name" className="dim heading-status" />} help="挂机间隔与重连参数按账号保存。">
-      <form id="account-reconnect" noValidate>
-        <div id="account-reconnect-fields" className="config-section" />
-        <p className="dim">下次重试时间 <span id="reconnect-next-at" role="status">等待读取</span></p>
-        <div className="bar"><Button id="reconnect-save" type="submit" size="sm" disabled>保存登录设置</Button><span className="dim" id="reconnect-state" role="status">请先选择账号</span></div>
-      </form>
-    </Panel>
     <div id="admin-resource-panel" hidden>
     <Panel title="资源版本" collapseId="general-resource-content" help="配置与地图全部校验通过后一起启用，失败时继续使用旧资源。指定配置文件仍优先。">
       <div id="resource-version">
@@ -568,12 +565,12 @@ export function guildPage() {
       <div id="guild-aid-view" className="progression-view" />
     </Panel>
     <div className="bar menu-inline-links" id="guild-cooperation-links"><Button type="button" size="sm" variant="outline" data-menu-route="#config-group-guild-recruit">配置联盟自助募兵</Button><Button type="button" size="sm" variant="outline" data-menu-route="#config-group-guild-fort">配置联盟工事捐料</Button><Button type="button" size="sm" variant="outline" data-menu-route="#config-group-cityWar">配置城战接续</Button></div>
-    <Panel title="联盟科技" help="当前角色的科技等级与加成。升级只执行一级，扣除对应科技点；发送前重新核对等级、阶段、前置科技和费用。"><div className="bar"><Button id="guild-tech-refresh" variant="outline" size="sm">刷新科技</Button></div><div id="guild-tech-view" className="progression-view" aria-live="polite" /></Panel>
+    <Panel title="联盟科技" help="当前角色的科技等级与加成。升级只执行一级，扣除对应科技点；发送前重新核对等级、阶段、前置科技和费用。"><div className="bar"><Button id="guild-tech-refresh" variant="outline" size="sm">刷新科技</Button><Button type="button" size="sm" variant="outline" data-menu-route="#config-group-guild-tech">研究设置</Button></div><div id="guild-tech-view" className="progression-view" aria-live="polite" /></Panel>
   </div>)
 }
 
 export function seasonPage() {
-  const tabs = [['overview','概览'],['merit','功勋榜'],['tech','科技榜'],['mail','邮件功勋']];
+  const tabs = [['overview','概览'],['merit','功勋榜'],['tech','科技榜'],['mail','邮件功勋'],['team','赛季组队']];
   return renderToStaticMarkup(
     <Panel title="赛季总览" titleAfter={<Button id="season-refresh" size="sm" variant="outline">刷新</Button>}>
       <nav className="segmented-tabs" role="tablist" aria-label="赛季总览">

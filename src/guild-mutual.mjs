@@ -2,7 +2,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
-import { readGuildMembers, readMyGuildAid, claimMyGuildAid } from './guild.mjs';
+import { readGuildMembers, readMyGuildAid, claimMyGuildAid, guildAidClaimCount, guildAidSettlement } from './guild.mjs';
 import { displayMaterial, guildAidMaterialOptions } from './config.mjs';
 import { beijingDay, guildAidGiftLimitKey } from './automation-settings.mjs';
 import { readInventoryReservations } from './inventory-reservations.mjs';
@@ -172,15 +172,20 @@ export function recordGuildGiftRejection(ledger, ticket, error) {
   return dailyLimit ? '游戏今日赠送已达上限' : '服务器拒绝本条赠送，已跳过：' + error.message;
 }
 
+const pastGuildAidAsk = (details, currentDay) => details.kind === 'guildAidAsk'
+  && typeof currentDay === 'string' && typeof details.day === 'string'
+  && /^\d{4}-\d{2}-\d{2}$/.test(details.day) && details.day < currentDay;
+
 function pendingRecords(records, state) {
-  return Object.entries(records).filter(([, record]) => !record.confirmed && matching(record, state));
+  return Object.entries(records).filter(([, record]) => !record.confirmed && matching(record, state)
+    && (record.details.kind !== 'guildAidAsk' || !record.expired && !pastGuildAidAsk(record.details, state.day)));
 }
 
 function verifiedRecords(pending, state) {
   return pending.filter(([, { details }]) => {
     if (details.kind === 'guildAidClaim') {
       return state.ownRead && details.acknowledged === true && details.guildId === state.guildId &&
-        details.ids.every(id => !state.ownRequests.some(row => row.id === id));
+        guildAidSettlement(details, state.ownRequests, state.now).complete;
     }
     if (details.kind === 'guildAidAsk') {
       return valid(state.askUsed) && details.day === state.day && state.askUsed >= details.nextCount &&
@@ -193,24 +198,36 @@ function verifiedRecords(pending, state) {
 }
 
 export function reconcileGuildAid(ledger, state, verified = verifiedRecords(pendingRecords(ledger.keyRecords(), state), state)) {
-  for (const [key, record] of verified) ledger.resolveKey(key, true, undefined, {expectedPendingId:record.id});
+  for (const [key, record] of verified) {
+    const d = record.details;
+    const details = d.kind === 'guildAidClaim' ? {...d, ids:guildAidSettlement(d, state.ownRequests, state.now).claimedIds} : undefined;
+    ledger.resolveKey(key, true, details, {expectedPendingId:record.id});
+  }
+  for (const [key, record] of Object.entries(ledger.keyRecords({ kinds:['guildAidAsk'],
+    details:{ worldId:state.worldId, playerId:state.playerId }, unconfirmedOnly:true }))) {
+    if (!record.expired && matching(record, state) && pastGuildAidAsk(record.details, state.day))
+      ledger.archiveGuildAidAsk(key, record.id, state.day);
+  }
 }
 
 export function guildMutualTotals(ledger, player) {
-  const {day, counters} = ledger.snapshot();
+  const {day, counters} = ledger.snapshot({ includeFactoryTasks:false });
   const {guildAidGifts:gifted = 0} = ledger.confirmedCounters();
   const pending = {gifts:0, asks:0, claims:0};
   const actor = identity(player);
   let received = 0;
-  for (const record of Object.values(ledger.keyRecords())) {
+  const details = actor.worldId && actor.playerId ? { worldId:actor.worldId, playerId:actor.playerId } : {};
+  const todayClaims = ledger.keyRecords({ kinds:['guildAidClaim'], details:{ ...details, day } });
+  const unresolved = ledger.keyRecords({ kinds:['guildAidAsk','guildAidGift','guildAidClaim'], details, unconfirmedOnly:true });
+  for (const record of Object.values({ ...todayClaims, ...unresolved })) {
     if (!matching(record, actor)) continue;
     const {kind, ids, claimedIds = []} = record.details;
     if (kind === 'guildAidGift' && !record.confirmed) pending.gifts++;
-    if (kind === 'guildAidAsk' && !record.confirmed) pending.asks++;
+    if (kind === 'guildAidAsk' && !record.confirmed && !record.expired && !pastGuildAidAsk(record.details, day)) pending.asks++;
     if (kind === 'guildAidClaim') {
-      const confirmed = record.confirmed ? ids.length : claimedIds.length;
+      const confirmed = guildAidClaimCount(record.details, record.confirmed);
       if (record.details.day === day) received += confirmed;
-      if (!record.confirmed) pending.claims += ids.length - confirmed;
+      if (!record.confirmed) pending.claims += Math.max(1, ids.length - claimedIds.length, confirmed - claimedIds.length);
     }
   }
   return { day, gifted, received, pending, dailyUsed:counters.guildAidGifts ?? 0 };
@@ -221,7 +238,7 @@ const giftKey = (state, id) => 'guildAidGift:' + state.worldId + ':' + state.pla
 const claimKey = (state, ids) => 'guildAidClaim:' + state.worldId + ':' + state.playerId + ':' +
   createHash('sha256').update([...ids].sort().join(',')).digest('hex').slice(0, 32);
 const outstandingAsks = (state, itemId) => state.ownRequests.filter(row => row.itemId === itemId && (row.ready || row.endTime > state.now)).length;
-const hasPending = (ledger, state, kind) => pendingRecords(ledger.keyRecords(), state).some(([, record]) => record.details.kind === kind);
+export const hasPending = (ledger, state, kind) => pendingRecords(ledger.keyRecords(), state).some(([, record]) => record.details.kind === kind);
 const previouslyClaimed = (records, state, ids) => Object.values(records).some(record =>
   record.confirmed && matching(record, state) && record.details.kind === 'guildAidClaim' &&
   record.details.ids.some(id => ids.includes(id)));
@@ -244,7 +261,7 @@ async function claimMutualAid(context, state, allowed, askItemId = '', claimLimi
   let ticket, key, details, selected = new Set(), received = 0;
   try {
     const enabled = () => allowed() && sendDay(client, ledger, state.day);
-    const result = await claimMyGuildAid(client, config, {player, enabled, beforeSend:(ids, records, allRequests) => {
+    const result = await claimMyGuildAid(client, config, {player, enabled, beforeSend:(ids, _ready, allRequests, candidates) => {
       if (!enabled()) throw notSent('领取前状态已变化');
       if (previouslyClaimed(ledger.keyRecords(), state, ids)) throw notSent('求助列表仍含已领取的记录，请刷新后再试');
       if (claimLimit !== Infinity) {
@@ -252,21 +269,25 @@ async function claimMutualAid(context, state, allowed, askItemId = '', claimLimi
         if (reason) throw notSent(reason);
       }
       key = claimKey(state, ids);
-      details = {kind:'guildAidClaim', ...identity(player), day:state.day, ids, ...(context.runKey && {runKey:context.runKey})};
-      selected = new Set(records.filter(row => row.itemId === askItemId).map(row => row.id));
+      details = {kind:'guildAidClaim', ...identity(player), day:state.day, ids, candidates, ...(context.runKey && {runKey:context.runKey})};
+      selected = new Set(allRequests.filter(row => row.itemId === askItemId).map(row => row.id));
       ticket = ledger.reserve({}, {}, {}, {uniqueKey:key, details});
-    }, afterSend:() => {
+    }, afterSend:receiptItems => {
       details.acknowledged = true;
+      if (receiptItems.length) details.receiptItems = receiptItems;
+      received = guildAidClaimCount(details, false);
       ledger.updateKeyDetails(key, details);
     }});
     received = result.count;
-    if (ticket && result.ok) ledger.confirm(ticket);
+    if (ticket && result.ok) ledger.resolveKey(key, true, {...details, ids:result.claimedIds}, {expectedPendingId:ticket.id});
     else if (ticket && received) ledger.updateKeyDetails(key, {...details, claimedIds:result.claimedIds});
-    return { ok:result.ok, pending:!result.ok, received, returned:result.claimedIds?.filter(id => selected.has(id)).length ?? 0, reason:result.label };
+    const returned = result.receiptItems?.length ? result.receiptItems.find(([id])=>id===askItemId)?.[1] ?? 0
+      : result.claimedIds?.filter(id => selected.has(id)).length ?? 0;
+    return { ok:result.ok, pending:!result.ok, received, returned, reason:result.label };
   } catch (error) {
     const rejected = error.notSent || (error.prompt && error.request === 'GotMyGuildAidRequest');
     if (ticket && rejected && !details.acknowledged) ledger.cancel(ticket);
-    return { ok:false, pending:!!ticket && (!rejected || !!details.acknowledged), received, reason:'领取未完成：' + error.message };
+    return { ok:false, pending:!!ticket && (!rejected || !!details.acknowledged), received, reason:'领取待核对：' + error.message };
   }
 }
 
@@ -276,13 +297,15 @@ export async function manualGuildAidClaim(context) {
   const allowed = () => enabled() && client.connected && client.connectionEpoch === epoch && same(actor, identity(player));
   const ownRequests = await readMyGuildAid(client, config, player, actor.guildId);
   if (!allowed() || !sendDay(client, ledger, day)) throw new Error('领取前状态已变化');
-  const state = {...actor, day, ownRequests, ownRead:true};
+  const state = {...actor, day, now:nowOf(client), ownRequests, ownRead:true};
   reconcileGuildAid(ledger, state);
   const result = await claimMutualAid(context, state, allowed);
   return { ok:result.ok, pending:result.pending, count:result.received ?? 0, label:result.reason };
 }
 
-async function publishMutualAsk(context, options, state, allowed) {
+export async function publishMutualAsk(context, options, state, allowed, {
+  window = options.continuous ? 400 : manualAskIntervalMs, throwUnsent = false,
+} = {}) {
   const {client, config, player, ledger} = context;
   if (!allowed() || !sendDay(client, ledger, state.day)) return {done:true, reason:'发起求助前状态已变化'};
   const key = askKey(state);
@@ -294,17 +317,27 @@ async function publishMutualAsk(context, options, state, allowed) {
     kind:'guildAidAsk', ...identity(player), day:state.day, itemId:options.askItemId, nextCount:state.askUsed + 1, beforeIds:state.ownRequests.map(row => row.id),
     ...(context.runKey && {runKey:context.runKey}),
   }});
-  let sent = false;
+  const current = () => allowed() && sendDay(client, ledger, state.day);
+  let sendError;
   try {
     await client.sendWatch('GuildAidAskRequest', {reqItemId:options.askItemId, type:0}, {
-      window:options.continuous ? 400 : manualAskIntervalMs, beforeSend:() => {
-        if (!allowed() || !sendDay(client, ledger, state.day)) throw notSent('求助已取消，未发送');
+      window, beforeSend:() => {
+        if (!current()) throw notSent('求助已取消，未发送');
         return true;
       },
     });
-    sent = true;
+  } catch (error) {
+    if (error.notSent || (error.prompt && error.request === 'GuildAidAskRequest')) {
+      ledger.cancel(ticket);
+      if (throwUnsent) throw error;
+      return {done:true, pending:false, reason:'发起求助未完成：' + error.message};
+    }
+    sendError = error;
+  }
+  try {
+    if (!current()) throw Error('求助确认前状态已变化');
     const after = await readOwnAskState(client, config, player, state);
-    if (after.day !== state.day || after.askUsed !== state.askUsed + 1 || !after.ownRequests.some(row =>
+    if (!current() || after.day !== state.day || after.askUsed !== state.askUsed + 1 || !after.ownRequests.some(row =>
       row.itemId === options.askItemId && (row.ready || row.endTime > after.now) && !state.ownRequests.some(old => old.id === row.id))) {
       throw new Error('计数或新求助记录尚未确认');
     }
@@ -312,9 +345,7 @@ async function publishMutualAsk(context, options, state, allowed) {
     return {published:1, askUsed:after.askUsed, askLimit:state.askLimit,
       reason:'已发起' + displayMaterial(config, options.askItemId) + '求助，游戏今日' + after.askUsed + '/' + state.askLimit + '次'};
   } catch (error) {
-    const rejected = !sent && (error.notSent || (error.prompt && error.request === 'GuildAidAskRequest'));
-    if (rejected) ledger.cancel(ticket);
-    return {done:true, pending:!rejected, reason:'发起求助未完成：' + error.message};
+    return {done:true, pending:true, reason:'发起求助未完成：' + [sendError?.message, error.message].filter(Boolean).join('。')};
   }
 }
 
@@ -420,7 +451,7 @@ export function planSingleGuildMutual(context, options, state, progress, {openBa
     if (chosen) return choose('guildAidGift', '向' + chosen.name + '赠送' + chosen.material, chosen);
   }
   if (!canGift && claimLeft > 0 && !outstanding && known) {
-    if (!remainingAsks) return stop('今日求助额度已用完，本次还有 ' + claimLeft + ' 件未领取');
+    if (!remainingAsks) return stop('今日求助额度已用完，本次领取目标还有 ' + claimLeft + ' 份缺少确认记录');
     if (options.publishMode === 'full' && totals.published >= (askThrough ?? 0))
       return stop('本次一次性求助额度已发起，尚有 ' + claimLeft + ' 件未领取');
   }
@@ -638,7 +669,7 @@ export async function serviceGuildMutual(context, {getSettings, manualRunning = 
       result ??= {reason:'互助设置、角色或连接已变化'};
       break;
     }
-    if (plan.verified?.length) reconcileGuildAid(ledger, state, plan.verified);
+    if (state) reconcileGuildAid(ledger, state, plan.verified);
     if (!action) {
       result ??= {pending:plan.pending, reason:plan.notes.join('；')};
       break;
@@ -748,7 +779,7 @@ export function createGuildMutualTask({saveResult = () => {}} = {}) {
         last = signature;
         if (actor) {
           try {
-            saveResult(actor, {running, sent, received, published, reason, pending, failed, stopped, startedAt, finishedAt, day, timedOut, source,
+            saveResult(actor, {running, sent, received, published, reason, pending, failed, stopped, startedAt, finishedAt, day, timedOut, source, runKey:state.runKey,
               giftCount:options.giftCount, claimCount:options.claimCount});
             delete state.resultError;
           } catch (error) {
@@ -761,7 +792,7 @@ export function createGuildMutualTask({saveResult = () => {}} = {}) {
         const context=await open();
         actor=identity(context.player);
         signal.throwIfAborted();
-        update({day:beijingDay(nowOf(context.client) * 1000)});
+        update({day:beijingDay(nowOf(context.client) * 1000),runKey:context.runKey});
         update(await runGuildMutual({...context, deadline:context.deadline ?? Date.parse(startedAt) + options.timeoutMinutes * 60_000},
           options,{signal,onStep:update,wait:context.wait??sleep}));
       } catch(error){state.reason=error.message;state.failed=!signal.aborted;}

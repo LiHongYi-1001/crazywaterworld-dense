@@ -220,6 +220,6 @@ export function recoverPirateHunts(client, player, ledger, accountId, tracePath)
     if (d.active !== false && age >= 0 && age <= window && Number.isSafeInteger(d.grid) && d.grid >= 0)
       restorePirateFlight(client, d, (event) => savePirateOutcome(ledger, key, event, record.id),record.id);
   }
-  reconcilePirateFlights(client,ledger.keyRecords(),world);
+  reconcilePirateFlights(client,ledger.keyRecord,world);
   return results;
 }

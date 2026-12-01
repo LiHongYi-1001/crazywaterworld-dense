@@ -11,7 +11,8 @@ export const APPID = 'wx2ea52a972ea18e5e';
 export const CONFIG_PACK_PATH = path.resolve(import.meta.dirname, '../work/cdn/config_cn_pack.json');
 
 // 资源是服务端数字枚举，数字到字符串 id 的映射只存在于客户端的生成代码里。
-export const RESOURCE = { 1: 'EXP', 3: 'GOLD', 4: 'RUBY', 5: 'ARENA_POINT', 6: 'LEAGUE_POINT', 7: 'SNOWBALL_STAMINA' };
+export const RESOURCE = { 1: 'EXP', 3: 'GOLD', 4: 'RUBY', 5: 'ARENA_POINT', 6: 'LEAGUE_POINT', 7: 'SNOWBALL_STAMINA', 8: 'DUAL_COMBINE_STAMINA' };
+const resourceFallbackNames = { SNOWBALL_STAMINA:'雪球体力', DUAL_COMBINE_STAMINA:'家园体力' };
 
 function cachedPackCandidates() {
   const root = path.join(os.homedir(), 'AppData', 'Roaming', 'Tencent', 'xwechat', 'radium', 'users');
@@ -95,6 +96,10 @@ export function guildAidMaterialOptions(config) {
   return [...groups.values()].flat();
 }
 
+export function expeditionBuffName(buff) {
+  return buff.buffName?.replaceAll('{0}', buff.buffNameParam ?? '') || '增益 ' + buff.buffId;
+}
+
 export function expeditionRaidName(raid) {
   const template = typeof raid?.dungeonName === 'string' ? raid.dungeonName.trim() : '';
   const param = String(raid?.dungeonParam ?? '').trim();
@@ -123,12 +128,12 @@ export function loadConfig({ file, resources } = {}) {
     materialName(id) {
       const key = RESOURCE[id] ?? id;
       return resourceCfg.get(key)?.show_name || itemCfg.get(key)?.show_name
-        || (key === 'SNOWBALL_STAMINA' ? '雪球体力' : '未知材料');
+        || (Object.hasOwn(resourceFallbackNames, key) ? resourceFallbackNames[key] : '未知材料');
     },
     // 数字枚举先转字符串 id，再从 ResourceCfg 取展示名。
     resourceName(res) {
       const id = typeof res === 'number' ? RESOURCE[res] ?? String(res) : res;
-      return resourceCfg.get(id)?.show_name ?? (id === 'SNOWBALL_STAMINA' ? '雪球体力' : `资源 #${res}`);
+      return resourceCfg.get(id)?.show_name ?? (Object.hasOwn(resourceFallbackNames, id) ? resourceFallbackNames[id] : `资源 #${res}`);
     },
     resourceId(res) {
       return typeof res === 'number' ? RESOURCE[res] ?? String(res) : res;

@@ -8,9 +8,10 @@ let worldCityContext=null;
 const worldCityJobs=new Set();
 let worldMapPinch=null;
 let worldMapReceivedAt=0,worldMapLastAttempt=0,worldMapRefreshEvery=10,worldMapMovingNodes=[],worldMapJourneyNodes=[],worldMapDrawnPoints=[];
-const worldLayerNames={regions:'领地',cities:'城池',cityWar:'城战',fleets:'我的舰队',traffic:'已同步行军',fields:'资源田',treasure:'货轮',pirates:'海盗',radar:'情报',boss:'Boss'};
-const worldLayerColors={regions:'#69b3a5',cities:'#526f7a',cityWar:'#b5483e',fleets:'#2866cc',traffic:'#8653a0',fields:'#4b91b7',treasure:'#c18a12',pirates:'#bc4747',radar:'#b7672d',boss:'#8653a0'};
-const worldLayers=new Set(['regions','cities','cityWar','fleets','traffic','treasure','radar','boss']);
+const worldLayerNames={regions:'领地',cities:'城池',cityWar:'城战',fleets:'我的舰队',traffic:'已同步行军',fields:'资源田',treasure:'货轮',pirates:'海盗',radar:'情报',boss:'Boss',chipMine:'硅矿'};
+const worldLayerColors={regions:'#69b3a5',cities:'#526f7a',cityWar:'#b5483e',fleets:'#2866cc',traffic:'#8653a0',fields:'#4b91b7',treasure:'#c18a12',pirates:'#bc4747',radar:'#b7672d',boss:'#8653a0',chipMine:'#087787'};
+const worldLayers=new Set(['regions','cities','cityWar','fleets','traffic','treasure','radar','boss','chipMine']);
+const worldMarkerOrder={chipMine:1,cities:2};
 const mapNode=(tag,attrs={})=>{const node=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const[k,v]of Object.entries(attrs))node.setAttribute(k,String(v));return node;};
 function resetWorldMap(){
  cancelMapGesture();worldMapDetailPages.clear();worldMapDetailOpen.clear();
@@ -229,6 +230,15 @@ async function showWorldMapTarget(point,refresh=false){
  if(point.fleetInfo){const f=point.fleetInfo;const facts=[['状态',f.state],['耐久',mapNumber(f.durability)+'/'+mapNumber(f.maxDura)],['任务',f.task]];if(f.dispatchNote)facts.push(['派遣限制',f.dispatchNote]);mapFacts(panel,facts);if(f.journey)panel.append(journeyNode(f.journey));finish();return;}
  if(point.layer==='traffic'){panel.append(journeyNode(point.motion),el('p','dim',point.motion?'箭头位置按行军时间推算。':'时间未同步，仅显示已知起点。'));finish();return;}
  panel.append(el('p','',point.detail));
+ if(point.layer==='chipMine'){
+  const actions=el('div','bar'),details=smallButton('查看矿位');
+  details.onclick=()=>($('chip-mine-grid-'+point.grid)??$('chip-overview-body')).scrollIntoView({block:'start'});
+  actions.append(details);
+  for(const fleet of worldMapData.points.filter(row=>row.layer==='fleets'&&!row.motion&&row.grid===point.grid)){
+   const button=smallButton(fleet.name);button.onclick=()=>showWorldMapTarget(fleet);actions.append(button);
+  }
+  panel.append(actions);finish();return;
+ }
  if(['treasure','radar','pirates'].includes(point.layer)){const link=el('a','','查看参数与独立预览');link.href='#config-group-'+({treasure:'treasure',radar:'radar',pirates:'pirate-hunt'})[point.layer];panel.append(link);}
  if(await appendWorldMapTarget(point,panel,active))finish();
  }finally{if(worldMapDetailRequest===request)worldMapDetailRequest=null;}
@@ -307,8 +317,8 @@ function drawWorldMap(){
  const all=[],fleets=new Map();
  for(const p of data.points){if(!worldLayers.has(p.layer)&&!(p.layer==='cities'&&worldLayers.has('cityWar')&&(p.declared||p.fighting||p.assemble)))continue;if(p.layer==='fleets'&&!p.motion){const group=fleets.get(p.grid)??[];group.push(p);fleets.set(p.grid,group);}else all.push(p);}
  for(const cluster of fleets.values())all.push(cluster.length===1?cluster[0]:{...cluster[0],name:cluster.length+'支舰队（同位置）',cluster});
- // 城池在到达箭头之上，避免箭头终点遮住城池点击；附近舰队仍可在详情选择。
- all.sort((a,b)=>Number(a.layer==='cities')-Number(b.layer==='cities'));
+ // 矿区和城池优先显示点位，同格舰队从点位详情进入。
+ all.sort((a,b)=>(worldMarkerOrder[a.layer]??0)-(worldMarkerOrder[b.layer]??0));
  worldMapDrawnPoints=all;
  const named=[],occupied=[],time=mapServerNow();
  // viewBox 缩小时，unit 会抵消画面放大。额外的比例让标记在屏幕上随缩放变大。
@@ -332,6 +342,7 @@ function drawWorldMap(){
   }else if(layer==='fleets')shape=mapNode('circle',{cx:x,cy:y,r});
   else if(layer==='treasure'){shape=mapNode('path',{d:'M-10 1 H10 L6 6 H-6 Z M-7 0 V-4 H-1 V0 M0 0 V-4 H5 V0 M5 -4 V-7 H8 V0',transform:'translate('+x+' '+y+') scale('+(r/10)+')','stroke-linejoin':'round','data-ship-size':point.size||1});}
   else if(layer==='boss')shape=mapNode('polygon',{points:[[x,y-r],[x+r,y],[x,y+r],[x-r,y]].map(p=>p.join(',')).join(' ')});
+  else if(layer==='chipMine')shape=mapNode('polygon',{points:[[x,y-r],[x+r*.78,y-r*.45],[x+r*.78,y+r*.45],[x,y+r],[x-r*.78,y+r*.45],[x-r*.78,y-r*.45]].map(p=>p.join(',')).join(' ')});
   else if(layer==='fields'||layer==='radar')shape=mapNode('rect',{x:x-r,y:y-r,width:r*2,height:r*2});
   else shape=mapNode('circle',{cx:x,cy:y,r});
   for(const[k,value]of Object.entries({fill,stroke:layer==='cities'?'#5e7884':'#f6fcfe','stroke-width':1.25,'vector-effect':'non-scaling-stroke',class:'map-symbol'}))shape.setAttribute(k,value);group.append(shape);
@@ -347,7 +358,7 @@ function drawWorldMap(){
  for(const {row:{point,layer,x,y,r,selected},node} of markers.values()){
   if(node.badgeBounds)occupied.push(node.badgeBounds);
   if(point.motion){const moving={point,node,title:node.firstElementChild,x,y,labels:[]};worldMapMovingNodes.push(moving);movingByKey.set(point.key,moving);}
-  if(selected||layer==='fleets'||layer==='boss'||layer==='traffic'&&worldMapView.zoom>=2.5||layer==='cities'&&(point.capital||point.cityType===5||worldMapAllNames||worldMapView.zoom>=2.5||worldLayers.has('cityWar')&&(point.declared||point.assemble)))named.push({...point,x,y,r,priority:selected?0:layer==='fleets'?1:point.capital?2:3});
+  if(selected||layer==='fleets'||layer==='boss'||layer==='chipMine'||layer==='traffic'&&worldMapView.zoom>=2.5||layer==='cities'&&(point.capital||point.cityType===5||worldMapAllNames||worldMapView.zoom>=2.5||worldLayers.has('cityWar')&&(point.declared||point.assemble)))named.push({...point,x,y,r,priority:selected?0:layer==='fleets'?1:point.capital?2:3});
  }
  const placed=[];
  for(const p of named.sort((a,b)=>a.priority-b.priority)){
@@ -380,19 +391,32 @@ function paintMapFleets(fleets) {
   button.type='button';button.setAttribute('aria-label','定位'+name);button.onclick=()=>locateOwnFleet(f);
   const number=value=>Number.isSafeInteger(value)?String(value):'未同步';
   const journey=el('div','world-map-fleet-journey');journey.append(el('span','',f.journey?f.journey.from+' → '+f.journey.to:'—'));
-  if(f.journey||f.state.includes('维修')){
+  if(f.journey||f.arriveAt||f.state.includes('维修')){
    const price=component('ui-speed-up-icon');
-   price.title='加速报价';
-   price.setAttribute('aria-label','查看'+name+'加速报价');
+   price.title='手动加速';
+   price.setAttribute('aria-label',name+'手动加速');
    price.onclick=async()=>{
     const account=current;price.disabled=true;
     try{
-     const data=await call('/api/world/fleet-speed/preview?buildingId='+encodeURIComponent(f.id));
-     if(account!==current||!price.isConnected||$('modal').open)return;
-     openConfirm(name+' · 加速报价',[
-      ...(data.quotes.length?data.quotes.map(row=>el('p','',row.label+' · '+(row.uncertain?'最高 ':'')+fmt(row.cost)+' 钻石')):[el('p','dim','暂无符合当前活动归属与额度的加速报价')]),
-      ...data.notes.map(text=>el('p','dim',text)),
-     ],()=>{},'关闭');
+     const path='/api/world/fleet-speed';
+     const {quotes,notes,diamondQuota}=await call(path+'/preview?buildingId='+encodeURIComponent(f.id));
+     if(account!==current||$('tab-overview').classList.contains('hidden')||$('modal').open)return;
+     const quote=quotes[0];
+     openConfirm(name+' · '+(quote?.label||'手动加速'),[
+      ...(quote?[el('p','', (quote.uncertain?'最多 ':'')+fmt(quote.cost)+' 钻石')]:[]),
+      el('p','dim','今日钻石用量 '+fmt(diamondQuota.used)+' / '+fmt(diamondQuota.limit)),
+      ...notes.map(text=>el('p','dim',text)),
+     ],quote?async()=>{
+      if(account!==current||snapshot.paused||disconnected.has(account))throw Error('账号已变化，请重新查看报价');
+      price.disabled=true;
+      try{
+       const result=await call(path,{method:'POST',body:JSON.stringify({buildingId:f.id,quoteKey:quote.quoteKey,maxCost:quote.cost,confirm:true})});
+       if(!result.ok)throw Error(result.reason);
+      }finally{
+       price.disabled=false;
+       if(account===current)void refreshWorldMap();
+      }
+     }:null,'确认加速');
     }catch(error){if(account===current)reportError(error);}
     finally{price.disabled=false;}
    };

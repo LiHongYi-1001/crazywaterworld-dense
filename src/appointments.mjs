@@ -1,6 +1,7 @@
 import { normalizeAppointmentPriorities } from './appointment-priorities.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { createHash } from 'node:crypto';
+import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
 // Match AppointUtil.appointGroup: keep positions together by effect, move
 // the player's pinned groups first, then order other groups by unlock level.
@@ -34,6 +35,16 @@ function snapshot(info) {
   return {priorPosIds:[...(info.priorPosIds??[])],heroes};
 }
 
+export async function settleManualAppointment(client,before) {
+  const journal = sceneVerification(client,'manualAppointment','positions','手动');
+  const saved = journal?.pending()[0];
+  if (!saved) return false;
+  if (!saved.sentEvidence?.expected || JSON.stringify(snapshot(before)) !== JSON.stringify(saved.sentEvidence.expected))
+    throw Error('上次一键委任结果待确认，未重复提交');
+  await journal.transition(saved,'confirmed',{source:'委任职位回读'});
+  return true;
+}
+
 export async function appointments(client, config, playerLevel, { assign = false, priorities, enabled = () => true, onAssigned } = {}) {
   if (!Number.isInteger(playerLevel) || playerLevel < 1) throw new Error('缺少角色等级，无法核对开放职位');
   const read = () => client.request('AppointInfoRequest', {}, 'AppointInfoResponse');
@@ -41,15 +52,26 @@ export async function appointments(client, config, playerLevel, { assign = false
   const positions = orderedPositions(config, before.priorPosIds ?? [], priorities);
   const open = positions.filter(row => row.playerLevel <= playerLevel);
   let after = before;
-  if (assign && open.length) {
+  if (assign && open.length && (onAssigned || !await settleManualAppointment(client,before))) {
     // The client's one-click button sends every group in priority order.
     // The server handles eligibility and chooses the heroes.
     if(!enabled())throw Object.assign(Error('委任设置或账号状态已变化'),{notSent:true});
-    const reply=await client.request('AutoAppointRequest', { posId: positions.map(row => row.posId) }, 'AppointInfoResponse',15000,{beforeSend:enabled});
-    const expected=snapshot(reply);
-    await onAssigned?.(expected);
-    after = await read();
-    if(JSON.stringify(snapshot(after))!==JSON.stringify(expected))throw Error('自动委任回读结果待确认');
+    const request = 'AutoAppointRequest', posId = positions.map(row=>row.posId);
+    const journal = onAssigned ? null : sceneVerification(client,'manualAppointment','positions','手动');
+    const ticket = await journal?.prepare({request,label:'一键委任',target:open.length+' 个职位',posId});
+    try {
+      const reply=await client.request(request,{posId},'AppointInfoResponse',15000,{beforeSend:enabled});
+      const expected=snapshot(reply);
+      await onAssigned?.(expected);
+      await journal?.transition(ticket,'sent',{source:'委任回执',expected});
+      after = await read();
+      if(JSON.stringify(snapshot(after))!==JSON.stringify(expected))throw Error('自动委任回读结果待确认');
+      await journal?.transition(ticket,'confirmed',{source:'委任职位回读'});
+    } catch(error) {
+      await journal?.transition(ticket,conclusivelyUnsent(error,request)?(error.notSent?'canceled':'rejected'):'unknown',
+        {source:'一键委任请求核对'});
+      throw error;
+    }
   }
   const heroAt = (info) => new Map((info.heroes ?? []).map(hero => [hero.posId, hero.heroId]));
   const previous = heroAt(before);
@@ -73,11 +95,13 @@ export async function serviceAppointments(client,config,{player,getSettings,ledg
     &&world===exactAutomationId(player.worldId)&&actor===exactAutomationId(player.playerId)&&!controlled();
   const key='standing-appoint:'+world+':'+actor;
   const before=snapshot(await client.request('AppointInfoRequest',{},'AppointInfoResponse'));
-  let prior=ledger.keyRecords()[key];
+  try { if (await settleManualAppointment(client,before)) return wait('已核对上次一键委任'); }
+  catch (error) { return wait(error.message); }
+  let prior=ledger.keyRecord(key);
   if(prior&&!prior.confirmed){
     if(prior.details?.expected&&JSON.stringify(before)===JSON.stringify(prior.details.expected))ledger.resolveKey(key,true);
     else return wait('前次常驻委任结果待确认');
-    prior=ledger.keyRecords()[key];
+    prior=ledger.keyRecord(key);
   }
   const all=await client.request('AllHeroRequest',{},'AllHeroResponse');
   if(!Array.isArray(all?.heroes))return wait('英雄状态未完整同步');

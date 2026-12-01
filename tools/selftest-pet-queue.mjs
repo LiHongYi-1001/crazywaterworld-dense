@@ -8,6 +8,8 @@ import { getConfig } from '../src/config.mjs';
 import { loadProtocol } from '../src/proto.mjs';
 import { createUsageLedger, defaultSettings, validateSettings } from '../src/automation-settings.mjs';
 import { planBaseAutomation, runBaseAutomation } from '../src/base-automation.mjs';
+import { createActionGuard, pendingBaseMaterialSpends, reconcileTrackedSpends } from '../src/automation-policy.mjs';
+import { factoryPendingReason, syncProductionAfterHandoff } from '../src/factory-recovery.mjs';
 import { describeLogError } from '../src/log-errors.mjs';
 const config = getConfig(), protocol = loadProtocol(), results = [];
 const fixtureDir = createTestArtifactDirectory('pet-queue');
@@ -33,7 +35,8 @@ function fixture() {
     else throw new Error('夹具禁止请求：' + name);
     const type = protocol[name.replace(/Request$/, 'Response')]; return type.decode(type.encode(value).finish());
   };
-  client.sendWatch = async (name, body) => {
+  client.sendWatch = async (name, body, { beforeSend } = {}) => {
+    if (beforeSend && beforeSend() !== true) throw Object.assign(Error('未发送'), { notSent: true });
     protocol[name].decode(protocol[name].encode(body).finish()); client.writes.push(name);
     if (client.onSend) return client.onSend(name, body);
     if (name === 'GetMaturePetRequest') room.petBreed.maturePets = [];
@@ -42,7 +45,24 @@ function fixture() {
   };
   const plan = (usage = {}) => planBaseAutomation({ now: Math.floor(Date.now()/1000), player, world: { buildings, stock, factories: [], stockCap: 1000000 }, notes: [], choices: [], pets: [], raids: [] }, config, settings, usage);
   const run = (p = plan(), options = {}) => runBaseAutomation(client, protocol, config, p, { getSettings: () => settings, player, ledger, ...options });
-  return { settings, stock, room, noise, buildings, client, plan, run };
+  return { settings, stock, room, noise, buildings, client, plan, run, ledger, player };
+}
+
+function feedingFixture() {
+  const f = fixture(), now = Math.floor(Date.now() / 1000);
+  Object.assign(f.settings.pet, { breed:false, claim:false, feed:true });
+  f.stock.set('木材', 20);
+  const job = { idx:2, petId:'蓝宠物1', startTime:now - 60, finishTime:now + 3600,
+    feedRequirements:[{ type:0, id:'木材', num:2 }] };
+  f.room.petBreed.breedQ.push(job);
+  f.client.onSend = () => {};
+  const ready = async () => {
+    const [result] = await f.run();
+    assert.equal(result.status, 'unknown');
+    assert.deepEqual(f.client.writes, ['PetFeedRequest']);
+    return pendingBaseMaterialSpends(f.ledger, f.player)[0];
+  };
+  return { ...f, job, ready, sync:() => syncProductionAfterHandoff(f.client, f.player, f.ledger) };
 }
 async function check(name, fn) { try { await fn(); results.push({ name, passed: true }); console.log('通过：'+name); } catch(e) { results.push({ name, passed: false, error: e.stack }); console.error('失败：'+name+'\n'+e.stack); } }
 await check('民居农田空字段不冒充培育空位，真实3/3满队列只等待', async()=>{
@@ -75,6 +95,112 @@ await check('复核期间暂停或关闭开关时不发请求',async()=>{
 });
 await check('培育队列满提示明确且不改原始错误',()=>{
   const raw='server prompt: breed queue full'; assert.match(describeLogError(raw).message,/海兽培育队列已满/); assert.equal(raw,'server prompt: breed queue full');
+});
+
+await check('投喂身份、计时或用料变化，发送前终止且不占用材料', async () => {
+  for (const change of [
+    f => { f.job.startTime++; },
+    f => { f.job.feedRequirements[0].num++; },
+    f => { f.room.petBreed.breedQ.push({ ...f.job, petId:'其他海兽' }); },
+  ]) {
+    const f = feedingFixture(), plan = f.plan();
+    change(f);
+    const [result] = await f.run(plan);
+    assert.equal(result.skipped, true);
+    assert.deepEqual(f.client.writes, []);
+    assert.equal(f.ledger.snapshot().uncertain, 0);
+  }
+});
+
+await check('普通投喂未知只阻塞共用材料，重新托管完整回读后归档', async () => {
+  const f = feedingFixture();
+  const diagnostics = [];
+  f.client.on('pet-feed-check', detail => diagnostics.push(detail.reason));
+  const [key] = await f.ready();
+  const order = { request:'StartFactoryProduceRequest', kind:'startProduce', body:{ buildingId:'1食品厂', productId:'面板' },
+    costs:[{ id:'木材', num:1 }] };
+  assert.match(factoryPendingReason(order, f.ledger, f.player), /投喂材料待确认.*暂停托管后恢复/);
+  assert.equal(factoryPendingReason({ ...order, costs:[{ id:'石头', num:1 }] }, f.ledger, f.player), '');
+  await reconcileTrackedSpends(f.client, f.player, f.ledger);
+  assert.equal(diagnostics.length, 1);
+  assert.equal(f.ledger.snapshot().uncertain, 1);
+
+  f.room.petBreed.breedQ[0] = { ...f.job, petId:'新的培育目标' };
+  await reconcileTrackedSpends(f.client, f.player, f.ledger);
+  assert.match(diagnostics.at(-1), /其他培育任务/);
+  assert.equal(await f.sync(), 1);
+  const archive = f.ledger.keyRecords()[key];
+  assert.equal(archive.confirmed, false);
+  assert.equal(archive.details.kind, 'petFeedRebased');
+  assert.equal(archive.details.outcome, 'unknown');
+  assert.equal(archive.details.snapshot.stock.木材, 20);
+  assert.equal(factoryPendingReason(order, f.ledger, f.player), '');
+  assert.deepEqual(f.ledger.confirmedCounters(), {});
+  assert.deepEqual(f.client.writes, ['PetFeedRequest']);
+});
+
+await check('目标已缩时照常确认，旧队列消失不能据此判为成功', async () => {
+  const f = feedingFixture();
+  f.client.onSend = () => { f.job.finishTime -= 60; f.stock.set('木材',18); };
+  const [result] = await f.run();
+  assert.equal(result.status, 'confirmed');
+  assert.equal(f.ledger.snapshot().uncertain, 0);
+  const g = feedingFixture(), [key] = await g.ready();
+  g.room.petBreed.breedQ = [];
+  await reconcileTrackedSpends(g.client, g.player, g.ledger);
+  assert.equal(g.ledger.keyRecords()[key].confirmed, false);
+  assert.equal(await g.sync(), 1);
+  assert.equal(g.ledger.keyRecords()[key].details.outcome, 'unknown');
+});
+
+await check('培育室、待领取海兽、库存缺失或连接与占用变化时保留记录', async () => {
+  for (const type of ['room', 'queue', 'mature', 'stock', 'epoch', 'newHold']) {
+    const f = feedingFixture(), [key, record] = await f.ready();
+    const request = f.client.request;
+    f.client.request = async (...args) => {
+      const data = await request(...args);
+      if (args[0] === 'OnWaterRequest') {
+        const room = data.building.find(row => row.buildingId === f.room.buildingId);
+        if (type === 'room') data.building = data.building.filter(row => row !== room);
+        if (type === 'queue') delete room.petBreed.breedQ;
+        if (type === 'mature') delete room.petBreed.maturePets;
+      } else if (args[0] === 'AllItemRequest') {
+        if (type === 'stock') return {};
+        if (type === 'epoch') f.client.connectionEpoch = 2;
+        if (type === 'newHold') f.ledger.reserve({}, {}, {}, { uniqueKey:'new-feed', details:record.details });
+      }
+      return data;
+    };
+    await assert.rejects(f.sync());
+    assert.equal(f.ledger.keyRecords()[key].details.kind, 'baseSpend');
+    assert.deepEqual(f.client.writes, ['PetFeedRequest']);
+  }
+});
+
+await check('金币、钻石、有次数预算和其他角色的投喂占用仍受保护', async () => {
+  const f = feedingFixture(), [,record] = await f.ready();
+  for (const [id, counters, materials, role] of [
+    ['gold', {}, ['GOLD'], f.player],
+    ['diamond', { diamonds: 4 }, ['RUBY'], f.player],
+    ['budget', { petBreedStarts: 1 }, ['木材'], f.player],
+    ['other-role', {}, ['木材'], { ...f.player, playerId: 30 }],
+  ]) {
+    f.ledger.reserve(counters, {}, {}, { uniqueKey:id, details:{ ...record.details, materials,
+      playerId:String(role.playerId), worldId:String(role.worldId) } });
+  }
+  assert.equal(await f.sync(), 1);
+  assert.equal(f.ledger.snapshot().uncertain, 4);
+  assert.deepEqual(f.ledger.pendingCounters(), { diamonds:4, petBreedStarts:1 });
+  assert.equal(f.ledger.keyRecords().gold.details.kind, 'baseSpend');
+  assert.equal(f.ledger.keyRecords()['other-role'].details.kind, 'baseSpend');
+  const order = { request:'StartFactoryProduceRequest', body:{ buildingId:'1食品厂' }, costs:[{ id:'木材', num:1 }] };
+  assert.doesNotMatch(factoryPendingReason(order, f.ledger, f.player), /暂停托管/);
+});
+
+await check('缺少角色账本时禁止发送投喂', async () => {
+  const f = feedingFixture(), step = f.plan().actions.find(row => row.kind === 'petFeed');
+  await assert.rejects(createActionGuard(f.client, () => f.settings, null).before(step), /角色或用量记录/);
+  assert.deepEqual(f.client.writes, []);
 });
 await check('培育上限兼容旧配置，计入确认的次数和金币，旧计划不能超过上限', async () => {
   const f = fixture(), dir = createTestArtifactDirectory('pet-daily-limit');

@@ -71,8 +71,9 @@ export function planHeroes({ config, heroes, itemNum, playerLevel, allowUniversa
   if (pref && !pref.enabled) return { steps, notes: ['英雄养成总开关已关闭'], maxLevel, maxStar };
 
   const picked = heroes.filter((hero) => !heroIds || heroIds.includes(hero.heroId));
-  // 升星优先给战力最高的英雄，万能碎片有限时这个顺序更划算。
-  const byPower = [...picked].sort((a, b) => (b.power ?? 0) - (a.power ?? 0));
+  const priority = new Map((heroIds ?? []).map((id, index) => [id, index]));
+  if (priority.size) picked.sort((a, b) => priority.get(a.heroId) - priority.get(b.heroId));
+  const starOrder = priority.size ? picked : [...picked].sort((a, b) => (b.power ?? 0) - (a.power ?? 0));
 
   if (pref?.level && pref.levelOrder === 'balanced') {
     const owned = new Map(picked.map(hero=>[hero.heroId,hero.level??1]));
@@ -122,7 +123,7 @@ export function planHeroes({ config, heroes, itemNum, playerLevel, allowUniversa
   const fragBudget = new Map();
   const fragLeft = (item) => (fragBudget.has(item) ? fragBudget.get(item) : itemNum(item));
 
-  for (const hero of pref && !pref.star ? [] : byPower) {
+  for (const hero of pref && !pref.star ? [] : starOrder) {
     const cfg = heroById.get(hero.heroId);
     if (!cfg) continue;
     const key = QUALITY_CONSUME[cfg.quality];
@@ -224,6 +225,7 @@ export function planHeroes({ config, heroes, itemNum, playerLevel, allowUniversa
     }
   }
 
+  if (priority.size && pref?.levelOrder !== 'balanced') steps.sort((a, b) => priority.get(a.heroId) - priority.get(b.heroId));
   return { steps, notes, maxLevel, maxStar };
 }
 

@@ -3,6 +3,7 @@ import { readCityWar } from './city-war.mjs';
 import { cityWarFleetAssignments, cityWarSettingsForWindow } from './city-war-assignment.mjs';
 import { dispatchReservationReason, fleetRecordReason } from './fleet-availability.mjs';
 import { settleFleetSnapshot } from './fleet-settlement.mjs';
+import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
 export const cityActionNames = { defence: '防守', attack: '攻击', declare: '宣战', move: '派遣' };
 const pendingDeclarations = new WeakMap();
@@ -12,6 +13,7 @@ const fleetNumber = id => /^([1-9]\d*)远征船$/.exec(id ?? '')?.[1];
 const actor = player => [player.worldId, player.playerId, player.guildId, player.scenarioId || 1].map(exactAutomationId).join(':');
 const read = (client, name, body = {}) => client.request(name + 'Request', body, name + 'Response', 8000);
 const declarationWindow = state => [state.worldId, state.guildId, state.startTime].join(':');
+const declarationJournal = (client,state,cityId) => sceneVerification(client,'declareWar',declarationWindow(state)+':'+cityId,'手动');
 const ownDeclaration = (state, { cityId, attackGuildIdx, defenceGuildIdx }) =>
   cityId === state.mapCity.id && attackGuildIdx === state.guildIdx && defenceGuildIdx === state.mapCity.owner;
 
@@ -26,12 +28,15 @@ async function declarationReason(client, protocol, config, state) {
   if (city.openingReason) return city.openingReason;
   if (!city.declarations || !integer(state.startTime, 1)) return '宣战状态未同步';
   const declared = city.declarations.filter(row => row.attackGuildIdx === guild);
+  const journal = declarationJournal(client,state,city.id), saved = journal?.pending()[0];
   if (declared.some(row => row.cityId === city.id)) {
+    if (saved && declared.some(row=>ownDeclaration(state,row)))
+      await journal.transition(saved,'confirmed',{source:'本盟宣战列表回读'});
     pendingDeclarations.get(client)?.delete(city.id);
     return '本盟已对该城宣战';
   }
   if (new Set(declared.map(row => row.cityId)).size >= 3) return '本盟已达到 3 座宣战城市上限';
-  if (pendingDeclarations.get(client)?.get(city.id) === declarationWindow(state)) return '该城的宣战结果待确认';
+  if (saved || pendingDeclarations.get(client)?.get(city.id) === declarationWindow(state)) return '该城的宣战结果待确认';
   if (!Array.isArray(city.blackWater) || !city.neighbors) return '城市相邻关系或黑潮范围未同步';
   if (city.blackWater.includes(city.id)) return '黑潮中的城市不能宣战';
   if (!city.neighbors.some(row => row.guildIdx === guild && !city.blackWater.includes(row.id))) return '需要相邻且未受黑潮影响的本盟城市';
@@ -173,16 +178,28 @@ export async function runWorldCityAction(client, protocol, config, player, setti
     const label = cityActionNames[action] + ' ' + view.city.name;
     if (action === 'declare') {
       const request = 'DeclareWarRequest';
+      const journal = declarationJournal(client,state,cityId);
+      const ticket = await journal?.prepare({request,label,cityId,target:view.city.name,warStart:state.startTime,guildId:state.guildId});
       try {
         await client.sendWatch(request, { cityId }, { window: 600, beforeSend });
+        await journal?.transition(ticket,'sent');
       } catch (error) {
-        if (error.notSent || error.prompt && error.request === request) throw error;
+        if (conclusivelyUnsent(error,request)) {
+          await journal?.transition(ticket,error.notSent?'canceled':'rejected',{source:error.notSent?'发送前取消':'服务器明确拒绝'});
+          throw error;
+        }
       }
       const reply = current() ? await read(client, 'WarDeclaration').catch(() => null) : null;
-      if (current() && reply?.declarations?.some(row => ownDeclaration(state, row))) return { status: 'confirmed', label: label + '已确认' };
-      const pending = pendingDeclarations.get(client) ?? new Map();
-      pending.set(cityId, declarationWindow(state));
-      pendingDeclarations.set(client, pending);
+      if (current() && reply?.declarations?.some(row => ownDeclaration(state, row))) {
+        await journal?.transition(ticket,'confirmed',{source:'本盟宣战列表回读'});
+        return { status:'confirmed', label:label+'已确认' };
+      }
+      if (journal) await journal.transition(ticket,'unknown',{source:'宣战列表尚未确认'});
+      else {
+        const pending = pendingDeclarations.get(client) ?? new Map();
+        pending.set(cityId,declarationWindow(state));
+        pendingDeclarations.set(client,pending);
+      }
       return { status: 'pending', label: label + '结果待确认' };
     }
     if (fleetIds.length > command.maxFleets || !fleetIds.every(id => view.fleets.some(row => row.id === id && !row.reason))) {
@@ -195,7 +212,9 @@ export async function runWorldCityAction(client, protocol, config, player, setti
     try {
       for (const id of fleetIds) {
         const key = 'cityMove:' + state.worldId + ':' + fleetNumber(id);
-        const details = { kind: 'cityMove', buildingId: id, cityId, playerId: state.playerId, sentAt: state.now, manual: true };
+        const fleet = state.fleets.find(row=>row.buildingId===id);
+        const details = { kind:'cityMove', buildingId:id, cityId, fromCityId:fleet?.cityId || state.homeCityId,
+          worldId:state.worldId,playerId:state.playerId,sentAt:state.now,manual:true,quotedPetrol:command.petrolPerFleet };
         tickets.set(key, ledger.reserve({}, {}, {}, { uniqueKey: key, details }));
       }
     } catch (error) {

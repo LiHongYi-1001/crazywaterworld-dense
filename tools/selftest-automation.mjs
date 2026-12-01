@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
@@ -57,6 +58,7 @@ saveStore({ activeId: 'a', accounts: ['a', 'b'].map(id => ({
 })) });
 let app;
 async function open() {
+  await bindConsoleFixtureGuests();
   app = createConsole({ port: 0 });
   await app.listen();
 }
@@ -184,6 +186,7 @@ try {
 
     now = 100_000;
     const work = [];
+    const worldUpdates = [];
     let collected = false, restocked = false;
     const factoryClient = { connected: true, serverClockOffsetMs: 2000, async request(name) {
       if (name === 'GainFactoryProduceRequest') { collected = true; work.push(['收成品', now]); return {}; }
@@ -213,8 +216,10 @@ try {
       GainFactoryProduceResponse: true, StartFactoryProduceRequest: true, AllItemRequest: true, AllItemResponse: true,
       WeekInfoRequest: true, WeekOrderInfoRequest: true };
     const factoryLoop = { config, allowMutate: true, rounds: 2, everyMs: 10_000, sleep: async ms => { now += ms; } };
-    await runLoop(factoryClient, factoryProtocol, { ...factoryLoop, isEnabled: k => ['collect', 'startProduce'].includes(k) });
+    await runLoop(factoryClient, factoryProtocol, { ...factoryLoop, isEnabled: k => ['collect', 'startProduce'].includes(k),
+      onWorldUpdated: () => { assert(collected && restocked, '收货和补产的轮间检查结束后再通知'); worldUpdates.push(now); } });
     assert.deepEqual(work, [['收成品', 103_250], ['补产', 103_250]]);
+    assert.deepEqual(worldUpdates,[103_250], '同一次轮间检查只发送一次世界更新通知');
 
     const factorySettings = defaultSettings();
     Object.assign(factorySettings.factory, { keepStock: 0, demandPriority: ['building'] });

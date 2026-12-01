@@ -6,14 +6,19 @@ import fs from 'node:fs';
 import { treasureRewardOptions } from './treasure-reward-filter.mjs';
 import { taskSettings } from './automation.mjs';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { usageLedgerContext, usageLedgerScopes } from './usage-ledger-context.mjs';
+import { sqliteMerchantJournal } from './business-ledger-store.mjs';
+import { isSQLiteUsageMarker, openSQLiteUsageStorage, sqliteLedgerPath, verifyLegacyUsageAuthority } from './usage-ledger-sqlite.mjs';
+import { sqliteWriterRegistered, writeSQLiteSync } from './sqlite-writers.mjs';
 import { activityAutomationDefaults } from './activity-automation.mjs';
 import { DEFAULT_APPOINTMENT_PRIORITIES, normalizeAppointmentPriorities } from './appointment-priorities.mjs';
-import { validateLineupSettings } from './saved-lineups.mjs';
+import { expeditionFormations, validateLineupSettings } from './saved-lineups.mjs';
 import { normalizeCityWarAssignment } from './city-war-assignment.mjs';
-import { expeditionRaidName, guildAidMaterialOptions } from './config.mjs';
+import { expeditionBuffName, expeditionRaidName, guildAidMaterialOptions, RESOURCE } from './config.mjs';
 import { DEFAULT_UNAVAILABLE_CHECK_MINUTES } from './reward-schedule.mjs';
 import { MILITARY_TOPICS, militaryOptionKey, militaryTopicFields } from './military-settings.mjs';
 import { scheduledShops } from './shop-types.mjs';
+import { ticketRecruitSizes } from './ticket-recruitment.mjs';
 
 // 设置与登录凭据分开保存。导出只包含设置，不包含账号、凭据或用量账本。
 export const dataDirectory = () => process.env.CW_DATA_DIR ? path.resolve(process.env.CW_DATA_DIR) : path.resolve(import.meta.dirname, '../data');
@@ -62,14 +67,14 @@ export const DEFAULT_SETTINGS = {
   pet: { release: false, releaseQualities: [], enabled: false, claim: true, breed: false, species: [], quality: 'BLUE', universal: false, dailyLimit: 0, feed: false, advance: false },
   museum: { enabled: false, collectRevenue: false, upgrade: false, factor: 1, materialFactor: false, factorMaterials: [], stockThreshold: 0, matchedFactor: 1, maps: [], useGuide: false, dailyGuideLimit: 0,
     maxDispatches:0, factorMode:'materials', fullRecommendedFactor:3, partialRecommendedFactor:2, noRecommendedFallback:false, noRecommendedFactor:1,
-    targetFragments:[],unlockCases:false },
+    targetFragments:[],unlockCases:false,guideTargetOnly:true,guideMinMinutes:0 },
   resources: { keepAccelerators: 0, allowDiamonds: false, diamondThreshold: 0, diamondDailyLimit: 2000, autoUpgradeFields: false,
     fieldUpgradeLoop: true, fieldUpgradeStartMinute: 0, fieldUpgradeEndMinute: 0, fieldUpgradeFleetIds: [], fieldRefillAfterLoss:true,
     fieldReleaseRatio: [40,30,30], fieldOccupyRatio: [40,30,30] },
   gold: { enabled: false, times: 3 },
   ads: { noPrivilege: false, waitSeconds: 15 },
   heroes: { enabled: true, level: true, star: true, skill: true, heroIds: [], universal: true, keepExp: 0, targetLevel: 0, targetStar: 0, levelOrder:'current' },
-  dailies: { enabled: true, claimTasks: true, claimDailyChest: true, claimWeeklyChest: true, claimGift: true, vipRewardScope: 'current', arenaMode: 'daily', arenaTarget: 'weakest', arenaMaxPowerPercent: 0, arenaKeepTickets: 0, arenaDailyLimit: -1, arenaSweepLower:false,arenaSweepLimit:0 },
+  dailies: { enabled: true, claimTasks: true, claimDailyChest: true, claimWeeklyChest: true, claimGift: true, vipRewardScope: 'current', arenaMode: 'daily', arenaTarget: 'weakest', arenaMaxPowerPercent: 0, arenaKeepTickets: 0, arenaDailyLimit: -1, arenaSweepLower:false,arenaSweepLimit:0,arenaFastClimb:false },
   tasks: { main: true, branch: true, achievements: true },
   // 旧版试炼费用字段用于配置兼容，执行时依据次数与账号钻石规则。
   trials: { paid: false, ads: false, raidIds: ['1','2','3'], paidPerRaidLimit: 1, dailyDiamondBudget: 450, maxSingleCost: 50 },
@@ -104,7 +109,7 @@ export const DEFAULT_SETTINGS = {
   blindBox:{enabled:false,autoStart:false,claimReward:true,keepCards:0,dailyStarts:0,dailyActions:0},
   ultra:{enabled:false,normalSwap:false,hardBalance:false,initializeEmpty:false,challenge:false,claimReward:true,formationOrder:'keep',restoreFormation:true,levels:['0','1','2'],dailyLimit:0,oncePerDay:false},
   snap:{enabled:false,pve:true,pvp:false,autoStart:false,rate:'0',keepCards:0,dailyCards:0,dailyStarts:0,dailyActions:0,paidMatch:false,dailyPaidMatches:0,dailyDiamondBudget:0},
-  expedition:{enabled:false,raidId:1001,targetStage:0,autoStart:false,heroIds:[],sweep:false,claimReward:true,claimPass:false,buffIds:[],maxFailures:1,dailyLimit:0,oncePerDay:false},
+  expedition:{enabled:false,raidId:1001,targetStage:0,autoStart:false,heroIds:[],presetIds:[],sweep:false,claimReward:true,claimPass:false,buffIds:[],maxFailures:1,dailyLimit:0,oncePerDay:false},
   weekMerchant:{enabled:false,claimReward:true,keepStock:0,allowedMaterials:[],blockedMaterials:[],dailyLimit:0},
   heroRaidAuto:{enabled:false,raidIds:[],challenge:false,targetStage:0,maxFailures:3,orders:false,draw:false,claimRewards:true,keepStock:0,blockedMaterials:[],keepTickets:0,dailyTickets:0,dailyLimit:0,oncePerDay:false},
   welfareExtras:{enabled:false,catcherPass:false,chipMilestones:false,churnTasks:false,churnFreePacks:false,passStage:false,monthCard:false,skinActivity:false,skinPaidDaily:false,seasonCard:false,snapPass:false,wheel:false,wheelKeep:0,wheelDailyCoins:0,dailyLimit:0},
@@ -115,19 +120,25 @@ export const DEFAULT_SETTINGS = {
   heroExtra:{enabled:false,useHeroList:false,badge:false,badgeTarget:0,keepBadgeExp:0,keepBadgeGold:0,badgeDailyGoldLimit:0,heroIds:[],skillAdvance:false,skillTarget:0,exclusiveLevel:false,exclusiveLevelTarget:0,exclusiveStar:false,exclusiveStarTarget:0,equipment:false,equipmentTarget:0,keepMaterials:0,keepFragments:0,dailyLimit:0},
   guildRecruit:{enabled:false,cityRefs:[],selectionMode:'cycle',keepStock:0,dailyLimit:0,blockedMaterials:[]},
   guildFort:{enabled:false,cityRefs:[],materials:[],keepStock:0,perRoundLimit:1,dailyLimit:0},
+  guildTech:{enabled:false,targets:[],keepPoints:0,keepTitlePoints:0},
   mainlineAuto: { enabled: false, maxFailures: 3, oncePerDay:false },
   lineups: { presets: [], mainlinePresetId: '', trialPresets: [] },
   trialAuto:{enabled:false,targets:[],maxFailures:1,dailyLimit:0,oncePerDay:false},
-  leagueBattle:{enabled:false,autoOrder:false,keepPoints:0,dailyLimit:0,minPowerPercent:120,freeRefresh:false,refreshDailyLimit:0},
+  leagueBattle:{enabled:false,autoOrder:false,allowAboveCapTie:false,keepPoints:0,dailyLimit:0,minPowerPercent:120,freeRefresh:false,refreshDailyLimit:0},
   discountShop: { enabled:false, rules:[], freeRefresh:false, fallbackCheapest:false, dailyDiamondLimit:0 },
   shopSweep: { ad:{ times:[], rules:[] }, ...Object.fromEntries(scheduledShops.map(({ id }) =>
     [id, { enabled:false, times:[], budgets:{}, rules:[] }])) },
   petRoom: {enabled:false,level:true,advance:true,levels:[],grades:[],keepExp:0,keepMaterials:0,dailyLimit:0,levelMode:'rooms',levelUids:[]},
-  merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false },
+  homeland: { enabled:false, freeStamina:false, freeBox:false, submitOrders:false, takeWarehouse:false, mergeOrders:false,
+    warehouseBuffer:false, produceOrders:false, buildProducers:false, useSupplies:false,
+    settleHeroes:false, decorate:false, buyDecorations:false,
+    unlockFloors:false, clean:false, tech:false, upgrade:false, checkEverySeconds:300,
+    maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180 },
+  merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false },
   guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', ...guildMutualOptions, ...guildMutualLaunch },
   guildMutualOnce: guildMutualOnceOptions,
-  antiqueTickets: { enabled: false, keepTickets: 0, dailyLimit: 0 },
-  heroTickets: { enabled: false, keepTickets: 0, dailyLimit: 0 },
+  antiqueTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1 },
+  heroTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1 },
   reconnect: { enabled: false, intervalMinutes: 15, maxAttempts: 5, reclaimAfterKick: false,
     intervalSeconds: 0, jitterSeconds: -1, windowEnabled: false, startMinute: 120, endMinute: 420, windowIntervalSeconds: 60 },
   snowball: { enabled: false, autoStart: false, multiplier: 1, useIce: true, useFire: true, keepStamina: 0,
@@ -154,15 +165,18 @@ export function mineRoleName(value) {
 
 const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWindowEnabled', 'treasure.checkWindows', 'treasure.chasePreviewNames', 'treasure.chasePreviewWindows', 'dailies.arenaDailyLimit', 'treasure.rewardMatchMode', 'treasure.rewardMinHits', 'loop.unavailableCheckMinutes', 'dailies.arenaMode', 'dailies.arenaTarget', 'dailies.arenaMaxPowerPercent', 'dailies.arenaKeepTickets', 'gather.enabled', 'gather.keyOpenPerRound', 'heroExtra.useHeroList', 'cityWar.defenceEnabled', 'cityWar.fleetRoles', 'treasure.onlyTenThousand', 'merchant.shareFirstReport', 'merchant.shareOnArrival', 'chipMine.fleetModes', 'chipMine.fleetReturnModes', 'chipMine.fleetMineQuality', 'pirateHunt.autoAdvance',
   'schedule.heroShowRewards', 'forge.claimOnly', 'dailies.vipRewardScope', 'farm.speedUpAll', 'guildRecruit.selectionMode',
-  'factory.blockedCollectionTypes',
+  'factory.blockedCollectionTypes', 'leagueBattle.allowAboveCapTie',
   'pirateSweep.allocateByType', 'pirateSweep.quota1', 'pirateSweep.quota2', 'pirateSweep.quota3',
   'pirateHunt.advanceOrder', 'pirateHunt.typeFailureLimit',
+  'expedition.presetIds',
   ...['pirateHunt','mainlineAuto','trialAuto','heroRaidAuto','ultra','expedition'].map(group => group + '.oncePerDay'),
-  'merchant.guardLastPointer', 'merchant.speedUpIntelPorts', 'merchant.eveningVoyage', ...Object.keys(DEFAULT_SETTINGS.discountShop).map(key=>'discountShop.'+key),
+  'merchant.guardLastPointer', 'merchant.speedUpIntelPorts', 'merchant.eveningVoyage', 'merchant.closeAndOvernight',
+  ...Object.keys(DEFAULT_SETTINGS.discountShop).map(key=>'discountShop.'+key),
   ...Object.keys(DEFAULT_SETTINGS.shopSweep).map(id => 'shopSweep.' + id),
   ...Object.keys(DEFAULT_SETTINGS.military).map(key => 'military.' + key),
-  'museum.maxDispatches', 'museum.factorMode', 'museum.fullRecommendedFactor', 'museum.partialRecommendedFactor', 'museum.noRecommendedFallback', 'museum.noRecommendedFactor',
-   'museum.targetFragments','museum.unlockCases','dailies.arenaSweepLower','dailies.arenaSweepLimit',
+  ...Object.keys(DEFAULT_SETTINGS.homeland).map(key => 'homeland.' + key),
+  'museum.maxDispatches', 'museum.factorMode', 'museum.fullRecommendedFactor', 'museum.partialRecommendedFactor', 'museum.noRecommendedFallback', 'museum.noRecommendedFactor','museum.guideTargetOnly','museum.guideMinMinutes',
+   'museum.targetFragments','museum.unlockCases','dailies.arenaSweepLower','dailies.arenaSweepLimit','dailies.arenaFastClimb','schedule.arenaTopBonus','heroTickets.batchSize','antiqueTickets.batchSize',
    'schedule.afkUpgrade', ...Object.keys(DEFAULT_SETTINGS.afk).map(key => 'afk.' + key), 'petRoom.levelMode', 'petRoom.levelUids',
    ...['useSelectedTypes','shipTypes','fallbackEnabled','fallbackShipTypes','fallbackWindows'].map(key=>'treasure.'+key),
   'cityWar.repairSpeedUp', 'cityWar.repairSpeedUpWaitSeconds', 'cityWar.dispatchSpeedUp', 'cityWar.dispatchTargetSeconds', 'cityWar.dispatchSpeedUpWaitSeconds',
@@ -181,6 +195,9 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
 const constraints = {
   'afk.claimIntervalHours':int(720), 'afk.keepChips':int(), 'afk.maxLevelsPerRound':int(100,1),
   'petRoom.levelMode':{kind:'choice',values:['rooms','group']}, 'petRoom.levelUids':strings(100),
+  'homeland.checkEverySeconds':int(3600,30), 'homeland.maxActions':int(200,1),
+  'homeland.dailyCoinLimit':int(), 'homeland.keepCoins':int(), 'homeland.targetLevel':int(1000), 'homeland.targetTech':int(1000),
+  'homeland.dailyStaminaLimit':int(), 'homeland.keepStamina':int(),
   'military.farmScore':int(), 'military.petScore':int(), 'military.antiqueScore':int(),
   'military.farmSpeedMode':{kind:'choice',values:['demand','all']},
   'military.orderScore':int(), 'military.forgeScore':int(), 'military.heroScore':int(), 'military.cityScore':int(),
@@ -195,7 +212,7 @@ const constraints = {
   'ultra.formationOrder':{kind:'choice',values:['keep','strongFirst']},
   'ultra.levels':{...strings(3),values:['0','1','2']},'ultra.dailyLimit':int(1000),
   'snap.rate':{kind:'choice',values:['0','1','max']},'snap.keepCards':int(),'snap.dailyCards':int(),'snap.dailyStarts':int(1000),'snap.dailyActions':int(10000),'snap.dailyDiamondBudget':int(),'snap.dailyPaidMatches':int(1000),
-  'expedition.raidId':int(100000,1),'expedition.targetStage':int(1000),'expedition.heroIds':strings(30),'expedition.buffIds':strings(100),'expedition.maxFailures':int(10,1),'expedition.dailyLimit':int(1000),
+  'expedition.raidId':int(100000,1),'expedition.targetStage':int(1000),'expedition.heroIds':strings(30),'expedition.presetIds':strings(2),'expedition.buffIds':strings(100),'expedition.maxFailures':int(10,1),'expedition.dailyLimit':int(1000),
   'weekMerchant.keepStock':int(),'weekMerchant.dailyLimit':int(1000),'weekMerchant.allowedMaterials':strings(300),'weekMerchant.blockedMaterials':strings(300),
   'heroRaidAuto.raidIds':strings(100),'heroRaidAuto.targetStage':int(1000),'heroRaidAuto.maxFailures':int(20,1),'heroRaidAuto.keepStock':int(),'heroRaidAuto.blockedMaterials':strings(300),'heroRaidAuto.keepTickets':int(),'heroRaidAuto.dailyTickets':int(1000),'heroRaidAuto.dailyLimit':int(1000),
   'welfareExtras.wheelKeep':int(),'welfareExtras.wheelDailyCoins':int(1000),'welfareExtras.dailyLimit':int(1000),
@@ -215,6 +232,7 @@ const constraints = {
   'guildRecruit.cityRefs':strings(100),'guildRecruit.selectionMode':{kind:'choice',values:['cycle','lowest']},
   'guildRecruit.keepStock':int(),'guildRecruit.dailyLimit':int(1000),'guildRecruit.blockedMaterials':strings(),
   'guildFort.cityRefs':strings(100),'guildFort.materials':strings(),'guildFort.keepStock':int(),'guildFort.perRoundLimit':int(10000,1),'guildFort.dailyLimit':int(),
+  'guildTech.targets':{kind:'crops'}, 'guildTech.keepPoints':int(), 'guildTech.keepTitlePoints':int(),
   'mainlineAuto.maxFailures': int(1_000_000_000, 1),
   'trialAuto.targets':{kind:'crops'}, 'trialAuto.maxFailures':int(10,1), 'trialAuto.dailyLimit':int(1000),
   'leagueBattle.keepPoints':int(), 'leagueBattle.dailyLimit':int(1000), 'leagueBattle.minPowerPercent':int(10000,1), 'leagueBattle.refreshDailyLimit':int(10),
@@ -246,6 +264,8 @@ const constraints = {
   'guildShip.minRedJelly': int(), 'guildShip.minOrangeJelly': int(), 'guildShip.minPurpleJelly': int(),
   'antiqueTickets.keepTickets': int(), 'antiqueTickets.dailyLimit': int(1000),
   'heroTickets.keepTickets': int(), 'heroTickets.dailyLimit': int(1000),
+  'heroTickets.batchSize': { kind:'choice',values:ticketRecruitSizes },
+  'antiqueTickets.batchSize': { kind:'choice',values:ticketRecruitSizes },
   'reconnect.intervalMinutes': int(1440, 1), 'reconnect.maxAttempts': int(100, 1),
   'reconnect.intervalSeconds': int(86400), 'reconnect.jitterSeconds': int(86400, -1),
   'reconnect.startMinute': int(1439), 'reconnect.endMinute': int(1439), 'reconnect.windowIntervalSeconds': int(86400, 1),
@@ -268,7 +288,7 @@ const constraints = {
   'museum.factor': int(3, 1), 'museum.factorMaterials': strings(), 'museum.stockThreshold': int(), 'museum.matchedFactor': int(3, 1),
   'museum.maxDispatches': int(100), 'museum.factorMode': { kind:'choice', values:['materials','recommended'] },
   'museum.fullRecommendedFactor': int(3, 1), 'museum.partialRecommendedFactor': int(3, 1), 'museum.noRecommendedFactor': int(3, 1),
-  'museum.maps': strings(), 'museum.targetFragments':strings(100),'museum.dailyGuideLimit': int(), 'resources.keepAccelerators': int(), 'resources.diamondThreshold': int(),
+  'museum.maps': strings(), 'museum.targetFragments':strings(100),'museum.dailyGuideLimit': int(), 'museum.guideMinMinutes':int(30), 'resources.keepAccelerators': int(), 'resources.diamondThreshold': int(),
   'resources.fieldUpgradeStartMinute': int(1439), 'resources.fieldUpgradeEndMinute': int(1439),
   'resources.fieldUpgradeFleetIds': strings(10),
   'resources.fieldReleaseRatio': { kind:'fieldRatio' }, 'resources.fieldOccupyRatio': { kind:'fieldRatio' },
@@ -410,7 +430,9 @@ export function hasExtraWork(settings) {
   if (settings?.military?.enabled && settings.activityAutomation?.military !== false) return true;
   if (settings?.appointments?.enabled || settings?.guildShip?.enabled) return true;
   if (settings?.mainlineAuto?.enabled || settings?.pirateHunt?.autoAdvance) return true;
-  return !!settings && (settings.weekMerchant?.enabled || settings.heroRaidAuto?.enabled || settings.welfareExtras?.enabled || settings.catcher?.enabled || settings.blindBox?.enabled || settings.ultra?.enabled || settings.snap?.enabled || settings.appoint?.enabled || settings.chipMine?.enabled || settings.limitedBoss?.enabled || settings.expedition?.enabled || settings.heroExtra?.enabled || settings.guildRecruit?.enabled || settings.guildFort?.enabled || settings.trialAuto?.enabled || settings.leagueBattle?.enabled || settings.petRoom?.enabled || settings.guildMutual?.enabled || settings.antiqueTickets?.enabled || (settings.loop.world && (settings.museum.enabled || settings.museum.collectRevenue || settings.museum.upgrade || settings.museum.unlockCases || settings.events.enabled || settings.pet.enabled || (settings.gather.enabled !== false && settings.gather.keyOpen))) || (settings.loop.heroes && settings.heroes.enabled));
+  if (settings?.heroTickets?.enabled) return true;
+  if (settings?.loop?.world && settings?.homeland?.enabled) return true;
+  return !!settings && (settings.weekMerchant?.enabled || settings.heroRaidAuto?.enabled || settings.welfareExtras?.enabled || settings.catcher?.enabled || settings.blindBox?.enabled || settings.ultra?.enabled || settings.snap?.enabled || settings.appoint?.enabled || settings.chipMine?.enabled || settings.limitedBoss?.enabled || settings.expedition?.enabled || settings.heroExtra?.enabled || settings.guildRecruit?.enabled || settings.guildFort?.enabled || settings.guildTech?.enabled || settings.trialAuto?.enabled || settings.leagueBattle?.enabled || settings.petRoom?.enabled || settings.guildMutual?.enabled || settings.antiqueTickets?.enabled || (settings.loop.world && (settings.museum.enabled || settings.museum.collectRevenue || settings.museum.upgrade || settings.museum.unlockCases || settings.events.enabled || settings.pet.enabled || (settings.gather.enabled !== false && settings.gather.keyOpen))) || (settings.loop.heroes && settings.heroes.enabled));
 }
 for (const key of Object.keys(guildMutualOptions)) {
   const rule = constraints['guildMutual.' + key];
@@ -480,7 +502,7 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
       }
       continue;
     }
-    if (!Object.hasOwn(input, group)) { if (!partial && !['mainlineAuto','military','discountShop','shopSweep','heroTickets','afk'].includes(group)) errors[group] = `缺少设置分组：${group}`; continue; }
+    if (!Object.hasOwn(input, group)) { if (!partial && !['mainlineAuto','military','discountShop','shopSweep','heroTickets','afk','homeland','guildTech'].includes(group)) errors[group] = `缺少设置分组：${group}`; continue; }
     if (!plain(input[group])) { errors[group] = `${group} 必须是对象`; continue; }
     for (const key of Object.keys(input[group])) if (!Object.hasOwn(defaults, key)) errors[`${group}.${key}`] = `不支持的设置项：${group}.${key}`;
     for (const [key, initial] of Object.entries(defaults)) {
@@ -576,6 +598,10 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   if(output.appoint.enabled&&!output.appoint.priority.length)errors['appoint.priority']='请选择活动优先顺序';
   if(['petEffects','forgeEffects','farmEffects','weekOrderEffects'].some(k=>output.appoint[k].length!==7))errors['appoint.petEffects']='委任预设必须保留全部七类效果组，只调整顺序';
   if(output.expedition.buffIds.some(v=>! /^[1-9]\d{0,8}$/.test(v)))errors['expedition.buffIds']='请输入有效远征增益编号';
+  try {
+    const presets = output.lineups.presets;
+    expeditionFormations(presets, output.expedition.presetIds.filter(id => presets.some(row => row.id === id)));
+  } catch (error) { errors['expedition.presetIds'] = error.message; }
   for(const name of ['chipMine','limitedBoss','pirateRoutine']){if(output[name].fleetIds.some(v=>! /^[1-9]\d*远征船$/.test(v)))errors[name+'.fleetIds']='请选择有效舰队';if(output[name].enabled&&!output[name].fleetIds.length)errors[name+'.fleetIds']='必须明确选择参与舰队';}
   if(output.pirateRoutine.types.some(v=>! /^[1-9]\d*$/.test(v))||output.pirateRoutine.enabled&&!output.pirateRoutine.types.length)errors['pirateRoutine.types']='必须明确选择有效海盗类型';
   for(const key of ['attackPlayerIds','chasePlayerIds','protectedPlayerIds'])if(output.chipMine[key].some(v=>! /^[1-9]\d{0,18}$/.test(v)||BigInt(v)>(1n<<63n)-1n))errors['chipMine.'+key]='请输入精确角色ID';
@@ -599,6 +625,7 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   }
   if (output.guildFort.enabled && !output.guildFort.cityRefs.length) errors['guildFort.cityRefs'] = '请选择可操作的本盟城市';
   if(output.guildFort.enabled&&!output.guildFort.materials.length)errors['guildFort.materials']='请明确选择可捐材料';
+  if(output.guildTech.targets.some(r=>!/^\d{1,12}$/.test(r.id)||Number(r.id)<1||String(Number(r.id))!==r.id))errors['guildTech.targets']='请选择有效的联盟科技';
   if(output.trialAuto.targets.some(r=>!['1','2','3'].includes(r.id)))errors['trialAuto.targets']='请选择有效试炼副本';
   for(const name of ['levels','grades'])if(output.petRoom[name].some(r=>! /^[1-9]\d*宠物战备室$/.test(r.id) || r.target>(name==='levels'?1000:100)))errors['petRoom.'+name]='请选择有效战备室和目标';
   if(output.petRoom.levelUids.some(id=>!/^[1-9]\d{0,19}$/.test(id)))errors['petRoom.levelUids']='请选择有效的海兽';
@@ -734,6 +761,8 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
     treasureShipTypes: [{value:'ORANGE',label:'万吨'},{value:'PURPLE',label:'中型'},{value:'BLUE',label:'小型'}],
     treasureFallbackTypes: [{value:'PURPLE',label:'中型'},{value:'BLUE',label:'小型'}],
     guildAidMaterials: guildAidMaterialOptions(config).filter(row => !guildAidSeason || row.season <= guildAidSeason),
+    guildTechnologies: rows('GuildTechCfg').filter(row=>!guildAidSeason||row.season===guildAidSeason)
+      .map(row=>option(row.techId,(!guildAidSeason?'S'+row.season+' · ':'')+row.type+' · '+row.name)),
     heroRaidActivities:rows('HeroRaidCfg').map(r=>option(r.id,r.name+'（'+r.id+'）')),
     petRooms:rows('BuildingUnlockCfg').filter(r=>r.buildingType==='宠物战备室').map(r=>option(r.buildingId,r.buildingId)),
     crops: rows('FarmlandPlantCfg').map(r => option(r.id)),
@@ -745,6 +774,8 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
     radarTypes: [['pirate','击退海盗'],['collect','收集资源'],['refugee','解救难民'],['spy','城战试探'],['fixed','固定情报']].map(([value,label])=>option(value,label)),
     pirateTypes: unique(rows('WorldPirateCfg').map(r=>option(r.type,r.showName))),
     trialRaids: rows('TrialRaidCfg').map(r => option(r.raidId, r.title)),
+    expeditionBuffs: unique(rows('ExpeditionBuffsCfg').filter(r => Number.isSafeInteger(r.buffId) && r.buffId > 0)
+      .map(r => option(r.buffId, expeditionBuffName(r)))),
     expeditionRaids: unique(rows('ExpeditionRaidCfg').filter(r => Number.isSafeInteger(r.raidId) && r.raidId > 0)
       .map(r => option(r.raidId, expeditionRaidName(r))).filter(item => item.label)),
     demandSources: DEMAND_SOURCES.map(([value, label]) => option(value, label)),
@@ -767,11 +798,11 @@ export function accountKey(accountId) {
 
 export function loadAutomationSettings(accountId, { file = settingsFile() } = {}) {
   const key = accountKey(accountId);
-  const store = readJson(file, { version: 1, accounts: {} });
+  const { store } = readSettingsSnapshot(file, target => ({ store:readJson(target, { version:1, accounts:{} }) }));
   checkSettingsStore(store);
   const present = Object.hasOwn(store.accounts, key), entry = present ? store.accounts[key] : null;
   if (present && store.version > 1 && !plain(entry)) throw incompatibleSettings(store.version, { settings:'账号配置条目不完整' });
-  return readSettingsEntry(entry, store.version);
+  return readSettingsEntry(copy(entry), store.version);
 }
 
 const validSettingsVersion = version => Number.isSafeInteger(version) && version >= 1;
@@ -784,11 +815,36 @@ function incompatibleSettings(version, fields) {
   return error;
 }
 
+function validSettingsStore(store) {
+  return plain(store) && validSettingsVersion(store.version) && plain(store.accounts);
+}
+
 function checkSettingsStore(store) {
-  if (plain(store) && validSettingsVersion(store.version) && plain(store.accounts)) return;
+  if (validSettingsStore(store)) return;
   if (Number(store?.version) > 1) throw incompatibleSettings(store.version, validSettingsVersion(store.version)
     ? { accounts:'配置文件结构不完整' } : { version:'配置文件格式编号须为正整数' });
   throw new Error('设置文件格式不支持，未覆盖原文件');
+}
+
+// 每次读取先比较文件标识和时间。替换或原地改写后，下一次读取重新解析。
+let settingsReadCache;
+function readSettingsSnapshot(file, read) {
+  const resolved = path.resolve(file), stamp = fileStamp(resolved);
+  if (stamp !== null && settingsReadCache?.file === resolved && settingsReadCache.stamp === stamp) {
+    return { store:settingsReadCache.store };
+  }
+  settingsReadCache = undefined;
+  const snapshot = read(resolved);
+  if (stamp !== null && validSettingsStore(snapshot.store) && stamp === fileStamp(resolved)) {
+    settingsReadCache = { file:resolved, stamp, store:snapshot.store };
+  }
+  return snapshot;
+}
+
+function readRecoverableSettingsSnapshot(file) {
+  const bytes = fs.readFileSync(file);
+  try { return { bytes, store:JSON.parse(bytes.toString('utf8')) }; }
+  catch { return { bytes }; }
 }
 
 function preserveExplicitSettings(input, output, field = '') {
@@ -851,19 +907,17 @@ export function loadRecoverableAutomationSettings(accountId, {
   file = settingsFile(), previouslySaved = false, knownAccounts = [],
 } = {}) {
   const key = accountKey(accountId);
-  const inspect = () => {
-    let bytes;
-    try { bytes = fs.readFileSync(file); }
+  const inspect = (useCache = true) => {
+    let snapshot;
+    try { snapshot = useCache ? readSettingsSnapshot(file, readRecoverableSettingsSnapshot) : readRecoverableSettingsSnapshot(file); }
     catch (error) {
       if (error.code !== 'ENOENT') throw new Error('无法读取设置文件，已保护原文件', { cause:error });
       const saved = savedSettingsIndex(file).accounts;
       return previouslySaved || Object.hasOwn(saved, key)
         ? { missing:true, affected:[...knownAccounts.filter(id => Object.hasOwn(saved, id)), key] } : { entry:readSettingsEntry(null) };
     }
-    let store;
-    try { store = JSON.parse(bytes.toString('utf8')); }
-    catch { return { bytes, affected:[...knownAccounts, key] }; }
-    if (!plain(store) || !validSettingsVersion(store.version) || !plain(store.accounts)) {
+    const { bytes, store } = snapshot;
+    if (!validSettingsStore(store)) {
       if (Number(store?.version) > 1) checkSettingsStore(store);
       return { bytes, affected:[...knownAccounts, key] };
     }
@@ -879,7 +933,7 @@ export function loadRecoverableAutomationSettings(accountId, {
         entry.recovery !== undefined && (!plain(entry.recovery) || typeof entry.recovery.id !== 'string' || typeof entry.recovery.message !== 'string')) {
         throw new Error('账号配置无效');
       }
-      return { entry:readSettingsEntry(entry, store.version) };
+      return { entry:readSettingsEntry(copy(entry), store.version) };
     } catch (error) {
       if (error.code === 'SETTINGS_INCOMPATIBLE') throw error;
       if (version > 1) throw incompatibleSettings(version, { settings:'账号配置条目不完整' });
@@ -889,7 +943,7 @@ export function loadRecoverableAutomationSettings(accountId, {
   const initial = inspect();
   if (initial.entry) return initial.entry;
   return withFileLock(file, () => {
-    const state = inspect();
+    const state = inspect(false);
     if (state.entry) return state.entry;
     const store = state.store ?? { version:1, accounts:{} };
     let backup;
@@ -977,8 +1031,36 @@ export function readAutomationSettingsForCopy(account, { file = settingsFile() }
   return entry;
 }
 
+// 以已有设置字段为最小复制单位。商店的商品、时间、额度和开关各自独立。
+export const settingsCopyPaths = Object.entries(DEFAULT_SETTINGS).flatMap(([group, values]) =>
+  Object.keys(values).flatMap(key => group === 'shopSweep'
+    ? Object.keys(values[key]).map(field => [group,key,field].join('.'))
+    : [group + '.' + key]));
+
+export function planCopiedAutomationSettings(source, target, fields) {
+  let next = source;
+  if (fields) {
+    next = copy(target);
+    for (const path of fields) {
+      if (!settingsCopyPaths.includes(path)) throw new SettingsError({ fields:'包含未识别的配置字段' });
+      const parts = path.split('.'), name = parts.pop();
+      const groupOf = root => parts.reduce((group,key) => group[key], root);
+      groupOf(next)[name] = copy(groupOf(source)[name]);
+    }
+    next = validateSettings(next);
+  }
+  const changes = [];
+  for (const key of settingsCopyPaths) {
+    const parts = key.split('.');
+    const before = parts.reduce((value,part) => value[part], target);
+    const after = parts.reduce((value,part) => value[part], next);
+    if (JSON.stringify(before) !== JSON.stringify(after)) changes.push({ key, before, after });
+  }
+  return { settings:next, changes };
+}
+
 export function saveCopiedAutomationSettings(input, targets, { file = settingsFile() } = {}) {
-  const settings = validateSettings(input);
+  const common = input == null ? null : validateSettings(input);
   return withFileLock(file, () => {
     const store = readJson(file, { version:1, accounts:{} });
     checkSettingsStore(store);
@@ -986,13 +1068,13 @@ export function saveCopiedAutomationSettings(input, targets, { file = settingsFi
     const indexExisted = fs.existsSync(indexFile);
     const index = savedSettingsIndex(file);
     const savedAt = new Date().toISOString();
-    const entries = targets.map(({ id, revision, recoveryId }) => {
+    const entries = targets.map(({ id, revision, recoveryId, settings }) => {
       const current = settingsCopyEntry(store, index, id);
       if (current.revision !== revision || current.recovery?.id !== recoveryId || !Number.isSafeInteger(revision + 1)) {
         throw new SettingsError({ revision:'目标角色配置已变化，请重新选择后复制' });
       }
       const entry = { ...(Object.hasOwn(store.accounts, id) ? store.accounts[id] : null),
-        revision:revision + 1, savedAt, settings:copy(settings) };
+        revision:revision + 1, savedAt, settings:common ? copy(common) : validateSettings(settings) };
       delete entry.recovery;
       return { id, entry };
     });
@@ -1055,18 +1137,18 @@ export function leagueFightLimitText(used, limit) { return `跨服积分赛今�
 
 // 只读查询共享未变化的磁盘快照，所有写入仍在锁内重新读盘。
 let usageReadCache;
-function usageFileStamp(file) {
+function fileStamp(file) {
   try {
     const stat = fs.statSync(file, { bigint:true, throwIfNoEntry:false });
     return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : null;
   } catch { return null; }
 }
 function readUsageSnapshot(file) {
-  const resolved = path.resolve(file), stamp = usageFileStamp(resolved);
+  const resolved = path.resolve(file), stamp = fileStamp(resolved);
   if (stamp !== null && usageReadCache?.file === resolved && usageReadCache.stamp === stamp) return usageReadCache.store;
   usageReadCache = undefined;
   const store = readJson(resolved, { version:1, accounts:{} });
-  if (stamp !== null && stamp === usageFileStamp(resolved)) usageReadCache = { file:resolved, stamp, store };
+  if (stamp !== null && stamp === fileStamp(resolved)) usageReadCache = { file:resolved, stamp, store };
   return store;
 }
 
@@ -1083,13 +1165,106 @@ export function factorySpeedBatchEnded(evidence, queue, time) {
     queue.some(active => active.idx === job.idx && active.productId === job.productId && active.finishTime * 1000 > time));
 }
 
+const resourcesExcludedFromPetHandoff = new Set([...Object.values(RESOURCE), '金币', '钻石']);
+
+function petFeedHandoffJob(record, pending) {
+  const { details } = record ?? {};
+  const evidence = details?.evidence;
+  const materials = details?.materials;
+  if (record?.confirmed || record?.expired || details?.kind !== 'baseSpend' || evidence?.request !== 'PetFeedRequest'
+    || evidence.probe !== 'OnWater' || details.deferredFactoryKey || details.manualFactoryBatch
+    || !plain(pending?.counters) || Object.values(pending.counters).some(value => value !== 0)
+    || !Array.isArray(materials) || !materials.length || materials.some(id =>
+      typeof id !== 'string' || !id.trim() || resourcesExcludedFromPetHandoff.has(id))
+    || !Number.isSafeInteger(evidence.body?.jobIdx) || evidence.body.jobIdx < 0
+    || !Array.isArray(evidence.before?.jobs) || !Array.isArray(evidence.before?.mature)) return null;
+  const matches = evidence.before.jobs.filter(job => job?.idx === evidence.body.jobIdx);
+  const [job] = matches;
+  if (matches.length !== 1 || typeof job.room !== 'string' || !job.room || typeof job.petId !== 'string' || !job.petId
+    || !Number.isSafeInteger(job.startTime) || job.startTime <= 0 || !Number.isSafeInteger(job.finishTime)
+    || job.finishTime < job.startTime || job.finishTime !== evidence.verify?.finishTime) return null;
+  return job;
+}
+
+function fleetOccupancyCandidate(name, record, names, { activeKinds, pirateKinds, finishedOutcomes }) {
+  const details = record?.details, kind = details?.kind;
+  if (names.includes(name) || kind === 'resourceFieldUpgrade' && details.phase === 'occupying' && !details.dispatchLedger) return true;
+  if (record?.expired) return false;
+  if (!record?.confirmed || name.startsWith('cityWar:') || kind === 'worldBossLineup') return true;
+  if (kind === 'chipMineRecall' && details.active && details.intent) return true;
+  if (activeKinds.includes(kind) && details.active !== false) return true;
+  return (pirateKinds.includes(kind) || !kind && name.startsWith('pirate-first:')) && !finishedOutcomes.includes(details?.outcome);
+}
+
+function usageKeyRecords(entry, selectKeys, selection) {
+  if (!selection) return selectKeys ? { ...entry.keys } : copy(entry.keys);
+  const { kinds = [], prefixes = [], names = [], fleetIds = [], pendingOnly = false, unconfirmedOnly = false,
+    details:fields = {}, omitClosedKinds = [], fleetOccupancy, fieldReturnWindow } = selection;
+  if (selectKeys) return selectKeys({ kinds, prefixes, names, fleetIds, pendingOnly, unconfirmedOnly,
+    details:fields, omitClosedKinds, fleetOccupancy, fieldReturnWindow });
+  const scoped = kinds.length || prefixes.length || names.length || fleetIds.length;
+  const checks = Object.entries(fields).map(([field, value]) => [field.split('.'), Array.isArray(value) ? value : [value]]);
+  return copy(Object.fromEntries(Object.entries(entry.keys).filter(([name, record]) => {
+    const details = record?.details, kind = details?.kind;
+    if (scoped && !kinds.includes(kind) && !names.includes(name) &&
+        !fleetIds.includes(details?.buildingId) && !fleetIds.includes(details?.fleetId) &&
+        !prefixes.some(prefix => name.startsWith(prefix))) return false;
+    if ((pendingOnly || unconfirmedOnly) && record?.confirmed) return false;
+    if (pendingOnly && record?.expired) return false;
+    if (checks.some(([path, values]) => !values.includes(path.reduce((value, part) => value?.[part], details)))) return false;
+    if (fleetOccupancy && !fleetOccupancyCandidate(name, record, names, fleetOccupancy)) return false;
+    if (fieldReturnWindow && !names.includes(name) && details?.active !== true && details?.outcome !== 'returnChecking' &&
+      !(details?.outcome === 'returned' && Number.isFinite(details.returnedAt) &&
+        details.returnedAt >= fieldReturnWindow[0] && details.returnedAt < fieldReturnWindow[1])) return false;
+    return !(record?.confirmed && record.details?.active === false && omitClosedKinds.includes(kind));
+  })));
+}
+
+const usageSummary = entry => ({ day:entry.day, counters:copy(entry.counters), uncertain:Object.keys(entry.pending).length });
+const findUsageKeyById = (entry, id) => Object.entries(entry.keys).find(([, record]) => record.id === id) ?? [];
+
+function usageSnapshot(entry, taskEntries, options) {
+  const summary = usageSummary(entry);
+  if (options?.shopSweepRetries) summary.shopSweepRetries = copy(entry.shopSweepRetries ?? {});
+  if (options?.includeFactoryTasks === false) return summary;
+  const records = taskEntries ? taskEntries() : Object.entries(entry.keys);
+  const factoryDeferrals = records.flatMap(([key, { confirmed, details }]) => {
+    const { kind, evidence, worldId, playerId } = details ?? {};
+    if (kind === 'factoryDeferred') return [{ key, confirmed, worldId, playerId, buildingId:details.buildingId, productId:details.productId,
+      ...(details.priorityTarget ? { priorityTarget:details.priorityTarget } : {}) }];
+    if (kind === 'baseSpend' && evidence?.request === 'CancelFactoryProduceRequest')
+      return [{ key, confirmed:false, worldId, playerId, buildingId:evidence.body.buildingId, productId:evidence.verify.productId }];
+    return [];
+  });
+  const factoryBatches = records.flatMap(([, { id, details }]) =>
+    details?.kind === 'manualFactoryBatch' ? [{ id, worldId:details.worldId, playerId:details.playerId, buildingId:details.buildingId,
+    productId:details.productId, remaining:details.remaining, restore:details.restore.length,
+    nextId:details.remaining > 0 ? details.productId : details.restore[0], note:details.note,
+    locked:!!(details.flight || details.remove.length || details.anchorPending), inFlight:!!details.flight,
+    ...(Array.isArray(details.supplyPlan)?{supplies:details.supplyPlan}:{}) }] : []);
+  const factoryRefills = records.flatMap(([, { details }]) =>
+    details?.kind === 'factoryRefill' && Array.isArray(details.active) ? [copy(details)] : []);
+  return { ...summary, ...(factoryRefills.length ? { factoryRefills } : {}),
+    ...(factoryDeferrals.length ? { factoryDeferrals } : {}), ...(factoryBatches.length ? { factoryBatches } : {}) };
+}
+
+function petFeedHandoffs(entry, selectKeys, worldId, playerId) {
+  const names = [...new Set(Object.values(entry.pending).map(row => row.uniqueKey).filter(Boolean))];
+  if (!names.length) return [];
+  return Object.entries(usageKeyRecords(entry, selectKeys, { names })).flatMap(([key, record]) => {
+    const pending = entry.pending[record.id];
+    if (!pending || pending.uniqueKey !== key || record.details?.worldId !== worldId
+      || record.details?.playerId !== playerId) return [];
+    const job = petFeedHandoffJob(record, pending);
+    return job ? [{ key, id: record.id, room: job.room, jobIdx: job.idx }] : [];
+  });
+}
+
 export function createUsageLedger(accountId, { file = usageFile(), now = Date.now } = {}) {
   const key = accountKey(accountId);
-  const read = (shared = false) => {
-    const store = shared ? readUsageSnapshot(file) : readJson(file, { version: 1, accounts: {} });
-    if (store.version !== 1 || !plain(store.accounts)) throw new Error('额度账本格式异常，已停止消费动作');
+  const prepare = original => {
     const day = beijingDay(now());
-    let entry = Object.hasOwn(store.accounts, key) ? store.accounts[key] : null;
+    let entry = original;
     if (entry && (!plain(entry.counters) || !plain(entry.pending) || !plain(entry.confirmed))) throw new Error('额度账本损坏，已停止消费动作');
     if (entry?.keys != null && !plain(entry.keys)) throw new Error('派遣记录损坏，已停止消费动作');
     if (!entry || entry.day !== day) {
@@ -1101,22 +1276,85 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       entry = { day, counters: {}, pending, confirmed: {}, keys: entry?.keys ?? {} };
     }
     if (!plain(entry.counters) || !plain(entry.pending) || !plain(entry.confirmed) || (entry.keys != null && !plain(entry.keys))) throw new Error('额度账本损坏，已停止消费动作');
-    if (entry.keys == null) entry = { ...entry, keys:{} };
-    if (!shared) Object.defineProperty(store.accounts, key, { value: entry, enumerable: true, writable: true, configurable: true });
-    return { store, entry };
+    return entry.keys == null ? { ...entry, keys:{} } : entry;
   };
-  const mutate = write => (...args) => withFileLock(file, () => write(read(), ...args));
+  const legacyEntry = store => {
+    if (store.version !== 1 || !plain(store.accounts)) throw new Error('额度账本格式异常，已停止消费动作');
+    return prepare(Object.hasOwn(store.accounts, key) ? store.accounts[key] : null);
+  };
+  const inspect = visit => {
+    const store = readUsageSnapshot(file);
+    if (isSQLiteUsageMarker(store)) {
+      return openSQLiteUsageStorage(file).read(store, key, (original, taskEntries, selectKeys) => visit(prepare(original), taskEntries, selectKeys));
+    }
+    return visit(legacyEntry(store));
+  };
+  const consumptionReport = ({ limit = 100, scope = null, after } = {}) => {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw Error('流水查询数量无效');
+    if (scope !== null && !usageLedgerScopes.includes(scope)) throw Error('流水分类无效');
+    const marker = readUsageSnapshot(file);
+    if (!isSQLiteUsageMarker(marker)) {
+      legacyEntry(marker);
+      return { backend:'json', events:[] };
+    }
+    return { backend:'sqlite', events:openSQLiteUsageStorage(file).events(marker, key, limit, scope, after) };
+  };
+  const mutate = (method, write) => (...args) => {
+    const dbFile = sqliteLedgerPath(file);
+    if (sqliteWriterRegistered(dbFile)) {
+      if (['confirm','cancel','rejectGuildAidGift'].includes(method) && args[0]) {
+        const { id, day } = args[0];
+        args[0] = { id, day };
+      }
+      return writeSQLiteSync(dbFile,'usage',{file,method,account:key,now:now(),args});
+    }
+    const marker = fs.existsSync(dbFile) ? readUsageSnapshot(file) : null;
+    if (isSQLiteUsageMarker(marker)) {
+      return openSQLiteUsageStorage(file).mutate(marker, key, (original, persist, addEvent, selectKeys, lookup) => {
+        const entry = prepare(original);
+        const save = () => persist(entry);
+        const audit = (phase, { id, uniqueKey, reservation, details, settled, actual = null, countedDay = null, observation }) => {
+          const reserved = reservation?.counters ?? {};
+          const business = usageLedgerContext(details, { phase, reserved, actual, observation });
+          addEvent({
+            phase, operationId:id, uniqueKey:uniqueKey ?? null, observedAt:now(),
+            bookedDay:reservation?.day ?? null, reservedAt:reservation?.at ?? null, countedDay,
+            worldId:details?.worldId ?? business?.worldId ?? null, playerId:details?.playerId ?? business?.playerId ?? null,
+            kind:typeof details?.kind === 'string' ? details.kind : uniqueKey?.split(':', 1)[0] ?? null,
+            reservedCounters:reserved, settledCounters:settled ?? null, actualCounters:actual,
+            ...(business ? { business } : {}),
+          });
+        };
+        const findKeyById = id => typeof id === 'string' ? lookup(id) : findUsageKeyById(entry, id);
+        return write({ entry, save, audit, selectKeys, findKeyById }, ...args);
+      });
+    }
+    return withFileLock(file, () => {
+      const store = readJson(file, { version:1, accounts:{} });
+      const entry = legacyEntry(store);
+      verifyLegacyUsageAuthority(file);
+      Object.defineProperty(store.accounts, key, { value:entry, enumerable:true, writable:true, configurable:true });
+      return write({ entry, save:() => atomicJson(file, store), findKeyById:id => findUsageKeyById(entry, id) }, ...args);
+    });
+  };
   return {
-    merchantJournal(event) {
-      const journals = readJson(file + '.merchant.json', { version: 1, accounts: {} });
+    merchantJournal(event, { recent } = {}) {
+      if (recent !== undefined && (!Number.isSafeInteger(recent) || recent < 1)) throw Error('海商王历史期数无效');
+      const target = file + '.merchant.json', database = sqliteMerchantJournal(target);
+      if (database) return database.read(key, event, recent);
+      const journals = readJson(target, { version: 1, accounts: {} });
       if (journals.version !== 1 || !plain(journals.accounts)) throw new Error('海商王历史文件格式异常');
       const periods = Object.hasOwn(journals.accounts, key) ? journals.accounts[key] : {};
       if (!plain(periods)) throw new Error('海商王账号历史格式异常');
-      return copy(event ? periods[event] ?? null : Object.values(periods));
+      if (event) return copy(periods[event] ?? null);
+      const rows = Object.values(periods);
+      return copy(recent === undefined ? rows : rows.sort((a,b) => a.event.startTime - b.event.startTime).slice(-recent));
     },
     saveMerchantJournal(event, journal) {
       if (!/^\d+:\d+$/.test(event) || !plain(journal)) throw new Error('海商王历史期数无效');
       const target = file + '.merchant.json';
+      const database = sqliteMerchantJournal(target);
+      if (database) return database.save(key, event, journal);
       withFileLock(target, () => {
         const journals = readJson(target, { version: 1, accounts: {} });
         if (journals.version !== 1 || !plain(journals.accounts)) throw new Error('海商王历史文件格式异常');
@@ -1126,54 +1364,59 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
         atomicJson(target, journals);
       });
     },
-    snapshot() {
-      const { entry } = read(true);
-      const factoryDeferrals = Object.entries(entry.keys).flatMap(([key, { confirmed, details }]) => {
-        const { kind, evidence, worldId, playerId } = details ?? {};
-        if (kind === 'factoryDeferred') return [{ key, confirmed, worldId, playerId, buildingId:details.buildingId, productId:details.productId,
-          ...(details.priorityTarget ? { priorityTarget:details.priorityTarget } : {}) }];
-        if (kind === 'baseSpend' && evidence?.request === 'CancelFactoryProduceRequest')
-          return [{ key, confirmed:false, worldId, playerId, buildingId:evidence.body.buildingId, productId:evidence.verify.productId }];
-        return [];
-      });
-      const factoryBatches = Object.values(entry.keys).flatMap(({ id, details }) =>
-        details?.kind === 'manualFactoryBatch' ? [{ id, worldId:details.worldId, playerId:details.playerId, buildingId:details.buildingId,
-          productId:details.productId, remaining:details.remaining, restore:details.restore.length,
-          nextId:details.remaining > 0 ? details.productId : details.restore[0], note:details.note,
-          locked:!!(details.flight || details.remove.length || details.anchorPending), inFlight:!!details.flight,
-          ...(Array.isArray(details.supplyPlan)?{supplies:details.supplyPlan}:{}) }] : []);
-      const factoryRefills = Object.values(entry.keys).flatMap(({details}) =>
-        details?.kind === 'factoryRefill' && Array.isArray(details.active) ? [copy(details)] : []);
-      return { day: entry.day, counters: copy(entry.counters), uncertain: Object.keys(entry.pending).length,
-        ...(factoryRefills.length ? { factoryRefills } : {}),
-        ...(factoryDeferrals.length ? { factoryDeferrals } : {}), ...(factoryBatches.length ? { factoryBatches } : {}) };
+    snapshot: options => inspect((entry, taskEntries) => usageSnapshot(entry, taskEntries, options)),
+    confirmedCounters() { return inspect(entry => copy(entry.confirmed)); },
+    withReadView(work) {
+      return inspect((entry, taskEntries, selectKeys) => work({
+        snapshot:options => usageSnapshot(entry, taskEntries, options),
+        confirmedCounters:() => copy(entry.confirmed),
+        keyRecords:selection => usageKeyRecords(entry, selectKeys, selection),
+        petFeedHandoffCandidates:(worldId, playerId) => petFeedHandoffs(entry, selectKeys, worldId, playerId),
+      }));
     },
-    confirmedCounters() { return copy(read(true).entry.confirmed); },
     hasDailyCompletion(name) {
-      const { entry } = read(true);
-      return entry.dailyCompletions?.[name] === true;
+      return inspect(entry => entry.dailyCompletions?.[name] === true);
     },
-    markDailyCompletion: mutate(({ store, entry }, name) => {
+    deferShopSweep: mutate('deferShopSweep', ({ save, entry }, slot, day, retry) => {
+      if (!/^shopSweepSlot_[a-f0-9]{32}$/.test(slot) || !Number.isSafeInteger(retry?.failures) || retry.failures < 0 ||
+          !Number.isSafeInteger(retry.at) || retry.at < 0 || typeof retry.reason !== 'string') throw Error('商店扫货续查记录无效');
+      if (entry.day !== day || entry.counters[slot]) return;
+      entry.shopSweepRetries = { ...entry.shopSweepRetries, [slot]:copy(retry) };
+      save();
+    }),
+    markDailyCompletion: mutate('markDailyCompletion', ({ save, entry }, name) => {
       if (typeof name !== 'string' || !/^[a-z][A-Za-z0-9:_-]{1,159}$/.test(name)) throw Error('每日完成标识无效');
       if (entry.dailyCompletions?.[name] === true) return;
       entry.dailyCompletions = { ...entry.dailyCompletions, [name]:true };
-      atomicJson(file, store);
+      save();
     }),
-    recentDiamondCost() {
-      const { entry } = read(true), at = now();
+    recentDiamondCost: () => inspect(entry => {
+      const at = now();
       const recent = Object.values(entry.pending).filter(row => row.day === entry.day && row.at <= at && at - row.at <= 5000
         && Number.isSafeInteger(row.counters.diamonds) && row.counters.diamonds > 0);
       return recent.length === 1 ? recent[0].counters.diamonds : null;
+    }),
+    hasKey(uniqueKey) { return inspect(entry => Object.hasOwn(entry.keys, uniqueKey)); },
+    keyRecord(uniqueKey) {
+      return inspect((entry, taskEntries) => {
+        if (!Object.hasOwn(entry.keys, uniqueKey)) return undefined;
+        return taskEntries ? entry.keys[uniqueKey] : copy(entry.keys[uniqueKey]);
+      });
     },
-    hasKey(uniqueKey) { return Object.hasOwn(read(true).entry.keys, uniqueKey); },
-    keyRecords() { return copy(read(true).entry.keys); },
+    // 类型、键名、前缀和关联舰队取并集，再按记录字段和状态筛选。
+    keyRecords(selection) {
+      return inspect((entry, _tasks, selectKeys) => usageKeyRecords(entry, selectKeys, selection));
+    },
+    consumptionReport,
+    consumptionEvents: options => consumptionReport(options).events,
     reservationNow() { return now(); },
     reservationTime(uniqueKey) {
-      const { entry } = read(true);
-      return entry.pending[entry.keys[uniqueKey]?.id]?.at ?? null;
+      return inspect(entry => entry.pending[entry.keys[uniqueKey]?.id]?.at ?? null);
     },
-    pendingCounters() {
-      const { entry } = read(true);
+    petFeedHandoffCandidates(worldId, playerId) {
+      return inspect((entry, _tasks, selectKeys) => petFeedHandoffs(entry, selectKeys, worldId, playerId));
+    },
+    pendingCounters: () => inspect(entry => {
       const totals = {};
       for (const reservation of Object.values(entry.pending)) {
         const record = entry.keys[reservation.uniqueKey];
@@ -1183,18 +1426,23 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
         for (const [name, amount] of Object.entries(reservation.counters)) totals[name] = (totals[name] ?? 0) + amount;
       }
       return totals;
-    },
-    resolveKey: mutate(({ store, entry }, uniqueKey, confirmed, details, { expectedPendingId } = {}) => {
+    }),
+    resolveKey: mutate('resolveKey', ({ save, entry, audit }, uniqueKey, confirmed, details,
+      { expectedPendingId, expectedRecordId, releaseCompleted = false, observation } = {}) => {
       if (!Object.hasOwn(entry.keys, uniqueKey)) return false;
       const record = entry.keys[uniqueKey];
+      if (expectedRecordId !== undefined && record.id !== expectedRecordId) return false;
       if (expectedPendingId !== undefined && (record.id !== expectedPendingId || record.confirmed || record.expired ||
           !Object.hasOwn(entry.pending, record.id))) return false;
+      const wasConfirmed = record.confirmed, wasExpired = record.expired;
+      const wasActive = record.details?.active !== false || record.details?.outcome === 'returnChecking';
+      const pending = entry.pending[record.id];
       if (details !== undefined) {
         if (!plain(details)) throw new Error('任务记录内容不合法');
-        record.details = copy(details);
+        record.details = { ...copy(details),...(record.details?.journey ? { journey:record.details.journey } : {}) };
       }
+      const auditDetails = record.details;
       if (confirmed) {
-        const pending = entry.pending[record.id];
         if (pending) {
           if ((pending.day ?? entry.day) === entry.day) for (const [name, amount] of Object.entries(pending.counters)) entry.confirmed[name] = Number(entry.confirmed[name] ?? 0) + amount;
           delete entry.pending[record.id];
@@ -1214,10 +1462,20 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
           }
         }
       } else record.expired = true;
-      atomicJson(file, store);
+      const released = confirmed && releaseCompleted && record.details?.kind !== 'factoryDeferred';
+      if (released) delete entry.keys[uniqueKey];
+      save();
+      if (confirmed && (pending || !wasConfirmed)) {
+        audit?.('confirmed', { id:record.id, uniqueKey, reservation:pending, details:auditDetails, settled:pending?.counters, observation,
+          countedDay:pending && (pending.day ?? entry.day) === entry.day ? entry.day : null });
+      } else if (!confirmed && !wasExpired) {
+        audit?.('expired', { id:record.id, uniqueKey, reservation:pending, details:record.details });
+      }
+      if (released || confirmed && wasConfirmed && wasActive && record.details?.active === false && record.details.outcome !== 'returnChecking')
+        audit?.('released', { id:record.id, uniqueKey, details:record.details });
       return true;
     }),
-    archiveCityWarHold: mutate(({ store, entry }, uniqueKey, expectedId, observation) => {
+    archiveCityWarHold: mutate('archiveCityWarHold', ({ save, entry, audit }, uniqueKey, expectedId, observation) => {
       const record = entry.keys[uniqueKey], historyKey = 'city-war-history:' + expectedId;
       const pending = entry.pending[expectedId];
       if (!/^cityWar:\d+:[1-9]\d*$/.test(uniqueKey) || record?.id !== expectedId || record.confirmed ||
@@ -1227,10 +1485,51 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
         outcome:'unknown', archivedAt:now(), observation:copy(observation) } };
       delete entry.keys[uniqueKey];
       delete entry.pending[expectedId];
-      atomicJson(file, store);
+      save();
+      audit?.('expired', { id:expectedId, uniqueKey, reservation:pending, details:record.details });
       return true;
     }),
-    reserve: mutate(({ store, entry }, counters, limits = {}, minimums = {}, { uniqueKey = null, details = null, replaceCompletedId = null } = {}) => {
+    recordJourney: mutate('recordJourney', ({ save, entry, audit }, uniqueKey, expectedId, phase, route) => {
+      if (!audit || !['outbound','arrived','returning','returned'].includes(phase) || !plain(route)) return false;
+      const record = entry.keys[uniqueKey], details=record?.details;
+      if (!record?.confirmed || record.id!==expectedId || !plain(details) || details.journey?.[phase]) return false;
+      record.details = { ...details,journey:{...details.journey,[phase]:copy(route)} };
+      save();
+      audit(phase,{id:expectedId,uniqueKey,details:{ ...details,observedRoute:route }});
+      return true;
+    }),
+    archiveHomelandDaily: mutate('archiveHomelandDaily', ({ save, entry, audit }, uniqueKey, expectedId, currentDay) => {
+      const record = entry.keys[uniqueKey], pending = entry.pending[expectedId], expected = record?.details?.expected;
+      if (!uniqueKey.startsWith('homeland:') || record?.id !== expectedId || record.confirmed || record.expired
+          || record.details?.kind !== 'homeland' || pending?.uniqueKey !== uniqueKey
+          || !['freeStamina', 'freeBox', 'buyStamina'].includes(expected?.kind) || !Number.isSafeInteger(expected.day)
+          || !Number.isSafeInteger(currentDay) || expected.day >= currentDay) return false;
+      const counters = Object.keys(pending.counters);
+      const paid = expected.kind === 'buyStamina';
+      if (paid ? (counters.length !== 1 || !Number.isSafeInteger(expected.diamondCost) || expected.diamondCost <= 0
+        || pending.counters.diamonds !== expected.diamondCost || pending.day >= entry.day) : counters.length) return false;
+      record.expired = true;
+      record.details.outcome = 'unknown';
+      delete entry.pending[expectedId];
+      save();
+      if (paid) audit?.('expired', { id:expectedId, uniqueKey, reservation:pending, details:record.details });
+      return true;
+    }),
+    archiveGuildAidAsk: mutate('archiveGuildAidAsk', ({ save, entry, audit }, uniqueKey, expectedId, currentDay) => {
+      const record = entry.keys[uniqueKey], pending = entry.pending[expectedId];
+      const day = record?.details?.day;
+      if (!uniqueKey.startsWith('guildAidAsk:') || record?.id !== expectedId || record.confirmed || record.expired
+          || record.details?.kind !== 'guildAidAsk' || pending?.uniqueKey !== uniqueKey
+          || entry.day !== currentDay || typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)
+          || day >= currentDay || (pending.day ?? day) !== day) return false;
+      record.expired = true;
+      record.details.outcome = 'unknown';
+      delete entry.pending[expectedId];
+      save();
+      audit?.('expired', { id:expectedId, uniqueKey, reservation:pending, details:record.details });
+      return true;
+    }),
+    reserve: mutate('reserve', ({ save, entry, audit }, counters, limits = {}, minimums = {}, { uniqueKey = null, details = null, replaceCompletedId = null } = {}) => {
       if (uniqueKey !== null) {
         if (typeof uniqueKey !== 'string' || !/^[A-Za-z0-9:_-]{1,160}$/.test(uniqueKey) || ['__proto__', 'constructor', 'prototype'].includes(uniqueKey)) throw new Error('派遣记录标识不合法');
       }
@@ -1242,6 +1541,12 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
             Object.hasOwn(entry.pending, previous.id)) throw new Error('前次派遣记录已变化，请重新核对');
       } else if (hasPrevious) throw new Error('该目标已有派遣记录，已阻止重复发送');
       if (details !== null && (!uniqueKey || !plain(details))) throw new Error('任务记录内容不合法');
+      if (details?.kind === 'homeland') {
+        const scope = details.scope;
+        if (typeof scope !== 'string' || !/^homeland:\d+:\d+:$/.test(scope) || !uniqueKey?.startsWith(scope))
+          throw Error('无法确认家园角色记录');
+        if (Object.values(entry.pending).some(item => item.uniqueKey?.startsWith(scope))) throw Error('前次家园操作待确认');
+      }
       for (const [name, amount] of Object.entries(counters)) {
         if (!/^[A-Za-z][A-Za-z0-9_]{0,50}$/.test(name) || ['constructor', 'prototype', '__proto__'].includes(name) || !Number.isSafeInteger(amount) || amount < 0) throw new Error('消费计数不合法');
         const used = Math.max(Number(entry.counters[name] ?? 0), Number(minimums[name] ?? 0));
@@ -1252,16 +1557,18 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       for (const [name, amount] of Object.entries(counters)) entry.counters[name] = Math.max(Number(entry.counters[name] ?? 0), Number(minimums[name] ?? 0)) + amount;
       entry.pending[id] = { at: now(), day: entry.day, counters: copy(counters), ...(uniqueKey ? { uniqueKey } : {}) };
       if (uniqueKey) entry.keys[uniqueKey] = { id, confirmed: false, ...(details ? { details: copy(details) } : {}) };
-      atomicJson(file, store);
+      save();
+      audit?.('reserved', { id, uniqueKey, reservation:entry.pending[id], details, countedDay:entry.day });
       return { id, day: entry.day };
     }),
-    rebaseFactoryProduction: mutate(({ store, entry }, uniqueKey, expectedId, snapshot) => {
+    rebaseFactoryProduction: mutate('rebaseFactoryProduction', ({ save, entry, audit }, uniqueKey, expectedId, snapshot) => {
       const record = entry.keys[uniqueKey], pending = entry.pending[record?.id];
       if (!record || record.id !== expectedId || record.confirmed || !pending
         || record.details?.kind !== 'baseSpend'
         || record.details.deferredFactoryKey
         || Object.values(pending.counters).some(value => value !== 0)) return false;
       const { evidence, materials, observed } = record.details;
+      const originalDetails = record.details;
       if (evidence?.request === 'SpeedUpFactoryProduceRequest') {
         const { buildingId, speedUp } = evidence.body ?? {};
         const stock = snapshot?.stock?.['加速器'];
@@ -1275,10 +1582,11 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       record.details = { ...record.details, kind: 'factoryRebased',
         resolution: '历史结果未知，已按当前队列和库存重新核对', rebasedAt: now(), snapshot: copy(snapshot) };
       delete entry.pending[record.id];
-      atomicJson(file, store);
+      save();
+      audit?.('expired', { id:expectedId, uniqueKey, reservation:pending, details:originalDetails });
       return true;
     }),
-    archiveEndedFarmSpeedUp: mutate(({ store, entry }, uniqueKey, expectedId, snapshot) => {
+    archiveEndedFarmSpeedUp: mutate('archiveEndedFarmSpeedUp', ({ save, entry }, uniqueKey, expectedId, snapshot) => {
       if (typeof uniqueKey !== 'string' || !Object.hasOwn(entry.keys, uniqueKey) ||
           typeof expectedId !== 'string' || !Object.hasOwn(entry.pending, expectedId) || !plain(snapshot)) return false;
       const record = entry.keys[uniqueKey], pending = entry.pending[expectedId], details = record?.details;
@@ -1319,28 +1627,41 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       } };
       delete entry.pending[expectedId];
       delete entry.keys[uniqueKey];
-      atomicJson(file, store);
+      save();
       return true;
     }),
-    rebaseProductionAfterHandoff: mutate(({ store, entry }, worldId, playerId, snapshots) => {
+    rebaseProductionAfterHandoff: mutate('rebaseProductionAfterHandoff', ({ save, entry, audit, selectKeys }, worldId, playerId, snapshots, expectedPending = null) => {
       if (!snapshots.length) return 0;
+      if (expectedPending) {
+        const current = Object.entries(usageKeyRecords(entry, selectKeys, { kinds:['farmPlant', 'museumStart', 'baseSpend'],
+          unconfirmedOnly:true, details:{ worldId, playerId } }));
+        if (current.length !== expectedPending.size || current.some(([key, record]) => expectedPending.get(key) !== record.id))
+          throw Error('同步期间材料占用已变化，请重新同步生产状态');
+      }
       let archived = 0;
       for (const { key: uniqueKey, id, snapshot } of snapshots) {
         const record = entry.keys[uniqueKey], pending = entry.pending[record?.id];
         const details = record?.details;
         const farm = details?.kind === 'farmPlant';
         const factory = details?.kind === 'baseSpend' && details.evidence?.request === 'StartFactoryProduceRequest';
-        if ((!farm && !factory) || details.deferredFactoryKey || details.worldId !== worldId || details.playerId !== playerId
+        const petJob = petFeedHandoffJob(record, pending);
+        const pet = petJob && pending.uniqueKey === uniqueKey && plain(snapshot) && snapshot.buildingId === petJob.room
+          && Array.isArray(snapshot.jobs) && Array.isArray(snapshot.mature) && plain(snapshot.stock)
+          && details.materials.every(item => Object.hasOwn(snapshot.stock, item)
+            && Number.isSafeInteger(snapshot.stock[item]) && snapshot.stock[item] >= 0);
+        if ((!farm && !factory && !pet) || details.deferredFactoryKey || details.worldId !== worldId || details.playerId !== playerId
           || record.id !== id || record.confirmed || !pending || Object.values(pending.counters).some(value => value !== 0)) continue;
-        record.details = { ...details, kind: farm ? 'farmRebased' : 'factoryRebased',
+        record.details = { ...details, kind: pet ? 'petFeedRebased' : farm ? 'farmRebased' : 'factoryRebased',
+          ...(pet ? { outcome: 'unknown' } : {}),
           resolution: '恢复托管时已同步生产状态，历史结果未知', rebasedAt: now(), snapshot: copy(snapshot) };
         delete entry.pending[record.id];
+        if (factory) audit?.('expired', { id, uniqueKey, reservation:pending, details });
         archived++;
       }
-      if (archived) atomicJson(file, store);
+      if (archived) save();
       return archived;
     }),
-    archiveForgeAfterHandoff: mutate(({ store, entry }, worldId, playerId, inspections) => {
+    archiveForgeAfterHandoff: mutate('archiveForgeAfterHandoff', ({ save, entry }, worldId, playerId, inspections) => {
       for (const { key: uniqueKey, record, batch } of inspections) {
         const current = entry.keys[uniqueKey], details = current?.details;
         const factory = /^([1-9]\d*)装备厂$/.exec(details?.buildingId ?? '');
@@ -1358,10 +1679,10 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
         delete entry.pending[record.id];
         delete entry.keys[uniqueKey];
       }
-      if (inspections.length) atomicJson(file, store);
+      if (inspections.length) save();
       return inspections.length;
     }),
-    reconcileMissingCleanup: mutate(({ store, entry }, missing) => {
+    reconcileMissingCleanup: mutate('reconcileMissingCleanup', ({ save, entry }, missing) => {
       let count = 0;
       for (const { key: uniqueKey, id } of missing) {
         if (!/^(equip-dispose|pet-release):[1-9]\d*$/.test(uniqueKey)) continue;
@@ -1377,35 +1698,45 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
         delete entry.pending[id];
         count++;
       }
-      if (count) atomicJson(file, store);
+      if (count) save();
       return count;
     }),
-    updateKeyDetails: mutate(({ store, entry }, uniqueKey, details, { expectedActivePendingId } = {}) => {
+    updateKeyDetails: mutate('updateKeyDetails', ({ save, entry, audit }, uniqueKey, details, { expectedActivePendingId } = {}) => {
       if (!plain(details)) throw new Error('任务记录内容不合法');
       const record = Object.hasOwn(entry.keys, uniqueKey) ? entry.keys[uniqueKey] : null;
       if (expectedActivePendingId !== undefined && (record?.id !== expectedActivePendingId || record.confirmed ||
           record.expired || record.details?.active === false || !Object.hasOwn(entry.pending, record.id))) return false;
       if (!record) throw new Error('任务记录已不存在');
-      record.details = copy(details);
-      atomicJson(file, store);
+      const deactivated = record.confirmed && details.active === false && details.outcome !== 'returnChecking'
+        && (record.details?.active !== false || record.details?.outcome === 'returnChecking');
+      record.details = { ...copy(details),...(record.details?.journey ? { journey:record.details.journey } : {}) };
+      save();
+      if (deactivated) audit?.('released', {id:record.id,uniqueKey,details:record.details});
       return true;
     }),
-    releaseCompletedKey: mutate(({ store, entry }, uniqueKey) => {
+    releaseCompletedKey: mutate('releaseCompletedKey', ({ save, entry, audit }, uniqueKey, { expectedRecordId } = {}) => {
       const record = Object.hasOwn(entry.keys, uniqueKey) ? entry.keys[uniqueKey] : null;
       if (!record) return;
+      if (expectedRecordId !== undefined && record.id !== expectedRecordId) return;
       if (!record.confirmed || Object.hasOwn(entry.pending, record.id)) throw new Error('待确认任务不可释放');
       if (record.details?.kind === 'factoryDeferred') return;
       delete entry.keys[uniqueKey];
-      atomicJson(file, store);
+      save();
+      audit?.('released', { id:record.id, uniqueKey, details:record.details });
     }),
-    confirm: mutate(({ store, entry }, ticket, actualCounters = null) => {
+    confirm: mutate('confirm', ({ save, entry, audit, findKeyById }, ticket, actualCounters = null, { observation } = {}) => {
       if (!ticket) return;
       if (!Object.hasOwn(entry.pending, ticket.id)) {
-        const record = Object.values(entry.keys).find(value => value.id === ticket.id);
-        if (record) { record.confirmed = true; atomicJson(file, store); }
+        const [uniqueKey, record] = findKeyById(ticket.id);
+        if (record && (!audit || !record.confirmed)) {
+          record.confirmed = true;
+          save();
+          audit?.('confirmed', { id:ticket.id, uniqueKey, reservation:{ day:ticket.day }, details:record.details, observation });
+        }
         return;
       }
       const pending = entry.pending[ticket.id];
+      const reserved = audit && { ...pending, counters:{ ...pending.counters }, day:pending.day ?? ticket.day };
       if (actualCounters !== null) {
         if (!plain(actualCounters) || Object.entries(actualCounters).some(([name, amount]) =>
           !Object.hasOwn(pending.counters, name) || !Number.isSafeInteger(amount) || amount < 0 || amount > pending.counters[name])) {
@@ -1418,11 +1749,14 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       }
       if ((pending.day ?? ticket.day) === entry.day) for (const [name, amount] of Object.entries(pending.counters)) entry.confirmed[name] = Number(entry.confirmed[name] ?? 0) + amount;
       const uniqueKey = entry.pending[ticket.id].uniqueKey;
-      if (uniqueKey && entry.keys[uniqueKey]?.id === ticket.id) entry.keys[uniqueKey].confirmed = true;
+      const record = uniqueKey ? entry.keys[uniqueKey] : null;
+      if (record?.id === ticket.id) record.confirmed = true;
       delete entry.pending[ticket.id];
-      atomicJson(file, store);
+      save();
+      audit?.('confirmed', { id:ticket.id, uniqueKey, reservation:reserved, details:record?.id === ticket.id ? record.details : undefined,
+        settled:pending.counters, actual:actualCounters, observation, countedDay:(pending.day ?? ticket.day) === entry.day ? entry.day : null });
     }),
-    rejectGuildAidGift: mutate(({ store, entry }, ticket, dailyLimit) => {
+    rejectGuildAidGift: mutate('rejectGuildAidGift', ({ save, entry }, ticket, dailyLimit) => {
       const pending = entry.pending[ticket?.id];
       const key = pending?.uniqueKey;
       const record = entry.keys[key];
@@ -1440,20 +1774,27 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
         record.confirmed = true;
         record.details = { ...details, kind:'guildAidGiftRejected' };
       }
-      atomicJson(file, store);
+      save();
     }),
-    cancel: mutate(({ store, entry }, ticket) => {
+    cancel: mutate('cancel', ({ save, entry, audit, findKeyById }, ticket) => {
       if (!ticket) return;
       if (!Object.hasOwn(entry.pending, ticket.id)) {
-        const uniqueKey = Object.keys(entry.keys).find(value => entry.keys[value].id === ticket.id);
-        if (uniqueKey) { delete entry.keys[uniqueKey]; atomicJson(file, store); }
+        const [uniqueKey, record] = findKeyById(ticket.id);
+        if (uniqueKey && (!audit || !record.confirmed)) {
+          delete entry.keys[uniqueKey];
+          save();
+          audit?.('canceled', { id:ticket.id, uniqueKey, reservation:{ day:ticket.day }, details:record.details });
+        }
         return;
       }
-      if ((entry.pending[ticket.id].day ?? ticket.day) === entry.day) for (const [name, amount] of Object.entries(entry.pending[ticket.id].counters)) entry.counters[name] = Math.max(0, Number(entry.counters[name] ?? 0) - amount);
-      const uniqueKey = entry.pending[ticket.id].uniqueKey;
+      const pending = entry.pending[ticket.id], countedDay = (pending.day ?? ticket.day) === entry.day ? entry.day : null;
+      if (countedDay) for (const [name, amount] of Object.entries(pending.counters)) entry.counters[name] = Math.max(0, Number(entry.counters[name] ?? 0) - amount);
+      const uniqueKey = pending.uniqueKey;
+      const details = entry.keys[uniqueKey]?.id === ticket.id ? entry.keys[uniqueKey].details : undefined;
       if (uniqueKey && entry.keys[uniqueKey]?.id === ticket.id) delete entry.keys[uniqueKey];
       delete entry.pending[ticket.id];
-      atomicJson(file, store);
+      save();
+      audit?.('canceled', { id:ticket.id, uniqueKey, reservation:{ ...pending, day:pending.day ?? ticket.day }, details, countedDay });
     }),
   };
 }

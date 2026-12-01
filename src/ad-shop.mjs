@@ -117,7 +117,7 @@ export function takeAdSlot(client, access, { target } = {}) {
   if (!adAccessValid(access)) return false;
   const { account = client, ledger } = adContexts.get(client) ?? {};
   if (accountCooling.get(account)?.get(target) > Date.now()) return false;
-  for (const record of Object.values(ledger?.keyRecords() ?? {})) {
+  for (const record of Object.values(ledger?.keyRecords({ kinds:['adCooldown'] }) ?? {})) {
     if (record.details?.kind !== 'adCooldown') continue;
     if (record.details.until <= Date.now()) ledger.cancel({id:record.id});
     else if (record.details.target === target) return false;
@@ -182,16 +182,17 @@ export async function claimAdShop(client, config, { player, clientInfo, language
           if (!item || item.gotTimes >= item.max) break;
           const target = 'shop:' + id, day = adDay(client);
           const role = exactAutomationId(player?.worldId) + ':' + exactAutomationId(player?.playerId);
-          if (Object.values(ledger?.keyRecords() ?? {}).some(record=>!record.confirmed && !record.expired &&
+          if (Object.values(ledger?.keyRecords({ kinds:['shopTrade'], details:{shop:'ad',role,productId:id}, pendingOnly:true }) ?? {}).some(record=>!record.confirmed && !record.expired &&
             record.details?.kind === 'shopTrade' && record.details.shop === 'ad' && record.details.role === role &&
             (record.details.resetAt > 0 ? record.details.resetAt > schedule.now() : record.details.cycle === 'd'+day)
             && record.details.productId === id)) {
             report({label:title,skipped:true,reason:'前次广告商店领取待核对'});
             break;
           }
-          const unresolved = Object.entries(ledger?.keyRecords() ?? {}).filter(([,r]) => !r.confirmed && r.details?.kind === 'adShop' && r.details.id === id && r.details.day === day);
+          const unresolved = Object.entries(ledger?.keyRecords({ kinds:['adShop'],details:{id,day},unconfirmedOnly:true }) ?? {})
+            .filter(([,r]) => !r.confirmed && r.details?.kind === 'adShop' && r.details.id === id && r.details.day === day);
           for (const [key,r] of unresolved) if (item.gotTimes > r.details.used) ledger.resolveKey(key,true);
-          if (unresolved.some(([key]) => !ledger.keyRecords()[key]?.confirmed)) { report({label:title,skipped:true,reason:'前次广告商店领取结果未知，未重复发送'}); break; }
+          if (unresolved.some(([key]) => !ledger.keyRecord(key)?.confirmed)) { report({label:title,skipped:true,reason:'前次广告商店领取结果未知，未重复发送'}); break; }
           if (!takeAdSlot(client,access,{target})) { report({label:title,skipped:true,reason:AD_PACED_REASON}); return; }
           try { if (!await prepareAd(client,access,{type:2,id},allowed)) return; }
           catch (error) { coolAd(client,target); throw error; }

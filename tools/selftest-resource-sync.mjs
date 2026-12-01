@@ -7,6 +7,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createResourceUpdateController, syncResources } from '../src/resource-updater.mjs';
 import { activeResources } from '../src/resource-store.mjs';
 import { loadMapAsset } from '../src/world.mjs';
+import { APPID, SERVER } from './sync-art.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-resource-sync-'));
 const cacheRoot = path.join(root, 'work/cdn');
@@ -17,6 +18,8 @@ process.env.CW_DATA_DIR = path.join(root, 'data');
 let passed = 0;
 const test = async (name, work) => { await work(); passed++; console.log('通过：' + name); };
 const cdn = { revision: 1, release: 1, transform: null, requests: [] };
+const branch = '1.15.1';
+const releaseVersion = number => branch + '.' + number;
 const fixed = path.join(root, 'fixed.json'), local = path.join(cacheRoot, 'config_cn_pack.json');
 const wechat = path.join(root, 'AppData/Roaming/Tencent/xwechat/radium/users/fixture/applet/local/wx2ea52a972ea18e5e/usr/gamecaches/config_cn/123.json');
 
@@ -45,7 +48,7 @@ const mapPack = () => [null, null, null, null, null, [[0, 'map', {
   mapData: [1001, 1002, 1001, 1002], cityInfo: { 1: { gridIdx: 0 }, 2: { gridIdx: 1 } },
 }]]];
 const responses = [
-  [/\/1\.14\.5\/version\.manifest$/, () => ({ version: '1.14.5.' + cdn.release,
+  [/\/1\.15\.1\/version\.manifest$/, () => ({ version: releaseVersion(cdn.release),
     bundleVers: { config_cn: 'cfg' + cdn.revision, world_map: 'map' + cdn.revision } })],
   [/\/config_cn\/config\.cfg\d+\.json$/, () => ({
     packs: { abconfig: [0] }, uuids: ['abconfig'], versions: { import: [0, 'p' + cdn.revision] },
@@ -60,6 +63,7 @@ const responses = [
 async function fetchImpl(url, options) {
   assert.equal(new URL(url).hostname, 'dhyaoj-cdn.khlgamen.com');
   assert.equal(options.redirect, 'error');
+  assert.equal(options.cache, 'no-store');
   const pathname = new URL(url).pathname;
   cdn.requests.push(pathname);
   const found = responses.find(([pattern]) => pattern.test(pathname));
@@ -70,6 +74,27 @@ async function fetchImpl(url, options) {
 const sync = () => syncResources({ root: resources, fetchImpl });
 const readPointer = () => fs.readFileSync(path.join(resources, 'active.json'), 'utf8');
 const marker = config => config.tables.MarkerCfg.data[0].label;
+
+function writeMainPackage(file, revision) {
+  const name = Buffer.from('/src/settings.fixture.json');
+  const metadata = Buffer.from(JSON.stringify({ assets: { server: SERVER, bundleVers: {
+    resources: revision, config_cn: 'preinstalled-not-current', world_map: 'preinstalled-not-current',
+  } } }));
+  const indexSize = 16 + name.length, bodyAt = 14 + indexSize;
+  const packageBytes = Buffer.alloc(bodyAt + metadata.length);
+  packageBytes[0] = 0xbe;
+  packageBytes[13] = 0xed;
+  packageBytes.writeUInt32BE(indexSize, 5);
+  packageBytes.writeUInt32BE(metadata.length, 9);
+  packageBytes.writeUInt32BE(1, 14);
+  packageBytes.writeUInt32BE(name.length, 18);
+  name.copy(packageBytes, 22);
+  packageBytes.writeUInt32BE(bodyAt, bodyAt - 8);
+  packageBytes.writeUInt32BE(metadata.length, bodyAt - 4);
+  metadata.copy(packageBytes, bodyAt);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, packageBytes);
+}
 
 try {
   fs.mkdirSync(path.join(root, 'src'));
@@ -102,12 +127,108 @@ try {
     assert.equal(findConfigPack(), fixed);
     assert.equal(marker(getConfig()), '指定');
     assert.equal(resourceVersionView().source, 'specified');
-    assert.equal(resourceVersionView().managed.version, '1.14.5.1');
+    assert.equal(resourceVersionView().managed.version, releaseVersion(1));
     assert(!JSON.stringify(resourceVersionView()).includes(root));
     delete process.env.CW_CONFIG_PACK;
     assert.equal(findLocalConfigPack(), wechat);
     assert.equal(findConfigPack(), activeResources(resources).configFile);
     assert.equal(marker(getConfig()), '同步 1');
+  });
+
+  await test('旧分支资源指针可由默认同步切到家园客户端分支', async () => {
+    const target = path.join(root, 'legacy-release');
+    const legacy = '1.14.5';
+    const legacyFetch = (url, options) => url.endsWith('/' + legacy + '/version.manifest')
+      ? Promise.resolve(new Response(JSON.stringify({
+        version: legacy + '.112', bundleVers: { config_cn: 'cfg1', world_map: 'map1' },
+      }))) : fetchImpl(url, options);
+    await syncResources({ root: target, appVersion: legacy, fetchImpl: legacyFetch });
+    const previous = activeResources(target);
+    assert.equal(previous.appVersion, legacy);
+    const requestsBefore = cdn.requests.length;
+    assert.equal((await syncResources({ root: target, fetchImpl })).version, releaseVersion(1));
+    assert.ok(cdn.requests[requestsBefore].endsWith('/' + branch + '/version.manifest'));
+    assert.equal(activeResources(target).appVersion, branch);
+    assert.equal((await loadMapAsset(2, previous)).tileWidth, 100);
+    assert.equal((await syncResources({ root: target, fetchImpl })).status, 'current');
+  });
+
+  await test('最新主包指向新分支，按发布清单同步两套哈希，不使用旧缓存或出厂文件', async () => {
+    const clientHome = path.join(root, 'resource-client-home'), target = path.join(root, 'resource-client-target');
+    const applet = path.join(clientHome, 'AppData/Roaming/Tencent/xwechat/radium/users/fixture/applet');
+    const packages = path.join(applet, 'packages', APPID), cache = path.join(applet, 'local', APPID, 'usr/gamecaches');
+    const configEntry = version => [[0, 'appConfig', { config: { version }, bundle: { server: SERVER } }]];
+    const uuid = 'd2f7743d-f0aa-4d41-b5b1-f888fe23d3fd', newBranch = '1.16.0';
+    const index = { types: ['cc.JsonAsset'], paths: { 0: ['appConfig', 0] }, uuids: [uuid], versions: { import: [0, 'v77'] } };
+    const packed = { ...index, packs: { pack78: [0] }, versions: { import: ['pack78', 'v78'] } };
+    const oldIndex = SERVER + 'remote/resources/config.r77.json', newIndex = SERVER + 'remote/resources/config.r78.json';
+    const oldAsset = SERVER + 'remote/resources/import/d2/' + uuid + '.v77.json';
+    const newAsset = SERVER + 'remote/resources/import/pa/pack78.v78.json';
+    const newManifest = SERVER + newBranch + '/version.manifest';
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, 'index.json'), JSON.stringify(index));
+    fs.writeFileSync(path.join(cache, 'app.json'), JSON.stringify(configEntry(branch)));
+    fs.writeFileSync(path.join(cache, 'cacheList.json'), JSON.stringify({ files: {
+      [oldIndex]: { url: 'wxfile://usr/gamecaches/index.json' },
+      [oldAsset]: { url: 'wxfile://usr/gamecaches/app.json' },
+    } }));
+    writeMainPackage(path.join(packages, '77', '__APP__.wxapkg'), 'r77');
+    const calls = [];
+    let available = false;
+    const requests = async (url, options) => {
+      calls.push(url);
+      assert.equal(options.cache, 'no-store');
+      if (url === newIndex) return new Response(JSON.stringify(packed));
+      if (url === newAsset) return new Response(JSON.stringify(configEntry(newBranch)));
+      if (url === newManifest) return available ? new Response(JSON.stringify({ version: newBranch + '.120', bundleVers: {
+        config_cn: 'cfg' + cdn.revision, world_map: 'map' + cdn.revision,
+      } })) : new Response('', { status: 503 });
+      return fetchImpl(url, options);
+    };
+    const update = () => syncResources({ root: target, fetchImpl: requests });
+    os.homedir = () => clientHome;
+    try {
+      assert.equal((await update()).version, releaseVersion(1));
+      assert.equal(calls[0], SERVER + branch + '/version.manifest');
+      const original = activeResources(target);
+      writeMainPackage(path.join(packages, '78', '__APP__.wxapkg'), 'r78');
+      cdn.revision = 2;
+      calls.length = 0;
+      await assert.rejects(update(), /客户端 1\.16\.0 发布清单读取失败/);
+      assert.deepEqual(calls, [newIndex, newAsset, newManifest]);
+      assert.equal(activeResources(target).generation, original.generation);
+
+      available = true;
+      calls.length = 0;
+      assert.equal((await update()).version, newBranch + '.120');
+      const upgraded = activeResources(target);
+      assert.deepEqual([upgraded.appVersion, upgraded.configVersion, upgraded.mapVersion], [newBranch, 'cfg2', 'map2']);
+      assert(calls.includes(SERVER + 'remote/config_cn/config.cfg2.json'));
+      assert(calls.includes(SERVER + 'remote/world_map/config.map2.json'));
+      assert.equal((await loadMapAsset(2, upgraded)).tileWidth, 200);
+      assert.equal((await loadMapAsset(2, original)).tileWidth, 100);
+
+      // 同一发布号可能更新独立资源文件，仍按新清单的配置和地图哈希成套下载。
+      cdn.revision = 3;
+      assert.equal((await update()).status, 'updated');
+      const revised = activeResources(target);
+      assert.deepEqual([revised.version, revised.configVersion, revised.mapVersion], [newBranch + '.120', 'cfg3', 'map3']);
+
+      const partial = path.join(packages, '79');
+      fs.mkdirSync(partial);
+      fs.writeFileSync(path.join(partial, '_src_chunks_.wxapkg'), '部分下载');
+      calls.length = 0;
+      await assert.rejects(update(), /最新微信游戏主包 v79/);
+      assert.deepEqual(calls, []);
+      assert.equal(activeResources(target).generation, revised.generation);
+
+      os.homedir = () => root;
+      assert.equal((await update()).status, 'current');
+      assert.deepEqual(calls, [newManifest]);
+    } finally {
+      os.homedir = () => root;
+      cdn.revision = 1;
+    }
   });
 
   await test('场景 202 复用地图 2，下载只做一次，城市与费用仍按场景核对', async () => {
@@ -161,7 +282,7 @@ try {
   await test('同步成功后当前版本原子切换，持有旧配置的任务仍读旧地图', async () => {
     const old = getConfig();
     assert.equal((await loadMapAsset(1, old.resources)).tileWidth, 100);
-    assert.equal((await sync()).version, '1.14.5.2');
+    assert.equal((await sync()).version, releaseVersion(2));
     const current = getConfig();
     assert.equal(marker(current), '同步 2');
     assert.equal((await loadMapAsset(1, current.resources)).tileWidth, 200);
@@ -172,6 +293,20 @@ try {
     assert.equal((await sync()).status, 'current');
     assert.equal(cdn.requests.length, count + 1);
     assert.deepEqual([fixed, local, wechat].map(file => fs.readFileSync(file)), before);
+  });
+
+  await test('较旧发布清单在同哈希和不同哈希时都不能改写当前版本', async () => {
+    const original = readPointer();
+    cdn.release = 1;
+    try {
+      for (const revision of [2, 1]) {
+        const first = cdn.requests.length;
+        cdn.revision = revision;
+        await assert.rejects(sync(), /低于当前成套版本/);
+        assert.deepEqual(cdn.requests.slice(first), [new URL(SERVER + branch + '/version.manifest').pathname]);
+        assert.equal(readPointer(), original);
+      }
+    } finally { cdn.revision = cdn.release = 2; }
   });
 
   await test('同一版本资源被改动时重新下载并校验，补回成套版本', async () => {
@@ -198,10 +333,10 @@ try {
       await Promise.race([entered, older]);
       cdn.transform = null;
       cdn.revision = cdn.release = 4;
-      assert.equal((await sync()).version, '1.14.5.4');
+      assert.equal((await sync()).version, releaseVersion(4));
     } finally { releaseMap(); }
     await stale;
-    assert.equal(activeResources(resources).version, '1.14.5.4');
+    assert.equal(activeResources(resources).version, releaseVersion(4));
   });
 
   await test('管理员才能读取和同步资源，手动同步共用任务且失败保留旧版本', async () => {
@@ -236,7 +371,7 @@ try {
       starter();
       if (calls === 1) await gate;
       if (enableFailure) throw new Error('场景地图校验失败');
-      return { status: 'current', version: '1.14.5.4', maps: 2 };
+      return { status: 'current', version: releaseVersion(4), maps: 2 };
     } });
     app.server.on('request', req => {
       if (syncing && req.method === 'POST' && req.url === '/api/resources/sync' && ++posts === 2)
@@ -248,13 +383,14 @@ try {
       const markup = await (await fetch(origin)).text();
       const general = markup.split('<section id="tab-general"')[1]?.split('</main>')[0] ?? '';
       const account = markup.split('<section id="tab-account"')[1]?.split('<section id="tab-general"')[0] ?? '';
-      assert.match(general, /id="account-reconnect"/);
+      assert.doesNotMatch(general, /id="account-reconnect"/);
       assert.match(general, /id="admin-resource-panel" hidden=""/);
       assert.match(general, /id="resource-version-sync"/);
       assert.match(general, /id="resource-auto-update"/);
       assert.doesNotMatch(account, /id="(?:account-reconnect|resource-version-sync)"/);
-      assert.match(markup, /'#account-reconnect': \['general'/);
-      assert.match(markup, /'#config-group-reconnect': \['general'/);
+      assert.match(account, /id="account-login-settings"/);
+      assert.match(markup, /'#account-reconnect': \['account', '', 'accounts'\]/);
+      assert.match(markup, /'#config-group-reconnect': \['account', '', 'accounts'\]/);
       assert.match(markup, /'#resource-version': \['general'/);
       const login = async username => {
         const response = await fetch(origin + '/api/auth/login', { method: 'POST',
@@ -302,7 +438,7 @@ try {
       assert(responses.every(response => response.ok));
       const payloads = await Promise.all(responses.map(response => response.json()));
       assert.deepEqual(payloads[0], payloads[1]);
-      assert.equal(payloads[0].result.version, '1.14.5.4');
+      assert.equal(payloads[0].result.version, releaseVersion(4));
       assert.deepEqual(payloads[0].resources.managed, initialVersion.managed);
       assert.equal(payloads[0].resources.backgroundEnabled, false);
       assert(Number.isFinite(payloads[0].resources.background.lastCheckedAt));
@@ -348,7 +484,7 @@ try {
         if (behavior === 'waiting') await new Promise((resolve, reject) => {
           signal.addEventListener('abort', () => { cancelled = true; reject(signal.reason); }, { once:true });
         });
-        return { status: 'current', version: '1.14.5.4' };
+        return { status: 'current', version: releaseVersion(4) };
       },
     };
     function fireNext() {

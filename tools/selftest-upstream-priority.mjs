@@ -27,7 +27,8 @@ await test('持久终态清除同次内存占用，旧编号不能结算新任�
  restorePirateFlight(client,d,()=>old++,'one');reconcilePirateFlights(client,{[key]:{id:'one',confirmed:true,details:d}},'1');assert.equal(old,1);
  restorePirateFlight(client,{...d,outcome:'sent'},()=>next++,'two');reconcilePirateFlights(client,{[key]:{id:'one',confirmed:true,details:d}},'1');assert.equal(next,0);
  client.emit('message',{name:'SCPirateKillRecordUpdate',body:{record:{type:1,maxKilledLevel:10}}});assert.equal(next,1);
- const record={id:'two',confirmed:false,details:{...d,outcome:'sent'}};const ledger={keyRecords:()=>({[key]:record}),resolveKey:()=>assert.fail('旧编号不得写入新任务'),updateKeyDetails:()=>assert.fail('旧编号不得覆盖')};
+ const record={id:'two',confirmed:false,details:{...d,outcome:'sent'}};
+ const ledger={keyRecord:name=>name===key?record:undefined,resolveKey:()=>assert.fail('旧编号不得写入新任务'),updateKeyDetails:()=>assert.fail('旧编号不得覆盖')};
  savePirateOutcome(ledger,key,{status:'won'},'one');assert.equal(record.details.outcome,'sent');
 });
 console.log('上游派遣修复专项 '+passed+'/'+passed+' 通过');

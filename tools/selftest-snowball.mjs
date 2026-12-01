@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { applySnowballMove, actionRequest, searchSnowball, snowballState, runSnowballSolve, applySnowballAction, startSnowballSession } from '../src/snowball.mjs';
+import { applySnowballMove, actionRequest, searchSnowball, snowballState, snowballView, planSnowballStep, runSnowballSolve, applySnowballAction, startSnowballSession } from '../src/snowball.mjs';
 import { defaultSettings } from '../src/automation-settings.mjs';
 
 const config = { tables: {
@@ -160,6 +160,81 @@ export async function testSnowball() {
   sent.length = 0;
   await runSnowballSolve(client, config, { label: 'x', enabled: () => false, report: e => reports.push(e) });
   assert.equal(sent.length, 0);
+
+  // 两次射击才能清掉底线怪物，未冻时第一步必须用冰，已冻时第一步必须落子。
+  function iceFixture(role) {
+    const initial = () => {
+      const board = snap({partner:[onBoard(0,'男伙伴',1)],battlefield:[enemy(6,1,'小怪',2)]});
+      delete board.frozen;
+      return board;
+    };
+    const f = { board:initial(), writes:[], player:{worldId:'1001001', playerId:role} };
+    f.client = { connectionEpoch:1, connected:true, async request(name, body, _response, _timeout, options) {
+      if (name==='SnowballDetailRequest') return {totalScore:100,session:f.board ? {multiplier:1,snapshot:structuredClone(f.board)} : null};
+      if (name==='AllItemRequest') {
+        f.onBag?.();
+        return {items:[{itemId:'打雪仗体力',num:5},{itemId:'打雪仗冰冻符',num:2}]};
+      }
+      if (name==='SnowballStartRequest') { f.board=initial(); return {session:{multiplier:1,snapshot:structuredClone(f.board)}}; }
+      if (!['SnowballUseItemRequest','SnowballOpRequest'].includes(name)) throw Error('意外请求 '+name);
+      f.onSend?.();
+      if (!options.beforeSend()) throw Object.assign(Error('未发送'),{notSent:true,request:name});
+      f.writes.push(name);
+      if (f.reject && name==='SnowballUseItemRequest') throw Object.assign(Error('模拟用冰被拒'),{prompt:{}, request:name});
+      return {snapshot:structuredClone(f.board)};
+    }};
+    f.plan=()=>planSnowballStep(f.client,config,f.player,{width:200});
+    f.manual=()=>applySnowballAction(f.client,config,f.player,{width:200});
+    f.auto=()=>runSnowballSolve(f.client,config,{player:f.player,enabled:()=>true,maxSteps:1,width:200});
+    return f;
+  }
+  const a=iceFixture('101'), b=iceFixture('102');
+  assert.equal((await a.plan()).plan[0].action.spell,-1);
+  assert.deepEqual(a.writes,[]);
+  await a.manual();
+  assert.deepEqual(a.writes,['SnowballUseItemRequest']);
+  let own=await a.plan();
+  assert.equal(own.frozen,true,'同回合成功用冰后，缺省 frozen 时沿用本方确认结果');
+  assert.equal(own.plan[0].action.spell,0);
+  assert.equal((await b.plan()).plan[0].action.spell,-1,'相同局分与回合的另一个角色仍可用冰');
+  await b.auto();
+  assert.deepEqual(b.writes,['SnowballUseItemRequest']);
+  await a.auto();
+  assert.deepEqual(a.writes,['SnowballUseItemRequest','SnowballOpRequest'],'手动用冰与挂机落子共用本队回合状态');
+  b.board.frozen=false;
+  assert.equal((await b.plan()).plan[0].action.spell,-1,'服务器明确未冻结覆盖旧回执');
+  b.board.frozen=true;
+  assert.equal((await b.plan()).plan[0].action.spell,0);
+  await b.manual();
+  assert.equal(b.writes.at(-1),'SnowballOpRequest');
+  await a.manual(); // 再次留下本角色合格的用冰回执
+  await startSnowballSession(a.client,1);
+  assert.equal((await a.plan()).plan[0].action.spell,-1,'新局即使累计积分、倍率和回合均相同，也不继承旧锁');
+  await a.manual();
+  a.client.connectionEpoch++;
+  assert.equal((await a.plan()).plan[0].action.spell,-1,'重连后重新读取服务器状态');
+  await a.manual();
+  a.player.playerId='103';
+  assert.equal((await a.plan()).plan[0].action.spell,-1,'同一连接更换角色仍不继承用冰记录');
+  a.reject=true;
+  await assert.rejects(a.manual(),/没有可执行动作/);
+  own=await a.plan();
+  assert.equal(own.state.iceUnavailable,true);
+  assert.equal(own.frozen,false,'服务器拒绝用冰不会模拟出冻结效果');
+  assert.equal(own.plan.length,0);
+  const previously=a.writes.length;
+  await a.auto();
+  assert.equal(a.writes.length,previously,'同一角色本回合不重试被明确拒绝的冰符');
+  a.reject=false;
+  await startSnowballSession(a.client,1);
+  assert.equal((await a.plan()).plan[0].action.spell,-1,'新局清除本地拒绝记录');
+  a.onBag=()=>a.client.connectionEpoch++;
+  await assert.rejects(snowballView(a.client,config,a.player),/连接已变化/);
+  delete a.onBag;
+  a.onSend=()=>a.client.connectionEpoch++;
+  await assert.rejects(a.manual(),/未发送/);
+  assert.equal(a.writes.length,previously,'读取或发送前重连均不会使用前一连接的盘面');
+  console.log('通过：多账号同回合、同账号新局、预览与手动及挂机共用冰符判断，服务器状态优先且拒绝不会冻结');
 
   console.log('snowball ok: 协议映射、合并/连射/列伤/拾取/推进/失败/冰冻/火焰规则、束搜索求胜、执行器以服务器快照为准');
 }

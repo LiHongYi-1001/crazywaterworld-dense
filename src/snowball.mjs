@@ -2,7 +2,9 @@
 // 规则引擎移植自第三方“走江踏浪盘面求解器 1.1.0”（离线手填工具，玩家个人开发），
 // 与游戏配置 SnowBallPartnerCfg 的力量/连射表完全吻合；协议名为客户端真实调用。
 import { normalize } from './worlds.mjs';
+import { exactAutomationId } from './automation-policy.mjs';
 import { table } from './activity-actions.mjs';
+import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
 // SnowballZone：SZ_NONE=0, SZ_REST=1, SZ_PARTNER=2（协议枚举）。
 export const SNOWBALL_ZONE = { NONE: 0, REST: 1, PARTNER: 2 };
@@ -27,7 +29,7 @@ function copy(state) {
     reserve: state.reserve.slice(),
     enemies: state.enemies.map((enemy) => enemy.slice()),
     ice: state.ice, fire: state.fire, energy: state.energy,
-    powerCap: state.powerCap, iceLocked: state.iceLocked,
+    powerCap: state.powerCap, iceLocked: state.iceLocked, iceUnavailable: state.iceUnavailable,
   };
 }
 
@@ -51,6 +53,7 @@ export function applySnowballMove(state, action) {
   if (action.from === -1) return next;
   // 落子结束本回合：解除冰冻符的每回合限 1 张锁。
   next.iceLocked = false;
+  next.iceUnavailable = false;
   const { from, to } = action;
   const unit = from < 10 ? next.units[from] : next.reserve[from - 10];
   const target = next.units[to];
@@ -93,7 +96,7 @@ export function applySnowballMove(state, action) {
 
 function legalActions(state, budget) {
   const spells = [0];
-  if (budget > 0 && state.ice > 0 && !state.iceLocked) spells.push(-1);
+  if (budget > 0 && state.ice > 0 && !state.iceLocked && !state.iceUnavailable) spells.push(-1);
   if (budget > 0 && state.fire > 0) {
     for (let col = 1; col <= BATTLEFIELD_COLS; col++) if (state.enemies.some((enemy) => isMonster(enemy) && touches(enemy, col))) spells.push(col);
   }
@@ -125,7 +128,7 @@ function legalActions(state, budget) {
 
 function stateKey(state) {
   return state.units.join(',') + '|' + state.reserve.slice().sort((a, b) => a - b).join(',') + '|'
-    + state.enemies.map((enemy) => enemy.join(',')).join(';') + '|' + state.ice + ',' + state.fire + ',' + state.energy + ',' + (state.iceLocked ? 1 : 0);
+    + state.enemies.map((enemy) => enemy.join(',')).join(';') + '|' + state.ice + ',' + state.fire + ',' + state.energy + ',' + (state.iceLocked ? 1 : 0) + ',' + (state.iceUnavailable ? 1 : 0);
 }
 
 function assess(state) {
@@ -298,22 +301,57 @@ async function readBagItems(client) {
 
 const bagCountOf = (items, itemId) => items.filter((item) => item.itemId === itemId).reduce((sum, item) => sum + (Number(item.num) || 0), 0);
 
+// 协议没有棋局编号。新局、结局、重连和换角色均隔离本地回合状态。
+const snowballTurns = new WeakMap();
+function snowballActorCurrent(client, player) {
+  const epoch = client.connectionEpoch, world = exactAutomationId(player?.worldId), role = exactAutomationId(player?.playerId);
+  return () => client.connected !== false && client.connectionEpoch === epoch
+    && exactAutomationId(player?.worldId) === world && exactAutomationId(player?.playerId) === role;
+}
+
+function canSendTurn(client, turn, action) {
+  return snowballTurns.get(client) === turn && (action.spell !== -1 || !turn.blocked && !turn.frozen);
+}
+
+function currentSnowballTurn(client, player, detail) {
+  const snapshot = detail.session?.snapshot;
+  if (!snapshot) { snowballTurns.delete(client); return null; }
+  const key = JSON.stringify([client.connectionEpoch, exactAutomationId(player?.worldId), exactAutomationId(player?.playerId),
+    detail.totalScore, detail.session.multiplier, snapshot.round]);
+  let turn = snowballTurns.get(client);
+  if (turn?.key !== key) {
+    turn = { key, frozen:false, blocked:false };
+    snowballTurns.set(client, turn);
+  }
+  if (typeof snapshot.frozen === 'boolean') turn.frozen = snapshot.frozen;
+  return turn;
+}
+
+function boardForTurn(snapshot, config, energy, items, turn) {
+  const state = snowballState(snapshot, config, energy, items, turn.frozen);
+  state.iceUnavailable = turn.blocked;
+  return state;
+}
+
 // 控制台视图：总览 + 当前盘面（棋盘/敌区/我方/预备队/符咒/体力）。
 export async function snowballView(client, config, player) {
+  const current = snowballActorCurrent(client, player);
   const detail = await readSnowballDetail(client);
   const items = await readBagItems(client);
+  if (!current()) throw Error('走江角色或连接已变化，请重新读取盘面');
   const stamina = bagCountOf(items, SNOWBALL_ENERGY_ITEM);
   const bagIce = bagCountOf(items, ICE_ITEM);
   const bagFire = bagCountOf(items, FIRE_ITEM);
   const session = detail.session ?? null;
-  const state = session?.snapshot ? snowballState(session.snapshot, config, stamina, items) : null;
+  const turn = currentSnowballTurn(client, player, detail);
+  const state = turn ? boardForTurn(session.snapshot, config, stamina, items, turn) : null;
   return { detail: { totalScore: detail.totalScore, todayScore: detail.todayScore, bestScore: detail.bestScore,
       todayBoughtStamina: detail.todayBoughtStamina, claimedTier: detail.claimedTier, multiplier: session?.multiplier ?? 0 },
     stamina, hasSession: Boolean(session?.snapshot), state,
     cells: (session?.snapshot?.battlefield ?? []).map((cell) => ({ ...cell, row: Math.floor(Number(cell.index) / BATTLEFIELD_COLS), col: Number(cell.index) % BATTLEFIELD_COLS })),
     partners: (session?.snapshot?.partner ?? []).map((partner) => ({ ...partner, power: partnerPower(config, partner.name, partner.level) })),
     rest: [...(session?.snapshot?.rest ?? [])].sort((a, b) => Number(a.index) - Number(b.index)).map((card) => ({ ...card, power: partnerPower(config, card.name, card.level) })),
-    round: session?.snapshot?.round ?? 0, score: session?.snapshot?.score ?? 0, frozen: Boolean(session?.snapshot?.frozen),
+    round: session?.snapshot?.round ?? 0, score: session?.snapshot?.score ?? 0, frozen: state?.iceLocked === true,
     itemUse: session?.snapshot?.itemUse ?? [], bagIce, bagFire };
 }
 
@@ -325,8 +363,36 @@ export async function planSnowballStep(client, config, player, { width = 2200 } 
   return { ...view, search: result, plan: result.plan, reason: result.win ? '已找到制胜路线' : result.plan?.length ? '未确保制胜，给出当前最优步' : '没有可用动作' };
 }
 
-// 每回合冰冻限 1 张的统一锁：手动单步与自动求解共用，回合随落子推进后失效。
-let lastIceRound = null;
+async function snowballJournal(client,source) {
+  const journal = sceneVerification(client,'snowball','当前棋局',source);
+  const saved = journal?.pending()[0];
+  if (saved) {
+    const readable = saved.sentEvidence;
+    if (readable?.confirmedByReply)
+      await journal.transition(saved,'confirmed',{source:'上次棋局回包',result:readable.result});
+    else throw Object.assign(Error('前次雪球出招尚待核对，未重复提交'),{code:'VERIFICATION_PENDING'});
+  }
+  return journal;
+}
+
+async function sendSnowballStep(client,journal,request,action,round,enabled) {
+  const label = describeSnowballAction(action);
+  const ticket = await journal?.prepare({request:request.name,label,target:'第 '+round+' 回合',round,
+    item:request.body.itemName,command:request.body});
+  try {
+    const reply = normalize(await client.request(request.name,request.body,request.response,undefined,
+      enabled ? { beforeSend:enabled } : undefined));
+    const confirmedByReply = !!(reply.snapshot || reply.failed);
+    const result = reply.failed ? '棋局失败' : reply.snapshot ? '盘面已更新' : null;
+    await journal?.transition(ticket,'sent',{source:'棋局回包',confirmedByReply,result});
+    if (confirmedByReply) await journal?.transition(ticket,'confirmed',{source:'棋局回包',result});
+    return { reply,ticket };
+  }catch(error){
+    await journal?.transition(ticket,conclusivelyUnsent(error,request.name)?(error.notSent?'canceled':'rejected'):'unknown',
+      {source:'棋局出招核对'}).catch(()=>{});
+    throw error;
+  }
+}
 
 // 自动求解整局：逐步执行计划，每步以服务器回包快照为准重新校准。
 export async function runSnowballSolve(client, config, ctx) {
@@ -339,18 +405,21 @@ export async function runSnowballSolve(client, config, ctx) {
     return state;
   };
   let steps = 0, scoreGain = 0;
+  const sameActor = snowballActorCurrent(client, ctx.player);
   // 服务器判定非法的动作（如封顶合并）：本轮跳过换下一条候选，避免整轮卡死。
   const rejected = new Set();
   for (;;) {
-    if (!ctx.enabled()) return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '中途停止，已完成 ' + steps + ' 步' });
+    if (!ctx.enabled() || !sameActor()) return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '中途停止，已完成 ' + steps + ' 步' });
     const detail = await readSnowballDetail(client);
     const items = await readBagItems(client);
+    if (!sameActor()) return report?.({ label:ctx.label, skipped:true, reason:'走江角色或连接已变化，请重新读取盘面' });
     const stamina = bagCountOf(items, SNOWBALL_ENERGY_ITEM);
     const snapshot = detail.session?.snapshot;
-    if (!snapshot) return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '棋局已结束，共执行 ' + steps + ' 步' });
+    const turn = currentSnowballTurn(client, ctx.player, detail);
+    if (!turn) return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '棋局已结束，共执行 ' + steps + ' 步' });
     if (ctx.maxSteps && steps >= ctx.maxSteps) return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '达到单次步数上限 ' + ctx.maxSteps + ' 步' });
     const round = Number(snapshot.round) || 0;
-    const state = tuneState(snowballState(snapshot, config, ctx.keepStamina ? Math.max(0, stamina - ctx.keepStamina) : stamina, items, lastIceRound === round));
+    const state = tuneState(boardForTurn(snapshot, config, ctx.keepStamina ? Math.max(0, stamina - ctx.keepStamina) : stamina, items, turn));
     if (state.energy <= 0) return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '体力不足，已执行 ' + steps + ' 步' });
     const result = searchSnowball(state, Number(ctx.width) || 2200);
     const entry = (result.plan ?? []).find(item => {
@@ -363,35 +432,42 @@ export async function runSnowballSolve(client, config, ctx) {
     }
     const action = entry.action;
     const request = actionRequest(action, state.restSlot);
-    let reply;
+    let reply,ticket,journal;
     try {
-      reply = normalize(await client.request(request.name, request.body, request.response));
+      journal = await snowballJournal(client,ctx.source??'挂机');
+      ({reply,ticket}=await sendSnowballStep(client,journal,request,action,round,
+        () => ctx.enabled() && sameActor() && canSendTurn(client,turn,action)));
     } catch (error) {
-      if (error.prompt) {
+      if (conclusivelyUnsent(error,request.name) && error.prompt) {
         rejected.add(JSON.stringify([request.name, request.body]));
-        if (request.body.itemName === ICE_ITEM) lastIceRound = round; // 每回合限 1 张：本回合不再安排冰。
+        if (request.body.itemName === ICE_ITEM) turn.blocked = true;
         report?.({ label: ctx.label, ok: false, status: 'rejected', reason: describeSnowballAction(action) + ' 被服务器拒绝，跳过换下一条：' + error.message + '；请求 ' + JSON.stringify(request.body) });
         continue;
       }
+      if (error.notSent) return report?.({ label:ctx.label, skipped:true, reason:'出招前状态已变化，已停止本次求解' });
       return report?.({ label: ctx.label, ok: false, status: 'unknown', error: describeSnowballAction(action) + ' 结果未知：' + error.message });
     }
     steps += 1;
     scoreGain += Number(reply.scoreGain) || 0;
-    if (request.body.itemName === ICE_ITEM) lastIceRound = Number(reply.snapshot?.round) || round;
+    if (request.body.itemName === ICE_ITEM) turn.frozen = reply.snapshot?.frozen ?? true;
     if (request.name === 'SnowballOpRequest') {
       // 落子推进回合：上回合的拒绝记录与冰锁一并过期（不依赖回合号递增假设）。
       rejected.clear();
-      lastIceRound = null;
+      if (snowballTurns.get(client) === turn) snowballTurns.delete(client);
     }
     if (Boolean(reply.failed)) {
+      if (snowballTurns.get(client) === turn) snowballTurns.delete(client);
       return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '本局失败（怪物突破），共执行 ' + steps + ' 步' });
     }
     if (!reply.snapshot) {
       // 部分结算回包不带快照：重读一次，棋局已消失即视为正常结束。
       const after = await readSnowballDetail(client);
       if (!after.session?.snapshot) {
+        if (snowballTurns.get(client) === turn) snowballTurns.delete(client);
+        await journal?.transition(ticket,'confirmed',{source:'棋局已结束回读',result:'已结束'});
         return report?.({ label: ctx.label, ok: true, status: 'confirmed', reason: '棋局已结束，共执行 ' + steps + ' 步，得分 +' + scoreGain });
       }
+      await journal?.transition(ticket,'unknown',{source:'棋局盘面尚未确认'});
       return report?.({ label: ctx.label, ok: false, status: 'unknown', error: '服务器未回盘面快照，已执行 ' + steps + ' 步，暂停等待核实' });
     }
   }
@@ -399,50 +475,66 @@ export async function runSnowballSolve(client, config, ctx) {
 
 // 手动执行单个建议动作（控制台单步按钮）。
 // 与自动求解同款容错：候选被服务器拒绝（如每回合冰冻限 1 张）时自动换下一条，不再直接报错。
-export async function applySnowballAction(client, config, player, { width = 2200 } = {}) {
+export async function applySnowballAction(client, config, player, { width = 2200, enabled = () => true } = {}) {
+  const sameActor = snowballActorCurrent(client, player);
   const view = await snowballView(client, config, player);
   if (!view.hasSession) throw new Error('当前没有进行中的棋局');
+  const turn = snowballTurns.get(client);
+  if (!turn || !sameActor()) throw Error('走江角色或棋局已变化，请重新读取盘面');
   if (view.stamina <= 0) throw new Error('体力不足，先补充打雪仗体力');
+  const journal = await snowballJournal(client,'手动');
   const rejected = new Set();
   for (;;) {
-    const locked = lastIceRound === (view.round ?? 0) || Boolean(view.state?.iceLocked);
-    const result = searchSnowball({ ...view.state, iceLocked: locked }, width);
+    const result = searchSnowball({ ...view.state, iceUnavailable: turn.blocked }, width);
     const entry = (result.plan ?? []).find(item => {
-      if (item.action.spell === -1 && locked) return false;
+      if (item.action.spell === -1 && (turn.blocked || view.state.iceLocked)) return false;
       const probe = actionRequest(item.action, view.state?.restSlot);
       return !rejected.has(JSON.stringify([probe.name, probe.body]));
     });
     if (!entry) throw new Error(view.state.energy > 0 ? '没有可执行动作（候选均被拒绝或冰冻锁定）' : '体力不足');
     const action = entry.action;
     const request = actionRequest(action, view.state?.restSlot);
-    let reply;
+    let reply,ticket;
     try {
-      reply = normalize(await client.request(request.name, request.body, request.response));
+      ({reply,ticket} = await sendSnowballStep(client,journal,request,action,view.round,
+        () => enabled() && sameActor() && canSendTurn(client,turn,action)));
     } catch (error) {
-      if (error.prompt) {
+      if (conclusivelyUnsent(error,request.name) && error.prompt) {
         rejected.add(JSON.stringify([request.name, request.body]));
-        if (request.body.itemName === ICE_ITEM) lastIceRound = view.round ?? 0; // 每回合限 1 张：本回合记住不再试冰。
+        if (request.body.itemName === ICE_ITEM) turn.blocked = true;
         continue; // 换计划里的下一条候选，不把拒绝当作终点。
       }
       throw error;
     }
-    if (request.body.itemName === ICE_ITEM) lastIceRound = Number(reply.snapshot?.round) || view.round || 0;
-    else if (request.name === 'SnowballOpRequest') lastIceRound = null;
+    if (request.body.itemName === ICE_ITEM) turn.frozen = reply.snapshot?.frozen ?? true;
+    else if (request.name === 'SnowballOpRequest' && snowballTurns.get(client) === turn) snowballTurns.delete(client);
     if (request.name === 'SnowballOpRequest' && reply.failed) return { label: describeSnowballAction(action), failed: true, snapshot: reply.snapshot };
     let snapshot = reply.snapshot;
     if (!snapshot) {
       const after = await readSnowballDetail(client);
       if (after.session?.snapshot) snapshot = after.session.snapshot;
-      else return { label: describeSnowballAction(action), failed: false, snapshot: null, ended: true, scoreGain: Number(reply.scoreGain) || 0 };
+      else {
+        if (snowballTurns.get(client) === turn) snowballTurns.delete(client);
+        await journal?.transition(ticket,'confirmed',{source:'棋局已结束回读',result:'已结束'});
+        return { label: describeSnowballAction(action), failed: false, snapshot: null, ended: true, scoreGain: Number(reply.scoreGain) || 0 };
+      }
+      // A readback with the same round alone cannot prove the previous
+      // move. Advance only on a full reply or an observed round increase.
+      if (journal && !(Number(snapshot.round)>Number(view.round))) {
+        await journal.transition(ticket,'unknown',{source:'棋局盘面尚未确认'});
+        throw Error('出招结果待确认，已保留当前操作');
+      }
+      await journal?.transition(ticket,'confirmed',{source:'棋局回合回读',result:'回合已推进'});
     }
     return { label: describeSnowballAction(action), failed: false, snapshot, scoreGain: Number(reply.scoreGain) || 0 };
   }
 }
 
 export async function startSnowballSession(client, multiplier = 1) {
+  await snowballJournal(client,'手动');
   const reply = normalize(await client.request('SnowballStartRequest', { multiplier: Math.max(1, Number(multiplier) || 1) }, 'SnowballStartResponse'));
   if (!reply.session) throw new Error('服务器未返回新棋局');
-  lastIceRound = null; // 新局回合从头计：清掉上一局的每回合冰锁。
+  snowballTurns.delete(client);
   return reply.session;
 }
 

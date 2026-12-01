@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { rewardData } from './missing-rewards.mjs';
+import { createCityRepairReports } from './city-war-repair-reports.mjs';
 
 const watchers = new WeakMap();
 const sending = new WeakSet();
@@ -16,7 +18,14 @@ const clockMs = ledger => ledger.reservationNow?.() ?? Date.now();
 export const inCityWarWindow = ({ startTime, endTime }, now) =>
   integer(startTime, 1) && integer(endTime, startTime + 1) && integer(now, 1) && now >= startTime && now < endTime;
 
-export const isFleetSpeed = kind => kind === 'cityWarSpeed' || kind === 'treasureSpeed';
+const speedKinds = ['cityWarSpeed', 'treasureSpeed', 'manualFleetSpeed'];
+const speedOriginKinds = ['cityRepair', 'cityDispatch', 'treasureRepair', 'treasureDispatch'];
+export const isFleetSpeed = kind => speedKinds.includes(kind);
+export { speedKinds as fleetSpeedKinds };
+const fleetSpeedPrefix = snapshot => 'fleet-speed:' + snapshot.worldId + ':' + snapshot.playerId + ':';
+export function fleetSpeedKeySelection(snapshot) {
+  return { kinds:speedKinds, prefixes:[fleetSpeedPrefix(snapshot)] };
+}
 
 export function fleetSpeedControlKey(activity, { repair, returning }) {
   if (repair) return activity + '.repairSpeedUp';
@@ -35,6 +44,40 @@ export function watchFleetSpeed(client) {
   let pricingEpoch = 0, pricingDay = dayOf(clock(client));
   let version = 0, warVersion = 0, windowVersion = 0, cityVersion = 0, unknownFleetVersion = 0;
   const fleetVersions = new Map(), cityVersions = new Map();
+  const repairing = new Map();
+  const cityRepairFlights = new Map();
+  const cityReports = createCityRepairReports(client);
+  const observeCityRepair = fleet => {
+    const id = fleet?.buildingId;
+    if (!numberOf(id)) return;
+    const playerId = exactAutomationId(fleet.owner?.playerId ?? fleet.ownerPlayerId);
+    const guildId = exactAutomationId(fleet.owner?.guildId);
+    if (!playerId || !guildId || fleet.autoFight?.isOn !== true || !zeroId(fleet.treasureLootUid) || fleet.chipWar?.rewardTs > 0) {
+      cityRepairFlights.delete(id);
+      return;
+    }
+    const previous = cityRepairFlights.get(id);
+    const same = previous?.playerId === playerId && previous.guildId === guildId ? previous : null;
+    const { cityId, state, durability, moveStartTs, moveEndTs, targetCityId } = fleet;
+    const fromCityId = fleet.startCityId || cityId;
+    if ((state === 5 || state === 3) && integer(cityId, 1)) {
+      const at = clock(client);
+      const previousFight = same?.battle?.cityId === cityId && !same.voyage ? same.battle.fightingSince : null;
+      const battle = { cityId, at, fightingSince: state === 3 ? previousFight ?? at : null };
+      cityRepairFlights.set(id, { playerId, guildId, battle });
+    } else if (state === 2 && integer(fromCityId, 1) && integer(targetCityId, 1) && fromCityId !== targetCityId
+      && integer(moveStartTs, 1) && integer(moveEndTs, moveStartTs + 1) && integer(durability)) {
+      const sameLeg = !same?.voyage || (same.voyage.moveStartTs === moveStartTs && same.voyage.targetCityId === targetCityId);
+      const battle = sameLeg && same?.battle?.cityId === fromCityId ? same.battle : null;
+      cityRepairFlights.set(id, { playerId, guildId, battle, voyage: { fromCityId, targetCityId, moveStartTs, moveEndTs, durability } });
+    } else {
+      // 游戏先推送返抵，随后才推送同一次返航开始的自动维修。
+      const voyage = same?.voyage;
+      if (voyage && voyage.targetCityId === cityId && voyage.durability === durability
+        && (state === 1 || state === 4 && fleet.repairing?.startTs === voyage.moveEndTs)) return;
+      cityRepairFlights.delete(id);
+    }
+  };
   const resetPricing = () => {
     pricingDay = dayOf(clock(client));
     reported = projected = null;
@@ -52,6 +95,8 @@ export function watchFleetSpeed(client) {
     get cityVersion() { return cityVersion; },
     cityChangedSince(since, from, to) { return Math.max(cityVersions.get(from) ?? 0, cityVersions.get(to) ?? 0) > since; },
     fleetVersion(id) { return unknownFleetVersion + (fleetVersions.get(id) ?? 0); },
+    cityRepairFlights() { return Object.fromEntries(cityRepairFlights); },
+    cityReports,
     repairMinutes() { syncPricingDay(); return uncertainBase || unpriced ? null : projected; },
     markUnpriced() { syncPricingDay(); uncertainBase = true; },
     reserveRepair(minutes) {
@@ -71,6 +116,34 @@ export function watchFleetSpeed(client) {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
   client.on?.('message', ({ name, body }) => {
+    if (name === 'CampaignReportsResponse') cityReports.observe(body?.reports, body?.total);
+    if (name === 'SCNewCampaignReport') {
+      cityReports.invalidate();
+      if ([...repairing.keys()].some(id => cityRepairFlights.get(id)?.voyage)) notify();
+    }
+    if ((name === 'SCMyFleetUpdate' || name === 'MyFleetsResponse') && Array.isArray(body?.fleets)) {
+      const seen = new Set();
+      for (const fleet of body.fleets) {
+        observeCityRepair(fleet);
+        const id = fleet?.buildingId;
+        if (!numberOf(id)) continue;
+        seen.add(id);
+        const signature = fleet.state === 4 ? JSON.stringify([fleet.repairing?.startTs, fleet.repairing?.endTs,
+          fleet.repairing?.endDura, fleet.durability, fleet.maxDura, fleet.cityId, fleet.autoFight?.isOn,
+          exactAutomationId(fleet.owner?.playerId ?? fleet.ownerPlayerId), exactAutomationId(fleet.owner?.guildId),
+          exactAutomationId(fleet.treasureLootUid), fleet.chipWar?.rewardTs]) : undefined;
+        if (name === 'MyFleetsResponse' && signature !== repairing.get(id))
+          fleetVersions.set(id, (fleetVersions.get(id) ?? 0) + 1);
+        if (signature) repairing.set(id, signature);
+        else repairing.delete(id);
+      }
+      if (name === 'MyFleetsResponse') for (const id of repairing.keys()) {
+        if (seen.has(id)) continue;
+        repairing.delete(id);
+        cityRepairFlights.delete(id);
+        fleetVersions.set(id, (fleetVersions.get(id) ?? 0) + 1);
+      }
+    }
     if (name === 'SCSpeedUp') {
       syncPricingDay();
       const fleet = body?.data?.filter(row => row.type === 4);
@@ -88,7 +161,7 @@ export function watchFleetSpeed(client) {
     }
     const guildChanged = name === 'SCJoinGuild' || name === 'SCLeaveGuild';
     const windowChanged = guildChanged || name === 'SCCityWarTime';
-    if (guildChanged) version++;
+    if (guildChanged) { cityRepairFlights.clear(); cityReports.clear(); version++; }
     if (windowChanged) windowVersion++;
     const cities = name === 'SCity' && Array.isArray(body?.cities)
       ? body.cities.filter(city => city && Object.hasOwn(city, 'guildIdx')) : [];
@@ -100,7 +173,7 @@ export function watchFleetSpeed(client) {
     if (warChanged || cities.length) notify();
     if (['SCServerTimeChanged', 'SCDailyTaskReset'].includes(name)) { syncPricingDay(); version++; }
   });
-  client.on?.('close', () => { resetPricing(); cityVersions.clear(); version++; warVersion++; windowVersion++; });
+  client.on?.('close', () => { resetPricing(); repairing.clear(); cityVersions.clear(); cityRepairFlights.clear(); cityReports.clear(); version++; warVersion++; windowVersion++; });
   watchers.set(client, watcher);
   return watcher;
 }
@@ -177,11 +250,54 @@ function flightPhase(fleet, details, now) {
   return null;
 }
 
+export function cityRepairReturn(snapshot, fleet) {
+  const flight = snapshot.cityRepairFlights?.[fleet.buildingId];
+  const voyage = flight?.voyage, repairStart = fleet.repairing?.startTs;
+  if (fleet.state !== 4 || !voyage || !snapshot.guildId || flight.playerId !== snapshot.playerId ||
+    flight.guildId !== snapshot.guildId || !inCityWarWindow(snapshot, voyage.moveStartTs) ||
+    !inCityWarWindow(snapshot, repairStart) || !integer(snapshot.now, repairStart) ||
+    !zeroId(fleet.treasureLootUid) || fleet.chipWar?.rewardTs > 0 || fleet.autoFight?.isOn !== true ||
+    voyage.targetCityId !== fleet.cityId || voyage.moveEndTs !== repairStart || voyage.durability !== fleet.durability) return null;
+  return voyage;
+}
+
+export function cityRepairReportStart(snapshot, fleet, voyage) {
+  const battle = snapshot.cityRepairFlights[fleet.buildingId].battle;
+  return battle?.cityId === voyage.fromCityId && integer(battle.fightingSince, snapshot.startTime)
+    ? Math.min(battle.fightingSince, voyage.moveStartTs) : voyage.moveStartTs;
+}
+
+export function cityRepairReport(snapshot, fleet, voyage) {
+  if (!voyage) return null;
+  const earliest = cityRepairReportStart(snapshot, fleet, voyage);
+  const reports = (snapshot.cityRepairReports?.[fleet.buildingId] ?? []).filter(r =>
+    (!r.scenarioId || r.scenarioId === snapshot.scenarioId) &&
+    r.coveredSince <= earliest && r.coveredUntil >= voyage.moveStartTs && integer(r.at, earliest) && r.at <= voyage.moveStartTs);
+  // 同一场连续作战可以有多份战报，优先采用服务器在返航出发时结算的那一份。
+  const exact = reports.filter(r => r.at === voyage.moveStartTs);
+  const candidates = exact.length ? exact : reports;
+  return candidates.length === 1 && candidates[0].cityId === voyage.fromCityId ? candidates[0] : null;
+}
+
+function cityRepairAfterReturn(snapshot, fleet, details, voyage, report) {
+  const flight = snapshot.cityRepairFlights?.[fleet.buildingId];
+  const departure = details.moveStartTs ?? details.arrivalConfirmedAt;
+  if (!voyage || details.manual || details.worldId !== snapshot.worldId || details.guildId !== snapshot.guildId
+    || details.warStartTime !== snapshot.startTime || details.warEndTime !== snapshot.endTime
+    || !integer(details.sentAt, snapshot.startTime) || !integer(departure, details.sentAt)
+    || voyage.moveStartTs <= departure || (voyage.targetCityId !== details.fromCityId && !report)) return false;
+  const battleAt = voyage.targetCityId === details.fromCityId ? flight.battle?.at : flight.battle?.fightingSince;
+  return voyage.fromCityId === details.cityId || flight.battle?.cityId === voyage.fromCityId
+    && integer(battleAt, departure) && battleAt <= voyage.moveStartTs;
+}
+
 // 按原任务记录确认维修、去程或已抵达后的原路返航。
 export function fleetSpeedOrigin(snapshot, fleet, keys) {
   if (!snapshot.playerId || !snapshot.worldId || !numberOf(fleet.buildingId) || !sameOwner(fleet, snapshot.playerId)
     || fleet.chipWar?.rewardTs > 0) return null;
-  const matches = [];
+  const matches = [], repairsAfterReturn = [];
+  const voyage = cityRepairReturn(snapshot, fleet);
+  const report = cityRepairReport(snapshot, fleet, voyage);
   for (const [key, record] of Object.entries(keys)) {
     const d = record.details;
     if (key.split(':')[1] !== String(snapshot.worldId) || !record.confirmed || record.expired || !record.id || !d || d.buildingId !== fleet.buildingId
@@ -193,16 +309,37 @@ export function fleetSpeedOrigin(snapshot, fleet, keys) {
     if (d.kind === 'cityRepair' || d.kind === 'treasureRepair') {
       if (fleet.state === 4 && zeroId(fleet.treasureLootUid) && integer(d.repairStart, 1)
         && integer(d.sentAt, 1) && d.repairStart >= d.sentAt && d.repairStart === fleet.repairing?.startTs) phase = 'repair';
+    } else if (d.kind === 'cityDispatch' && cityRepairAfterReturn(snapshot, fleet, d, voyage, report)) {
+      repairsAfterReturn.push({ activity, phase:'repair', key, id:record.id, details:d });
     } else phase = flightPhase(fleet, d, snapshot.now);
     if (phase) matches.push({ activity, phase, key, id: record.id, details: d });
   }
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length) {
+    if ((report || repairsAfterReturn.length) && matches.some(row => row.activity !== 'cityWar')) return null;
+    return matches.length === 1 ? matches[0] : null;
+  }
+  if (repairsAfterReturn.length > 1) return null;
+  const origin = repairsAfterReturn[0];
+  if (!report) return origin ?? null;
+  const reportKey = 'city-war-report:' + snapshot.worldId + ':' + snapshot.playerId + ':' + report.id;
+  return { ...(origin ?? { activity:'cityWar', phase:'repair', key:reportKey, id:reportKey, details:{} }),
+    repairEvidence:{ reportId:report.id, reportedAt:report.at, fromCityId:voyage.fromCityId,
+      cityId:voyage.targetCityId, returnStartedAt:voyage.moveStartTs, repairStartedAt:voyage.moveEndTs } };
 }
 
 const attemptStart = d => d.start ?? (d.repair ? d.repairStart : d.moveStartTs);
 const attemptEnd = d => d.end ?? d.beforeEnd;
 const speedActor = (d, snapshot) => isFleetSpeed(d?.kind) && d.playerId === snapshot.playerId && String(d.worldId) === String(snapshot.worldId);
 const activeAttempt = (record, snapshot) => !record.confirmed && !record.expired && speedActor(record.details, snapshot);
+
+function pendingSpeedEntries(ledger, snapshot) {
+  return Object.entries(ledger.keyRecords({ kinds:speedKinds, pendingOnly:true }))
+    .filter(([, record]) => activeAttempt(record, snapshot));
+}
+
+export function hasPendingFleetSpeed(ledger, snapshot) {
+  return pendingSpeedEntries(ledger, snapshot).length > 0;
+}
 
 export function fleetRepairMinutes(keys, snapshot) {
   const uncertain = Object.values(keys).some(({ confirmed, details: d }) => !confirmed && d?.repair && speedActor(d, snapshot)
@@ -221,7 +358,7 @@ export function planFleetSpeed(snapshot, fleet, origin, config, settings, {
   const end = repair ? fleet.repairing.endTs : fleet.moveEndTs;
   const remaining = end - snapshot.now;
   const buildingId = fleet.buildingId, number = numberOf(buildingId);
-  const uniqueKey = 'fleet-speed:' + snapshot.worldId + ':' + snapshot.playerId + ':' + number + ':' + mode + ':' + start;
+  const uniqueKey = fleetSpeedPrefix(snapshot) + number + ':' + mode + ':' + start;
   const denied = (reason, setting) => ({ reason, setting });
   const setting = fleetSpeedControlKey(activity, { repair, returning });
   const leg = returning ? '回程' : '去程';
@@ -274,7 +411,9 @@ export function planFleetSpeed(snapshot, fleet, origin, config, settings, {
     : { targetUid: Number(details.uid), uid: Number(details.uid), voyageUid: fleet.treasureLootUid,
         startGridIdx: fleet.startGridIdx, targetGridIdx: fleet.targetGridIdx, targetCityId: fleet.targetCityId };
   return { step: { ...target, kind: activity + 'Speed', activity, phase, originKey: key, originId: id,
+    ...(origin.repairEvidence ? { repairEvidence:origin.repairEvidence } : {}),
     buildingId, playerId: snapshot.playerId, worldId: snapshot.worldId, repair, returning, start, end, remaining, uniqueKey,
+    ...(city ? { warStartTime:details.warStartTime ?? snapshot.startTime, warEndTime:details.warEndTime ?? snapshot.endTime } : {}),
     fleetCounter, fleetLimit, diamondCounter, quote, cost, rubyBefore: diamonds, costs: [{ id: 'RUBY', num: cost }],
     request: repair ? 'SpeedUpRepairRequest' : 'SpeedUpFleetRequest',
     body: { buildingId, ...(repair ? { speedUp: { type: 1, useNum: 0 } } : {}) },
@@ -283,8 +422,61 @@ export function planFleetSpeed(snapshot, fleet, origin, config, settings, {
 
 export function sameFleetSpeed(a, b) {
   return a.uniqueKey === b.uniqueKey && a.end === b.end && a.phase === b.phase && a.originId === b.originId
+    && a.repairEvidence?.reportId === b.repairEvidence?.reportId
     && a.fromCityId === b.fromCityId && a.cityId === b.cityId && a.targetGridIdx === b.targetGridIdx
     && a.startGridIdx === b.startGridIdx && a.targetCityId === b.targetCityId && a.targetDurability === b.targetDurability;
+}
+
+function manualFleetRoute(fleet) {
+  return {
+    fromCityId: fleet.startCityId || fleet.cityId || 0, targetCityId: fleet.targetCityId ?? 0,
+    startGridIdx: fleet.startGridIdx ?? 0, targetGridIdx: fleet.targetGridIdx ?? 0,
+    voyageUid: exactAutomationId(fleet.treasureLootUid) ?? null,
+  };
+}
+
+export function planManualFleetSpeed(snapshot, config, settings, ledger, buildingId) {
+  const { playerId, worldId, diamonds, now } = snapshot;
+  const number = numberOf(buildingId);
+  const matches = snapshot.fleets.filter(fleet => fleet.buildingId === buildingId);
+  const fleet = matches.length === 1 ? matches[0] : null;
+  const { diamondDailyLimit, diamondThreshold } = settings.resources;
+  const diamondQuota = { used:ledger.snapshot({ includeFactoryTasks:false }).counters.diamonds ?? 0, limit:diamondDailyLimit };
+  const denied = reason => ({ diamondQuota, reason });
+  if (!number || !worldId || !playerId || !fleet || !sameOwner(fleet, playerId)) return denied('未确认当前角色的舰队');
+  if (fleet.state !== 2 && fleet.state !== 4) return denied('舰队当前没有可加速的行军或维修');
+  const repair = fleet.state === 4, phase = repair ? 'repair' : 'march';
+  const start = repair ? fleet.repairing?.startTs : fleet.moveStartTs;
+  const end = repair ? fleet.repairing?.endTs : fleet.moveEndTs;
+  const targetDurability = repair ? fleet.repairing?.endDura : undefined;
+  if (!integer(start, 1) || !integer(now, start) || !integer(end, start + 1) || repair && (!integer(fleet.durability)
+    || !integer(targetDurability, fleet.durability + 1) || !integer(fleet.maxDura, targetDurability)))
+    return denied('舰队行军或维修时间未完整同步');
+  if (end <= now) return denied('舰队行军或维修已经到期，请刷新');
+  const uniqueKey = fleetSpeedPrefix(snapshot) + number + ':' + (repair ? 'repair' : 'dispatch') + ':' + start;
+  const previous = ledger.keyRecord(uniqueKey);
+  if (previous || hasPendingFleetSpeed(ledger, snapshot))
+    return denied(previous?.expired ? '本次加速确认已超时，保留原记录' : '前次舰队加速结果待确认');
+  const marchCost = config?.tables?.WorldParamCfg?.data?.find(row => row.paramName === '行军加速消耗')?.paramValue;
+  const remaining = end - now;
+  const quote = repair ? repairSpeedQuote(config, remaining, snapshot.repairMinutes ?? null)
+    : { cost:marchCost, minimum:marchCost, exact:true };
+  const cost = quote?.cost, pending = ledger.pendingCounters().diamonds ?? 0;
+  if (!integer(cost, 1)) return denied('舰队加速费用未同步');
+  if (![diamondQuota.used, diamondQuota.limit, diamondThreshold, diamonds, pending].every(value => integer(value)))
+    return denied('钻石余额或额度未确认');
+  if (diamondQuota.used + cost > diamondQuota.limit) return denied('超过今日钻石使用额度');
+  if (diamonds - pending - cost < diamondThreshold) return denied('钻石不足或低于保留量');
+  const route = repair ? {} : manualFleetRoute(fleet);
+  const quoteKey = createHash('sha256').update(JSON.stringify([
+    worldId, playerId, buildingId, phase, start, end, targetDurability, route,
+  ])).digest('hex');
+  return { diamondQuota, step: {
+    kind:'manualFleetSpeed', manual:true, phase, buildingId, worldId, playerId, repair, start, end, remaining, targetDurability,
+    ...route, uniqueKey, quoteKey, cost, quote, rubyBefore:diamonds, costs:[{ id:'RUBY', num:cost }],
+    label:repair ? '维修加速' : '行军加速', request:repair ? 'SpeedUpRepairRequest' : 'SpeedUpFleetRequest',
+    body:{ buildingId, ...(repair ? { speedUp:{ type:1, useNum:0 } } : {}) },
+  } };
 }
 
 function boundedSpeedRead(promise, timeout, message) {
@@ -295,14 +487,19 @@ function boundedSpeedRead(promise, timeout, message) {
 }
 
 export async function readFleetSpeedStatus(client) {
-  const [own, wallet] = await boundedSpeedRead(Promise.all([
-    client.request('MyFleetsRequest', {}, 'MyFleetsResponse', requestTimeout).then(rewardData),
+  const watcher = watchFleetSpeed(client);
+  const [wallet, own] = await boundedSpeedRead(Promise.all([
     client.request('AllResourceRequest', {}, 'AllResourceResponse', requestTimeout).then(rewardData),
+    client.request('MyFleetsRequest', {}, 'MyFleetsResponse', requestTimeout),
   ]), requestTimeout, '舰队与钻石余额读取超时');
   const ruby = wallet.list?.filter(row => row.res === 4);
   if (!Array.isArray(own.fleets) || ruby?.length !== 1 || !integer(ruby[0].amount))
     throw new Error('舰队或钻石余额未完整同步');
-  return { fleets: own.fleets, diamonds: ruby[0].amount, now: clock(client), repairMinutes: watchFleetSpeed(client).repairMinutes() };
+  // 保留原生委任字段的回包存在性，避免把协议原型上的 false/0 当作实报。
+  const fleets = own.fleets.map(fleet => ({ ...rewardData(fleet), autoFight:fleet.autoFight }));
+  return { fleets, diamonds: ruby[0].amount, now: clock(client),
+    repairMinutes: watcher.repairMinutes(), cityRepairFlights: watcher.cityRepairFlights(),
+    cityRepairReports: watcher.cityReports.snapshot() };
 }
 
 function debitObserved(fleet, step, snapshot) {
@@ -315,6 +512,16 @@ function debitObserved(fleet, step, snapshot) {
   if (step.repair) {
     if (fleet.state === 4 && fleet.repairing?.startTs === start && integer(fleet.repairing.endTs, start) && fleet.repairing.endTs < end
       || early && [1, 2, 3, 5].includes(fleet.state) && integer(fleet.durability, step.targetDurability)) return debit;
+    return null;
+  }
+  if (step.kind === 'manualFleetSpeed') {
+    if (fleet.state === 2) {
+      const route = manualFleetRoute(fleet);
+      const sameRoute = Object.entries(route).every(([key, value]) => step[key] === value);
+      return sameRoute && fleet.moveStartTs === start && integer(fleet.moveEndTs, start) && fleet.moveEndTs < end ? debit : null;
+    }
+    if (early && [1, 3, 4, 5].includes(fleet.state) && (step.targetGridIdx > 0 && fleet.curGridIdx === step.targetGridIdx
+      || step.targetCityId > 0 && fleet.cityId === step.targetCityId && (!fleet.curGridIdx || fleet.curGridIdx === step.targetGridIdx))) return debit;
     return null;
   }
   const city = step.kind === 'cityWarSpeed';
@@ -338,15 +545,14 @@ const confirmationDeadline = (ledger, key, details) => {
 
 export function nextFleetSpeedDeadline(ledger, snapshot) {
   if (!ledger?.keyRecords) return Infinity;
-  return Math.min(Infinity, ...Object.entries(ledger.keyRecords())
-    .filter(([, record]) => activeAttempt(record, snapshot))
-    .map(([key, record]) => confirmationDeadline(ledger, key, record.details)));
+  return pendingSpeedEntries(ledger, snapshot).reduce((deadline, [key, record]) =>
+    Math.min(deadline, confirmationDeadline(ledger, key, record.details)), Infinity);
 }
 
 // 回读和超时共用这条记录。超时解除等待锁，保留扣费疑账和本次操作的防重键。
 export function settleFleetSpeeds(ledger, snapshot) {
   const changes = [];
-  for (const [key, record] of Object.entries(ledger.keyRecords())) {
+  for (const [key, record] of Object.entries(ledger.keyRecords({ kinds:speedKinds }))) {
     const details = record.details;
     if (!speedActor(details, snapshot) || snapshot.kinds && !snapshot.kinds.includes(details.kind)
       || snapshot.baseline && snapshot.baseline[key]?.id !== record.id) continue;
@@ -357,8 +563,9 @@ export function settleFleetSpeeds(ledger, snapshot) {
     const debit = now < deadline && fleets.length === 1 ? debitObserved(fleets[0], details, snapshot) : null;
     if (debit !== null) {
       const counter = details.diamondCounter ?? (details.kind === 'cityWarSpeed' ? 'cityWarDiamonds' : 'treasureDiamonds');
-      ledger.confirm({ id: record.id }, { diamonds: debit, [counter]: debit,
-        ...(details.fleetCounter ? { [details.fleetCounter]: debit } : {}) });
+      const actual = details.kind === 'manualFleetSpeed' ? { diamonds:debit } : { diamonds:debit, [counter]:debit,
+        ...(details.fleetCounter ? { [details.fleetCounter]:debit } : {}) };
+      ledger.confirm({ id: record.id }, actual);
       ledger.releaseCompletedKey(key);
       changes.push({ key, cost: debit });
     } else if (now >= deadline && ledger.resolveKey(key, false, { ...details, timedOutAt: now }, { expectedPendingId: record.id })) {
@@ -376,30 +583,38 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
   const failure = failures.get(step.uniqueKey);
   if (failure?.end === step.end && failure.until > Date.now())
     return { ...skip('此前被拒绝，稍后重新核对'), retryAt: failure.until };
-  if (!allowed() || Object.values(ledger.keyRecords()).some(record => activeAttempt(record, step)))
+  if (!allowed() || hasPendingFleetSpeed(ledger, step))
     return skip('发送条件变化或上一笔加速结果待确认');
   sending.add(client);
   let pricingTicket, ticket, stopped = false;
   const watcher = watchFleetSpeed(client), today = dayOf(snapshot.now);
   const details = { ...step, sentAt: clock(client), confirmBy: clockMs(ledger) + secondsToConfirm * 1000 };
   const deadline = Date.now() + requestTimeout;
-  const count = step.activity + (step.repair ? 'RepairSpeedUps' : 'DispatchSpeedUps');
+  const manual = step.kind === 'manualFleetSpeed';
   try {
-    ticket = ledger.reserve({ diamonds: step.cost, [step.diamondCounter]: step.cost, [step.fleetCounter]: step.cost, [count]: 1 }, {
-      diamonds: settings.resources.diamondDailyLimit,
-      [step.diamondCounter]: step.activity === 'treasure' ? settings.treasure.dailyDiamondLimit : undefined,
-      [step.fleetCounter]: step.fleetLimit,
-    }, {}, { uniqueKey: step.uniqueKey, details });
-    const policy = settings[step.activity], control = fleetSpeedControlKey(step.activity, step).split('.')[1];
+    const costs = { diamonds:step.cost }, limits = { diamonds:settings.resources.diamondDailyLimit };
+    if (!manual) {
+      const count = step.activity + (step.repair ? 'RepairSpeedUps' : 'DispatchSpeedUps');
+      Object.assign(costs, { [step.diamondCounter]:step.cost, [step.fleetCounter]:step.cost, [count]:1 });
+      limits[step.diamondCounter] = step.activity === 'treasure' ? settings.treasure.dailyDiamondLimit : undefined;
+      limits[step.fleetCounter] = step.fleetLimit;
+    }
+    ticket = ledger.reserve(costs, limits, {}, { uniqueKey:step.uniqueKey, details });
     await boundedSpeedRead(client.sendWatch(step.request, step.body, { window: 600, beforeSend: () => {
       const now = clock(client), remaining = step.end - now;
-      const goal = travelTargetSeconds(step.activity, policy, step.returning);
-      if (stopped || Date.now() >= deadline || !allowed() || dayOf(now) !== today || ledger.snapshot().day !== ticket.day
-        || policy[control] !== true || remaining <= 0 || !step.repair && (!integer(goal) || remaining <= goal)
-        || step.activity === 'cityWar' && !step.returning && !inCityWarWindow(snapshot, now)) return false;
-      const fleet = snapshot.fleets.find(row => row.buildingId === step.buildingId);
-      const origin = fleet && fleetSpeedOrigin(snapshot, fleet, ledger.keyRecords());
-      if (origin?.key !== step.originKey || origin.id !== step.originId || origin.phase !== step.phase) return false;
+      if (stopped || Date.now() >= deadline || !allowed() || dayOf(now) !== today || ledger.snapshot().day !== ticket.day || remaining <= 0) return false;
+      if (!manual) {
+        const policy = settings[step.activity], control = fleetSpeedControlKey(step.activity, step).split('.')[1];
+        const goal = travelTargetSeconds(step.activity, policy, step.returning);
+        if (policy[control] !== true || !step.repair && (!integer(goal) || remaining <= goal)
+          || step.activity === 'cityWar' && !step.returning && !inCityWarWindow(snapshot, now)) return false;
+        const fleet = snapshot.fleets.find(row => row.buildingId === step.buildingId);
+        const finalSnapshot = step.repair && step.activity === 'cityWar'
+          ? { ...snapshot, cityRepairFlights:watcher.cityRepairFlights(), cityRepairReports:watcher.cityReports.snapshot() } : snapshot;
+        const origin = fleet && fleetSpeedOrigin(finalSnapshot, fleet, ledger.keyRecords({ kinds:speedOriginKinds }));
+        if (!origin || origin.key !== step.originKey || origin.id !== step.originId || origin.phase !== step.phase ||
+          origin.repairEvidence?.reportId !== step.repairEvidence?.reportId) return false;
+      }
       if (step.repair) {
         watcher.cancelRepair(pricingTicket);
         pricingTicket = null;
@@ -429,7 +644,7 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
       watcher.cancelRepair(pricingTicket);
       ledger.cancel(ticket);
     }
-    if (error.notSent) return skip('发送前舰队、时段或加速授权已变化');
+    if (error.notSent) return skip(manual ? '发送前舰队状态或钻石报价已变化，请重新查看报价' : '发送前舰队、时段或加速授权已变化');
     if (explicitlyRejected && step.activity === 'cityWar') {
       failures.set(step.uniqueKey, { end: step.end, until: Date.now() + 300000 });
       rejected.set(client, failures);

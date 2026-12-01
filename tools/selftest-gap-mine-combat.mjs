@@ -142,13 +142,13 @@ await test('同形完整角色名称可关联，名称冲突或关联角色 ID �
 });
 await test('逐队多选矿级、暂停选矿和指定矿区兼容旧单选配置', async () => {
   const f = fixture(), p = f.settings.chipMine, request = f.client.request;
-  const high = { gridId: 78, color: 5, occupiedNum: 0, positionNum: 2 };
+  const high = { gridId: 78, color: 5, occupiedNum: 1, positionNum: 2 };
   const medium = { ...high, gridId: 79, color: 4 };
   let available = high;
   f.client.request = async (name, body) => {
     if (name === 'ChipMineListRequest') return { chipMines: [f.mine, available] };
     if (name === 'ChipMineRequest' && body.gridId === available.gridId)
-      return { ...available, occupiedPositions: [], rewardInfo: f.reward, ...f.game };
+      return { ...available, occupiedPositions: [{ index: 0, player: { nickname: '已占位', guildIdx: 2 } }], rewardInfo: f.reward, ...f.game };
     return request(name, body);
   };
   p.occupy = false;

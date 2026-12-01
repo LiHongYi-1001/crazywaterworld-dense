@@ -2,6 +2,7 @@ import { displayMaterial } from './config.mjs';
 import { stageFailureLimit } from './stages.mjs';
 import { challengeRejected, requestChallenge, TRIAL_CHALLENGE, unknownChallengeResult } from './battle-pacing.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
+import { boundUsageLedger,conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
 const trialsByRole = new WeakMap();
 
@@ -52,6 +53,26 @@ export function trialStageSummary(config, player) {
   });
 }
 
+export async function reconcileTrialChallenge(client, raidId, passed, source = '手动') {
+  const journal = sceneVerification(client,'trialChallenge',String(raidId),source);
+  const saved = journal?.pending()[0];
+  if (saved) {
+    if (!(passed>=saved.stageId)) throw Object.assign(Error('前次试炼挑战结果待确认，未重复出战'),{notSent:true,code:'VERIFICATION_PENDING'});
+    await journal.transition(saved,'confirmed',{source:'试炼通关进度回读',result:'已通关'});
+  }
+  const usage = journal && source==='手动' ? boundUsageLedger(client) : null;
+  if (usage) {
+    const scope = `trial-auto:${journal.world}:${journal.player}`;
+    const records = usage.keyRecords({kinds:['battle'],details:{scope,'expected.raidId':raidId},unconfirmedOnly:true});
+    for (const [key, row] of Object.entries(records)) {
+      if (!(passed>=row.details.expected.stageId) && !usage.keyRecord(key+':result')?.confirmed)
+        throw Object.assign(Error('挂机试炼上次战果待确认，未重复出战'),{notSent:true,code:'VERIFICATION_PENDING'});
+      usage.resolveKey(key,true);
+    }
+  }
+  return journal;
+}
+
 async function challengeNextTrialStage(client, raidId, stages, level, { enabled, signal, wait, expectedStage, executeBattle }) {
   let before, next, ready = false;
   const prepare = async () => {
@@ -66,15 +87,28 @@ async function challengeNextTrialStage(client, raidId, stages, level, { enabled,
   };
   return executeBattle(async () => {
     ready = false;
-    const reply = await requestChallenge(client, TRIAL_CHALLENGE, null, { enabled, signal, wait, prepare });
-    if (!ready) return { done: true, next };
-    if (reply?.raidId !== raidId || reply?.stageId !== next.stageId) throw unknownChallengeResult('试炼挑战回包关卡不符');
+    let journal,ticket,replied=false;
     try {
+      const reply = await requestChallenge(client,TRIAL_CHALLENGE,null,{enabled,signal,wait,prepare:async()=>{
+        const body = await prepare();
+        journal = await reconcileTrialChallenge(client,raidId,before);
+        if (body!==false) ticket = await journal?.prepare({request:TRIAL_CHALLENGE,label:'试炼挑战',
+          target:'第 '+next.stageLevel+' 关',raidId,stageId:next.stageId,before});
+        return body;
+      }});
+      if (!ready) return { done:true,next };
+      if (reply?.raidId !== raidId || reply?.stageId !== next.stageId) throw unknownChallengeResult('试炼挑战回包关卡不符');
+      replied=true;
+      await journal?.transition(ticket,'sent',{source:'试炼挑战回执'});
       const after = await readRaid(client, raidId);
       if (!knownTrialProgress(after.passedStage, stages, before)) throw new Error('试炼挑战后进度无法确认');
-      return { stage: next.stageId, level: next.stageLevel, won: after.passedStage >= next.stageId };
+      const won = after.passedStage>=next.stageId;
+      await journal?.transition(ticket,'confirmed',{source:'试炼挑战回执与进度回读',result:won?'已通关':'未通关'});
+      return { stage:next.stageId,level:next.stageLevel,won };
     } catch (error) {
-      throw unknownChallengeResult(error.message, error);
+      await journal?.transition(ticket,conclusivelyUnsent(error,TRIAL_CHALLENGE)?(error.notSent?'canceled':'rejected'):'unknown',
+        {source:'试炼战果核对'});
+      throw replied ? unknownChallengeResult(error.message,error) : error;
     }
   }, { mode: 'trial', raidId, enabled, signal, beforeSwitch: async () => await prepare() === false ? { done: true, next } : undefined });
 }
@@ -146,7 +180,14 @@ export async function challengeTrial(client, config, level, raidId, expectedStag
   return raid.title + '第 ' + result.level + ' 关' + (result.won ? '已通关' : '未通关');
 }
 
-export async function sweepTrials(client, config, level, enabled, log, scheduler) {
+const sweepDay = client => Math.floor((Date.now()+(client.serverClockOffsetMs??0)+28800000)/86400000);
+const freeSweepRequest = 'TrialRaidBuySweepRequest';
+
+export function freeTrialVerification(client,raidId,day) {
+  return sceneVerification(client,'freeTrialSweep',day+':'+raidId);
+}
+
+export async function sweepTrials(client, config, level, enabled, log, scheduler, { ledger } = {}) {
   const prices = config?.tables.TrialRaidBuySweepCfg?.data ?? [];
   for (const raid of config?.tables.TrialRaidCfg?.data ?? []) {
     const key = 'trialSweep:' + raid.raidId;
@@ -155,12 +196,31 @@ export async function sweepTrials(client, config, level, enabled, log, scheduler
     if (!enabled() || !stages.some(row => row.openLevel <= level)) continue;
     try {
       const midnight = scheduler?.nextDay();
+      const day = sweepDay(client), journal = freeTrialVerification(client,raid.raidId,day);
       let state = freeSweepState(await readRaid(client, raid.raidId), stages, level, prices);
-      while (enabled() && state.left > 0 && (!scheduler || scheduler.now() < midnight)) {
+      const previous = journal?.pending()[0];
+      if (previous) {
+        if (sweepDay(client)!==day || state.used<previous.nextCount) throw Error('前次免费扫荡待核对，未重复提交');
+        await journal.transition(previous,'confirmed',{source:'普通扫荡次数回读',result:String(state.used)});
+      }
+      if (ledger && Object.values(ledger.keyRecords({kinds:['trialSweep'],unconfirmedOnly:true,details:{raidId:raid.raidId,day}}))
+        .some(row=>!row.confirmed && !row.expired && row.details?.mode==='paid')) throw Error('前次钻石扫荡待核对，暂缓使用普通次数');
+      while (enabled() && sweepDay(client)===day && state.left > 0 && (!scheduler || scheduler.now() < midnight)) {
         const next = state.used + 1;
-        await client.sendWatch('TrialRaidBuySweepRequest', { raidId: raid.raidId, useAdvCard: false });
-        state = freeSweepState(await readRaid(client, raid.raidId), stages, level, prices);
-        if (state.used < next) throw new Error('服务端未确认扫荡次数，本轮停止');
+        const ticket = await journal?.prepare({request:freeSweepRequest,label:raid.title+'免费扫荡',target:raid.title,
+          raidId:raid.raidId,day,nextCount:next});
+        try {
+          await client.sendWatch(freeSweepRequest, { raidId: raid.raidId, useAdvCard: false },
+            journal ? {beforeSend:()=>enabled()&&sweepDay(client)===day} : undefined);
+          await journal?.transition(ticket,'sent');
+          state = freeSweepState(await readRaid(client, raid.raidId), stages, level, prices);
+          if (sweepDay(client)!==day || state.used < next) throw Error('服务端未确认扫荡次数，本轮停止');
+          await journal?.transition(ticket,'confirmed',{source:'普通扫荡次数回读',result:String(state.used)});
+        } catch(error) {
+          await journal?.transition(ticket,conclusivelyUnsent(error,freeSweepRequest)?(error.notSent?'canceled':'rejected'):'unknown',
+            {source:'普通扫荡请求核对'});
+          throw error;
+        }
         log({ title: raid.title + '已免费扫荡', ok: true });
       }
       if (scheduler && state.sweepable && state.left === 0 && prices.length && scheduler.now() < midnight) {

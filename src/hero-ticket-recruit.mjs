@@ -2,6 +2,7 @@ import { checkedAction, clock, dayOf, itemBalance, natural, read } from './activ
 import { hasPendingHeroTicketRecruit, heroTicketDailyLimit, heroTicketRecruitScope } from './automation-policy.mjs';
 import { recruitmentWait } from './dailies.mjs';
 import { reconcileMilitaryHeroRecruit } from './military-hero-recruit.mjs';
+import { ticketRecruitWays } from './ticket-recruitment.mjs';
 
 const ticketItem = '抽卡券';
 const request = 'RecruitStartRequest';
@@ -18,8 +19,10 @@ export async function runHeroTicketRecruit(client, protocol, { player, getSettin
   const militaryScope = heroTicketRecruitScope(player, { military:true });
   if (!scope || !ledger) return wait('英雄招募角色或执行记录未确认');
   if (!protocol?.RecruitStartRequest || !protocol.RecruitStartResponse) return wait('英雄招募协议未同步');
-  const { keepTickets,dailyLimit } = pref;
-  const records = Object.values(ledger.keyRecords());
+  const { keepTickets,dailyLimit,batchSize=1 } = pref;
+  const way = ticketRecruitWays[batchSize];
+  if (!way) return wait('英雄招募批量设置无效');
+  const records = Object.values(ledger.keyRecords({ details:{scope}, unconfirmedOnly:true }));
   const pending = records.some(row => !row.confirmed && !row.expired && row.details?.scope === scope);
 
   const today = dayOf(clock(client));
@@ -27,14 +30,15 @@ export async function runHeroTicketRecruit(client, protocol, { player, getSettin
     const current = getSettings()?.heroTickets;
     return enabled() && client.connected !== false && heroTicketRecruitScope(player) === scope
       && dayOf(clock(client)) === today && current?.enabled && current.keepTickets === keepTickets
-      && current.dailyLimit === dailyLimit;
+      && current.dailyLimit === dailyLimit && (current.batchSize ?? 1) === batchSize;
   };
   if (!pending && hasPendingHeroTicketRecruit(ledger, player)) {
     if (await reconcileMilitaryHeroRecruit(client, player, {ledger, enabled:allowed, report:note})) return;
     return wait('前次耗券招募结果待核对');
   }
   const used = ledger.snapshot().counters, limit = heroTicketDailyLimit(dailyLimit, used);
-  if (!pending && (used.heroTickets ?? 0) >= limit) return wait('今日英雄券额度已用完');
+  const remaining = limit - (used.heroTickets ?? 0);
+  if (!pending && remaining < batchSize) return wait(remaining <= 0 ? '今日英雄券额度已用完' : '今日英雄券剩余额度不足 '+batchSize+' 张');
   if (!pending) {
     const reason = recruitmentWait(await read(client,'OnWater'));
     if (reason) return wait(reason);
@@ -47,14 +51,14 @@ export async function runHeroTicketRecruit(client, protocol, { player, getSettin
     return { times,tickets };
   };
   const before = await inspect();
-  if (!pending && before.tickets <= keepTickets) return wait('英雄招募券已达保留数量');
-  const expected = { request, times:before.times+1, tickets:before.tickets-1 };
+  if (!pending && before.tickets - batchSize < keepTickets) return wait('预留后不足 '+batchSize+' 张英雄招募券');
+  const expected = { request, times:before.times+batchSize, tickets:before.tickets-batchSize };
   await checkedAction({ ledger,enabled,report:note,label }, {
-    scope,before,expected,label,allowed,inspect,
-    counters:{ heroTickets:1 }, limits:{ heroTickets:limit },
-    accept:reply => Array.isArray(reply?.reward) && reply.reward.length > 0,
+    scope,before,expected,label:batchSize===1 ? label : label+' · '+batchSize+' 连',allowed,inspect,
+    counters:{ heroTickets:batchSize }, limits:{ heroTickets:limit },
+    accept:reply => Array.isArray(reply?.reward) && reply.reward.length > 0 && (batchSize===1 || reply.recruitData?.recruitTimes>=expected.times),
     matches:(target, after) => after.times >= target.times && after.tickets === target.tickets,
-    send:() => client.request(request,{ way:2 },'RecruitStartResponse',8000,{ beforeSend:() => !pending && allowed()
-      && !Object.values(ledger.keyRecords()).some(row => !row.confirmed && !row.expired && row.details?.scope === militaryScope) }),
+    send:() => client.request(request,{ way },'RecruitStartResponse',8000,{ beforeSend:() => !pending && allowed()
+      && !Object.values(ledger.keyRecords({ details:{scope:militaryScope}, unconfirmedOnly:true })).some(row => !row.confirmed && !row.expired && row.details?.scope === militaryScope) }),
   });
 }

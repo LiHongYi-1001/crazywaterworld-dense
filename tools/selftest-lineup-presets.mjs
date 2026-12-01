@@ -13,6 +13,7 @@ const selected = { presetId: 7, heroPositions: [{ heroId: '蜜雪', pos: { x: 5,
 const role = { playerId: '9007199254740995', worldId: '31' };
 const tables = {
   HeroCfg: [{ id: '兰博', name: '兰博', career: '坦克' }, { id: '蜜雪', name: '蜜雪儿', career: '射手' }, { id: '缺少', name: '未拥有英雄' }],
+  BuildingUnlockCfg: [1, 2, 3].map(index=>({ buildingId:index+'远征船', buildingType:'远征船' })),
   FormationHeroNumCfg: [{ mainlineStage: 0, heroNum: 2 }],
   FormationTypePositionCfg: [{ id: 1, index: 1, position: [4, 4] }, { id: 1, index: 2, position: [1, 5] },
     { id: 7, index: 1, position: [5, 1] }, { id: 8, index: 1, position: [2, 2] }],
@@ -44,20 +45,26 @@ const protocol = loadProtocol();
 function game(accountId) {
   return Object.assign(new EventEmitter(), {
     connected: true, connectionEpoch: 1, formation: structuredClone(original), saved: [], passedStage: 0,
-    beforeBattle: null, beforeFormation: null,
+    beforeBattle: null, beforeFormation: null, lineupReads:[],
     async request(name, body, response, timeout, options) {
       if (!this.connected) throw Error('连接已中断');
+      if (['GetFormationRequest','OnWaterRequest','AllHeroRequest'].includes(name)) this.lineupReads.push(name);
       if (name === 'GetFormationRequest') return { formation: structuredClone(this.formation) };
+      if (name === 'OnWaterRequest') {
+        if (this.failOnWater) throw Error('受控舰队读取失败');
+        return { building:[{buildingId:'1远征船',level:1,fleet:{formation:selected}}, {buildingId:'2远征船',level:1,fleet:{formation:null}}] };
+      }
       if (name === 'AllHeroRequest') return { heroes: [{ heroId: '兰博', level: 210, star: 25 }, { heroId: '蜜雪' }] };
       if (name === 'MyFormationPresetRequest') return { ids: [7] };
       if (name === 'AllPetRequest') return { pets: [{ uid: { low: 1, high: 2097152 }, petId: 'p', star: 2, level: 10 }] };
       if (name === 'SaveFormationRequest') {
-        assert(readLineupRuntime(accountId).pending, '游戏写入前必须保存恢复记录');
+        assert.equal(readLineupRuntime(accountId).pending, !this.directGameSave);
         await this.beforeFormation?.(body.formation);
         if (!options.beforeSend()) throw Object.assign(Error('发送前连接已变化'), { notSent: true });
         const wire = protocol[name].decode(protocol[name].encode(body).finish());
         this.formation = normalizeFormation(wire.formation, { allowEmpty: true });
         this.saved.push(this.formation);
+        if (this.dropDirectAck && this.directGameSave) throw Error('受控保存回执丢失');
         return {};
       }
       if (name === 'TrialRaidInfoRequest') return { raid: { raidId: 2, passedStage: this.passedStage } };
@@ -82,10 +89,13 @@ function game(accountId) {
 }
 
 saveStore({ activeId: 'a', accounts: ['a', 'b'].map(id => ({ id, label: id, url: 'ws://invalid.invalid', login: {}, automation: { enabled: false } })) });
+const { createAccountOwnership,GUEST_OWNER }=await import('../src/account-ownership.mjs');
+const ownership=createAccountOwnership(directory);
+for (const id of ['a','b']) ownership.bindLegacy(id,GUEST_OWNER);
 const app = createConsole({ port: 0, protocol });
 const root = await app.listen();
 async function request(route, body, account = 'a') {
-  const res = await fetch(root + '/api/' + route + '?account=' + account, {
+  const res = await fetch(root + '/api/' + route + (route.includes('?') ? '&' : '?') + 'account=' + account, {
     ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }), signal: AbortSignal.timeout(15000),
   });
   return { status: res.status, data: await res.json() };
@@ -111,6 +121,25 @@ try {
   const gameView = ok(await request('lineup-game'));
   assert.deepEqual(gameView.formation,original);
   assert.equal(gameView.targets[0].id,'shared');
+  client.lineupReads.length = 0;
+  const overview = ok(await request('lineup-game?view=overview'));
+  assert.deepEqual(client.lineupReads,['GetFormationRequest','OnWaterRequest','AllHeroRequest']);
+  assert.equal(overview.teams[0].signature,gameView.signature);
+  assert.deepEqual(overview.teams[1].formation,selected);
+  assert.equal(overview.teams[2].formation,null);
+  assert.equal(overview.teams[2].reason,undefined);
+  assert.equal(overview.teams[3].reason,'舰队尚未建造');
+  assert.equal(overview.preview.heroes.find(hero=>hero.heroId==='兰博').level,210);
+  assert.equal(overview.preview.heroes.find(hero=>hero.heroId==='兰博').star,25);
+  assert.match(overview.preview.pets[0].name,/声波海豚.*2星.*10级/);
+  assert.equal(ok(await request('lineup-presets?view=pets')).pets[0].uid,selected.petUid);
+  const fleetView = ok(await request('lineup-game?target='+encodeURIComponent('1远征船')));
+  assert.equal(overview.teams[1].signature,fleetView.signature);
+  client.failOnWater = true;
+  const partialOverview = ok(await request('lineup-game?view=overview'));
+  assert.deepEqual(partialOverview.teams[0].formation,original);
+  assert.ok(partialOverview.teams.slice(1).every(team=>team.reason==='舰队阵容暂未同步'));
+  client.failOnWater = false;
   assert.equal(client.saved.length,0);
   const staleGame = await request('lineup-presets/capture',{name:'过期游戏阵容',target:'shared',signature:'outdated',
     revision:empty.revision,baseRevision:empty.baseRevision});
@@ -204,6 +233,7 @@ try {
     assert.equal(res.status, 400);
     assert.match(res.data.error, /挑战阵容尚待恢复/);
   }
+  assert.equal((await request('lineup-game?view=overview')).status,400);
   assert.deepEqual(client.formation, selected);
   await recoverLineup(client, { accountId: 'a', role });
   const recovered = ok(await request('lineup-game')), beforeCapture=ok(await request('lineup-presets'));
@@ -212,6 +242,21 @@ try {
     revision:beforeCapture.revision,baseRevision:beforeCapture.baseRevision}));
   assert.deepEqual(captured.presets[0].formation,original);
   assert.equal(client.saved.length,writes,'另存为预设只写控制台设置');
+
+  const gameEditor = ok(await request('lineup-editor'));
+  const change = { confirm:true, previewKey:gameEditor.gamePreviewKey, formation:selected };
+  assert.equal((await request('lineup-game/save',{ ...change,confirm:false })).status,400);
+  assert.equal((await request('lineup-game/save',{ ...change,formation:{ ...selected,petUid:'888' } })).status,400);
+  client.formation = selected;
+  assert.match((await request('lineup-game/save',change)).data.error,/游戏阵容已变化/);
+  assert.equal(client.saved.length,writes);
+  client.formation = original;
+  client.directGameSave = client.dropDirectAck = true;
+  assert.equal(ok(await request('lineup-game/save',change)).label,'已保存游戏阵容');
+  assert.deepEqual(client.formation,selected);
+  assert.equal(client.saved.length,writes+1);
+  assert.equal((await request('lineup-game/save',change)).status,400);
+  assert.equal(ok(await request('lineup-presets')).revision,captured.revision);
 
   const isolated = game('runtime');
   const run = work => withTemporaryLineup(isolated, { accountId: 'runtime', role, formation: selected }, work);
@@ -232,7 +277,7 @@ try {
     () => assert.fail('授权变化后不得挑战')), /发送前连接已变化/);
   assert.deepEqual(isolated.formation, original);
   assert.equal(readLineupRuntime('runtime').pending, false);
-  console.log('阵容专项通过：旧设置、按账号保存、配装校验、主线与试炼入口、战后恢复、断线与外部修改。');
+  console.log('阵容专项通过：海兽与英雄资料、游戏编辑保存校验、预设隔离、挑战锁、战后恢复。');
 } finally {
   await app.close();
   const resolved = fs.realpathSync(directory);

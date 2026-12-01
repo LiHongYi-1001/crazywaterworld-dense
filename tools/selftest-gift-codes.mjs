@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import vm from 'node:vm';
 process.env.CW_DATA_DIR=fs.mkdtempSync(path.join(os.tmpdir(),'cw-gift-codes-'));
 const {startGiftCodes,startGiftCodeBatch,giftCodeStatus,giftCodeSummary,giftCodeCandidates,previewGiftCodeBatch,GIFT_LIMIT_WAIT_MS}=await import('../src/gift-codes.mjs');
@@ -37,8 +38,20 @@ assert(!giftCodeCandidates([],Date.parse(dated.expiresAt+'T23:59:59+08:00')+1000
 const knownExpired = giftCodeCatalog.rows.find(row=>row[2]&&row[2]<'2026-11-13')[0];
 assert(!catalog.candidates.some(row => row.code === knownExpired));
 
-const { createGiftCodeLibrary } = await import('../src/gift-code-library.mjs');
-const sourceArticle = '<h1>疯狂水世界礼包码</h1><p>一、兑换码</p><p>测试公共码（有效期至2026/12/1）</p><p>二、使用方式</p>';
+const { createGiftCodeLibrary,parseXiaomiGiftCodes } = await import('../src/gift-code-library.mjs');
+function xiaomiPage(lines, additional = []) {
+  const post = { viewpointId:'official-1',userInfo:{uuid:1672495402},createTime:Date.parse('2026-11-18T08:00:00+08:00'),
+    mixedContent:{horizontal:lines.map(content=>({verticalInRow:[{contentType:1,content}]}))} };
+  const state={gameId:62416703,game:{official:{viewpoints:{infos:[post]}}},communityGroup:[post,...additional]};
+  return '<script>window.__INITIAL_STATE__='+JSON.stringify(state)+';</script>';
+}
+const sourceArticle = xiaomiPage(['礼包码：测试公共码（有效期至2026/12/1）']);
+const sampleXiaomi = xiaomiPage(['3K7G8C※有效期至2026/11/30点击头像-礼包码-输入兑换','无关公告编号', '礼包码：','社区中文码'],
+  [{viewpointId:'reader',userInfo:{userId:777},createTime:Date.now(),content:'礼包码：玩家广告'}]);
+assert.deepEqual(parseXiaomiGiftCodes(sampleXiaomi).rows, [['3K7G8C','2026-11-18','2026-11-30'],['社区中文码','2026-11-18',null]]);
+assert.throws(()=>parseXiaomiGiftCodes(sampleXiaomi.replace('62416703','123')), /游戏或公告/);
+assert.throws(()=>parseXiaomiGiftCodes(xiaomiPage(['公告正文'])), /未找到/);
+assert.throws(()=>parseXiaomiGiftCodes('<html>读取失败</html>'), /小米社区/);
 const wikiCodes = [
   {code:'测试Wiki码',status:'valid',expires_at:'2026-11-19T08:01:00'},
   {code:'测试公共码',status:'valid'},
@@ -111,8 +124,7 @@ await library.close();
         return Response.json({codes:wiki.map(code=>({code,status:'valid'}))});
       }
       if (!articleOnline) { failedReads++; return new Response('',{status:503}); }
-      const content = article.map(code=>'<p>'+code+'</p>').join('');
-      return new Response('<h1>疯狂水世界</h1><p>一、兑换码</p>'+content+'<p>二、使用方式</p>');
+      return new Response(xiaomiPage(article.map(code=>'礼包码：'+code)));
     },
   });
   const current=make(), read=()=>current.view('用户甲',{includeHistory:true});
@@ -123,19 +135,21 @@ await library.close();
   assert.deepEqual(before.syncHistory,[]);
   assert.equal(row(before,'历史游侠码').firstSeenAt,null);
   assert.equal(row(before,'历史Wiki码').firstSeenAt,null);
+  assert.equal(before.sources[0].name,'小米游戏中心');
+  assert.equal(before.sources[0].lastSuccessAt,null,'旧来源时间不能算作小米公告已同步');
   assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),legacy,'读取旧文件不写迁移数据');
 
   assert.deepEqual(await Promise.all([current.refresh({daily:true}),current.refresh()]),[1,1],'两源同码只计一个新增，并发请求共用结果');
   const first = read(), firstStamp = new Date(time).toISOString();
   assert.equal(first.newCount,1);
   assert.deepEqual(first.syncHistory,[{
-    at:firstStamp,daily:true,addedCodes:['新同步码'],archivedCodes:['历史游侠码','历史Wiki码'],failedSources:[],
+    at:firstStamp,daily:true,addedCodes:['新同步码'],archivedCodes:['历史Wiki码'],failedSources:[],
   }]);
   assert.equal(first.historyRows[0].code,'新同步码');
   assert.equal(row(first,'新同步码').firstSeenAt,firstStamp);
   assert.equal(row(first,'历史游侠码').syncedAt,legacyAt);
   assert.equal(row(first,'历史Wiki码').state,'历史');
-  assert(!available(first,'历史游侠码')&&!available(first,'历史Wiki码'));
+  assert(available(first,'历史游侠码')&&!available(first,'历史Wiki码'),'替换渠道时保留最后一次成功的旧源快照');
   assert(available(first,'新同步码'));
 
   time+=60000;
@@ -192,12 +206,16 @@ await library.close();
   assert.equal(row(changed,'次日码').firstSeenAt,row(third,'次日码').firstSeenAt);
   assert.equal(row(changed,'历史游侠码').syncedAt,legacyAt);
 
+  article=['历史游侠码'];wiki=[];time+=60000;
+  assert.equal(await current.refresh(),0);
+  assert(available(read(),'次日码'),'公告滚出首页后，仍在有效期内的发行方礼包继续可用');
+
   time+=60000;
   articleOnline=wikiOnline=false;
   await assert.rejects(current.refresh(),/来源暂时不可用/);
   const failed=read();
   assert.deepEqual(failed.historyRows,changed.historyRows);
-  assert.deepEqual(failed.syncHistory[0].failedSources,['游侠网','疯狂水世界 Wiki']);
+  assert.deepEqual(failed.syncHistory[0].failedSources,['小米游戏中心','疯狂水世界 Wiki']);
   assert.deepEqual(failed.syncHistory[0].addedCodes,[]);
   assert.deepEqual(failed.syncHistory[0].archivedCodes,[]);
   await current.close();
@@ -433,6 +451,7 @@ const originalConnect=GameClient.prototype.connect;
 GameClient.prototype.connect=async function(){throw Error('离线模拟登录失败');};
 const {createConsole}=await import('../src/server.mjs');
 const {PAGE}=await import('../src/page.mjs');
+await bindConsoleFixtureGuests();
 const app=createConsole({port:0,giftCodeTimers:{now:()=>Date.parse('2026-11-19T07:00:00+08:00')},
   giftCodeFetch:async()=>new Response(sourceArticle)});await app.listen();
 try {

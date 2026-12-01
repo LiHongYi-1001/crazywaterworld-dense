@@ -8,7 +8,7 @@ function paintLoginRoles(root, roles, selected, disabled, onChange) {
   const available = new Set(roles.map(role => role.id));
   for (const id of selected) if (!available.has(id)) selected.delete(id);
   root.replaceChildren(...roles.map(role => {
-    const label = el('label','config-option');
+    const label = el('label','config-option login-role-option');
     const input = el('input');
     input.type = 'checkbox';
     input.disabled = disabled;

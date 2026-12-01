@@ -6,7 +6,7 @@ import { iconEntry, materialIcon } from './art.mjs';
 import { toNumber } from './client.mjs';
 import { displayMaterial } from './config.mjs';
 import { uidText } from './hero-equipment.mjs';
-import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { writeLedgerJson, readLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
 
 const stones = ['装备洗炼石', '红装备洗炼石', '锁定石'];
 const petStones = ['宠物洗炼石', '红宠物洗炼石', '锁定石'];
@@ -187,8 +187,8 @@ async function readPetAutoEntitlement(client, config) {
 
 function firstSeen(role, rows) {
   const file = path.join(dataDirectory(), 'gear-first-seen', digest(role) + '.json');
-  withFileLock(file, () => {
-    const seen = readJson(file, {});
+  withLedgerLock(file, () => {
+    const seen = readLedgerJson(file, {});
     const now = Date.now();
     let changed = false;
     for (const row of rows) {
@@ -196,7 +196,7 @@ function firstSeen(role, rows) {
       if (!positive(seen[key])) { seen[key] = now; changed = true; }
       row.firstSeen = seen[key];
     }
-    if (changed) atomicJson(file, seen);
+    if (changed) writeLedgerJson(file, seen);
   });
 }
 
@@ -396,7 +396,7 @@ export async function gearOperation(client, config, player, ledger, action, payl
     if (item.blocked) throw Error(item.blocked);
     const balances = await readBag(client,materials);
     if (!current() || !permit()) throw Error('本次洗炼已停止');
-    const previous = ledger.keyRecords()[key];
+    const previous = ledger.keyRecord(key);
     if (previous) {
       if (!previous.confirmed && !observed(previous.details, item, balances)) throw Error('前次操作待核对，请刷新查看游戏结果');
       if (!previous.confirmed) ledger.resolveKey(key, true, undefined, { expectedPendingId: previous.id });

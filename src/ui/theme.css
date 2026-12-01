@@ -151,14 +151,14 @@ header [data-tab] svg { width:16px; height:16px; stroke-width:1.7 }
 #chip-overview-body { display:grid; gap:6px; }
 .chip-mine-summary,.chip-mine-grid-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:2px 8px; }
 .chip-mine-summary { justify-content:flex-start; font-size:12px; }
-.chip-mine-fleets,.chip-mine-grids { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:6px; }
-.chip-mine-fleet,.chip-mine-grid { display:grid; align-content:start; gap:4px; min-width:0; border:1px solid var(--line); border-radius:5px; padding:5px 6px; }
-.chip-mine-fleet { gap:2px; }
-.chip-mine-fleet-actions { display:flex; flex-wrap:wrap; align-items:center; gap:3px 6px; margin-top:auto }
-.chip-mine-fleet-actions button { margin-inline-start:auto }
-.chip-mine-slots { display:grid; grid-template-columns:repeat(auto-fill,minmax(46px,1fr)); gap:3px; max-height:145px; overflow:auto; scrollbar-width:thin; }
-.chip-mine-slot { display:grid; place-items:center; min-width:0; font-size:11px; text-align:center; min-height:26px; border:1px solid var(--line); border-radius:4px; padding:1px 2px; }
-:root body button.chip-mine-slot { font-size:11px; padding:1px 2px; }
+.chip-mine-grids { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); align-items:start; gap:6px; }
+.chip-mine-grid { display:grid; align-content:start; gap:5px; min-width:0; border:1px solid var(--line); border-radius:5px; padding:6px; }
+.chip-mine-grid-heading > .dim,.chip-mine-grid-count { font-size:12px; }
+.chip-mine-grid-count { font-variant-numeric:tabular-nums; }
+.chip-mine-slots { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:3px; }
+.chip-mine-grid[data-quality="3"] .chip-mine-slots { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.chip-mine-slot { display:grid; place-items:center; min-width:0; font-size:11px; text-align:center; min-height:34px; border:1px solid var(--line); border-radius:4px; padding:1px 2px; }
+:root body button.chip-mine-slot { font-size:11px; min-height:34px; padding:1px 2px; }
 .chip-mine-slot[data-relation=self] { background:#e0efeb; color:#174851; }
 .chip-mine-slot[data-relation=ally] { background:#e7eff6; color:#234c63; }
 .chip-mine-slot[data-relation=other] { background:#f3ede2; color:#614b2e; }
@@ -170,6 +170,9 @@ header [data-tab] svg { width:16px; height:16px; stroke-width:1.7 }
 .chip-slot-detail { display:grid; gap:4px; border-top:1px solid var(--line); padding-top:4px; overflow-wrap:anywhere; }
 .chip-slot-detail button { justify-self:start; }
 .chip-mine-countdown { font-variant-numeric:tabular-nums; }
+@media(max-width:900px) { .chip-mine-grids { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(max-width:600px) { .chip-mine-grids { grid-template-columns:minmax(0,1fr); } }
+@media(pointer:coarse) { :root body button.chip-mine-slot { min-height:44px; } }
 @media(max-width:470px) { .chip-mine-controls { margin-inline-start:0; } }
 .world-journey { font-size:12px; font-variant-numeric:tabular-nums }
 .world-nearby-list { max-height:160px; overflow:auto; margin-top:6px }
@@ -371,9 +374,13 @@ body:has(#account-add-dialog[open]) { overflow:hidden }
 .login-channel-choice strong,.login-channel-choice small { display:block; }
 .login-channel-choice small { margin-top:2px; color:var(--muted); font-size:var(--control-font); font-weight:400; }
 #login-channel-step .bar, #login-capture-status .bar { margin-block:3px; gap:4px }
-.login-scan-view { display:grid; gap:8px }
+.login-scan-view { display:grid; grid-template-columns:minmax(0,1fr); gap:8px }
 .login-scan-view p { margin:0; overflow-wrap:anywhere }
 .login-scan-view .alipay-qr { margin-inline:auto }
+#account-add-dialog .login-role-option {
+  display:grid; grid-template-columns:auto minmax(0,1fr); align-items:start;
+}
+#account-add-dialog .login-role-option > input { inline-size:16px; block-size:16px; margin-block-start:2px }
 #login-phone fieldset { min-width:0; margin:4px 0; padding:4px 6px 6px; border:1px solid var(--line); border-radius:4px }
 #login-capture-status:not([hidden]) { margin-top:4px }
 @media (max-width:600px), (pointer:coarse) and (max-height:540px) {
@@ -395,7 +402,6 @@ body:has(#account-add-dialog[open]) { overflow:hidden }
   #account-add-dialog .login-channel-footer > button { width:100% }
   #account-add-dialog .login-action-row { display:flex; gap:6px }
   #account-add-dialog .login-action-row > button { flex:1 1 0; min-width:0; white-space:normal }
-  #account-add-dialog .login-methods > button { min-width:0; white-space:normal }
   #account-add-dialog .login-scan-view { gap:10px }
   #account-add-dialog .login-scan-view .alipay-qr {
     width:min(100%, clamp(156px, calc(var(--login-available-height) - 156px), 224px));
@@ -405,7 +411,7 @@ body:has(#account-add-dialog[open]) { overflow:hidden }
     border-color:var(--line);
     color:var(--ink);
   }
-  #account-add-dialog :is(input,select) { width:100%; min-width:0; font-size:16px }
+  #account-add-dialog :is(input:not([type=checkbox], [type=radio]),select) { width:100%; min-width:0; font-size:16px }
   #account-add-dialog #login-phone fieldset { margin-block:8px; padding:8px }
   #account-add-dialog :is(.login-phone-account,.login-phone-password,.login-phone-sms) { display:grid; gap:6px }
   #account-add-dialog .login-phone-account { grid-template-columns:minmax(0,1fr) }
@@ -413,6 +419,4 @@ body:has(#account-add-dialog[open]) { overflow:hidden }
   #account-add-dialog .login-phone-sms { grid-template-columns:repeat(2,minmax(0,1fr)); margin-block-start:10px }
   #account-add-dialog :is(.login-phone-password,.login-phone-sms) > label,
   #account-add-dialog .login-phone-sms > input { grid-column:1 / -1 }
-  #account-add-dialog #cap-box .qr { flex-direction:column; gap:8px }
-  #account-add-dialog #cap-box pre { max-width:100%; overflow:auto }
 }

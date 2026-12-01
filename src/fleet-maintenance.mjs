@@ -3,7 +3,7 @@ import {settleFleetSnapshot} from './fleet-settlement.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {rewardData} from './missing-rewards.mjs';
 import {treasureCheckWindow} from './treasure-loot.mjs';
-import {dispatchOrder,dispatchReservationReason,fleetRecordReason,reserveDispatch} from './fleet-availability.mjs';
+import {dispatchOrder,dispatchReservationReason,fleetRecordReason,readFleetOccupancyRecords,reserveDispatch} from './fleet-availability.mjs';
 const active=new WeakSet(),watchers=new WeakMap(),refused=new WeakMap();
 const valid=n=>Number.isSafeInteger(n)&&n>=0;
 const now=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
@@ -39,8 +39,12 @@ export function watchFleetMaintenance(client){
  client.on?.('message',({name,body})=>{if(name==='SCMyFleetUpdate'||name==='MyFleetsResponse')seedFleets(body?.fleets,true);if(name==='SCUpdateItem'||name==='AllItemResponse')seedItems(body?.items,true);});
  client.on?.('close',()=>watcher.clear());watchers.set(client,watcher);return watcher;
 }
-export async function readFleetMaintenance(client,player,settings,ledger){
-  const checkedAt=now(client),policies=maintenancePolicies(settings,checkedAt),snapshot={checkedAt,worldId:exactAutomationId(player?.worldId),playerId:exactAutomationId(player?.playerId),enabled:policies.length>0,fuel:null,pendingFuel:0,rows:[],reason:'',usage:ledger.snapshot(),keys:ledger.keyRecords()};
+function maintenanceRecords(snapshot,ledger){
+ return readFleetOccupancyRecords(ledger,snapshot.worldId,snapshot.rows.filter(row=>!row.condition).map(row=>row.id));
+}
+
+export async function readFleetMaintenance(client,player,settings,ledger,{readRecords=true}={}){
+  const checkedAt=now(client),policies=maintenancePolicies(settings,checkedAt),snapshot={checkedAt,worldId:exactAutomationId(player?.worldId),playerId:exactAutomationId(player?.playerId),enabled:policies.length>0,fuel:null,pendingFuel:0,rows:[],reason:'',usage:ledger.snapshot({includeFactoryTasks:false}),keys:{}};
  if(!policies.length)return snapshot;
   const ownId=snapshot.playerId;if(!snapshot.worldId||!ownId){snapshot.reason='角色或区服未同步';return snapshot;}
  const read=async(name,body={})=>rewardData(await client.request(name+'Request',body,name+'Response',8000));
@@ -62,7 +66,9 @@ export async function readFleetMaintenance(client,player,settings,ledger){
    row.cost=Math.ceil((fleet.maxDura-fleet.durability)*quote.unitRepairCost);row.seconds=Math.ceil((fleet.maxDura-fleet.durability)*quote.unitRepairTime);
    if(!valid(row.cost)||!row.cost)throw Error('费用无效');
   }catch{row.condition='普通维修报价未同步';row.state='unknown';}
- }return snapshot;
+  }
+  if(readRecords)snapshot.keys=maintenanceRecords(snapshot,ledger);
+  return snapshot;
 }
 function effectiveKeys(snapshot){
  const keys={...snapshot.keys};
@@ -94,22 +100,24 @@ export function planFleetMaintenance(snapshot,settings,client){
  }return result;
 }
 function reconcile(snapshot,ledger){
- if(!snapshot.reason)settleFleetSnapshot(ledger,{worldId:snapshot.worldId,playerId:snapshot.playerId,fleets:snapshot.rows.map(r=>r.fleet).filter(Boolean),now:snapshot.checkedAt,kinds:['cityDispatch','cityRepair','treasureRepair']});
+ if(snapshot.reason)return;
+ settleFleetSnapshot(ledger,{worldId:snapshot.worldId,playerId:snapshot.playerId,fleets:snapshot.rows.map(r=>r.fleet).filter(Boolean),now:snapshot.checkedAt,kinds:['cityDispatch','cityRepair','treasureRepair']});
+ snapshot.keys=maintenanceRecords(snapshot,ledger);
 }
 export async function runFleetMaintenance(client,player,{getSettings,ledger,enabled=()=>true,onStep,onView}={}){
  if(!enabled()||!fleetMaintenanceEnabled(getSettings?.(),now(client))||active.has(client))return null;
  active.add(client);const failures=refused.get(client)??new Map();refused.set(client,failures);
  const watch=watchFleetMaintenance(client);
  try{
-  const initial=await readFleetMaintenance(client,player,getSettings(),ledger);reconcile(initial,ledger);initial.keys=ledger.keyRecords();
+  const initial=await readFleetMaintenance(client,player,getSettings(),ledger,{readRecords:false});reconcile(initial,ledger);
   const plan=planFleetMaintenance(initial,getSettings(),client);watch.setMinimum(plan.minimumFuel);
   const selected=new Set(maintenancePolicies(getSettings(),now(client)).map(p=>p.buildingId));
   watch.hold(plan.reason?[...selected]:plan.rows.filter(r=>selected.has(r.id)&&!['full','busy'].includes(r.state)).map(r=>r.id));let remaining=initial.fuel;
   for(const proposed of plan.actions){
    if(!enabled()||!client.connected)break;
-   const settings=getSettings(),fresh=await readFleetMaintenance(client,player,settings,ledger);
+   const settings=getSettings(),fresh=await readFleetMaintenance(client,player,settings,ledger,{readRecords:false});
    if(fresh.reason){const row=plan.rows.find(r=>r.id===proposed.buildingId);row.condition=fresh.reason;row.state='unknown';continue;}
-   reconcile(fresh,ledger);fresh.keys=ledger.keyRecords();fresh.fuel=Math.min(fresh.fuel,remaining);
+   reconcile(fresh,ledger);fresh.fuel=Math.min(fresh.fuel,remaining);
    const reviewed=planFleetMaintenance(fresh,settings,client),step=reviewed.actions.find(a=>a.uniqueKey===proposed.uniqueKey&&a.cost===proposed.cost&&a.beforeDurability===proposed.beforeDurability);
    if(!step||settings!==getSettings()||!enabled()||!client.connected)continue;
    const signature=JSON.stringify([step.cost,fresh.fuel,step.beforeDurability,step.maxDura,step.policy]),failure=failures.get(step.uniqueKey),view=plan.rows.find(r=>r.id===step.buildingId);

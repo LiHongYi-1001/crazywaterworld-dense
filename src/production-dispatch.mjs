@@ -78,7 +78,7 @@ export function factoryPriorityDeferral(queue, targetId, rank, duration, lanes, 
   return selected ? { job:selected, fastProducts:[targetId], priorityShift:true } : null;
 }
 
-export function productionAdvice(survey, recipes, records, settings, timing, config, { preview = false, fastPlans = [] } = {}) {
+export function productionAdvice(survey, recipes, records, settings, timing, config, { preview = false, fastPlans = [], pendingPetMaterials } = {}) {
   if (!settings || survey.productionInputsKnown === false || survey.orderCheckError) return null;
   const priority = settings.factory.demandPriority;
   const refillRank = settings.factory.produce && settings.factory.demandFirst ? priority.indexOf('factory') : -1;
@@ -169,24 +169,47 @@ export function productionAdvice(survey, recipes, records, settings, timing, con
     for (const { id, num } of building.factory.finishedProducts ?? [])
       if (Number.isSafeInteger(num) && num > 0) (capacityReservations[id] ??= []).push({ quantity:num, until:Infinity });
   }
+  if (preview && pendingPetMaterials?.size) {
+    const inputs = [...orders.flatMap(order => order.requirements), ...modelRecipes.flatMap(recipe => recipe.inputs)];
+    const reasons = [...new Set(inputs.map(item => pendingPetMaterials.get(item.itemId)).filter(Boolean))];
+    if (reasons.length) return { status: 'incomplete', orders: [], timeline: [], canShowTiming: false, reasons,
+      unavailable: '候选用料仍待确认，暂缓计算综合工期' };
+  }
+  const effects = preview ? survey.productionTiming?.effects?.effects : null;
+  const rawCaps = Array.isArray(effects) ? effects.filter(row => row?.id === 16) : [];
+  const gatherableItemIds = preview ? (config?.tables?.ItemCfg?.data ?? []).filter(row => row.type === '原料').map(row => row.id) : [];
   const result = scheduleRankedProduction(survey, {snapshotTime:now, complete:true, orders, machines, recipes:modelRecipes, incoming, inventory,
-    capacityReservations, constructionBudget:survey.constructionBudget, stockCaps:Object.fromEntries(recipes.map(row => [row.itemId, survey.stockCap]))},
-    refillTarget,refillRank,{maxNodes:20000,maxMilliseconds:55});
+    capacityReservations, constructionBudget:survey.constructionBudget, stockCaps:Object.fromEntries(recipes.map(row => [row.itemId, survey.stockCap])),
+    gatherableItemIds, rawMaterialCap:preview && rawCaps.length === 1 ? rawCaps[0].value : null},
+    refillTarget,refillRank,{maxNodes:20000,maxMilliseconds:55,diagnoseOrders:preview});
   if (!preview) return {...result, notes, estimated:true};
   const stock = new Map([...survey.stock].map(([id, num]) => [id, Math.max(0, num - resourceReserve(settings,id))]));
   const completion = new Map(result.orderCompletions.map(order => [order.orderId, order]));
+  const blocks = new Map();
+  for (const row of [...result.blockedOrders, ...result.orderShortages]) {
+    if (!row.orderId) continue;
+    const issues = blocks.get(row.orderId) ?? [];
+    issues.push(row);
+    blocks.set(row.orderId,issues);
+  }
   const timeline = result.timeline.map(job => ({ ...job, timingSource: timingSources.get(JSON.stringify([job.itemId, job.machineId])) }));
   const canShowTiming = !hasUnverifiedQueueTime && timeline.every(job => ['observed', 'effects-estimate'].includes(job.timingSource));
-  return { ...result, timeline, notes, canShowTiming, estimated:true, orders: orders.map((order, index) => {
-    const { source, label } = eligible[index];
+  const shortages = new Map();
+  const ready = order => completion.get(order.id)?.completedAt === 0;
+  for (const order of [...orders.filter(ready), ...orders.filter(order => !ready(order))]) {
     const shortage = [];
     for (const item of order.requirements) {
       const available = stock.get(item.itemId) ?? 0;
       if (available < item.quantity) shortage.push({ itemId: item.itemId, quantity: item.quantity - available });
       stock.set(item.itemId, Math.max(0, available - item.quantity));
     }
+    shortages.set(order.id,shortage);
+  }
+  return { ...result, timeline, notes, canShowTiming, estimated:true, orders: orders.map((order, index) => {
+    const { source, label, order:resident } = eligible[index];
     const finish = completion.get(order.id);
-    return { id: order.id, source, label, priority: order.priority, shortage, completedAt: finish?.completedAt ?? null,
+    return { id: order.id, source, label, ...(resident?.orderKey ? { orderKey:resident.orderKey } : {}), priority: order.priority, shortage:shortages.get(order.id),
+      blocks:blocks.get(order.id) ?? [], completedAt: finish?.completedAt ?? null,
       ...(source === 'building' && finish ? { opens:finish.consumeOnCompletion } : {}) };
   }) };
 }

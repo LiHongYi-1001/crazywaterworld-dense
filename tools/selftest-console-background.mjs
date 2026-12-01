@@ -1,5 +1,6 @@
 // 后台挂机与网页日志订阅解耦：真实 HTTP/SSE 和 runLoop，全部游戏请求均为离线假客户端。
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -58,6 +59,7 @@ let sinkThrows = false;
 let sinkRejects = false;
 let sinkFailures = 0;
 const retries = new Map();
+await bindConsoleFixtureGuests();
 const app = createConsole({ port: 0, reconnectTimers: {
   random: () => 0,
   setTimer(fn, delay) { const timer = Symbol(); retries.set(timer, { fn, delay }); return timer; },
@@ -371,7 +373,7 @@ try {
   async function setMainline() {
     const saved = setRecovery(true);
     const settings = saved.settings;
-    settings.mainlineAuto = { enabled: true, maxFailures: 2 };
+    settings.mainlineAuto = { enabled: true, maxFailures: 2, oncePerDay:false };
     const result = await post('/api/settings', { settings, revision: saved.revision });
     assert.deepEqual(result.settings.mainlineAuto, settings.mainlineAuto);
     return result.revision;
@@ -423,7 +425,7 @@ try {
     assert.equal(attempts, 1);
     assert.equal(session().loop.mainline.halted, true);
     assert.equal(session().loop.mainline.failures, 0);
-    assert.match(session().loop.mainline.reason, /战果未确认/);
+    assert.match(session().loop.mainline.reason, /挑战结果待确认.*未重复出战/);
     await post('/api/loop/stop');
     await waitFor(() => !session().loop.running, '结束隔离挂机');
   });
@@ -489,18 +491,23 @@ try {
 
   await test('关闭控制台会断开网页事件流、在途请求和异服短连接', async () => {
     const client = session().client;
-    const request = client.request;
-    let finishRead;
+    const request = client.request, stop = client.stop;
+    let rejectRead;
     let worldStopped = false;
     session().worldClient = { stop() { worldStopped = true; } };
     client.request = function (name, ...args) {
-      if (name === 'AllResourceRequest') return new Promise(resolve => { finishRead = resolve; });
+      if (name === 'AllResourceRequest') return new Promise((_, reject) => { rejectRead = reject; });
       return request.call(this, name, ...args);
+    };
+    client.stop = function (...args) {
+      // 真实 GameClient.stop 会释放在途的协议读取。
+      rejectRead?.(Error('client stopped'));
+      return stop.apply(this, args);
     };
     const pending = fetch(root + '/api/overview?account=background', { signal: AbortSignal.timeout(5000) })
       .then(() => false, () => true);
     try {
-      await waitFor(() => finishRead, '总览请求仍在读取');
+      await waitFor(() => rejectRead, '总览请求仍在读取');
       const closing = app.close().then(() => { closed = true; return true; });
       assert.equal(await Promise.race([closing, sleep(1500, false)]), true, '关闭不等待未完成的网页请求');
       assert.equal(await pending, true);
@@ -508,8 +515,9 @@ try {
       assert.equal(worldStopped, true);
       assert.equal(connected.size, 0);
     } finally {
-      finishRead?.({});
+      rejectRead?.(Error('隔离测试结束'));
       client.request = request;
+      client.stop = stop;
     }
   });
 } finally {

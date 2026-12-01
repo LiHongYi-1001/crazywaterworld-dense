@@ -4,18 +4,20 @@ import { DATA_DIR } from './accounts.mjs';
 import { beijingDay } from './automation-settings.mjs';
 import { giftCodeCatalog } from './gift-code-catalog.mjs';
 import { parseCodes } from './gift-codes.mjs';
-import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { writeLedgerJson as atomicJson, readLedgerJson as readJson, withLedgerLock as withFileLock } from './business-ledger-store.mjs';
 
-const SOURCE = 'https://m.ali213.net/news/gl2602/1747967.html';
+const XIAOMI_GAME = '62416703';
+const XIAOMI_PUBLISHER = '1672495402';
+const SOURCE = 'https://game.xiaomi.com/gamePost/' + XIAOMI_GAME;
+const LEGACY_SOURCE = 'https://m.ali213.net/news/gl2602/1747967.html';
 const WIKI = 'https://fkssj.game-wiki.cn/api/public/codes';
 const publicSources = [
-  { name:'游侠网', url:SOURCE, parse:parseGiftCodeArticle },
+  { name:'小米游戏中心', url:SOURCE, parse:parseXiaomiGiftCodes, key:'xiaomi' },
   { name:'疯狂水世界 Wiki', url:WIKI, parse:parseGiftCodeWiki, key:'wiki' },
 ];
-const channelState = (saved, source) => source.key ? saved[source.key] ?? {} : saved;
+const channelState = (saved, source) => saved[source.key] ?? {};
 function updateChannel(saved, source, update) {
-  if (source.key) return { ...saved, [source.key]:{ ...channelState(saved, source), ...update } };
-  return { ...saved, ...update };
+  return { ...saved, [source.key]:{ ...channelState(saved, source), ...update } };
 }
 function historyEntries(state, key, time) {
   if (key === 'wiki') {
@@ -25,7 +27,7 @@ function historyEntries(state, key, time) {
       syncedAt:state.lastSyncedAt ?? day,
     }));
   }
-  return state.rows.map(([code, collectedAt, expiresAt]) => ({
+  return (state.rows ?? []).map(([code, collectedAt, expiresAt]) => ({
     code, collectedAt, expiresAt:expiresAt ?? null, syncedAt:state.lastSyncedAt ?? collectedAt,
   }));
 }
@@ -33,6 +35,7 @@ function historyEntries(state, key, time) {
 function publicCodeSnapshot(saved, time) {
   const entries = new Map();
   const lists = [
+    historyEntries(saved.xiaomi ?? {rows:[]}, 'xiaomi', time),
     historyEntries(saved, null, time),
     historyEntries({ ...giftCodeCatalog, lastSyncedAt:giftCodeCatalog.updatedAt }, null, time),
     historyEntries(saved.wiki ?? {}, 'wiki', time),
@@ -97,34 +100,44 @@ const HOUR = 3600_000;
 const MAX_SOURCE_BYTES = 1024 * 1024;
 const hourlyTime = time => Math.floor(time / HOUR) * HOUR;
 
-export function parseGiftCodeArticle(html, time) {
-  const text = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<(?:br\b[^>]*|\/p|\/div|\/li|\/h[1-6])>/gi, '\n')
-    .replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ');
-  const start = /一[、.．]\s*兑换码/.exec(text);
-  const end = /二[、.．]\s*使用方式/.exec(text);
-  if (!text.includes('疯狂水世界') || !start || !end || end.index <= start.index) {
-    throw Error('礼包码来源页面格式已变化');
+export function parseXiaomiGiftCodes(html) {
+  const match = /<script\b[^>]*>\s*window\.__INITIAL_STATE__\s*=\s*([\s\S]*?)\s*<\/script>/i.exec(html);
+  let page;
+  try { page = JSON.parse(match?.[1].trim().replace(/;$/, '')); }
+  catch { throw Error('礼包码来源缺少小米社区公告数据'); }
+  const featured = page?.game?.official?.viewpoints?.infos;
+  if (String(page?.gameId) !== XIAOMI_GAME || !Array.isArray(featured)) throw Error('礼包码来源的游戏或公告列表未确认');
+  const posts = new Map();
+  for (const post of [...featured, ...(Array.isArray(page.communityGroup) ? page.communityGroup : [])]) {
+    if (String(post?.userInfo?.uuid ?? post?.userInfo?.userId) !== XIAOMI_PUBLISHER || !post.viewpointId) continue;
+    const previous = posts.get(post.viewpointId);
+    if (!previous || post.updateTime > previous.updateTime) posts.set(post.viewpointId, post);
   }
-  const updated = /更新时间[：:]\s*(\d{4}-\d{2}-\d{2})(?:[ \t]+(\d{2}:\d{2}:\d{2}))?/.exec(text);
-  const published = updated ? Date.parse(updated[1] + 'T' + (updated[2] || '00:00:00') + '+08:00') : NaN;
-  const updatedAt = new Date(Number.isFinite(published) ? published : time).toISOString();
-  const collectedAt = beijingDay(Number.isFinite(published) ? published : time);
   const rows = new Map();
-  for (const line of text.slice(start.index + start[0].length, end.index).split(/\r?\n/)) {
-    const value = line.trim();
-    if (!value || /兑换码[：:]$/.test(value)) continue;
-    const match = /^([\p{L}\p{N}_-]{1,128})\s*(?:[（(]有效期至\s*(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})[）)])?$/u.exec(value);
-    if (!match) throw Error('礼包码来源出现无法识别的条目');
-    const expiresAt = match[2] ? `${match[2]}-${match[3].padStart(2, '0')}-${match[4].padStart(2, '0')}` : null;
-    if (expiresAt) {
-      const date = new Date(expiresAt + 'T00:00:00Z');
-      if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== expiresAt) throw Error('礼包码来源的有效期格式异常');
+  let updatedAt = 0;
+  for (const post of [...posts.values()].sort((a,b) => a.createTime - b.createTime)) {
+    if (!Number.isSafeInteger(post.createTime) || post.createTime <= 0) continue;
+    const blocks = post.mixedContent?.horizontal ?? [];
+    const paragraphs = blocks.flatMap(block => (block.verticalInRow ?? []).filter(cell => cell.contentType === 1).map(cell => cell.content));
+    const lines = [post.content, ...paragraphs].filter(value => typeof value === 'string').join('\n')
+      .replace(/[※＊*（( \t]*有效期(?=至|截止)/g, '\n有效期').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const collected = beijingDay(post.createTime);
+    for (let i = 0; i < lines.length; i++) {
+      const labeled = /^(?:【(?:礼包码|兑换码|福利码)】\s*[：:]?|(?:礼包码|兑换码|福利码)\s*[：:])\s*(.*)$/u.exec(lines[i]);
+      const code = labeled ? labeled[1] || lines[i + 1] : lines[i];
+      const following = lines[i + (labeled && !labeled[1] ? 2 : 1)] ?? '';
+      const expiry = /^有效期(?:至|截止[至到]?)\s*[：:]?\s*(\d{4})[年\/-](\d{1,2})[月\/-](\d{1,2})(?!\d)/u.exec(following);
+      if (!code || !/^[\p{L}\p{N}_-]{1,128}$/u.test(code)) continue;
+      if (!labeled && !(expiry && /^[a-zA-Z0-9_-]{4,128}$/.test(code) && /礼包码|输入兑换/.test(following+' '+(lines[i+2]??'')))) continue;
+      if (following.startsWith('有效期') && !expiry) throw Error('礼包码来源的有效期格式异常');
+      const end = expiry ? `${expiry[1]}-${expiry[2].padStart(2,'0')}-${expiry[3].padStart(2,'0')}` : null;
+      if (end) wikiTime(end, true);
+      rows.set(code, [code, rows.get(code)?.[1] ?? collected, end ?? rows.get(code)?.[2] ?? null]);
+      updatedAt = Math.max(updatedAt, post.createTime, Number.isSafeInteger(post.updateTime) ? post.updateTime : 0);
     }
-    rows.set(match[1], [match[1], collectedAt, expiresAt ?? rows.get(match[1])?.[2] ?? null]);
   }
-  if (!rows.size) throw Error('来源页面没有礼包码条目');
-  return { updatedAt, rows:[...rows.values()] };
+  if (!rows.size) throw Error('来源页面未找到发行方公布的礼包码');
+  return { updatedAt:new Date(updatedAt).toISOString(), rows:[...rows.values()] };
 }
 
 function wikiTime(value, endOfDay = false) {
@@ -180,12 +193,14 @@ export function createGiftCodeLibrary({ directory = DATA_DIR, fetcher = fetch, n
   function view(owner, { includeHistory = false } = {}) {
     const saved = savedPublic();
     const manual = readJson(manualFile(owner), []);
-    const rows = new Map(saved.rows.map(([code, collectedAt, expiresAt]) =>
-      [code, [code, collectedAt, expiresAt, false, saved.lastSyncedAt ?? collectedAt]]));
-    for (const [code, collectedAt, expiresAt] of giftCodeCatalog.rows) {
-      const known = rows.get(code);
-      if (!known) rows.set(code, [code, collectedAt, expiresAt, false, giftCodeCatalog.updatedAt]);
-      else if (!known[2] && expiresAt) known[2] = expiresAt;
+    const rows = new Map();
+    // 旧渠道最后一次成功快照仍可查用，以原时间和有效期展示。
+    for (const snapshot of [saved.xiaomi, saved, giftCodeCatalog]) {
+      for (const [code, collectedAt, expiresAt] of snapshot?.rows ?? []) {
+        const known = rows.get(code);
+        if (!known) rows.set(code,[code,collectedAt,expiresAt,false,snapshot.lastSyncedAt ?? snapshot.updatedAt ?? collectedAt]);
+        else if (!known[2] && expiresAt) known[2] = expiresAt;
+      }
     }
     const time = now();
     const wikiDay = beijingDay(Date.parse(saved.wiki?.updatedAt) || time);
@@ -211,8 +226,8 @@ export function createGiftCodeLibrary({ directory = DATA_DIR, fetcher = fetch, n
         lastSuccessAt:state.lastSyncedAt ?? null, lastError:state.lastError ?? '' };
     });
     const currentRows = [...manualRows, ...rows.values()];
-    return { source:saved.lastSyncedAt ? SOURCE : giftCodeCatalog.source,
-      updatedAt:[saved.updatedAt ?? giftCodeCatalog.updatedAt, saved.wiki?.updatedAt].filter(Boolean).sort().at(-1),
+    return { source:saved.xiaomi?.lastSyncedAt ? SOURCE : saved.lastSyncedAt ? LEGACY_SOURCE : giftCodeCatalog.source,
+      updatedAt:[saved.updatedAt ?? giftCodeCatalog.updatedAt, saved.xiaomi?.updatedAt, saved.wiki?.updatedAt].filter(Boolean).sort().at(-1),
       lastSyncedAt:sources.map(row => row.lastSuccessAt).filter(Boolean).sort().at(-1) ?? null,
       lastError:sources.filter(row => row.lastError).map(row => row.name + ' · ' + row.lastError).join(' / '),
       sources, rows:currentRows, ...(includeHistory ? libraryHistoryView(saved, currentRows, time) : {}) };
@@ -263,7 +278,15 @@ export function createGiftCodeLibrary({ directory = DATA_DIR, fetcher = fetch, n
         const applied = results.filter(({ source }) => channelState(saved, source).attempt === attempt);
         if (!applied.length) return { addedCodes:[], failures:[], succeeded:false };
         let next = saved;
-        for (const { source, update } of applied) next = updateChannel(next, source, update);
+        for (const { source, update } of applied) {
+          if (source.key === 'xiaomi' && update.rows) {
+            // 公告页只列近期帖子，已公布且仍在有效期内的码继续可用。
+            const published = new Set(update.rows.map(([code])=>code));
+            const today = beijingDay(now());
+            const retained = (channelState(saved,source).rows ?? []).filter(([code,,end])=>end && end>=today && !published.has(code));
+            next = updateChannel(next, source, {...update,rows:[...update.rows,...retained]});
+          } else next = updateChannel(next, source, update);
+        }
         const failures = applied.filter(({ update }) => update.lastError);
         const succeeded = failures.length < applied.length;
         const completedAt = now();

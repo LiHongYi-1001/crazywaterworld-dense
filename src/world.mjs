@@ -27,6 +27,7 @@ import { baseMaterialLedger, executeBaseMaterialSpend, reconcileBaseMaterialSpen
 import { factoryProductionSnapshot, readSpendState, usesNativeProduction } from './spend-evidence.mjs';
 import { createProductionTiming, readProductionHeroes, watchProductionTimings } from './production-timing.mjs';
 import { activeFactoryRefills, factoryPriorityDeferral, factoryQueueDeferral, fastProduction, knownProductionTime, productionAdvice } from './production-dispatch.mjs';
+import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 import { createInventoryReservations, readInventoryReservations, readyStockFirst } from './inventory-reservations.mjs';
 import { resourceFieldFleetIdle } from './fleet-settlement.mjs';
 import { activityProductionEnabled } from './activity-automation.mjs';
@@ -176,7 +177,7 @@ function rememberResidentOrders(session, orders) {
   }
   session.refreshPending=new Set();
   if(session.manualRefresh){const {ledger,identity}=session.manualRefresh;
-    for(const[key,record]of Object.entries(ledger.keyRecords())){
+    for(const[key,record]of Object.entries(ledger.keyRecords({kinds:['manualOrderRefresh'],details:{identity}}))){
       const detail=record.details;if(detail?.kind!=='manualOrderRefresh'||detail.identity!==identity)continue;
       const row=session.get(detail.index);if(!row||!keys.has(detail.index))continue;
       if(row.signature!==detail.signature){if(!record.confirmed)ledger.resolveKey(key,true);ledger.releaseCompletedKey(key);}
@@ -205,11 +206,11 @@ export function inventoryStockRows(survey, config) {
   }).sort((a,b)=>b.num-a.num);
 }
 
-async function readWorldReply(client, protocol, name, timeout) {
+async function readWorldReply(client, protocol, name, timeout, replies) {
   const responseName = name.slice(0, -7) + 'Response';
   if (!protocol[name] || !protocol[responseName]) return null;
   try {
-    const raw = await client.request(name, {}, responseName, timeout);
+    const raw = replies && Object.hasOwn(replies, name) ? replies[name] : await client.request(name, {}, responseName, timeout);
     const value = normalize(raw);
     if (name === 'OnWaterRequest') for (const [index, building] of (value.building ?? []).entries()) {
       if (building.petServe) building.petServe.petUid = exactAutomationId(raw.building[index].petServe?.petUid);
@@ -246,12 +247,12 @@ export async function surveyInventory(client, protocol, { config, player, timeou
 }
 
 export async function surveyWorld(client, protocol, { config = null, player = null, includeWeekOrder = true, includeCargo = false,
-  ordersOnly = false, view = 'full', timeout = 8000 } = {}) {
+  ordersOnly = false, view = 'full', timeout = 8000, replies } = {}) {
   const baseView = view === 'base', orderView = view === 'orders';
   const fullView = view === 'full' && !ordersOnly;
   const productionView = !ordersOnly && (fullView || view === 'production');
   const timings = config && productionView ? watchProductionTimings(client, config) : null;
-  const get = name => readWorldReply(client,protocol,name,timeout);
+  const get = name => readWorldReply(client,protocol,name,timeout,replies);
   if (baseView) { includeWeekOrder = false; includeCargo = false; }
   const orderSession = baseView ? null : trackResidentOrders(client);
   const water = await get('OnWaterRequest');
@@ -476,6 +477,7 @@ export function planWorld(survey, {
   factoryDemandKnown = true,
   reservationSettings = settings,
   jointPreview = false,
+  pendingPetMaterials,
   orderDecisionsOnly = false,
 } = {}) {
   const { now, have } = survey;
@@ -1069,10 +1071,12 @@ export function planWorld(survey, {
   };
   const orderLabel = record => record.order ? `${record.order.workerName}（居民 ${record.order.index}）`
     : record.buildingId || (record.cargoIndex != null ? `贸易港 ${record.cargoIndex} 号船` : demandSourceNames.get(record.source));
-  const jointRecords = jointPreview ? productionRecords.map(record => ({ ...record, label: orderLabel(record) })) : productionRecords;
+  const readyResidents = jointPreview ? survey.orders.filter((_,index) => orderDecisions[index]?.status === 'ready')
+    .map(order => ({source:'resident',order,requirements:order.requirements})) : [];
+  const jointRecords = jointPreview ? [...readyResidents,...productionRecords].map(record => ({ ...record, label: orderLabel(record) })) : productionRecords;
   const upgradesAtJoint = upgradeCount;
   const joint = enabled('startProduce') && demandKnown
-    ? productionAdvice(jointSurvey(), produceRows, jointRecords, settings, timing, config, { preview: jointPreview }) : null;
+    ? productionAdvice(jointSurvey(), produceRows, jointRecords, settings, timing, config, { preview: jointPreview, pendingPetMaterials }) : null;
   const jointRank = (building, id) => joint?.timeline?.findIndex(job => job.machineId.startsWith(building.buildingId + ':') && job.itemId === id) ?? -1;
   const productionBuildings = settings && enabled('startProduce') && survey.productionInputsKnown !== false
     ? survey.factories.filter(b => !blockedFactory(b) && b.level > 0
@@ -1140,7 +1144,7 @@ export function planWorld(survey, {
     const quick = id => settings?.factory.keepStock > 0 && fast(id);
     const deferredFor = id => deferrals.find(row => row.confirmed && row.buildingId === b.buildingId
       && row.productId === id && !restoring.has(row.key));
-    const firstDemand = joint?.timeline?.filter(job => job.machineId.startsWith(b.buildingId + ':'))
+    const firstDemand = joint?.timeline?.filter(job => job.kind === 'production' && job.machineId.startsWith(b.buildingId + ':'))
       .sort((a,b) => a.start - b.start)[0];
     const scheduledRefills = new Set(joint?.timeline?.filter(job => job.kind === 'restock' && job.machineId.startsWith(b.buildingId + ':'))
       .map(job => job.itemId));
@@ -1608,7 +1612,7 @@ export function planWorld(survey, {
   const fastPlans = jointPreview ? actions.filter(step => step.request === 'StartFactoryProduceRequest'
     && fastProduction({seconds:step.productionSeconds, source:step.timingSource})) : [];
   const finalJoint = jointPreview && joint && (fastPlans.length || upgradeCount !== upgradesAtJoint)
-    ? productionAdvice(jointSurvey(), produceRows, jointRecords, settings, timing, config, { preview:true, fastPlans }) : joint;
+    ? productionAdvice(jointSurvey(), produceRows, jointRecords, settings, timing, config, { preview:true, fastPlans, pendingPetMaterials }) : joint;
   const stockPriority = jointPreview ? settings?.factory.demandPriority.indexOf('factory') ?? -1 : -1;
   const jointProduction = jointPreview ? { ...finalJoint, snapshotTime: survey.serverNow ?? now,
     queueDeferrals:queueDeferrals.map(row => ({ ...row, name:name(row.productId) })),
@@ -1827,6 +1831,15 @@ export function stepKey(step) {
 const lastOrderSent = new WeakMap();
 const nativeTargetChecks = new WeakMap();
 
+export async function reconcileNativeTargets(client,survey) {
+  if (!(survey.autoProduceForever || survey.autoProduceEndTime>survey.serverNow)) return;
+  const journal = sceneVerification(client,'nativeFactoryTarget');
+  for (const row of journal?.pending() ?? []) {
+    if (survey.factories.some(b=>b.buildingId===row.buildingId&&b.factory?.autoProductId===row.productId))
+      await journal.transition(row,'confirmed',{source:'工厂自动目标回读'});
+  }
+}
+
 // A collection request alone is not proof that the stock increased. Check the
 // actual reward before spending another set of reads on affected resident slots.
 export function orderSlotsAfterHarvest(plan, results, attempted) {
@@ -2043,7 +2056,7 @@ async function runFactoryBatch(client, steps, { ledger, protocol, config, player
   const results = [], attempted = [];
   let ticket, combined;
   const getDetails = () => {
-    const record = ledger.keyRecords()[ticket.spendKey];
+    const record = ledger.keyRecord(ticket.spendKey);
     if (record?.id !== ticket.id || record.confirmed) throw new AutomationSkip('排产占用记录已变化');
     return record.details;
   };
@@ -2210,7 +2223,7 @@ export async function runWorld(client, protocol, plan, {
     refill.worldId === exactAutomationId(player?.worldId) && refill.playerId === exactAutomationId(player?.playerId) &&
     refill.policy === JSON.stringify((getSettings?.() ?? settings)?.factory?.refillRules ?? [])) {
     const key = 'factory-refill:' + refill.worldId + ':' + refill.playerId;
-    const existing = settlement.keyRecords()[key];
+    const existing = settlement.keyRecord(key);
     if (existing) {
       if (JSON.stringify(existing.details) !== JSON.stringify(refill)) settlement.updateKeyDetails(key,refill);
     } else if (refill.active.length) {
@@ -2291,7 +2304,7 @@ export async function runWorld(client, protocol, plan, {
     else {
       let ticket = null, prepared = false, dispatched = false;
       let actual = step;
-      let nativeCheckStarted = false;
+      let nativeCheckStarted = false, nativeJournal, nativeTicket;
       let slotAttempt, speedWater;
       const serverNow = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
       const activeGuard = step.manualCheck ? manualGuard : {
@@ -2403,6 +2416,12 @@ export async function runWorld(client, protocol, plan, {
             || !(water.autoProduceForever || water.autoProduceEndTime > (Date.now()+(client.serverClockOffsetMs||0))/1000)) {
             throw new AutomationSkip('原生自动生产状态已变化，等待下轮重算');
           }
+          nativeJournal = sceneVerification(client,'nativeFactoryTarget',step.body.buildingId);
+          const saved = nativeJournal?.pending()[0];
+          if (saved) {
+            if (factory.autoProductId!==saved.productId) throw new AutomationSkip('前次原生生产目标调整待确认');
+            await nativeJournal.transition(saved,'confirmed',{source:'工厂自动目标回读'});
+          }
           if (factory.autoProductId === step.body.productId) continue;
           if (factory.autoProductId !== step.previousProduct) throw new AutomationSkip('自动生产目标已变化，等待下轮重算');
           const checks = nativeTargetChecks.get(client) ?? new Map(); nativeTargetChecks.set(client,checks);
@@ -2509,13 +2528,17 @@ export async function runWorld(client, protocol, plan, {
           entry = { step: actual, ok: true, body };
         } else {
           // 没有配套 Response：静默即成功，回包是 PromptResponse 就是被拒。
+          if (nativeJournal) nativeTicket = await nativeJournal.prepare({request:step.request,label:step.label,
+            buildingId:step.body.buildingId,productId:step.body.productId,previousProduct:step.previousProduct});
           dispatched = true;
           const sent = await client.sendWatch(step.request, actual.body, { window, beforeSend });
           if (slotAttempt) slotAttempt.attempts.set(slotAttempt.key, slotAttempt.head);
           entry = { step:actual, ok: true, sent };
           if (step.request === 'SetFactoryAutoProduceRequest') {
+            await nativeJournal?.transition(nativeTicket,'sent');
             const water = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
             const confirmed = water.building?.find(b => b.buildingId === step.body.buildingId)?.factory?.autoProductId === step.body.productId;
+            await nativeJournal?.transition(nativeTicket,confirmed?'confirmed':'unknown',{source:confirmed?'工厂自动目标回读':'自动目标尚未确认'});
             nativeTargetChecks.get(client).set(step.body.buildingId,{until:Date.now()+(confirmed?60000:300000),pending:!confirmed});
             entry = {step,ok:confirmed,status:confirmed?'confirmed':'unknown',reason:confirmed?'已回读确认自动生产目标；本次未逐项核对原队列':'目标切换结果待确认，暂不重复提交'};
           }
@@ -2523,6 +2546,11 @@ export async function runWorld(client, protocol, plan, {
         await activeGuard.after(actual, ticket, entry);
       } catch (error) {
         if (prepared && !dispatched) await activeGuard.cancel(actual, ticket);
+        if (nativeTicket) {
+          const certain = !dispatched || conclusivelyUnsent(error,step.request);
+          await nativeJournal.transition(nativeTicket,certain?(error.prompt?'rejected':'canceled'):'unknown',
+            {source:certain?'明确未执行':'原生生产回读未完成'}).catch(()=>{});
+        }
         const collectionChanged = error.notSent && filterCollectionStep(actual, collectionRule, config) !== actual;
         entry = { step: actual, ok: false, ...(error.code === 'AUTOMATION_SKIP' || collectionChanged ? { skipped: true } : {}),
           error: collectionChanged ? '自动领取名单已变化，本轮等待重新计算' : error.message };

@@ -1,5 +1,6 @@
 // 使用隔离目录和虚构账号验证，不登录真实游戏。
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { commentsFixture } from './fixtures/console-comments.mjs';
@@ -132,19 +133,29 @@ await check('个人求助读取失败显示未知，未知领取和暂停不重�
 
 fs.writeFileSync(path.join(process.env.CW_DATA_DIR, 'accounts.json'), JSON.stringify({ version: 1, activeId: 'a', accounts: ['a', 'b'].map(id => ({ id, label: '隔离验证' + id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: true } })) }));
 const { createConsole } = await import('../src/server.mjs');
+await bindConsoleFixtureGuests();
 const app = createConsole({ port: 0 }); await app.listen();
 const base = 'http://127.0.0.1:' + app.server.address().port;
 const request = async (route, account = 'a', body) => {
   const res = await fetch(base + '/api/' + route + (route.includes('?') ? '&' : '?') + 'account=' + account, { method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined });
   return { status: res.status, data: await res.json() };
 };
-const streamText = async (account, headers) => {
-  const response = await fetch(base + '/api/events?account=' + account, { headers });
+const streamText = async (account, headers, complete = text => !!text) => {
+  const response = await fetch(base + '/api/events?account=' + account, { headers, signal:AbortSignal.timeout(5000) });
   const reader = response.body.getReader();
-  try { return new TextDecoder().decode((await reader.read()).value); } finally { await reader.cancel(); }
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (!complete(text)) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream:true });
+    }
+    return text;
+  } finally { await reader.cancel(); }
 };
 try {
-  await check('导入原格式备份仅追加账号，重复导入保留本机账号和当前账号', async () => {
+  await check('原格式备份先暂存新角色，重复导入保留本机账号和当前账号', async () => {
     const file = path.join(process.env.CW_DATA_DIR, 'accounts.json');
     const before = JSON.parse(fs.readFileSync(file, 'utf8'));
     const imported = id => ({
@@ -173,17 +184,17 @@ try {
     assert.deepEqual(await added.json(), { added: 1, skipped: 2 });
     const after = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.equal(after.activeId, before.activeId);
-    assert.deepEqual(after.accounts.slice(0, 2), before.accounts);
-    assert.deepEqual(after.accounts[2].login, backup.accounts[1].login);
-    assert.deepEqual(after.accounts[2].automation, { enabled: false, paused: true, everySeconds: 150, tasks: { mail: false } });
+    assert.deepEqual(after.accounts, before.accounts);
+    assert.equal(after.pendingImports.length, 1);
+    assert.equal(after.pendingImports[0].account.id, 'c');
+    assert.doesNotMatch(JSON.stringify(after), /offline-token|offline-sign/);
     const listing = await request('accounts');
-    const entry = listing.data.accounts.find(account => account.id === 'c');
-    assert(entry.status.paused && !entry.status.connected && !entry.status.looping);
+    assert.equal(listing.data.accounts.length, 2);
+    assert.deepEqual(listing.data.pendingAccounts, [{ id: after.pendingImports[0].id, label: '离线备份' }]);
     assert.doesNotMatch(JSON.stringify(listing.data), /offline-token|offline-sign/);
     const exportResponse = await fetch(base + '/api/accounts/export', { method: 'POST', body: JSON.stringify({ id: 'c' }) });
-    const single = await exportResponse.json();
-    assert.equal(single.accounts.length, 1);
-    assert.deepEqual(await (await restore({ confirm: true, backup: single })).json(), { added: 0, skipped: 1 });
+    assert.equal(exportResponse.status, 403);
+    assert.deepEqual(await (await restore({ confirm: true, backup })).json(), { added: 1, skipped: 2 });
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), after);
   });
   for (const id of ['a', 'b']) { await request('settings', id); const f = commentsFixture(), session = app.sessions.get(id); session.client = f.client; session.player = f.player; session.paused = false; session.fixture = f; }
@@ -227,8 +238,9 @@ try {
     const old = app.emit(a, 'info', '断线窗口曾显示的旧记录');
     const cleared = (await request('logs/clear', 'a', { confirm: true })).data;
     const fresh = app.emit(a, 'info', '清空之后保留的新记录');
-    const text = await streamText('a', { 'Last-Event-ID': String(old.id) });
-    const events = text.trim().split('\n\n').map(block => ({
+    const logFrames = text => text.split('\n\n').slice(0,-1).filter(block => /^(event: logs-cleared|id: )/.test(block));
+    const text = await streamText('a', { 'Last-Event-ID': String(old.id) }, data => logFrames(data).length >= 2);
+    const events = logFrames(text).map(block => ({
       type: block.startsWith('event: logs-cleared') ? 'clear' : 'log',
       value: JSON.parse(block.split('\n').find(line => line.startsWith('data: ')).slice(6)),
     }));
@@ -236,9 +248,9 @@ try {
     assert.equal(events[1].value.id, fresh.id);
     assert.doesNotMatch(text, /断线窗口曾显示的旧记录/);
     assert(fresh.id > cleared.before);
-    const again = await streamText('a', { 'Last-Event-ID': String(fresh.id) });
+    const again = await streamText('a', { 'Last-Event-ID': String(fresh.id) }, data => logFrames(data).length >= 1);
     assert.match(again, /event: logs-cleared/);
-    assert.equal(JSON.parse(again.trim().split('\n').find(line => line.startsWith('data: ')).slice(6)).at, cleared.at, '不能把重连时刻当清空时刻误删后来的本地错误');
+    assert.equal(JSON.parse(logFrames(again)[0].split('\n').find(line => line.startsWith('data: ')).slice(6)).at, cleared.at, '不能把重连时刻当清空时刻误删后来的本地错误');
     assert.doesNotMatch(again, /清空之后保留的新记录/, '已收到的记录不重放');
   });
   await check('暂停账号拒绝日常和个人领取，但允许清理本地日志', async () => {

@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { decrypt, inspectArchive, main, unpack } from './wxapkg.mjs';
 import { readProtocolSource } from '../src/protocol-source.mjs';
+import { loadProtocol } from '../src/proto.mjs';
 import { APPID, findLocalConfigPack } from '../src/config.mjs';
 import { findCacheDir } from './sync-art.mjs';
 
@@ -73,6 +74,50 @@ try {
     process.env.CW_PROTO_BUNDLE = path.join(root, '71', '_src_chunks_.wxapkg');
     assert.equal(readProtocolSource(), '71');
     assert.equal(readProtocolSource(path.join(root, '74', '_src_chunks_.wxapkg')), '74');
+
+    delete process.env.CW_PROTO_BUNDLE;
+    const protocolFixture = value => archive([['/src/chunks/game.js', `
+      System.register('chunks:///_virtual/proto-bundle.js', ['unused', 'protobufjs/minimal'], function (publish) {
+        return { setters:[() => {}, () => {}], execute() { publish('protocol', { Fixture:${JSON.stringify(value)} }); } };
+      });`]]);
+    const cacheBundle = (version, value) => {
+      const directory = path.join(root, String(version));
+      fs.mkdirSync(directory, { recursive:true });
+      const file = path.join(directory, '_src_chunks_.wxapkg');
+      fs.writeFileSync(file, protocolFixture(value));
+      return file;
+    };
+    const originalBundle = cacheBundle(81, 'alpha');
+    const fileReads = [];
+    const readFile = fs.readFileSync;
+    fs.readFileSync = function(file, ...args) {
+      if (typeof file === 'string' && file.startsWith(root) && file.endsWith('.wxapkg')) fileReads.push(file);
+      return readFile.call(this, file, ...args);
+    };
+    try {
+      let source;
+      const original = loadProtocol(undefined, info => { source = info; });
+      const previous = { protocol:original, source };
+      assert.equal(original.Fixture, 'alpha');
+      assert.equal(loadProtocol(), original);
+      assert.equal(loadProtocol(undefined, undefined, previous), original);
+      assert.deepEqual(fileReads, [originalBundle], '未变化的协议包应直接复用，含不传 previous 的入口');
+
+      const newerBundle = cacheBundle(82, 'bravo');
+      const newer = loadProtocol();
+      assert.equal(newer.Fixture, 'bravo');
+      assert.equal(original.Fixture, 'alpha', '已连接客户端可继续使用原协议对象');
+      const stamp = fs.statSync(newerBundle);
+      const replacement = path.join(path.dirname(newerBundle), 'replacement.tmp');
+      fs.writeFileSync(replacement, protocolFixture('delta'));
+      fs.utimesSync(replacement, stamp.atime, stamp.mtime);
+      fs.renameSync(replacement, newerBundle);
+      assert.equal(loadProtocol().Fixture, 'delta', '同长度、同修改时间的替换应读取新文件');
+      fs.unlinkSync(newerBundle);
+      assert.equal(loadProtocol(undefined, undefined, previous), original);
+      assert.equal(loadProtocol(), original, '回退到原版本后继续命中缓存');
+      assert.deepEqual(fileReads, [originalBundle, newerBundle, newerBundle, originalBundle]);
+    } finally { fs.readFileSync = readFile; }
 
     Object.defineProperty(process, 'platform', { ...savedPlatform, value:'darwin' });
     os.homedir = () => temp;

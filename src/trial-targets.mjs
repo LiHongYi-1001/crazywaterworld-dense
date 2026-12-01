@@ -1,11 +1,15 @@
 import{read,table,natural,waiting}from './activity-actions.mjs';import{exactAutomationId}from './automation-policy.mjs';import{createHash}from 'node:crypto';
 import { challengeRejected, requestChallenge, TRIAL_CHALLENGE } from './battle-pacing.mjs';
-import { knownTrialProgress } from './trials.mjs';
+import { knownTrialProgress,reconcileTrialChallenge } from './trials.mjs';
 import { selectedSavedLineup } from './lineup-execution.mjs';
 import { formationSignature } from './saved-lineups.mjs';
 import { dailyAdvanceRound } from './advance-rounds.mjs';
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 const trialStages = (config, raidId) => table(config, 'TrialRaidStageCfg').filter(row => row.raidId === raidId);
+export function readTrialTargetRecords(ledger, player) {
+ const actor=[exactAutomationId(player?.worldId),exactAutomationId(player?.playerId)];
+ return actor.every(Boolean)?ledger.keyRecords({kinds:['battle','result'],details:{scope:'trial-auto:'+actor.join(':')}}):{};
+}
 export async function readTrialTargets(client,config,player,options,records={},settings=null){
  const heroes=await read(client,'AllHero');if(!Array.isArray(heroes.heroes))throw new Error('试炼参战英雄状态未确认');
  const fingerprint=hash([player.power,heroes.heroes.map(h=>[h.heroId,h.level,h.star,h.power,h.skills]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])))]),actions=[],notes=[];
@@ -13,6 +17,8 @@ export async function readTrialTargets(client,config,player,options,records={},s
   if(!target.target)continue;const raidId=Number(target.id),definition=table(config,'TrialRaidCfg').find(r=>r.raidId===raidId),stages=trialStages(config,raidId).sort((a,b)=>a.stageLevel-b.stageLevel);
   if(!definition||!stages.length){notes.push('副本'+target.id+'：当前配置未确认');continue;}if(player.level<stages[0].openLevel){notes.push(definition.title+'：等级尚未开放');continue;}
   const state=await read(client,'TrialRaidInfo',{raidId});const raid=state.raid;if(raid?.raidId!==raidId||!natural(raid.passedStage)||(raid.passedStage&&!stages.some(r=>r.stageId===raid.passedStage)))throw new Error('试炼当前关卡未能确认');
+  try{await reconcileTrialChallenge(client,raidId,raid.passedStage,'挂机');}
+  catch(error){if(error.code!=='VERIFICATION_PENDING')throw error;notes.push(definition.title+' '+error.message);continue;}
   const next=stages.find(r=>r.stageId>raid.passedStage);
   if(!next||next.stageLevel>target.target){notes.push(definition.title+'：已达目标');continue;}if(player.level<next.openLevel){notes.push(definition.title+'：下一关角色等级不足');continue;}
   const lineup = selectedSavedLineup(settings, { mode: 'trial', raidId });
@@ -28,14 +34,14 @@ export async function serviceTrialTargets(client,config,{player,getSettings,ledg
  const actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)];if(actor.some(v=>!v))return;
  const scope='trial-auto:'+actor.join(':'),ctx={report,label:'试炼常驻推关'};
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().trialAuto===options&&options.enabled&&actor[0]===exactAutomationId(player.worldId)&&actor[1]===exactAutomationId(player.playerId);
- const records=ledger.keyRecords();
+ const records=readTrialTargetRecords(ledger,player);
  for(const[key,record]of Object.entries(records)){if(record.confirmed||record.details?.scope!==scope||record.details.kind!=='battle')continue;
-  const outcome=records[key+':result'],e=record.details.expected,state=await read(client,'TrialRaidInfo',{raidId:e.raidId});
+  const outcome=ledger.keyRecord(key+':result'),e=record.details.expected,state=await read(client,'TrialRaidInfo',{raidId:e.raidId});
   const passed = state?.raid?.passedStage;
   const confirmed = state?.raid?.raidId === e.raidId && knownTrialProgress(passed, trialStages(config, e.raidId), e.stageId);
   if(outcome?.confirmed||confirmed){ledger.resolveKey(key,true);report({label:ctx.label,ok:true,reason:'已核实前次试炼进度'});}else waiting(ctx,'前次挑战结果待核实，不重复推关');return;
  }
- const plan=await readTrialTargets(client,config,player,options,ledger.keyRecords(),settings);
+ const plan=await readTrialTargets(client,config,player,options,records,settings);
  if(!options.dailyLimit)return waiting(ctx,'每日推关上限为0');
  for(const action of plan.actions){
   if(manualRunning(action.raidId))continue;
@@ -50,7 +56,7 @@ export async function serviceTrialTargets(client,config,{player,getSettings,ledg
     const reply = await requestChallenge(client, TRIAL_CHALLENGE, { raidId: action.raidId, stageId: action.stageId }, {
       signal, enabled: canSend,
       async prepare() {
-        const fresh = await readTrialTargets(client, config, player, options, ledger.keyRecords(), settings);
+        const fresh = await readTrialTargets(client, config, player, options, readTrialTargetRecords(ledger, player), settings);
         if (!canSend() || signal?.aborted || !fresh.actions.some(row => hash(row) === hash(action))) return false;
         const usage = ledger.snapshot();
         key = scope + ':' + hash([action, usage.counters.trialAutoChallenges ?? 0, usage.day]);

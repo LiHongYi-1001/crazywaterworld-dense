@@ -1,5 +1,6 @@
 // Merge performance contract. Temporary data/art only; no real account, game socket or remote HTTP.
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -52,6 +53,7 @@ const rgba=(width,height,paint)=>{
 };
 
 saveStore({version:1,activeId:'a',accounts:[{id:'a',label:'离线性能测试',url:'ws://127.0.0.1:1',login:{}}]});
+await bindConsoleFixtureGuests();
 const app=createConsole({port:0});
 let round=null;
 try{

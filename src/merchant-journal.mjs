@@ -37,7 +37,7 @@ function cleanExpected(expected) {
     'diamondCost', 'cost', 'beforeLevel', 'afterLevel', 'level', 'cargoLv', 'beforeDiamonds', 'afterDiamonds',
     'startTime', 'fromLevel', 'toLevel', 'diamonds', 'accelerationReason', 'incrementalProfit',
     'estimatedIncrementalProfit', 'savedSeconds', 'estimatedProfit', 'saleCount', 'saleSeconds', 'evidenceExpiresAt', 'minProceeds',
-    'latestDeparture', 'worldId', 'playerId', 'guildId']);
+    'latestDeparture', 'overnightOpen', 'worldId', 'playerId', 'guildId']);
 }
 function emptyJournal(event) {
   return { version: 1, event, snapshots: [], trades: [], archivedTotals: totals(), archivedIds: [], batches: [],
@@ -100,7 +100,7 @@ export function recordMerchantSnapshot(ledger, { event, state, market, radar, ti
     new Set(market.goods.map(g => g.goodsId)).size !== market.goods.length) return { recorded: false, reason: '港口报价快照无效' };
   const configured = settings?.merchant ?? settings;
   const policy = { ...merchantSettings(configured),
-    ...fields(configured, ['enabled', 'packing', 'nightPrepare', 'nightStartMinute', 'firstTrip', 'minDiscountPercent']) };
+    ...fields(configured, ['enabled', 'packing', 'nightPrepare', 'nightStartMinute', 'firstTrip', 'minDiscountPercent', 'closeAndOvernight']) };
   const interval = merchantActionSeconds(settings, actionSeconds);
   const marketData = { cityId: observed.cargo.cityId, goods: market.goods.map(g => fields(g, ['goodsId', 'price', 'stock'])).sort((a, b) => a.goodsId - b.goodsId),
     ...fields(market, ['specGoodsId', 'rareGoodsId', 'isReport']) };
@@ -111,6 +111,7 @@ export function recordMerchantSnapshot(ledger, { event, state, market, radar, ti
   const journal = loadJournal(ledger, event);
   if (journal.snapshots.some(entry => entry.id === id)) return { recorded: false, reason: '本采样周期已有相同观察', id };
   const entry = { type: 'snapshot', id, event, time, marketEpoch: epoch, state: observed, settings: policy, actionSeconds: interval,
+    actionSecondsSource:'planning-estimate',
     market: { ...marketData, observedAt: time, period: event.period, startTime: event.startTime, source: 'visited-port', confidence: 'observed' },
     radar: { ...radarData, observedAt: time, source: 'guild-radar', reportedAt: null, confidence: 'signal-only' } };
   journal.snapshots.push(entry);
@@ -216,9 +217,9 @@ export function readMerchantJournal(ledger, event) {
   return entries.sort((a, b) => a.time - b.time || (a.type === b.type ? a.id.localeCompare(b.id) : a.type === 'snapshot' ? -1 : 1));
 }
 
-export function merchantJournalSummary(ledger, event, { time = Math.floor(Date.now() / 1000) } = {}) {
+export function merchantJournalSummary(ledger, event, { time = Math.floor(Date.now() / 1000), recent } = {}) {
   if (!event) {
-    return (ledger?.merchantJournal?.() ?? [])
+    return (ledger?.merchantJournal?.(undefined,{recent}) ?? [])
       .map(journal => summarize(validateJournal(journal, journal.event), time))
       .sort((a, b) => a.event.startTime - b.event.startTime);
   }

@@ -1,11 +1,12 @@
 import {createHash} from 'node:crypto';
 import {exactAutomationId} from './automation-policy.mjs';
 import {DEFAULT_SETTINGS} from './automation-settings.mjs';
-import {dispatchReservationReason,fleetRecordReason} from './fleet-availability.mjs';
+import {sceneVerification} from './scene-verification.mjs';
+import {dispatchReservationReason,fleetRecordReason,readFleetOccupancyRecords} from './fleet-availability.mjs';
 import {fleetAtHome,resourceFieldFleetActive,settleFleetSnapshot} from './fleet-settlement.mjs';
 import {pendingPetrol} from './dispatch-preview.mjs';
 import {loadMapAsset,planFieldGiveUp,planFieldOccupy} from './world.mjs';
-import {worldTimeWindow} from './world-strategy.mjs';
+import {worldTimeWindow,mergeDispatchReason,readMergeDispatchPlan} from './world-strategy.mjs';
 import {normalize} from './worlds.mjs';
 const rows=(c,n)=>c?.tables?.[n]?.data??[];
 const fieldTypes = [
@@ -122,9 +123,26 @@ const fieldDispatchPrefix = player => 'resource-field-send:' + [exactAutomationI
  exactAutomationId(player.playerId), player.scenarioId || 1].join(':') + ':';
 const fieldDispatchKey = (player, grid) => fieldDispatchPrefix(player) + grid;
 
-function fieldReservations(ledger, player, info) {
+function readFieldReturnRecords(ledger, player, now, names = []) {
+ const start = fieldDay(now) * 86400 - 28800;
+ return ledger.keyRecords({ prefixes:[fieldDispatchPrefix(player)], names, fieldReturnWindow:[start,start + 86400] });
+}
+
+function readFieldRecords(ledger, player, now) {
+ if (!ledger) return {};
+ const read = view => {
+  const key = upgradeKey(player);
+  const names = key ? [key, fieldHoldingsKey(player)] : [];
+  const exact = names.length ? view.keyRecords({ names }) : {};
+  const inFlight = exact[key]?.details?.inFlight ?? [];
+  const targets = inFlight.map(pair => fieldDispatchKey(player,pair.to.grid));
+  return { ...exact, ...readFieldReturnRecords(view, player, now, targets) };
+ };
+ return ledger.withReadView ? ledger.withReadView(read) : read(ledger);
+}
+
+function fieldReservations(records, player, info) {
  const prefix = fieldDispatchPrefix(player), held = new Set(info.fields.map(row => row.gridIdx));
- const records = ledger?.keyRecords() ?? {};
   const guild = exactAutomationId(player.guildId);
   const reserved = Object.entries(records).filter(([key, { details }]) => key.startsWith(prefix) && details
    && (!details.guildId || details.guildId === guild) && (details.active === true || details.outcome === 'returnChecking') && !held.has(details.grid));
@@ -170,7 +188,7 @@ function fieldFuelIssue(quote, count) {
  return quote.available < count * quote.perFleet ? '扣除待确认用量后，汽油不足' : '';
 }
 
-export async function availableResourceFields(client, config, player, type, ledger) {
+async function readAvailableFields(client, config, player, type, ledger) {
  if(type!==undefined&&!fieldTypes.some(row=>row.type===type))throw Error('资源田类型无效');
  const ownGuild=guildIndex(player);
  if(!ownGuild)throw Error('请先加入联盟');
@@ -178,7 +196,8 @@ export async function availableResourceFields(client, config, player, type, ledg
   ownedFields(client), readResourceFieldCities(client), loadMapAsset(player?.scenarioId,config?.resources),
   client.request('AllGuildAbstractionRequest',{},'AllGuildAbstractionResponse',8000).then(r=>r.guilds).catch(()=>null),
  ]);
- const reservations = fieldReservations(ledger, player, info);
+ const records = readFieldRecords(ledger, player, fieldClock(client));
+ const reservations = fieldReservations(records, player, info);
  const remaining=availableSlots(info, reservations.length), held=new Set(info.fields.map(f=>f.gridIdx));
  for (const [, record] of reservations) held.add(record.details.grid);
  const allied=new Set(cities.filter(city=>city.guildIdx===ownGuild).map(city=>city.id));
@@ -191,14 +210,19 @@ export async function availableResourceFields(client, config, player, type, ledg
  }
  const fields=resourceFieldRows(config,player,{fields:candidates},guilds,cities)
   .sort((a,b)=>(b.level??-1)-(a.level??-1)||a.cityId-b.cityId||a.grid-b.grid);
-  return {remaining,owned:info.fields.length,maxNum:info.maxNum,reserved:reservations.length,fields,
-   ...(type===undefined?{info,ownedRows:resourceFieldRows(config,player,info,guilds,cities)}:{})};
+ return { records, view:{remaining,owned:info.fields.length,maxNum:info.maxNum,reserved:reservations.length,fields,
+   ...(type===undefined?{info,ownedRows:resourceFieldRows(config,player,info,guilds,cities)}:{})} };
+}
+
+export async function availableResourceFields(client, config, player, type, ledger) {
+ const [{view}, merge] = await Promise.all([readAvailableFields(client, config, player, type, ledger), readMergeDispatchPlan(client)]);
+ return { ...view, dispatchReason:mergeDispatchReason(merge, fieldClock(client)) };
 }
 
 async function readUpgradeFields(client, config, player, ledger) {
-  const snapshot = await availableResourceFields(client, config, player, undefined, ledger);
-  const review = fieldReturnReview(ledger.keyRecords(), player, snapshot.info, fieldClock(client));
-  return { ...snapshot, fields: snapshot.fields.filter(row => !review.skippedGrids.has(row.grid)), review };
+  const { view, records } = await readAvailableFields(client, config, player, undefined, ledger);
+  const review = fieldReturnReview(records, player, view.info, fieldClock(client));
+  return { records, view:{ ...view, fields:view.fields.filter(row => !review.skippedGrids.has(row.grid)), review } };
 }
 
 const fieldBattleWaiting = '舰队正在前往或作战，等待占领结果';
@@ -242,7 +266,7 @@ async function confirmFieldChange(client, action, grid, giveUp, enabled, beforeS
 }
 
 async function occupyField(client, player, grid, action, quote, ledger, current, beforeSend = current, returnCheckSeconds = 0) {
- const key = fieldDispatchKey(player, grid), prior = ledger.keyRecords()[key];
+ const key = fieldDispatchKey(player, grid), prior = ledger.keyRecord(key);
   if (prior?.details?.outcome === 'returnChecking') return { grid, status:'pending', reason:'舰队已返航，保留名额等待复查' };
   if (prior?.details?.active) return { grid, status:'pending', inProgress:!!prior.details.observed,
   reason:prior.details.observed ? fieldBattleWaiting : fieldAwaiting };
@@ -278,7 +302,19 @@ export async function changeResourceFields(client,config,player,{grids,type,give
   try {
    if(!current())throw Error('账号连接已变化，已停止派遣');
    const info=await ownedFields(client);
-   let plan, quote;
+   const journal = giveUp ? sceneVerification(client,'giveUpField',String(grid),'手动') : null;
+   const previous = journal?.pending()[0];
+   if (previous) {
+    if (info.fields.some(row=>row.gridIdx===grid)) {
+     results.push({grid,status:'pending',reason:'前次放弃资源田待确认'});
+     break;
+    }
+    await journal.transition(previous,'confirmed',{source:'本人资源田列表回读'});
+    forgetFieldHolding(ledger,player,grid);
+    results.push({grid,status:'confirmed'});
+    continue;
+   }
+   let plan, quote, merge;
    if(giveUp)plan=planFieldGiveUp({resFields:info},grid);
    else {
     const point=map.fieldAt(grid);
@@ -293,21 +329,27 @@ export async function changeResourceFields(client,config,player,{grids,type,give
     if(!Array.isArray(fleets.fleets))throw Error('舰队未同步');
     if(!current())throw Error('账号连接已变化，已停止派遣');
      settleFieldDispatches(ledger, player, info, fleets.fleets, client);
-    const reservations = fieldReservations(ledger, player, info);
+    const reservations = fieldReservations(readFieldRecords(ledger, player, fieldClock(client)), player, info);
     if (reservations.some(([, record]) => (results.length === 0 ? grids : [grid]).includes(record.details.grid)))
      throw Error('所选资源田有占领结果待确认');
     const count = results.length === 0 ? grids.length : 1;
     if (availableSlots(info, reservations.length) < count) throw Error('选择数量超过当前可占领名额，请刷新后重选');
-    quote = await readFieldFuelQuote(client, config, ledger);
+    [quote, merge] = await Promise.all([readFieldFuelQuote(client, config, ledger), readMergeDispatchPlan(client)]);
+    const mergeReason = mergeDispatchReason(merge, fieldClock(client));
+    if (mergeReason) throw Error(mergeReason);
     const issue = fieldFuelIssue(quote, count);
     if (issue) throw Error(issue);
-    const keys=ledger.keyRecords();
+    const keys=readFleetOccupancyRecords(ledger,world,fleets.fleets.map(row=>row.buildingId));
     const idle=fleets.fleets.filter(f=>!fleetRecordReason(keys,f.buildingId,world)&&!dispatchReservationReason(client,settings,'resField',f.buildingId));
     plan=planFieldOccupy({resFields:info,fleets:idle,player,worldOpenLevel},grid);
    }
    if(plan.error)throw Error(plan.error);
+   const ticket=await journal?.prepare({request:plan.action.request,label:'放弃资源田',target:'#'+grid,grid});
    const result=giveUp ? await confirmFieldChange(client,plan.action,grid,true,current)
-    : await occupyField(client,player,grid,plan.action,quote,ledger,current);
+    : await occupyField(client,player,grid,plan.action,quote,ledger,current,
+      () => current() && !mergeDispatchReason(merge, fieldClock(client)));
+   if (journal) await journal.transition(ticket,result.status==='pending'?'unknown':result.status==='failed'?'rejected':'confirmed',
+    {source:result.status==='confirmed'?'本人资源田列表回读':result.reason});
    if (giveUp && result.status === 'confirmed') forgetFieldHolding(ledger, player, grid);
    results.push(result);
    if(result.status!=='confirmed')break;
@@ -400,7 +442,7 @@ const upgradeKey = player => {
 
 const fieldHoldingsKey = player => 'holdings:' + upgradeKey(player);
 function saveFieldHoldings(ledger, key, details) {
- const existing = ledger.keyRecords()[key];
+ const existing = ledger.keyRecord(key);
  if (existing) {
   if (JSON.stringify(existing.details) !== JSON.stringify(details)) ledger.updateKeyDetails(key, details);
  } else {
@@ -411,15 +453,15 @@ function saveFieldHoldings(ledger, key, details) {
 
 function forgetFieldHolding(ledger, player, grid) {
  if (!ledger || !upgradeKey(player)) return;
- const key = fieldHoldingsKey(player), previous = ledger.keyRecords()[key]?.details;
+ const key = fieldHoldingsKey(player), previous = ledger.keyRecord(key)?.details;
  if (!previous || !(grid in previous.owned || grid in previous.lost)) return;
  const owned = { ...previous.owned }, lost = { ...previous.lost };
  delete owned[grid]; delete lost[grid];
  saveFieldHoldings(ledger, key, { ...previous, owned, lost });
 }
 
-function applyFieldLossPolicy(snapshot, ledger, player, resources, { manual = false, record = false } = {}) {
- const key = fieldHoldingsKey(player), records = ledger.keyRecords();
+function applyFieldLossPolicy(snapshot, records, ledger, player, resources, { manual = false, record = false } = {}) {
+ const key = fieldHoldingsKey(player);
  const previous = records[key]?.details ?? { owned:{}, lost:{} };
  const upgrade = records[upgradeKey(player)]?.details;
  const releasing = upgrade?.phase && upgrade.queue[0]?.to ? upgrade.queue[0]?.from?.grid : null;
@@ -530,26 +572,26 @@ const queueSignature = queue => {
 export async function readResourceFieldUpgrade(client, config, player, ledger, resources = {}, { manual = false } = {}) {
  const key = upgradeKey(player);
  if (!key || !guildIndex(player)) return { candidates: [], low: [], queue: [], reason: '加入联盟后可检查资源田更新' };
-  const [view, quote] = await Promise.all([readUpgradeFields(client, config, player, ledger),
-  readFieldFuelQuote(client, config, ledger)]);
- const snapshot = applyFieldLossPolicy(view, ledger, player, resources, { manual });
- const records = ledger.keyRecords();
+ const [{view, records}, quote, merge] = await Promise.all([readUpgradeFields(client, config, player, ledger),
+  readFieldFuelQuote(client, config, ledger), readMergeDispatchPlan(client)]);
+ const snapshot = applyFieldLossPolicy(view, records, ledger, player, resources, { manual });
  const { plan, details, step } = upgradePlanState(key, snapshot, resources, records[key]?.details);
  const head = details.phase ? details.queue[0] : null;
  const queue = upgradeQueueView(details, step);
+ const mergeReason = queue[0]?.to && !step?.ownedTarget ? mergeDispatchReason(merge, fieldClock(client)) : '';
  const parallel = resourceFieldParallelism(resources);
  const inFlight = (details.inFlight ?? []).filter(pair => records[fieldDispatchKey(player,pair.to.grid)]?.details?.active !== false
   && !snapshot.ownedRows.some(row => row.grid === pair.to.grid));
  const needed = Math.max(0, queue.filter(pair => pair.to).length - Number(details.phase === 'occupying' || Boolean(step?.ownedTarget)));
- const planKey = step?.actionKey ? createHash('sha256').update(JSON.stringify([
+ const planKey = step?.actionKey && !mergeReason ? createHash('sha256').update(JSON.stringify([
   exactAutomationId(player.guildId), step.actionKey, queueSignature(queue), quote.perFleet,
  ])).digest('hex') : null;
   return { ...plan, queue, remaining: snapshot.remaining, heldLosses:snapshot.heldLosses ?? 0, returnChecks:snapshot.review.pending, pausedFleets:snapshot.review.paused,
   fleetIds: upgradeFleetIds(resources), parallel, inFlight,
   pending: head ? { ...head, to:step.target ?? head.to, released:step.released, occupying:details.phase === 'occupying' } : null,
   fuel: { ...quote, total: quote.perFleet === null ? null : quote.perFleet * needed, issue:fieldFuelIssue(quote, needed) },
-  action: step?.actionKey ? { key:step.actionKey, giveUp:step.giveUp, target:step.target, verify:!!step.ownedTarget, releaseOnly:!queue[0].to } : null,
-  planKey,
+  action: step?.actionKey && !mergeReason ? { key:step.actionKey, giveUp:step.giveUp, target:step.target, verify:!!step.ownedTarget, releaseOnly:!queue[0].to } : null,
+  planKey, mergeReason, reason:mergeReason || plan.reason,
   inWindow:fieldUpgradeInWindow(client, resources) };
 }
 
@@ -564,7 +606,8 @@ async function readFieldFleets(client) {
 function reconcileUpgradeFlights(ledger, player, details, info, fleets, client, onSettled) {
   settleFieldDispatches(ledger, player, info, fleets, client);
   if (!details?.inFlight?.length) return details;
- const records = ledger.keyRecords(), owned = new Set(info.fields.map(row => row.gridIdx));
+ const records = ledger.keyRecords({ names:details.inFlight.map(pair=>fieldDispatchKey(player,pair.to.grid)) });
+ const owned = new Set(info.fields.map(row => row.gridIdx));
  const inFlight = [], retries = [];
  for (const pair of details.inFlight) {
   const entry = records[fieldDispatchKey(player, pair.to.grid)]?.details;
@@ -603,15 +646,15 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
  const inWindow = () => manual || fieldUpgradeInWindow(client, getSettings()?.resources ?? {});
   const availableFleet = (fleet, review) => !review.paused.includes(fleet) && !review.pending.some(row => row.buildingId === fleet);
   const canSend = fleet => current() && policyCurrent() && !dispatchReservationReason(client,getSettings(),'resField',fleet)
-   && availableFleet(fleet, fieldReturnReview(ledger.keyRecords(), player, snapshot.info, fieldClock(client)));
+   && availableFleet(fleet, fieldReturnReview(readFieldReturnRecords(ledger,player,fieldClock(client)), player, snapshot.info, fieldClock(client)));
  if (!inWindow()) return waiting('等待资源田更新执行时段');
 
   const read = async () => {
-   const view = await readUpgradeFields(client, config, player, ledger);
-   return applyFieldLossPolicy(view, ledger, player, resources, { manual, record:current() && policyCurrent() });
+   const {view,records} = await readUpgradeFields(client, config, player, ledger);
+   return applyFieldLossPolicy(view, records, ledger, player, resources, { manual, record:current() && policyCurrent() });
   };
  let snapshot = await read();
- let record = ledger.keyRecords()[key];
+ let record = ledger.keyRecord(key);
   if (record?.details?.inFlight?.length || snapshot.review.pending.length) {
   const fleets = await readFieldFleets(client), info = await ownedFields(client);
   if (!current()) return waiting('账号连接已变化，等待重新核对');
@@ -620,7 +663,7 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
   if (settled !== saved) {
    if (settled.queue.length || settled.inFlight.length) ledger.updateKeyDetails(key, settled);
    else ledger.cancel({id:record.id});
-   record = ledger.keyRecords()[key];
+   record = ledger.keyRecord(key);
   }
    snapshot = await read();
  }
@@ -657,7 +700,8 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
    reason:fleetId + '已派往' + fieldDescription(target) + '，等待占领结果' };
  };
  const dispatch = (target, fleets, release) => {
-  const records = ledger.keyRecords(), settings = getSettings(), world = exactAutomationId(player.worldId);
+  const settings = getSettings(), world = exactAutomationId(player.worldId);
+  const records = readFleetOccupancyRecords(ledger,world,fleets.map(row=>row.buildingId));
   return planFieldOccupy({
    resFields: release ? { ...snapshot.info, fields: snapshot.info.fields.filter(row => row.gridIdx !== from.grid) } : snapshot.info,
     fleets: fleets.filter(fleet => (!fleetIds.length || fleetIds.includes(fleet.buildingId)) && availableFleet(fleet.buildingId, snapshot.review)
@@ -700,7 +744,7 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
   if (!current()) return waiting('账号连接已变化，等待重新核对');
    settleFieldDispatches(ledger, player, info, fleets, client);
   if (info.fields.some(field => field.gridIdx === pair.to.grid)) return finish();
-  const recorded = ledger.keyRecords()[fieldDispatchKey(player, pair.to.grid)]?.details;
+  const recorded = ledger.keyRecord(fieldDispatchKey(player, pair.to.grid))?.details;
    if (recorded?.outcome === 'returnChecking') {
     save({ kind:details.kind, queue:details.queue.slice(1), phase:null, ratios:details.ratios, inFlight });
     return { status:'pending', skipped:true, returnChecking:true, worldUpdated:true, reason:'舰队已返航，保留名额等待下一轮复查' };
@@ -746,11 +790,17 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
  if (fuelIssue) return waiting(fuelIssue);
  if (!inWindow()) return waiting('等待资源田更新执行时段');
  if (!policyCurrent()) return waiting('资源田比例或参与舰队已变化，请重新刷新方案');
+ let merge = await readMergeDispatchPlan(client);
+ const mergeBlocker = () => mergeDispatchReason(merge, fieldClock(client));
+ if (!current()) return waiting('账号连接已变化，等待重新核对');
+ const dispatchBlocker = mergeBlocker();
+ if (dispatchBlocker) return waiting(dispatchBlocker);
  if (release) {
   const { action } = planFieldGiveUp({ resFields: snapshot.info }, from.grid);
   save({ ...details, phase: 'releasing' });
   const releaseFleet = projected.action.body.fleetBuildingIds[0];
-  const result = await confirmFieldChange(client, action, from.grid, true, current, () => inWindow() && canSend(releaseFleet));
+  const result = await confirmFieldChange(client, action, from.grid, true, current,
+   () => inWindow() && canSend(releaseFleet) && !mergeBlocker());
   if (result.status !== 'confirmed') {
    if (result.status === 'failed') forget();
    const reason = '放弃' + fieldDescription(from) + ' · ' + result.reason;
@@ -770,7 +820,9 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
    : '旧田已放弃，等待更高等级的可占领资源田' };
   projected = dispatch(target, await readFieldFleets(client), false);
   if (projected.error) return { status: 'pending', worldUpdated: true, reason: '旧田已放弃 · ' + projected.error };
-  quote = await readFieldFuelQuote(client, config, ledger);
+  [quote, merge] = await Promise.all([readFieldFuelQuote(client, config, ledger), readMergeDispatchPlan(client)]);
+  const reason = mergeBlocker();
+  if (reason) return { status:'pending', worldUpdated:true, reason:'旧田已放弃 · ' + reason };
   const issue = fieldFuelIssue(quote, projected.action.body.fleetBuildingIds.length);
   if (issue) return { status:'pending', worldUpdated:true, reason:'旧田已放弃 · ' + issue };
  }
@@ -779,7 +831,7 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
  pair.to = target;
  save({ ...details, phase: 'occupying', fleetId: projected.action.body.fleetBuildingIds[0], dispatchLedger:true });
  const sentFleet = details.fleetId;
-  const result = await occupyField(client, player, target.grid, projected.action, quote, ledger, current, () => canSend(sentFleet),
+  const result = await occupyField(client, player, target.grid, projected.action, quote, ledger, current, () => canSend(sentFleet) && !mergeBlocker(),
    manual ? 0 : returnCheckSeconds);
  if (result.status === 'confirmed') return finish();
  if (result.inProgress && parallel > 1) return keepDispatch(target, sentFleet);

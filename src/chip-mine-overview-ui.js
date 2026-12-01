@@ -131,56 +131,36 @@ function renderChipMineOverview(view) {
     summary.append(el('span','',data.fights ? '今日共享抢占 ' + data.fights.used + '/' + data.fights.max : '共享抢占次数待同步'));
     body.append(summary);
   }
-  if (data.fleets.length) {
-    const fleets = el('div','chip-mine-fleets');
-    for (const fleet of data.fleets) {
-      const card = el('div','chip-mine-fleet');
-      const number = fleet.id.replace('远征船','');
-      card.append(el('strong','', '舰队 ' + number + ' · ' + fleet.status));
-      const facts = [fleet.mine ? fleet.mine + (fleet.slot ? ' · ' + fleet.slot + '号位' : '') : '',
-        fleet.times === null ? '' : '本次采集 ' + fleet.times + ' 次',
-        fleet.durability === null || fleet.maxDurability === null ? '' : '耐久 ' + fmt(fleet.durability) + '/' + fmt(fleet.maxDurability),
-        fleet.power === null ? '' : '战力 ' + chipMinePower(fleet.power)].filter(Boolean);
-      if (facts.length) card.append(el('span','dim', facts.join(' · ')));
-      const actions = el('div','chip-mine-fleet-actions');
-      if (fleet.timer) {
-        const timer = el('span','dim chip-mine-countdown');
-        timer.dataset.chipTimer = fleet.timer.at; timer.dataset.label = fleet.timer.label;
-        actions.append(timer);
-      }
-      if (fleet.mineId) {
-        const recall = smallButton(fleet.times > 0 ? '撤回' : fleet.times === null ? '撤回待同步' : '首奖后可撤回');
-        recall.disabled = !(fleet.times > 0);
-        recall.title = recall.disabled ? recall.textContent : '核对撤回条件';
-        recall.onclick = () => void openChipMineAction(view, '撤回 ' + fleet.id, { action:'recall', grid:fleet.mineId, fleetId:fleet.id });
-        actions.append(recall);
-      }
-      if (actions.childElementCount) card.append(actions);
-      fleets.append(card);
-    }
-    body.append(fleets);
-  }
   const mines = el('div','chip-mine-grids');
   const dispatches = new Map((data.dispatches ?? []).map(row => [row.grid + ':' + row.index,row]));
   for (const mine of data.mines) {
     const card = el('section','chip-mine-grid'), title = el('div','chip-mine-grid-heading');
-    title.append(el('strong','',mine.name),el('span','dim',mine.capacity === null ? '矿位待同步' :
-      '空位 ' + (mine.capacity - mine.occupied) + '/' + mine.capacity));
+    card.id = 'chip-mine-grid-' + mine.id;
+    card.dataset.quality = mine.quality;
+    title.append(el('strong','',mine.name),el('span','dim',mine.quality === 3 ? '个人矿位' : '公共矿位'));
     title.title = '矿区 ' + mine.id;
-    card.append(title);
+    card.append(title,el('p','dim chip-mine-grid-count',mine.capacity === null ? '矿位待同步' :
+      mine.occupancyComplete ? '已占 ' + mine.occupied + '/' + mine.capacity + ' · 空位 ' + (mine.capacity - mine.occupied)
+        : '已确认占位 ' + mine.occupied + '/' + mine.capacity + ' · 空位待核对'));
+    if (mine.reason || mine.vacancyReason) card.append(el('p','dim chip-mine-note',mine.reason || mine.vacancyReason));
     if (mine.capacity !== null) {
       const slots = el('div','chip-mine-slots');
+      slots.setAttribute('aria-label',mine.name + '矿位');
       const panel = el('div','chip-slot-detail'); panel.id = 'chip-slot-detail-' + mine.id; panel.hidden = true;
-      const positions = new Map(mine.slots.map(position => [position.index, position]));
-      for (let index = 0; index < mine.capacity; index++) {
-        const position = positions.get(index), key = mine.id + ':' + index, dispatch = dispatches.get(key);
-        const title = String(index + 1) + '号';
-        const label = dispatch?.status ?? (!position ? '空位' : { self:'己方', ally:'同盟', other:'已占' }[position.relation]);
-        const slot = el(position || mine.slotsConfirmed ? 'button' : 'span','chip-mine-slot');
-        slot.append(el('span','',title),el('span','chip-mine-slot-state',label));
-        if (!position && !dispatch && mine.slotsConfirmed) {
+      const positions = new Map(mine.slots.map(position => [position.displayIndex, position]));
+      for (let displayIndex = 0; displayIndex < mine.capacity; displayIndex++) {
+        const index = mine.slotIndexes?.[displayIndex] ?? null;
+        const position = positions.get(displayIndex), key = mine.id + ':' + index, dispatch = dispatches.get(key);
+        const canDispatch = !mine.vacancyReason && index !== null && !position && !dispatch;
+        const title = mine.numberingVerified ? String(displayIndex + 1) + '号' : index === null ? '待核对' : '协议位 ' + index;
+        const label = dispatch?.status ?? (!position ? (canDispatch ? '空位' : index === null ? '' : '待核对')
+          : { self:'己方', ally:'同盟', other:'已占' }[position.relation]);
+        const slot = el(position || dispatch || canDispatch ? 'button' : 'span','chip-mine-slot');
+        slot.append(el('span','',title));
+        if (label) slot.append(el('span','chip-mine-slot-state',label));
+        if (canDispatch) {
           slot.type = 'button'; slot.setAttribute('aria-label', mine.name + ' ' + title + '空位 · 派遣采集');
-          slot.onclick = () => void openChipMineAction(view, '派遣 ' + mine.name + ' ' + title, { action:'dispatch', grid:mine.id, index });
+          slot.onclick = () => void openChipMineAction(view, '派遣 ' + mine.name + ' ' + title, { action:'dispatch', grid:mine.id, index, displayIndex });
         }
         if (position || dispatch) {
           slot.type = 'button'; slot.dataset.relation = position?.relation ?? 'pending'; slot.dataset.chipSlot = key;
@@ -199,8 +179,15 @@ function renderChipMineOverview(view) {
             close.onclick = () => closeChipMineDetail(view, true);
             const actions = el('div', 'bar');
             if (position?.fleetId && position.relation === 'self' && !dispatch) {
-              const recall = smallButton('撤回'); recall.disabled = !(position.times > 0);
-              recall.title = recall.disabled ? '首轮产奖后可撤回' : '核对撤回条件';
+              const fleet = data.fleets.find(row => row.id === position.fleetId && row.mineId === mine.id && row.slot === displayIndex + 1);
+              if (fleet?.timer) {
+                const timer = el('span','dim chip-mine-countdown');
+                timer.dataset.chipTimer = fleet.timer.at;
+                timer.dataset.label = fleet.timer.label;
+                panel.append(timer);
+              }
+              const recall = smallButton('撤回'); recall.disabled = !fleet || !(position.times > 0);
+              recall.title = !fleet ? '本人舰队与矿位待核对' : recall.disabled ? '首轮产奖后可撤回' : '核对撤回条件';
               recall.onclick = () => void openChipMineAction(view, '撤回 ' + position.fleetId, { action:'recall', grid:mine.id, fleetId:position.fleetId });
               actions.append(recall);
             }
@@ -208,6 +195,7 @@ function renderChipMineOverview(view) {
             actions.append(refresh,close);
             panel.append(actions); panel.hidden = false; slot.setAttribute('aria-expanded','true');
             view.detail = { button:slot, panel };
+            paintChipMineTimers(view);
           };
         }
         slots.append(slot);

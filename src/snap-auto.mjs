@@ -16,7 +16,7 @@ export function snapFreeAllowance(ledger,scope,day,remaining,maximum){
  const key='snap-free:'+digest([scope,day]),records=ledger.keyRecords();
  const used=Object.values(records).filter(r=>r.details?.scope===scope&&r.details.day===day&&r.details.expected?.kind==='match'&&r.details.expected.body.useDiamond===false).length;
  let baseline=records[key]?.details;
- if(!baseline){const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{kind:'snapFreeBaseline',initial:remaining,last:remaining,used}});ledger.confirm(ticket);baseline=ledger.keyRecords()[key].details;}
+ if(!baseline){const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{kind:'snapFreeBaseline',initial:remaining,last:remaining,used}});ledger.confirm(ticket);baseline=ledger.keyRecord(key).details;}
  if(remaining>baseline.last)return {remaining:0,reason:'本日服务器免费次数回涨，保留原基线等待核实'};
  if(remaining<baseline.last)ledger.updateKeyDetails(key,{...baseline,last:remaining});
  const available=Math.min(remaining,Math.max(0,baseline.initial-(used-baseline.used)));

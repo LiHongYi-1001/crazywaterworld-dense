@@ -6,7 +6,11 @@ import { GameClient } from './client.mjs';
 import { loadProtocol } from './proto.mjs';
 import { createConsole, openBrowser } from './server.mjs';
 import { CONSOLE_GUIDANCE } from './console-output.mjs';
-import { loadStore, saveStore, pickAccount, removeAccount, setActive, describeAccount, revealAccount, upsertAccount, ACCOUNTS_PATH, LEGACY_CREDENTIALS_PATH } from './accounts.mjs';
+import { accountId, loadStore, saveStore, loginProfiles, pickAccount, removeAccount, setActive, describeAccount, revealAccount, upsertAccount, ACCOUNTS_PATH, LEGACY_CREDENTIALS_PATH } from './accounts.mjs';
+import { createAccountOwnership, exactRoleIdentity, GUEST_OWNER } from './account-ownership.mjs';
+import { openAuthStore } from './system-auth-store.mjs';
+import { withFileLock } from './json-store.mjs';
+import { exactAutomationId, automationWireId } from './automation-policy.mjs';
 import { listWorlds, listGroup, enterWorld, describeRole } from './worlds.mjs';
 import { collectState, summarize, formatState } from './game.mjs';
 import { ACTIONS, listActions, runAction, assertAllowed, buildBody } from './actions.mjs';
@@ -678,10 +682,37 @@ async function accountsCli(args) {
   const rest = args.filter((arg) => !arg.startsWith('--') && arg !== sub);
   const store = loadStore();
 
-  const mutate = () => {
-    saveStore(store);
+  const mutate = edit => withFileLock(ACCOUNTS_PATH, () => {
+    const latest = loadStore();
+    const result = edit(latest);
+    saveStore(latest);
     console.log(`已写入 ${ACCOUNTS_PATH}`);
-  };
+    return result;
+  });
+
+  if (sub === 'bind-owner') {
+    const { values } = parseArgs({ args:args.slice(1), options:{ account:{ type:'string' }, owner:{ type:'string' },
+      guest:{ type:'boolean' }, yes:{ type:'boolean' } } });
+    if (!values.account || Boolean(values.owner) === Boolean(values.guest))
+      throw Error('用法: node src/app.mjs accounts bind-owner --account <完整账号键> (--owner <系统用户名或ID> | --guest) [--yes]');
+    const directory = projectDataDirectory();
+    const original = store.accounts.find(account => account.id === values.account);
+    if (!original) throw Error('找不到指定的旧角色档案');
+    if (!values.yes) {
+      console.log('将按明确指定的目标登记旧角色归属。确认角色和归属后加 --yes');
+      return;
+    }
+    withFileLock(ACCOUNTS_PATH, () => {
+      const account = loadStore().accounts.find(row => row.id === values.account);
+      if (!account) throw Error('角色档案已变化，请重新核对');
+      const user = values.owner && openAuthStore(directory).read().users.find(row => row.enabled
+        && (row.id === values.owner || row.username === values.owner.toLowerCase()));
+      if (!user && !values.guest) throw Error('未找到指定的启用系统用户');
+      createAccountOwnership(directory).bindLegacy(account.id, user?.id ?? GUEST_OWNER, { account, unassignedOnly:true });
+    });
+    console.log('旧角色归属已登记');
+    return;
+  }
 
   if (sub === 'login-phone') {
     const { values } = parseArgs({
@@ -694,6 +725,8 @@ async function accountsCli(args) {
         label: { type: 'string' },
         probe: { type: 'boolean' },
         save: { type: 'boolean' },
+        owner: { type: 'string' },
+        guest: { type: 'boolean' },
         yes: { type: 'boolean' },
         connect: { type: 'boolean' },
         help: { type: 'boolean' },
@@ -701,8 +734,8 @@ async function accountsCli(args) {
     });
     if (values.help) {
       console.log(`node src/app.mjs accounts login-phone --phone <手机号或账号> [--password 密码 | --code 短信验证码]
-  可选: --label 备注  --probe  --save  --yes  --connect
-默认只打印结果，不加 --save 不写入；新 openId 需要 --yes 才写入。也可用 CW_PHONE / CW_PHONE_PASSWORD / CW_PHONE_CODE。`);
+  可选: --label 备注  --probe  --save  --owner 系统用户名或ID  --guest  --yes  --connect
+默认只打印结果，不加 --save 不写入。新账号保存时需要 --yes 和明确归属，角色经游戏确认后可用于托管。也可用 CW_PHONE / CW_PHONE_PASSWORD / CW_PHONE_CODE。`);
       return;
     }
     const phone = values.phone ?? process.env.CW_PHONE;
@@ -735,38 +768,63 @@ async function accountsCli(args) {
     console.log(`游戏 uid=${game.uid}`);
     console.log(`openId=${params.openId}  token=${client.mask(params.token)}  sign=${client.mask(params.sign)}`);
 
-    const existing = store.accounts.find((account) => account.id === params.openId);
     if (!values.save) {
       console.log('未加 --save，未写入账号');
       return;
     }
-    if (!existing && !values.yes) {
-      console.log('这个 openId 还不是已保存账号；确认要新建账号再加 --yes');
-      return;
-    }
-    const { account, created } = upsertAccount(store, credential, {
-      label: values.label ?? existing?.label ?? maskedPhone(phone),
-    });
-    setActive(store, account.id);
-    saveStore(store);
-    console.log(`${created ? '已新增' : '已更新'}账号 ${describeAccount(account).title}，当前账号已切换`);
-
-    if (values.connect) {
-      if (!values.yes) {
-        console.log('连接验证会用新凭证登录并可能让现有会话掉线；确认后加 --yes');
-        return;
-      }
+    if (values.owner && values.guest) throw Error('请选择一个归属：系统用户或访客');
+    const directory = projectDataDirectory();
+    const ownership = createAccountOwnership(directory);
+    const auth = openAuthStore(directory);
+    const familyKey = accountId(credential);
+    const checkedOwner = latest => {
+      const family = loginProfiles(latest, credential);
+      const first = family.find(row => row.id === familyKey) ?? family[0];
+      const user = values.owner && auth.read().users.find(row => row.enabled
+        && (row.id === values.owner || row.username === values.owner.toLowerCase()));
+      if (values.owner && !user) throw Error('未找到指定的启用系统用户');
+      if (!first && (!values.yes || !user && !values.guest)) throw Error('保存新账号须使用 --yes，并以 --owner 或 --guest 明确归属');
+      const owner = user?.id ?? (values.guest ? GUEST_OWNER : first && ownership.assignedOwnerOf(first.id));
+      if (!owner || owner !== GUEST_OWNER && !auth.read().users.some(row => row.id === owner && row.enabled))
+        throw Error('现有账号归属待核对，暂时无法保存');
+      ownership.assertClaim([familyKey, ...family.map(row => row.id)], owner, latest.accounts);
+      return { owner, family, first };
+    };
+    const expectedOwner = withFileLock(ACCOUNTS_PATH, () => checkedOwner(loadStore()).owner);
+    let proof = null, player = null;
+    if (values.connect && values.yes) {
       const protocol = loadProtocol();
-      const gameClient = new GameClient({ url: account.url, protocol });
+      const gameClient = new GameClient({ url: credential.url, protocol });
       gameClient.on('warn', (message) => console.log(`warn: ${message}`));
       try {
-        const response = await gameClient.connect(account.login);
-        const player = response.playerInfo ?? {};
-        console.log(`连接成功：${player.nickname ?? '未知昵称'} lv${player.level ?? '?'} 区服${worldName(player.worldId) ?? '?'}`);
+        const response = await gameClient.connect(credential.login);
+        player = response.playerInfo;
+        proof = { roleId:exactAutomationId(player?.playerId ?? player?.id), bornWorldId:exactAutomationId(player?.bornWorldId) };
+        if (!exactRoleIdentity(proof)) throw Error('游戏回包缺少原始区服或角色编号，请从网页选角保存');
+        credential.login = { ...credential.login, worldId:automationWireId(proof.bornWorldId) };
+        credential.loginFrameHex = null;
       } finally {
         gameClient.stop();
       }
     }
+    const { account, created, pending } = withFileLock(ACCOUNTS_PATH, () => {
+      const latest = loadStore(), existing = [...latest.accounts];
+      const { owner, family, first } = checkedOwner(latest);
+      if (owner !== expectedOwner) throw Error('账号归属已变化，请重新核对');
+      const preferredId = proof && ownership.roleAccount(proof, owner);
+      const { account, created } = upsertAccount(latest, credential, {
+        label:values.label ?? first?.label ?? maskedPhone(phone), roleId:proof?.roleId, preferredId,
+      });
+      const ids = [...new Set([account.id, ...family.map(row => row.id)])];
+      const pending = !proof && (created || ownership.isPending(account.id));
+      ownership.commit({ ids, owner, existing, accounts:latest.accounts.filter(row => ids.includes(row.id)),
+        proofs:proof ? [{ ...proof, id:account.id }] : [], pending:pending ? [account.id] : [],
+        activeId:account.id, publish:() => saveStore(latest), readPublished:() => loadStore().accounts });
+      return { account, created, pending };
+    });
+    console.log(`${created ? '已新增' : '已更新'}账号 ${describeAccount(account).title}${pending ? '，待确认游戏角色' : '，该用户的当前账号已切换'}`);
+    if (player) console.log(`连接成功：${player.nickname ?? '未知昵称'} lv${player.level ?? '?'} 区服${worldName(player.worldId) ?? '?'}`);
+    if (values.connect && !values.yes) console.log('连接验证会用新凭证登录并可能让现有会话掉线；确认后加 --yes');
     return;
   }
 
@@ -789,27 +847,40 @@ async function accountsCli(args) {
   }
 
   if (sub === 'use') {
-    const account = pickAccount(store, rest[0]);
-    if (!account) throw new Error('用法: node src/app.mjs accounts use <id|昵称|序号>');
-    setActive(store, account.id);
-    mutate();
+    const account = mutate(latest => {
+      const row = pickAccount(latest, rest[0]);
+      if (!row) throw new Error('用法: node src/app.mjs accounts use <id|昵称|序号>');
+      setActive(latest, row.id);
+      return row;
+    });
     console.log(`当前账号: ${describeAccount(account).title}`);
     return;
   }
 
   if (sub === 'label') {
-    const account = pickAccount(store, rest[0]);
-    if (!account || !rest[1]) throw new Error('用法: node src/app.mjs accounts label <id|昵称|序号> <新名字>');
-    account.label = rest[1];
-    mutate();
+    mutate(latest => {
+      const account = pickAccount(latest, rest[0]);
+      if (!account || !rest[1]) throw new Error('用法: node src/app.mjs accounts label <id|昵称|序号> <新名字>');
+      account.label = rest[1];
+    });
     return;
   }
 
   if (sub === 'remove' || sub === 'rm') {
-    const account = pickAccount(store, rest[0]);
-    if (!account) throw new Error('用法: node src/app.mjs accounts remove <id|昵称|序号>');
-    removeAccount(store, account.id);
-    mutate();
+    const account = withFileLock(ACCOUNTS_PATH, () => {
+      const latest = loadStore(), existing = [...latest.accounts];
+      const row = pickAccount(latest, rest[0]);
+      if (!row) throw new Error('用法: node src/app.mjs accounts remove <id|昵称|序号>');
+      const ownership = createAccountOwnership(projectDataDirectory());
+      const owner = ownership.assignedOwnerOf(row.id);
+      removeAccount(latest, row.id);
+      if (owner) {
+        ownership.commit({ ids:[row.id], owner, existing, accounts:[row], publishedAccounts:[], trustedFamily:!ownership.isPending(row.id),
+          publish:() => saveStore(latest), readPublished:() => loadStore().accounts });
+      } else saveStore(latest);
+      ownership.clearSelection(row.id);
+      return row;
+    });
     console.log(`已删除 ${describeAccount(account).title}（原文件里的凭证会一起没掉）`);
     return;
   }
@@ -821,7 +892,7 @@ async function accountsCli(args) {
     return;
   }
 
-  throw new Error(`未知子命令 ${sub}。可用: list / use / label / remove / show`);
+  throw new Error(`未知子命令 ${sub}。可用: list / use / label / remove / show / bind-owner`);
 }
 
 async function main() {

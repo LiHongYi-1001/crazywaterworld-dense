@@ -109,7 +109,7 @@ export async function readManualFactoryProducts(client, protocol, config, player
     survey,held,demand,queue,remove:queue.slice(cut).reverse() };
 }
 
-export async function startManualFactoryProduct(client, protocol, config, player, settings, ledger, quote, productId, enabled, onDispatch) {
+export async function startManualFactoryProduct(client, protocol, config, player, settings, ledger, quote, productId, enabled, onDispatch, factoryBatchId) {
   const shown = quote.products.find(product => product.id === productId && !product.reason);
   if (!shown) throw Error('请选择预览中可排产的产物');
   const current = () => enabled() && client.connected !== false;
@@ -126,7 +126,7 @@ export async function startManualFactoryProduct(client, protocol, config, player
   if (product.full || fresh.queue.length >= fresh.capacity) throw Error('成品仓容或制造位已满，等空位后重试');
 
   const step = { kind:'manualFactoryStart', request, body:{ buildingId:quote.buildingId, productId },
-    verify:{ capacity:fresh.capacity }, costs:recipeCosts(product.recipe), keepSpendRecord:!!onDispatch };
+    verify:{ capacity:fresh.capacity }, costs:recipeCosts(product.recipe), keepSpendRecord:!!onDispatch, factoryBatchId };
   const guard = createActionGuard(client, () => settings, ledger, { player, enabled:current });
   let changed = false;
   const onMessage = message => {
@@ -220,14 +220,14 @@ export async function serviceManualFactoryBatches(client, protocol, config, play
       if (job.flight?.kind === 'add') {
         const { id, restoring, spendKey } = job.flight;
         await reconcileTrackedSpends(client,player,ledger,{ key:spendKey,enabled:current });
-        if (ledger.keyRecords()[spendKey]?.confirmed) { finish(id,restoring,spendKey); continue; }
+        if (ledger.keyRecord(spendKey)?.confirmed) { finish(id,restoring,spendKey); continue; }
         note(Date.now() - job.flight.at >= 120000 ? '入队结果超时待核对，暂停本厂手动队列' : '等待游戏确认入队',true);
         break;
       }
       if(job.flight?.kind==='supply'){
         const {spendKey}=job.flight;
         await reconcileTrackedSpends(client,player,ledger,{key:spendKey,enabled:current});
-        if(!ledger.keyRecords()[spendKey]?.confirmed){note('上游入队结果待核对',true);break;}
+        if(!ledger.keyRecord(spendKey)?.confirmed){note('上游入队结果待核对',true);break;}
         save({...job,flight:null});
         ledger.releaseCompletedKey(spendKey);
         continue;
@@ -349,7 +349,7 @@ export async function serviceManualFactoryBatches(client, protocol, config, play
         const result = await startManualFactoryProduct(client,protocol,config,player,settings,ledger,prepared,id,active,spend => {
           save({ ...job,flight:{ kind:'add',id,restoring,spendKey:spend,at:Date.now() } });
           spendKey = spend;
-        });
+        }, record.id);
         if (!result.ok) { note('等待游戏确认入队',true); break; }
         finish(id,restoring,spendKey);
       } catch (error) {

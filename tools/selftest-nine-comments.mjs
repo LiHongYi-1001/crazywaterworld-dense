@@ -1,5 +1,6 @@
 // 九条批注新增行为的受控验证，不读取真实账号，不连接真实游戏。
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -139,6 +140,13 @@ try {
     assert.equal(classifyLog('挂机首杀已确认',{taskKey:'pirateHunt.autoAdvance'}),'pirate');
     for(const [taskKey,category] of [['schedule.arena','arena'],['leagueBattle.enabled','league'],['heroRaidAuto.enabled','heroRaid'],['guildMutual.enabled','guildAid'],['guildFort.enabled','guildFort'],['ultra.enabled','ultra'],['snap.enabled','snap'],['appoint.enabled','appoint']])assert.equal(classifyLog('任务已确认', {taskKey}),category);
     assert.equal(classifyLog('自动挑战失败',{diagnostic:'/api/hero-raid/start'}),'heroRaid');
+    for (const [message, extra] of [
+      ['自动入住英雄',{taskKey:'homeland.enabled'}], ['领取免费补给',{taskKey:'homeland.freeStamina'}],
+      ['等待回读',{module:'homeland'}], ['等待响应',{request:'DualCombineMoveRequest'}],
+      ['领取每日免费工坊体力',{}], ['读取家园失败',{diagnostic:'/api/homeland'}],
+    ]) assert.equal(classifyLog(message,extra),'homeland');
+    assert.equal(classifyLog('活动工坊排产'),'production');
+    assert.equal(LOG_MENU.基地.家园.homeland,'家园');
     assert.equal(classifyLog('联盟商船占舱成功'),'guildShip');
     for(const [taskKey,category] of [['edict','edict'],['compassSpin','compass'],['armsRaceRewards','military'],['beautyGift','beauty'],['newbieLogin','newbie'],['comicDrama','comic'],['tournamentDailyGift','tournament'],['seasonChest','seasonChest']]) {
       assert.equal(classifyLog('任务已确认',{taskKey}),category);
@@ -187,6 +195,7 @@ try {
   });
   await check('未连接也能预览运行安排，旧配置原值不变，不创建游戏连接', async () => {
     fs.writeFileSync(path.join(directory,'accounts.json'),JSON.stringify({version:1,activeId:'qa',accounts:[{id:'qa',label:'离线验证',url:'ws://127.0.0.1:1',login:{},automation:{paused:true,enabled:false}}]}));
+    await bindConsoleFixtureGuests();
     const {createConsole}=await import('../src/server.mjs');const app=createConsole({port:0});await app.listen();
     try {const root='http://127.0.0.1:'+app.server.address().port;
       const result=await fetch(root+'/api/settings/preview',{method:'POST',body:JSON.stringify({category:'runtime'}),headers:{'content-type':'application/json'}});assert.equal(result.status,200);const body=await result.json();assert.match(body.scopeLabel,/运行安排/);assert.equal(body.actions.length,0);assert.equal(app.sessions.get('qa').client,null);

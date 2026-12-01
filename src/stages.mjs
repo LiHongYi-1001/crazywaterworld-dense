@@ -2,6 +2,7 @@ import { challengeRejected, MAINLINE_CHALLENGE, requestChallenge, unknownChallen
 import { toNumber } from './client.mjs';
 import { randomUUID } from 'node:crypto';
 import { dailyAdvanceRound } from './advance-rounds.mjs';
+import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
 const mainlineReports = new WeakMap();
 
@@ -33,11 +34,36 @@ function stageRestriction(rows, stage, level) {
   return '';
 }
 
+async function reconcileMainline(client,player,source) {
+  const journal = sceneVerification(client,'mainline','mainline',source);
+  const prior = journal?.pending()[0];
+  if (!prior) return {journal,recovered:false};
+  if (!(player.mainlineStage>prior.stage)) throw Object.assign(Error('前次主线挑战结果待确认，未重复出战'),{code:'VERIFICATION_PENDING',notSent:true});
+  await journal.transition(prior,'confirmed',{source:'主线进度回读',result:'已通关'});
+  return {journal,recovered:true};
+}
+
 async function challengeStage(client, player, stage, options) {
-  const result = await requestChallenge(client, MAINLINE_CHALLENGE, { stage }, options);
-  if (result?.initialData?.mainlineStage !== stage || typeof result?.stats?.isLeftWin !== 'boolean'
-    || !Object.hasOwn(result.stats, 'isLeftWin'))
-    throw unknownChallengeResult(`第 ${stage} 关战报缺失或关卡不符`);
+  const {journal} = await reconcileMainline(client,player,options.source??'手动');
+  let ticket, result;
+  try {
+    result = await requestChallenge(client, MAINLINE_CHALLENGE, { stage }, {...options,prepare:async ()=>{
+      try {
+        ticket = await journal?.prepare({request:MAINLINE_CHALLENGE,label:'主线挑战',target:'第 '+stage+' 关',stage});
+        const ready = await options.prepare?.();
+        if (ready===false) await journal?.transition(ticket,'canceled',{source:'发送前取消'});
+        return ready;
+      } catch(error) { throw Object.assign(error,{notSent:true}); }
+    }});
+    if (result?.initialData?.mainlineStage !== stage || typeof result?.stats?.isLeftWin !== 'boolean'
+      || !Object.hasOwn(result.stats, 'isLeftWin'))
+      throw unknownChallengeResult(`第 ${stage} 关战报缺失或关卡不符`);
+    await journal?.transition(ticket,'confirmed',{source:'主线战斗回执',result:result.stats.isLeftWin?'已通关':'未通关'});
+  }catch(error){
+    await journal?.transition(ticket,conclusivelyUnsent(error,MAINLINE_CHALLENGE)?(error.notSent?'canceled':'rejected'):'unknown',
+      {source:'主线战果核对'});
+    throw error;
+  }
   const teams = result.initialData.rightTeams;
   if (Array.isArray(teams) && teams.length) {
     const powers = teams.map(team => toNumber(team?.power));
@@ -109,6 +135,10 @@ export async function runMainlineRound(client, player, config, {
       Object.assign(state, { halted:false, failures:0 });
     state.advanceDay = daily.day;
   }
+  try {
+    if ((await reconcileMainline(client,player,'挂机')).recovered && state.outcomeUnknown)
+      Object.assign(state,{halted:false,outcomeUnknown:false,failures:0});
+  } catch(error) { return waiting(error.message); }
   if (daily?.reason) return waiting(daily.reason);
   if (state.halted) return waiting(state.reason);
   if (manualRunning()) return waiting('手动推关进行中，本轮跳过');
@@ -148,7 +178,7 @@ export async function runMainlineRound(client, player, config, {
         if (roundTicket.day !== daily.day) throw Error('自动推进已换日，请等待下一轮');
       } catch (error) { throw Object.assign(error,{notSent:true}); }
     });
-    const won = await executeBattle(() => challengeStage(client, player, stage, { signal, enabled, prepare }),
+    const won = await executeBattle(() => challengeStage(client, player, stage, { signal, enabled, prepare,source:'挂机' }),
       { mode: 'mainline', enabled, signal });
     finishRound(true);
     const limit = preferences()?.maxFailures ?? initialLimit;

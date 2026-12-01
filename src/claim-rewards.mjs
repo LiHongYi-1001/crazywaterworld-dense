@@ -4,13 +4,15 @@ import { claimHeroShowRewards } from './hero-show-rewards.mjs';
 import { surveyTaskRewards, surveyOrderDaily, runTasks } from './tasks.mjs';
 import { claimMail } from './mail.mjs';
 import { afkClaimAt } from './afk-progression.mjs';
+import { sceneVerification } from './scene-verification.mjs';
 
 const pendingOrderRewards = new WeakMap();
 
-async function claimOrderProgress(client, protocol, { config, player, scheduler, enabled }) {
+async function claimOrderProgress(client, protocol, { config, player, scheduler, enabled, source }) {
   const key = 'orderDaily', label = '领取居民订单进度奖励';
-  const now = scheduler?.now() ?? Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
-  const scope = [player?.worldId, player?.playerId, Math.floor((now + 28800) / 86400)].join(':');
+  const currentDay = () => Math.floor(((scheduler?.now() ?? Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000)) + 28800) / 86400);
+  const day = currentDay(), scope = [player?.worldId, player?.playerId, day].join(':');
+  const journal = sceneVerification(client,'orderReward',String(day),source);
   const check = () => surveyOrderDaily(client, { config, player, scheduler, force:true });
   const defer = () => { if (scheduler) scheduler.defer(key, Math.min(scheduler.nextDay(), scheduler.now() + 180)); };
   const waiting = reason => {
@@ -26,9 +28,10 @@ async function claimOrderProgress(client, protocol, { config, player, scheduler,
   const confirmed = survey => ({ label, taskKey:key, ok:true, status:'confirmed', reason:survey.orderStatus.text });
   const survey = await check();
   if (!enabled()) return;
-  const pending = pendingOrderRewards.get(client);
-  if (pending?.scope === scope) {
+  const pending = journal?.pending()[0] ?? pendingOrderRewards.get(client);
+  if (pending && (journal || pending.scope === scope)) {
     if (survey.orderOfTheDay?.rewardedNum >= pending.tier) {
+      await journal?.transition(pending,'confirmed',{source:'当日居民订单进度回读',result:String(pending.tier)});
       pendingOrderRewards.delete(client);
       return confirmed(survey);
     }
@@ -39,20 +42,26 @@ async function claimOrderProgress(client, protocol, { config, player, scheduler,
   const [step] = survey.plan;
   if (!step) return;
   if (!protocol[step.request]) return failed('当前协议未开放订单档位领奖');
-  pendingOrderRewards.set(client, { scope, tier:step.id });
+  const ticket = await journal?.prepare({ request:step.request,label,tier:step.id,target:step.id+' 单档' },{
+    guardKey:day+':'+step.id,guardUntil:((day+1)*86400-28800)*1000,
+  });
+  if (!journal) pendingOrderRewards.set(client, { scope, tier:step.id });
   let sent = false;
   try {
-    await client.sendWatch(step.request, step.body, { window:400, beforeSend:enabled });
+    await client.sendWatch(step.request, step.body, { window:400, beforeSend:()=>enabled()&&currentDay()===day });
+    await journal?.transition(ticket,'sent');
     sent = true;
   } catch (error) {
     if (error.notSent || error.prompt && error.request === step.request) {
       pendingOrderRewards.delete(client);
+      await journal?.transition(ticket,error.notSent?'canceled':'rejected',{source:error.notSent?'发送前取消':'服务器明确拒绝'});
       return failed(error.message);
     }
   }
   if (!enabled()) return waiting(step.id + ' 单档领取结果待核对');
   const after = await check();
-  if (enabled() && after.orderOfTheDay?.rewardedNum >= step.id) {
+  if (enabled() && currentDay()===day && after.orderOfTheDay?.rewardedNum >= step.id) {
+    await journal?.transition(ticket,'confirmed',{source:'当日居民订单进度回读',result:String(step.id)});
     pendingOrderRewards.delete(client);
     return confirmed(after);
   }
@@ -61,7 +70,7 @@ async function claimOrderProgress(client, protocol, { config, player, scheduler,
 }
 
 export async function claimRewards(client, protocol, config, onResult, enabled = () => true, onAfkDeadline, scheduler, player,
-  { settings = null, getSettings = () => settings } = {}) {
+  { settings = null, getSettings = () => settings, source = '挂机' } = {}) {
   const results = [];
   const ready = key => enabled(key) && (!scheduler || scheduler.due(key));
   const addResult = entry => {
@@ -103,13 +112,13 @@ export async function claimRewards(client, protocol, config, onResult, enabled =
     return enabled('tasks') && (!current || current.loop.world && current.resident.rewards);
   };
   if (orderEnabled() && (!scheduler || scheduler.due('orderDaily'))) {
-    const result = await claimOrderProgress(client, protocol, { config, player, scheduler, enabled:orderEnabled });
+    const result = await claimOrderProgress(client, protocol, { config, player, scheduler, enabled:orderEnabled,source });
     if (result) addResult(result);
   }
   if (['dailyRewards', 'chests', 'gift'].some(ready)) await group('日常与赠礼', () => claimDailies(client, protocol, { config, enabled, scheduler, settings,
     onStep: (entry) => report(entry.note || entry.title, entry.ok, entry.error) }));
   if (ready('mail')) await group('邮件', async () => {
-    const entry = await claimMail(client, { enabled: () => enabled('mail') });
+    const entry = await claimMail(client, { enabled: () => enabled('mail'),source });
     if (entry.status === 'empty') {
       scheduler?.observe?.('mail', entry.reason);
       if (scheduler) scheduler.defer('mail', scheduler.now() + 180);

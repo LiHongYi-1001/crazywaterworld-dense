@@ -144,7 +144,7 @@ export function createInventoryReservations(survey, settings, { extraDemand = []
   };
 }
 
-export async function readInventoryReservations(client, config, settings, player, ledger, source) {
+export async function readInventoryReservations(client, config, settings, player, ledger, source, {replies, protocol:providedProtocol} = {}) {
   if (!settings?.factory?.demandPriority || !player) return null;
   const priority=settings.factory.demandPriority, position=priority.indexOf(source);
   const higher=priority.filter((_,index)=>position<0||index<position);
@@ -158,12 +158,12 @@ export async function readInventoryReservations(client, config, settings, player
   const [{surveyWorld},{surveyBaseAutomation,baseDemands},{loadProtocol}] = await Promise.all([
     import('./world.mjs'),import('./base-automation.mjs'),import('./proto.mjs'),
   ]);
-  const protocol=loadProtocol();
-  const survey=await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeCargo:true});
+  const protocol=providedProtocol ?? loadProtocol();
+  const survey=await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeCargo:true,replies});
   if (survey.orderCheckError) throw Error(survey.orderCheckError);
   if(!higher.length)return {survey,reservations:createInventoryReservations(survey,settings,{config,usage:ledger?.snapshot()})};
   const readSettings={...settings,factory:{...settings.factory,demandFirst:true,demandPriority:higher}};
-  const extra=await surveyBaseAutomation(client,protocol,config,player,readSettings,survey,{ledger});
+  const extra=await surveyBaseAutomation(client,protocol,config,player,readSettings,survey,{ledger,demandsOnly:source==='refugee'});
   if (!extra.demandKnown) throw Error('高优需求尚未完整同步，请稍后重新核对预留');
   const extraDemand=baseDemands(extra,config,readSettings);
   const reservations=createInventoryReservations(survey,settings,{config,extraDemand,usage:ledger?.snapshot()});

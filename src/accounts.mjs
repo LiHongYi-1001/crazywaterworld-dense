@@ -4,6 +4,9 @@ import { DEFAULT_GATEWAY, toNumber } from './client.mjs';
 import { createHash } from 'node:crypto';
 import { worldName } from './world-name.mjs';
 import { projectDataDirectory } from './data-directory.mjs';
+import { atomicJson, cachedFileReader, withFileLock } from './json-store.mjs';
+import { accountId } from './account-ownership.mjs';
+export { accountId };
 
 // 账号身份就是微信 openId：同一个号反复抓包，抓到的还是同一条记录，只是凭证被刷新。
 // 一条记录 = 一份能登录的凭证 + 一点人类可读的标记（昵称、等级、区服）。
@@ -11,6 +14,7 @@ import { projectDataDirectory } from './data-directory.mjs';
 // 正常运行时根本不会设它，路径与原来一致。
 export const DATA_DIR = projectDataDirectory();
 export const ACCOUNTS_PATH = path.join(DATA_DIR, 'accounts.json');
+const readAccountsFile = cachedFileReader(ACCOUNTS_PATH, () => JSON.parse(fs.readFileSync(ACCOUNTS_PATH, 'utf8')));
 // 早期版本只有一个账号，凭证写在这个文件里。现在只作为迁移来源与备份，不再写。
 export const LEGACY_CREDENTIALS_PATH = path.join(DATA_DIR, 'credentials.json');
 
@@ -18,11 +22,17 @@ function emptyStore() {
   return { version: 1, activeId: null, accounts: [] };
 }
 
-export function accountId(credential) {
-  const id = credential?.login?.eworldParams?.openId;
-  if (typeof id !== 'string' || !id) return null;
-  if (credential.source === 'alipay') return 'alipay:' + id;
-  return ['douyin', 'douyin-mitm'].includes(credential.source) ? 'douyin:' + id : id;
+function readPendingImport(row) {
+  const account = row?.account;
+  const openId = account?.login?.eworldParams?.openId;
+  if ([row?.id, row?.owner, account?.id, openId].some(value => typeof value !== 'string' || !value.length || value.length > 200)
+    || !['mitm', 'douyin', 'douyin-mitm', 'phone', 'alipay', 'wechat'].includes(account.source)
+    || !Number.isSafeInteger(row.revision) || row.revision < 0) return null;
+  const worldId = profileWorld(account) ? account.login.worldId : undefined;
+  const label = typeof account.label === 'string' ? account.label : null;
+  const roleId = validRole(account.roleId) ? account.roleId : undefined;
+  return { id:row.id, owner:row.owner, account:{ id:account.id, label, source:account.source, roleId,
+    login:{ worldId, eworldParams:{ openId } } }, settings:record(row.settings) ? row.settings : null, revision:row.revision };
 }
 
 export const profileWorld = account => {
@@ -115,7 +125,7 @@ export function accountFromCredential(credential, { label = null, now = new Date
 // 文件不存在或读坏时不让整条命令挂掉，调用方拿到的要么是空仓库要么是旧凭证合成的一条。
 export function loadStore() {
   if (fs.existsSync(ACCOUNTS_PATH)) {
-    return normalizeStore(JSON.parse(fs.readFileSync(ACCOUNTS_PATH, 'utf8')));
+    return normalizeStore(structuredClone(readAccountsFile()));
   }
   if (fs.existsSync(LEGACY_CREDENTIALS_PATH)) {
     const credential = JSON.parse(fs.readFileSync(LEGACY_CREDENTIALS_PATH, 'utf8'));
@@ -125,28 +135,34 @@ export function loadStore() {
   return emptyStore();
 }
 
+export function hasAccountRecord(id) {
+  if (!fs.existsSync(ACCOUNTS_PATH)) return loadStore().accounts.some(account => account.id === id);
+  const { accounts } = readAccountsFile() ?? {};
+  return Array.isArray(accounts) && accounts.some(account => account?.id === id && account.url && account.login);
+}
+
 function normalizeStore(raw) {
   const store = emptyStore();
   if (!raw || typeof raw !== 'object') return store;
   const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
   store.accounts = accounts.filter((account) => account && typeof account.id === 'string' && account.url && account.login);
+  if (Array.isArray(raw.pendingImports)) {
+    store.pendingImports = raw.pendingImports.map(readPendingImport).filter(Boolean);
+  }
   const active = store.accounts.find((account) => account.id === raw.activeId);
   store.activeId = active ? active.id : (store.accounts[0]?.id ?? null);
   return store;
 }
 
 export function saveStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${ACCOUNTS_PATH}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`);
-  fs.renameSync(tmp, ACCOUNTS_PATH);
+  withFileLock(ACCOUNTS_PATH, () => atomicJson(ACCOUNTS_PATH, store));
 }
 
 export const ACCOUNT_BACKUP_MAX_BYTES = 4 * 1024 * 1024;
 const gameGateway = new URL(DEFAULT_GATEWAY);
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function readBackupAccount(account, index) {
+function readBackupAccount(account, index, allowStoredId) {
   const fail = reason => { throw new Error(`备份中的第 ${index + 1} 个账号${reason}`); };
   if (!record(account) || !record(account.login) || !record(account.login.eworldParams)) fail('缺少登录信息');
   const params = account.login.eworldParams;
@@ -191,19 +207,20 @@ function readBackupAccount(account, index) {
   const source = ['mitm', 'douyin', 'douyin-mitm', 'phone', 'alipay'].includes(account.source) ? account.source : 'mitm';
   const checked = accountFromCredential({ ...account, source, capturedAt }, { label: typeof account.label === 'string' ? account.label : null, now: addedAt });
   const linkedRole = checked.id !== account.id;
+  const retainedId = linkedRole && typeof account.id === 'string' && allowStoredId?.(account.id);
   if (linkedRole) {
-    if (typeof account.id !== 'string' || !account.id.startsWith('role:')) fail('的身份或登录信息不完整');
-    if (account.id !== roleProfileId(checked)) fail('的角色标识与登录区服不匹配');
+    if (!retainedId && (typeof account.id !== 'string' || !account.id.startsWith('role:'))) fail('的身份或登录信息不完整');
+    if (!retainedId && account.id !== roleProfileId(checked)) fail('的角色标识与登录区服不匹配');
     checked.id = account.id;
   }
-  if ((linkedRole || account.roleId != null) && !validRole(account.roleId)) fail('的角色编号无效');
+  if ((linkedRole && !retainedId || account.roleId != null) && !validRole(account.roleId)) fail('的角色编号无效');
   return { ...checked, lastSeen, automation, ...(account.roleId ? { roleId:account.roleId } : {}) };
 }
 
-export function readBackupAccounts(backup) {
+export function readBackupAccounts(backup, { allowStoredId } = {}) {
   if (backup?.version !== 1 || !Array.isArray(backup.accounts) || !backup.accounts.length)
     throw new Error('请选择控制台导出的账号备份文件');
-  return backup.accounts.map(readBackupAccount);
+  return backup.accounts.map((account, index) => readBackupAccount(account, index, allowStoredId));
 }
 
 export function mergeAccountBackup(store, backup) {
@@ -221,16 +238,24 @@ export function mergeAccountBackup(store, backup) {
 
 // 抓到同一账号的新凭证就地替换（凭证会过期，token/sign 每次登录都变），
 // 但保留原来的人工标记与 lastSeen，只更新凭证本体。
-export function upsertAccount(store, credential, { label = null, roleId = null, now = new Date().toISOString() } = {}) {
+export function upsertAccount(store, credential, { label = null, roleId = null, preferredId = null, now = new Date().toISOString() } = {}) {
   const fresh = accountFromCredential(credential, { label, now });
   const family = loginProfiles(store, fresh), world = profileWorld(fresh), verifiedRole = validRole(roleId);
   const matchedRole = verifiedRole ? family.find(row => row.roleId === roleId) : null;
   const matchedWorld = world ? family.find(row => profileWorld(row) === world) : null;
   if (verifiedRole && matchedWorld?.roleId && matchedWorld.roleId !== roleId) throw Error('登录区服与已保存角色不匹配');
   const selected = family.find(row => row.id === store.activeId) ?? family[0];
-  const existing = matchedRole ?? matchedWorld ?? (!verifiedRole || !world || family.length === 1 && !profileWorld(selected) ? selected : null);
+  const retained = preferredId && store.accounts.find(row => row.id === preferredId);
+  if (retained && !family.includes(retained)) {
+    // 同一真实角色可以从另一渠道核对。保留已登记档案原来的登录通道和备份键。
+    if (label !== null) retained.label = label;
+    if (verifiedRole) retained.roleId = roleId;
+    return { account:retained, created:false };
+  }
+  const existing = retained || matchedRole || matchedWorld || (!verifiedRole || !world || family.length === 1 && !profileWorld(selected) ? selected : null);
   if (!existing) {
-    if (family.length) fresh.id = roleProfileId(fresh);
+    if (preferredId) fresh.id = preferredId;
+    else if (family.length) fresh.id = roleProfileId(fresh);
     if (!fresh.id || store.accounts.some(row => row.id === fresh.id)) throw Error('角色记录标识冲突');
     fresh.automation = { enabled:false, optInDefaults:true, ...(family.length ? { paused:true } : {}) };
     if (verifiedRole) fresh.roleId = roleId;

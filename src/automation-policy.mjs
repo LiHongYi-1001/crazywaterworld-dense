@@ -100,6 +100,7 @@ export function nativePreferenceEnabled(settings, key) {
     dailyRewards: () => settings.dailies.enabled && settings.dailies.claimTasks,
     chests: () => settings.dailies.enabled && (settings.dailies.claimDailyChest || settings.dailies.claimWeeklyChest),
     gift: () => settings.dailies.enabled && settings.dailies.claimGift,
+    battleReportRewards: () => settings.schedule?.battleReportRewards === true,
     tasks: () => settings.loop.tasks || (settings.loop.world && settings.resident.rewards),
     speedUp: () => settings.loop.world && ((settings.building.enabled && settings.building.speedUp) || (settings.factory.enabled && (settings.factory.speedUp || settings.factory.speedUpSources.length)) || (settings.farm.enabled && (settings.farm.speedUp || settings.farm.speedUpAll))),
     paidGold: () => settings.loop.dailies && settings.gold.enabled,
@@ -240,7 +241,8 @@ export function actionCounters(step) {
 export function pendingBaseMaterialSpends(ledger, player) {
   const worldId = exactAutomationId(player?.worldId), playerId = exactAutomationId(player?.playerId);
   if (!ledger?.keyRecords || !worldId || !playerId) return [];
-  return Object.entries(ledger.keyRecords()).filter(([, record]) => {
+  return Object.entries(ledger.keyRecords({ kinds:['farmPlant', 'museumStart', 'baseSpend'],
+    details:{ worldId, playerId }, unconfirmedOnly:true })).filter(([, record]) => {
     const details = record.details;
     return !record.confirmed && ['farmPlant', 'museumStart', 'baseSpend'].includes(details?.kind)
       && details.worldId === worldId && details.playerId === playerId;
@@ -468,6 +470,33 @@ function watchFarmSpeedDebit(client, step, evidence, costs, beforeBalance, curre
   };
 }
 
+const petFeedChecks = new WeakMap();
+
+function tracePetFeedCheck(client, id, evidence, state, observed, error) {
+  if (evidence.request !== 'PetFeedRequest' || typeof client.emit !== 'function') return;
+  const jobIdx = evidence.body?.jobIdx;
+  const previous = Array.isArray(evidence.before?.jobs) ? evidence.before.jobs.find(job => job?.idx === jobIdx) : null;
+  const room = Array.isArray(state?.building) ? state.building.find(row => row?.buildingId === previous?.room) : null;
+  const breed = room?.petBreed;
+  const job = Array.isArray(breed?.breedQ) ? breed.breedQ.find(row => row?.idx === jobIdx) : null;
+  const detail = {
+    room: previous?.room, jobIdx, beforeFinish: previous?.finishTime, afterFinish: job?.finishTime,
+    reason: observed ? '已观察到原培育任务缩时或提前成熟'
+      : error ? '读取培育状态失败'
+        : !Array.isArray(breed?.breedQ) || !Array.isArray(breed?.maturePets) ? '培育队列或待领取海兽未完整同步'
+          : !job ? '原队列已离开，缺少提前成熟的证据'
+            : job.petId !== previous?.petId || job.startTime !== previous?.startTime ? '队列编号已用于其他培育任务'
+              : '原队列完成时间尚未确认缩短',
+  };
+  let seen = petFeedChecks.get(client);
+  if (!seen) { seen = new Map(); petFeedChecks.set(client, seen); }
+  const signature = JSON.stringify(detail);
+  if (seen.get(id) === signature) return;
+  if (seen.size >= 128 && !seen.has(id)) seen.delete(seen.keys().next().value);
+  seen.set(id, signature);
+  try { client.emit('pet-feed-check', detail); } catch { /* 诊断失败不影响核对。 */ }
+}
+
 export async function reconcileTrackedSpends(client, player, ledger, {
   enabled = () => true, materialIds, targets = [], key: onlyKey, probes, request,
 } = {}) {
@@ -484,7 +513,9 @@ export async function reconcileTrackedSpends(client, player, ledger, {
   for (const [key, { id, details }] of pending) {
     if (!current()) return;
     if (farmSpeedReceiptMatches(details)) {
-      if (ledger.resolveKey(key, true, undefined, { expectedPendingId:id })) ledger.releaseCompletedKey(key);
+      const { id:material, used } = details.farmSpeedDebit;
+      ledger.resolveKey(key, true, { ...details, observed:true, observedItems:[{id:material,count:used}],
+        ...(material === 'RUBY' ? {observedDiamondDebit:used} : {}) }, { expectedPendingId:id, releaseCompleted:true });
       continue;
     }
     if (details.farmSpeedNeedsReceipt) continue;
@@ -494,11 +525,13 @@ export async function reconcileTrackedSpends(client, player, ledger, {
       try {
         if (!states.has(evidence.probe)) states.set(evidence.probe, readSpendState(client, evidence.probe));
         const state = await states.get(evidence.probe);
-        if (!confirmsSpend(client, evidence, state)) continue;
+        const observed = confirmsSpend(client, evidence, state);
+        tracePetFeedCheck(client, id, evidence, state, observed);
+        if (!observed) continue;
         alreadyQueued = evidence.request === 'CancelFactoryProduceRequest' && factoryDeferralAlreadyQueued(evidence, state);
-      } catch { continue; }
+      } catch (error) { tracePetFeedCheck(client, id, evidence, null, false, error); continue; }
       if (!current()) return;
-      const saved = ledger.keyRecords()[key];
+      const saved = ledger.keyRecord(key);
       if (saved?.id !== id || saved.confirmed) continue;
       ledger.updateKeyDetails(key, { ...saved.details, observed: true, ...(alreadyQueued ? { alreadyQueued:true } : {}) },
         { expectedActivePendingId:id });
@@ -512,15 +545,22 @@ export async function reconcileTrackedSpends(client, player, ledger, {
     if (!current()) return;
     const ids = [...new Set([...details.materials, ...(details.evidence.verify?.batch?.attempts ?? [])])].sort();
     const group = JSON.stringify(ids);
+    let after;
     try {
       if (!balances.has(group)) balances.set(group, spendBalances(client, ids));
-      await balances.get(group);
+      after = await balances.get(group);
     } catch { continue; }
     if (!current()) return;
-    const saved = ledger.keyRecords()[key];
+    const saved = ledger.keyRecord(key);
     if (saved?.id !== id || saved.confirmed) continue;
-    ledger.resolveKey(key, true);
-    if (!saved.details.manualFactoryBatch) ledger.releaseCompletedKey(key);
+    const detailsBefore = saved.details;
+    const observedItems = (detailsBefore.quotedItems ?? []).filter(({id:material,count}) =>
+      Number.isSafeInteger(detailsBefore.balanceBefore?.[material]) &&
+      detailsBefore.balanceBefore[material] - after.get(material) === count &&
+      !pending.some(([,other]) => other.id !== id && other.details.materials?.includes(material)));
+    const observedDiamondDebit = observedItems.find(item => item.id === 'RUBY')?.count;
+    ledger.resolveKey(key, true, { ...detailsBefore, observedItems, observedDiamondDebit },
+      { expectedRecordId:id, releaseCompleted:!detailsBefore.manualFactoryBatch });
   }
 }
 
@@ -548,15 +588,17 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
       let settings = getSettings?.();
       const targets = spendTargets(step);
       const tracked = targets.length > 0 && ledger && worldId && playerId;
+      const feeding = step.request === 'PetFeedRequest';
+      if (feeding && !tracked) throw new AutomationSkip('海兽投喂的角色或用量记录未确认');
       if (!settings && !tracked) return null;
       if (!current(step)) throw new AutomationSkip('操作已暂停、角色已变化或对应设置已关闭');
       const costs = actionCosts(step);
       const ids = new Set(costs.keys());
       const defer = step.request === 'CancelFactoryProduceRequest';
-      const needsEvidence = tracked && (costs.size > 0 || step.request === 'StartFactoryProduceRequest' || defer);
+      const needsEvidence = tracked && (costs.size > 0 || step.request === 'StartFactoryProduceRequest' || defer || feeding);
       if (defer && !needsEvidence) throw new AutomationSkip('缺少可确认退队结果的角色记录');
       if (step.deferredFactoryKey) {
-        const pending = ledger?.keyRecords()[step.deferredFactoryKey];
+        const pending = ledger?.keyRecord(step.deferredFactoryKey);
         const details = pending?.details;
         if (!pending?.confirmed || details?.kind !== 'factoryDeferred' || details.worldId !== worldId || details.playerId !== playerId
           || details.buildingId !== step.body.buildingId || details.productId !== step.body.productId) throw new AutomationSkip('待排产任务已变化');
@@ -576,18 +618,20 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
       if (needsEvidence) {
         try { evidence = await captureSpendEvidence(client, step, costs, { waterSnapshot }); }
         catch { /* 读取失败，稍后重试。 */ }
-        if (!evidence) throw new AutomationSkip('无法核对本次操作的最新目标，等待状态更新');
+        if (!evidence) throw new AutomationSkip(feeding ? '未能核对投喂前的培育队列、待领取海兽或用料'
+          : '无法核对本次操作的最新目标，等待状态更新');
       }
       const archivedSpeedReason = () => {
         if (!evidence) return '';
-        if (step.request === 'FarmSpeedUpRequest') return archivedFarmSpeedUpBlockReason(step, ledger.keyRecords(), player, evidence.before);
+        if (step.request === 'FarmSpeedUpRequest') return archivedFarmSpeedUpBlockReason(step, ledger.keyRecords({ kinds:['farmSpeedRebased'] }), player, evidence.before);
         if (step.request !== 'SpeedUpFactoryProduceRequest') return '';
         const batch = evidence.before.find(job => job.idx === (step.body.index ?? 0));
-        return archivedFactorySpeedUpBlockReason(step, ledger.keyRecords(), player, batch);
+        return archivedFactorySpeedUpBlockReason(step, ledger.keyRecords({ kinds:['factoryRebased'] }), player, batch);
       };
       const oldBatch = archivedSpeedReason();
       if (oldBatch) throw new AutomationSkip(oldBatch);
       const nextBalances = new Map();
+      const balanceBefore = {};
       let farmBalance;
       if (costs.size) {
         const balances = factoryBalances
@@ -602,6 +646,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
           if (!Number.isSafeInteger(balance) || balance < 0 || !Number.isSafeInteger(pending) || pending < 0 ||
             !Number.isSafeInteger(reserve) || balance - pending - cost < reserve) throw new AutomationSkip(`${({ GOLD: '金币', RUBY: '钻石', EXP: '经验', ARENA_POINT: '竞技场挑战券' })[id] ?? id}不足或会低于保留数量`);
           if (id === 'RUBY' && settings && !settings.resources.allowDiamonds) throw new AutomationSkip('钻石消耗总开关已关闭');
+          if (needsEvidence && !factoryBalances) Object.defineProperty(balanceBefore,id,{value:actual,enumerable:true});
           if (step.request === 'FarmSpeedUpRequest' && costs.size === 1) farmBalance = actual;
           balances.set(id, balance);
         }
@@ -615,7 +660,9 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
         if (!ledger) throw new AutomationSkip('无法记录当日用量，已跳过本次消费');
         const uniqueKey = needsEvidence ? 'base-spend:' + randomUUID() : null;
         const details = evidence ? { kind: 'baseSpend', worldId, playerId, materials: [...ids], targets, evidence,
+          quotedItems:[...costs].map(([id,count])=>({id,count})), balanceBefore,
           ...(step.keepSpendRecord ? { manualFactoryBatch:true } : {}),
+          ...(step.factoryBatchId ? { factoryBatchId:step.factoryBatchId } : {}),
           ...(step.request === 'FarmSpeedUpRequest' ? { farmSpeedNeedsReceipt:true } : {}),
           ...(step.deferredFactoryKey ? { deferredFactoryKey: step.deferredFactoryKey } : {}) } : null;
         const minimums = step.request === 'FinishWorkerOrderRequest' && evidence
@@ -623,6 +670,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
         try { ticket = ledger.reserve(counters, settings ? usageLimits(settings) : {}, minimums, { uniqueKey, details }); }
         catch (error) { throw new AutomationSkip(error.message); }
         if (uniqueKey) Object.assign(ticket, { spendKey: uniqueKey, beforeSend: () => current(step) && getSettings?.() === settings && !archivedSpeedReason()
+          && (!feeding || evidence.verify.finishTime > (Date.now() + (client.serverClockOffsetMs || 0)) / 1000)
           && (!defer || evidence.verify.activeUntil > (Date.now() + (client.serverClockOffsetMs || 0)) / 1000 + 1) });
         if (uniqueKey && farmBalance !== undefined)
           ticket.farmSpeedDebit = watchFarmSpeedDebit(client, step, evidence, costs, farmBalance,
@@ -646,7 +694,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
         }
         try { await reconcileTrackedSpends(client, player, ledger, { key: ticket.spendKey, enabled: () => enabled() && sameActor() }); }
         catch { /* 保留未结算的记录。 */ }
-        const record = ledger.keyRecords()[ticket.spendKey];
+        const record = ledger.keyRecord(ticket.spendKey);
         if (!record || record.confirmed) {
           if (record?.confirmed && !step.keepSpendRecord) {
             try { ledger.releaseCompletedKey(ticket.spendKey); } catch { /* 已确认状态可以保留。 */ }
@@ -658,8 +706,8 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
                 : step.verify?.refill ? '已回读确认退队，原生生产已补回该任务' : '已回读确认队列调整，秒级任务已提前')
               : '已回读确认目标及扣料库存', error: undefined });
         }
-        return Object.assign(outcome, { ok: false, status: 'unknown',
-          reason: '扣料结果待确认，暂缓相关材料和目标', error: '扣料结果待确认，暂缓相关材料和目标' });
+        const reason = step.request === 'PetFeedRequest' ? '海兽培育投喂结果待确认，暂缓使用相关材料' : '扣料结果待确认，暂缓相关材料和目标';
+        return Object.assign(outcome, { ok: false, status: 'unknown', reason, error: reason });
       }
       if (ticket && outcome?.ok && !('sent' in outcome)) ledger.confirm(ticket);
       return outcome;

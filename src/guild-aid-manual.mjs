@@ -1,5 +1,5 @@
 // 手动按钮只发送一次指定动作，与互助任务共用日限和未知结果记录。
-import { readMutualAid, mutualOptions, reconcileGuildAid, recordGuildGiftRejection } from './guild-mutual.mjs';
+import { readMutualAid, mutualOptions, reconcileGuildAid, recordGuildGiftRejection, hasPending, publishMutualAsk } from './guild-mutual.mjs';
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
 import { beijingDay, guildAidGiftLimitKey } from './automation-settings.mjs';
 
@@ -15,12 +15,10 @@ export async function manualGuildAid({ client, config, player, ledger, enabled, 
   const options = mutualOptions({ askEnabled: action === 'ask', askItemId: input.itemId });
   const state = await readMutualAid(client, config, player, options);
   if (!allowed()) throw Error('操作已取消，未发送');
-  const matching = record => record.details?.worldId === actor.worldId && record.details?.playerId === actor.playerId;
   const kind = action === 'ask' ? 'guildAidAsk' : 'guildAidGift';
   // 只按既有规则核实，不因重试清除未知记录。
   reconcileGuildAid(ledger, state);
-  if (Object.values(ledger.keyRecords()).some(record => !record.confirmed && matching(record) && record.details.kind === kind)) throw Error('上次' + (action === 'ask' ? '求助' : '赠送') + '结果待确认，请先刷新，暂不重复发送');
-  let ticket;
+  if (hasPending(ledger, state, kind)) throw Error('上次' + (action === 'ask' ? '求助' : '赠送') + '结果待确认，请先刷新，暂不重复发送');
   const guard = endTime => {
     if (!allowed() || (endTime && endTime <= Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000))) throw Object.assign(Error('操作已取消或求助已过期，未发送'), { notSent: true, released: true });
     return true;
@@ -32,7 +30,10 @@ export async function manualGuildAid({ client, config, player, ledger, enabled, 
     if (state.askUsed >= limit) throw Error('今日求助次数已达上限');
     const key = `guildAidAsk:${state.worldId}:${state.playerId}:${day}:${state.askUsed}`;
     if (ledger.hasKey(key)) throw Error('本次求助已有提交记录，请刷新后核对');
-    ticket = ledger.reserve({ guildAidAsks: 1 }, {}, {}, { uniqueKey: key, details: { kind, ...actor, day, itemId: input.itemId, nextCount: state.askUsed + 1, beforeIds: state.ownRequests.map(row => row.id) } });
+    const result = await publishMutualAsk({client,config,player,ledger},options,state,allowed,{window:400,throwUnsent:true});
+    return { ok:result.published===1, pending:result.pending, label:result.published===1
+      ? `已发起1条求助，游戏今日 ${result.askUsed}/${state.askLimit} 次`
+      : result.pending ? '发起求助结果待确认，请刷新核对 · ' + result.reason : result.reason };
   } else {
     if (ledger.hasKey(guildAidGiftLimitKey(state))) throw Error('游戏今日赠送已达上限');
     const chosen = state.candidates.find(row => row.id === input.requestId && row.memberId === input.memberId && row.itemId === input.itemId);
@@ -40,7 +41,7 @@ export async function manualGuildAid({ client, config, player, ledger, enabled, 
     const key = `guildAidGift:${state.worldId}:${state.playerId}:${chosen.id}`;
     if (ledger.hasKey(key)) throw Error('这条求助已有赠送记录，请刷新列表');
     const details = { kind, ...actor, day, reqId: chosen.id, memberId: chosen.memberId, itemId: chosen.itemId };
-    ticket = ledger.reserve({ guildAidGifts: 1 }, { guildAidGifts: 20 }, {}, { uniqueKey: key, details });
+    const ticket = ledger.reserve({ guildAidGifts: 1 }, { guildAidGifts: 20 }, {}, { uniqueKey: key, details });
     let returned = false;
     try {
       const reply = await client.request(requestName, { reqId: [automationWireId(chosen.id)], type: 0 }, 'GotRewardResponse', 8000, { beforeSend: () => guard(chosen.endTime) });
@@ -69,19 +70,5 @@ export async function manualGuildAid({ client, config, player, ledger, enabled, 
       else return { ok: false, pending: true, label: '赠送结果待确认，请刷新核对：' + error.message };
       throw error;
     }
-  }
-  let sent = false;
-  try {
-    await client.sendWatch(requestName, { reqItemId: input.itemId, type: 0 }, { window: 400, beforeSend: () => guard() });
-    sent = true;
-    if (!allowed()) throw Error('求助请求已发送，账号状态已变化，请刷新核对');
-    const after = await readMutualAid(client, config, player, options);
-    if (after.askUsed !== state.askUsed + 1 || !after.ownRequests.some(row => row.itemId === input.itemId && (row.ready || row.endTime > after.now) && !state.ownRequests.some(old => old.id === row.id))) throw Error('计数或新求助记录尚未确认');
-    ledger.confirm(ticket);
-    return { ok: true, label: `已发起1条求助，游戏今日 ${after.askUsed}/${state.askLimit} 次` };
-  } catch (error) {
-    if (!sent && (error.notSent || (error.prompt && error.request === requestName))) ledger.cancel(ticket);
-    else return { ok: false, pending: true, label: '发起求助结果待确认，请刷新核对：' + error.message };
-    throw error;
   }
 }

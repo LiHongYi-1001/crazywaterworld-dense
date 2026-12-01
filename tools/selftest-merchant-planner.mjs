@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { merchantActionSeconds, merchantSettings, merchantTiming, optimizePurchasePlan, planMerchant } from '../src/merchant-planner.mjs';
+import { merchantActionSeconds, merchantClosingWindow, merchantSettings, merchantTiming, optimizePurchasePlan, planMerchant } from '../src/merchant-planner.mjs';
 
 const table = data => ({ data });
 const now = Date.UTC(2026, 10, 12, 4, 10) / 1000;
@@ -95,6 +95,9 @@ test('特产无商情或售罄时按本港折扣顺延，跳过不可购或无�
   assert.equal(plan().kind, 'wait', '本港报缺不能作为本港采购货物的销路');
   f.radar.radar[1].rareGoodsId = 2;
   f.radar.radar[2].rareGoodsId = 3;
+  assert.equal(plan().kind,'wait','目的港的特产即使报缺也不是采购目标');
+  f.radar.radar[1].specGoodsId = 3;
+  f.radar.radar[2].specGoodsId = 1;
   const fallback = plan();
   assert.equal(fallback.kind, 'buy');
   assert.equal(fallback.goodsId, 2);
@@ -123,6 +126,87 @@ test('特产无商情或售罄时按本港折扣顺延，跳过不可购或无�
   const buy = plan();
   assert.equal(buy.kind, 'buy');
   assert.equal(buy.latestActionAt, f.now);
+});
+
+function openingSpecialtyFixture() {
+  const f = fixture();
+  const opening = merchantTiming(f.config, f.event, f.now).tradeStartTime;
+  f.event.endTime = opening + 4 * 86400;
+  Object.assign(f.settings, { enabled:true, packing:'optimized', firstTrip:'immediate' });
+  f.radar.radar = [{cityId:10,specGoodsId:1,rareGoodsId:0},{cityId:20,specGoodsId:2,rareGoodsId:0}];
+  f.market.goods[0].price = 90;
+  const at = time => { f.now = time; Object.assign(f.market, { cityId:10, observedAt:time }); };
+  const plan = () => planMerchant(f.config, f.event, f.state, f.market, f.radar, f.now, f.visited,
+    { settings:f.settings, specialtyByDemand:true, markets:f.markets, actionSeconds:60 });
+  at(opening + 3);
+  return { f, opening, at, plan };
+}
+
+test('三个预设的每日首轮按参考价备货，回读后才能载货出航，旧高价不抬高首轮估价', () => {
+  for (const mode of ['stable','full','finalCargo']) {
+    const { f, opening, at, plan } = openingSpecialtyFixture();
+    f.settings.mode = mode;
+    for (let day = 0; day < 4; day++) {
+      at(opening + day * 86400 + 3);
+      f.markets = day ? [f.history(20,180,{observedAt:f.now-86400})] : [];
+      f.state.player = { coins:1000, profit:0, goods:[] };
+      const buy = plan();
+      assert.deepEqual([buy.kind,buy.mode,buy.count,buy.destination,buy.referencePrice,buy.discountedPrice],
+        ['buy','THIN_MARGIN',10,20,100,90], mode);
+      f.state.player = { coins:100, profit:0, goods:[f.batch({buyPrice:90,num:buy.count})] };
+      at(f.now + 60);
+      const move = plan();
+      assert.deepEqual([move.kind,move.destination,move.expectedProfit,move.salePids], ['move',20,103,[1]], mode);
+    }
+  }
+});
+
+test('首轮备货保持实价、库存、价差、等待商情、截止及港口匹配保护', () => {
+  const cases = [
+    ['折后亏损', ({f}) => { f.market.goods[0].price=91; }],
+    ['本金回报不足', ({f}) => { f.settings.estimateDiscountPercent=1; f.market.goods[0].price=97; }],
+    ['低于账号折价限制', ({f}) => { f.settings.minDiscountPercent=11; }],
+    ['库存售罄', ({f}) => { f.market.goods[0].stock=20; }],
+    ['余额不足', ({f}) => { f.state.player.coins=89; }],
+    ['本港报价过期或无采集时间', ({f}) => { f.market.observedAt-=301; }],
+    ['非本港报价', ({f}) => { f.market.cityId=40; }],
+    ['目的港特产未知', ({f}) => { f.radar.radar[1].specGoodsId=0; }],
+    ['目的港同一特产', ({f}) => { f.radar.radar[1].specGoodsId=1; }],
+    ['目的港紧缺不同', ({f}) => { f.radar.radar[1].rareGoodsId=3; }],
+    ['已知历史低价压低估值', ({f}) => { f.markets=[f.history(20,89,{observedAt:f.now-3600})]; }],
+    ['显式等待商情', ({f}) => { f.settings.firstTrip='report'; }],
+    ['刷新前来不及接续出航', ({f,at}) => { at(merchantTiming(f.config,f.event,f.now).nextRefreshAt-30); }],
+    ['已经进入下一轮', ({f,at}) => { at(merchantTiming(f.config,f.event,f.now).nextRefreshAt); }],
+    ['本期结束前停止新增采购', ({f}) => { f.event.endTime=f.now+3600; }],
+  ];
+  for (const [label, change] of cases) {
+    const setup = openingSpecialtyFixture();
+    change(setup);
+    assert.equal(setup.plan().kind,'wait',label);
+  }
+  const { f, plan } = openingSpecialtyFixture();
+  f.radar.radar.push({cityId:30,specGoodsId:3,rareGoodsId:2});
+  f.market.goods.push({goodsId:2,price:100,stock:0});
+  assert.equal(plan().goodsId,2,'已确认报缺的折价商品优先');
+  f.state.player.goods=[f.batch({buyPrice:90})];
+  f.markets=[f.history(20,89,{observedAt:f.now-3600})];
+  assert.equal(plan().kind,'wait','装货后低价证据也应拦截这条航线');
+});
+
+test('关市窗口的隔夜采购按兼容目的港，末日不备货', () => {
+  const f=fixture(), time=Date.UTC(2026,10,12,13,10)/1000;
+  f.event.endTime=time+86400*2;
+  const options={settings:{...f.settings,closeAndOvernight:true},overnightOnly:true,limitKindsToWindow:true};
+  const plan=()=>planMerchant(f.config,f.event,f.state,f.market,f.radar,time,[],options);
+  const window=merchantClosingWindow(f.config,f.event,time);
+  assert.equal(window.active,true);
+  assert.equal(plan().mode,'OVERNIGHT');
+  assert.equal(plan().kind,'buy');
+  f.state.player.goods=[{pid:1,goodsId:1,cityId:10,num:10,buyPrice:50}];
+  assert.equal(plan().kind,'move');
+  assert.equal(plan().overnightOpen,window.nextOpen);
+  f.event.endTime=window.nextOpen;
+  assert.equal(plan().kind,'wait');
 });
 
 test('刷新等待与空船寻价也按长轮询间隔计算完整后续动作', () => {

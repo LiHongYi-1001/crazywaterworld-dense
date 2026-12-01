@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { bindConsoleFixtureGuests } from './fixtures/console-guests.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {beijingDay, createUsageLedger, defaultSettings, validateSettings, saveAutomationSettings} from '../src/automation-settings.mjs';
-import {configuredSingleGuildMutual, runGuildMutual} from '../src/guild-mutual.mjs';
+import {configuredSingleGuildMutual, guildMutualTotals, manualGuildAidClaim, runGuildMutual} from '../src/guild-mutual.mjs';
+import {activateUsageLedgerSQLite,prepareUsageLedgerSQLite} from '../src/usage-ledger-migration.mjs';
+import {closeSQLiteUsageStorage} from '../src/usage-ledger-sqlite.mjs';
 import {guildMutualAutomaticStatus, nextGuildMutualStart, readAutomaticGuildMutualPreview,
   serviceAutomaticGuildMutual, stopActiveGuildMutual} from '../src/guild-mutual-schedule.mjs';
 import {guildMutualFixture} from './fixtures/guild-mutual.mjs';
@@ -43,6 +46,66 @@ async function check(name, test) {
   passed++;
   console.log('通过：' + name);
 }
+
+await check('整批领取期间到达的第20份按实收计数，读失败重开SQLite后可核对且不重领', async () => {
+  const f=fixture('active',{giftCount:0,claimCount:20});
+  const file=path.join(dir,'receipt-race.json');
+  fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));
+  prepareUsageLedgerSQLite(file); activateUsageLedgerSQLite(file);
+  const reopen=()=>createUsageLedger('role',{file,now:()=>Date.now()+f.client.serverClockOffsetMs});
+  try {
+    const ledger=reopen(), expiry=Math.floor((Date.now()+f.client.serverClockOffsetMs)/1000)+86400;
+    f.state.askUsed=20;
+    f.state.own=Array.from({length:20},(_,i)=>({reqId:String(9100000000000000n+BigInt(i)),reqItemId:'橡胶圈',endTime:expiry}));
+    const helper={playerId:f.friend,nickname:'盟友'};
+    f.state.own.slice(0,19).forEach(row=>{row.helper=helper;});
+    f.state.onClaim=()=>{
+      f.state.own[19].helper=helper;
+      f.state.onRead=name=>{if(name==='MyGuildAidRequest')throw Error('模拟领取回执之后断线');};
+    };
+    await f.run({},ledger);
+    assert.equal(guildMutualTotals(ledger,f.player).received,20);
+    assert.equal(f.view(ledger).received,20);
+    assert.equal(ledger.snapshot().uncertain,1);
+    closeSQLiteUsageStorage(file);
+    f.state.onRead=null;
+    const restored=reopen(), fresh=guildMutualFixture(f.state);
+    fresh.client.serverClockOffsetMs=f.client.serverClockOffsetMs;
+    await manualGuildAidClaim({...f.ctx,client:fresh.client,ledger:restored});
+    const [record]=Object.values(restored.keyRecords({kinds:['guildAidClaim']}));
+    assert.equal(record.confirmed,true);assert.equal(new Set(record.details.ids).size,20);
+    assert.deepEqual(record.details.receiptItems,[['橡胶圈',20]]);
+    const bill=restored.consumptionEvents({scope:'activity'}).find(row=>row.kind==='guildAidClaim' && row.phase==='confirmed').business;
+    assert.deepEqual(bill.receivedItems,[{id:'橡胶圈',count:20}]);assert.equal(bill.quantity,20);
+    assert.equal(new Set(bill.requestIds).size,20);
+    assert.equal(f.requests('GotMyGuildAidRequest').length,1);
+    assert.equal(f.view(restored).received,20);
+  }finally{closeSQLiteUsageStorage(file);}
+});
+
+await check('求助满额且一条等待记录消失，回执只有19份时仍显示19份', async()=>{
+  const f=fixture('active',{giftCount:0,claimCount:20});
+  const expiry=Math.floor((Date.now()+f.client.serverClockOffsetMs)/1000)+86400;
+  f.state.askUsed=20;
+  f.state.own=Array.from({length:20},(_,i)=>({reqId:String(9100000000000000n+BigInt(i)),reqItemId:'橡胶圈',endTime:expiry,
+    ...(i<19?{helper:{playerId:f.friend,nickname:'盟友'}}:{})}));
+  f.state.onClaim=()=>{f.state.own.pop();};
+  await f.run();
+  assert.equal(guildMutualTotals(f.ledger,f.player).received,19);
+  assert.equal(f.view().received,19);
+  assert.equal(f.ledger.snapshot().uncertain,0,'没有额外到账的取消记录不能阻塞下一批领取');
+  assert.equal(f.requests('GotMyGuildAidRequest').length,1);
+});
+
+await check('静默结算在原连接回读已就绪的编号，只发送一次', async()=>{
+  const f=fixture(), expiry=Math.floor((Date.now()+f.client.serverClockOffsetMs)/1000)+3600;
+  f.state.own=[{reqId:'9100000000000210',reqItemId:'橡胶圈',endTime:expiry,helper:{playerId:f.friend,nickname:'盟友'}}];
+  f.state.failure='claimSilent';
+  const result=await manualGuildAidClaim(f.ctx);
+  assert.equal(result.count,1);assert.equal(result.ok,true);
+  assert.equal(guildMutualTotals(f.ledger,f.player).received,1);
+  assert.equal(f.requests('GotMyGuildAidRequest').length,1);
+});
 
 await check('追加设置可兼容旧配置，单一模式需要完整参数', () => {
   const settings = defaultSettings(), once = settings.guildMutualOnce;
@@ -217,6 +280,7 @@ await check('控制台挂机触发被动任务并显示该次结果', async () =
   saveAutomationSettings(id, f.settings, {revision:0});
   f.client.setMaxListeners(30);
   const {createConsole} = await import('../src/server.mjs');
+  await bindConsoleFixtureGuests();
   const app = createConsole({port:0});
   await app.listen();
   const url = 'http://127.0.0.1:' + app.server.address().port;

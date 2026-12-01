@@ -99,6 +99,7 @@ await test('资源田选单、容量和本盟校验，逐笔确认后继续，�
  const info={maxNum:1,fields:[]}, writes=[];
  let pending=false;
  const replies={MyResFieldsRequest:()=>({info:structuredClone(info)}),WorldInfoRequest:()=>({cities}),
+  UniteWorldsPlanRequest:()=>({worldIds:[],executeTs:0}),
   AllItemRequest:()=>({items:[{itemId:'汽油',num:10000}]}),
   AllGuildAbstractionRequest:()=>({guilds}),MyFleetsRequest:()=>({fleets:[{buildingId:'1远征船',state:1,durability:10}]})};
  client.request=async name=>replies[name]();
@@ -226,11 +227,13 @@ function fieldUpgradeFixture() {
  const dataFile = path.join(folder, 'resource-upgrade-' + (++seq) + '.json');
  let now = Date.now(), afterRelease, occupy;
  const wallet = { fuel:10000 };
+ const merge = { worldIds:[], executeTs:0, matchMaking:false };
  const ledger = () => createUsageLedger('resource-test', { file:dataFile, now:() => now });
  client.request = async (name, _body, response) => {
   reads.push(name);
   const reply = {
    MyResFieldsRequest:{ info }, WorldInfoRequest:{ cities }, AllGuildAbstractionRequest:{ guilds:[] }, MyFleetsRequest:{ fleets },
+   UniteWorldsPlanRequest:merge,
    AllItemRequest:{items:[{itemId:'汽油',num:wallet.fuel}]},
   }[name];
   assert(reply, name);
@@ -260,7 +263,7 @@ function fieldUpgradeFixture() {
  const run = options => runResourceFieldUpgrade(client, config, player, {
   protocol, ledger:ledger(), getSettings:() => settings, enabled:() => resourceFieldUpgradeEnabled(settings), ...options,
  });
- return { client, player, settings, info, cities, fleets, reads, writes, preview, ledger, claim, wallet,
+ return { client, player, settings, info, cities, fleets, reads, writes, preview, ledger, claim, wallet, merge,
   onRelease:callback => { afterRelease = callback; }, onOccupy:callback => { occupy = callback; },
   nextDay:() => { now += 24 * 3600_000; },
    advance:seconds => { now += seconds * 1000; client.serverClockOffsetMs = (client.serverClockOffsetMs ?? 0) + seconds * 1000; },
@@ -274,6 +277,24 @@ function fieldUpgradeFixture() {
   }),
  };
 }
+
+await test('合服预告可查看换田，进入暂停区间后不先放弃旧田', async () => {
+ const f=fieldUpgradeFixture();
+ f.settings.resources.autoUpgradeFields=true;
+ f.serverMinute(600);
+ const now=Math.floor((Date.now()+f.client.serverClockOffsetMs)/1000);
+ Object.assign(f.merge,{worldIds:[f.player.worldId],matchMaking:true,executeTs:now+7200});
+ const open=await f.preview();
+ assert.ok(open.planKey,open.reason);
+ f.merge.executeTs=now+1800;
+ const blocked=await f.preview();
+ assert.equal(blocked.planKey,null);
+ assert.match(blocked.reason,/合服/);
+ assert.match((await f.run()).reason,/合服/);
+ assert.deepEqual(f.writes,[]);
+ f.advance(14*3600);
+ assert.ok((await f.preview()).planKey);
+});
 
 await test('关闭失地后补齐时跨重启保留失地名额，仍可使用新增容量', async () => {
  const f = fieldUpgradeFixture();

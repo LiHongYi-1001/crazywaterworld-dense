@@ -1,6 +1,7 @@
 import {read,table,clock,moduleOpen,positive,natural,digest,waiting} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {activityTaskEnabled,activityProductionEnabled} from './activity-automation.mjs';
+import {sceneVerification} from './scene-verification.mjs';
 
 function snapshot(info,config){
  const positions=new Set(table(config,'AppointPosCfg').map(r=>r.posId)),priors=[...(info.priorPosIds??[])],heroes=(info.heroes??[]).map(h=>({heroId:h.heroId,posId:h.posId})).sort((a,b)=>a.posId-b.posId);
@@ -24,6 +25,9 @@ export async function serviceActivityAppointments(client,config,{player,getSetti
  if(!ledger||!client.connected||!enabled())return{done:true};
  const settings=getSettings(),options=settings.appoint,actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)];if(actor.some(v=>!v))return{done:true};
  const scope='appoint:'+actor.join(':'),ctx={report,label:'活动委任'},records=ledger.keyRecords();
+ if(sceneVerification(client,'manualAppointment','positions')?.pending().length){
+  waiting(ctx,'一键委任结果待确认，暂缓切换活动预设');return{done:true};
+ }
  if(Object.values(records).some(row=>!row.confirmed&&row.details?.kind==='standingAppointment')
    &&records['standing-appoint:'+actor.join(':')]?.confirmed===false){waiting(ctx,'常驻委任结果待确认，暂缓切换活动预设');return{done:true};}
  let journal=Object.entries(records).filter(([,r])=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='appointJournal'&&!['restored','released'].includes(r.details.phase)).at(-1),key=journal?.[0],d=journal?.[1].details;
@@ -44,7 +48,7 @@ export async function serviceActivityAppointments(client,config,{player,getSetti
   if(forceRestore||!options.enabled||!plan.selected)return{done:true};
   if(!options.dailyLimit||(ledger.snapshot().counters.appointSwitches??0)>=options.dailyLimit){waiting(ctx,'今日活动委任切换上限为0或已用完');return{done:true};}
   key=scope+':'+digest([plan.selected.id,current,ledger.snapshot().counters.appointSwitches??0]);if(ledger.hasKey(key)){waiting(ctx,'本活动委任已处理，不重复应用');return{done:true};}
-  const ticket=ledger.reserve({appointSwitches:1},{appointSwitches:options.dailyLimit},{},{uniqueKey:key,details:{scope,kind:'appointJournal',before:current,last:current,target:plan.target,eventId:plan.selected.id,eventEnd:plan.selected.end,phase:'priority',pending:null,assign:options.assign}});ledger.confirm(ticket);d=ledger.keyRecords()[key].details;
+  const ticket=ledger.reserve({appointSwitches:1},{appointSwitches:options.dailyLimit},{},{uniqueKey:key,details:{scope,kind:'appointJournal',before:current,last:current,target:plan.target,eventId:plan.selected.id,eventEnd:plan.selected.end,phase:'priority',pending:null,assign:options.assign}});ledger.confirm(ticket);d=ledger.keyRecord(key).details;
  }
  let action;
  if(restore){

@@ -1,7 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
+import { readLedgerJson, writeLedgerJson } from './business-ledger-store.mjs';
 
 const base = [
   ['GOLD', '金币', '通用资源'], ['RUBY', '钻石', '通用资源'], ['EXP', '经验', '通用资源'],
@@ -54,7 +53,7 @@ export function createDailyResourceStats(file, { now = Date.now } = {}) {
   let data = {};
   let warning = '';
   try {
-    const saved = JSON.parse(fs.readFileSync(file,'utf8'));
+    const saved = readLedgerJson(file, { version:1, roles:{} });
     if (saved?.version !== 1 || !saved.roles || typeof saved.roles !== 'object' || Array.isArray(saved.roles)) throw Error('格式无效');
     if (Object.values(saved.roles).some(record => typeof record?.day!=='string'||!validAmount(record.startedAt)||!validAmount(record.updatedAt)||
       !validAmount(record.segments)||!record.rows||typeof record.rows!=='object'||Array.isArray(record.rows)||
@@ -78,11 +77,8 @@ export function createDailyResourceStats(file, { now = Date.now } = {}) {
     if (timer) clearTimeout(timer); timer = null;
     discardOldSpending();
     if (!dirty || warning.startsWith('历史')) return;
-    const temporary = file + '.' + process.pid + '.tmp';
     try {
-      fs.mkdirSync(path.dirname(file),{recursive:true});
-      fs.writeFileSync(temporary,JSON.stringify({version:1,roles:data}),{encoding:'utf8',mode:0o600});
-      fs.renameSync(temporary,file);dirty=false;warning='';
+      writeLedgerJson(file,{version:1,roles:data});dirty=false;warning='';
     } catch { warning='今日统计暂未保存到磁盘'; }
   }
   function changed() {

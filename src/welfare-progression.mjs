@@ -13,7 +13,7 @@ export async function readWelfareProgression(client,config,player,settings){
  const p=settings.welfareExtras,actions=[],notes=[];
  if((p.churnTasks||p.churnFreePacks)&&activityTaskEnabled(settings,'welfareChurn')){
   const state=await read(client,'ChurnInfo'),time=clock(client);
-  if(![1,2].includes(state.type)||!positive(state.startTime)||!positive(state.endTime)||time<state.startTime||time>=state.endTime||player.level<9)notes.push('回归/成长助力尚未开放或角色等级不足');
+  if(![1,2].includes(state.type)||!positive(state.startTime)||!positive(state.endTime)||time<state.startTime||time>=state.endTime||player.level<9)notes.push('七日任务与回归零元包尚未开放或角色等级不足');
   else{
    if(!positive(state.taskSeason)||!Array.isArray(state.task)||!Array.isArray(state.gotTaskId)||!Array.isArray(state.paidPack))throw Error('回归助力任务或免费包进度未完整返回');const event={startTime:state.startTime,endTime:state.endTime},day=dayOf(time)-dayOf(state.startTime)+1;
    if(p.churnTasks)for(const cfg of table(config,'ChurnSevenDayTaskCfg').filter(r=>r.season===state.taskSeason&&r.day<=day&&!state.gotTaskId.includes(r.taskId)).sort((a,b)=>a.day-b.day||a.order-b.order||a.taskId-b.taskId)){

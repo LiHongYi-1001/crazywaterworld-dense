@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { runLoop } from '../src/loop.mjs';
 import { orderSlotsAfterHarvest, planManualResidentOrder, planWorld, runWorld, runWorldRound, submitResidentOrder, surveyWorld } from '../src/world.mjs';
 
@@ -47,6 +48,7 @@ async function plan(client, withCargo = false, produce = false) {
 }
 
 export async function testResidentOrders() {
+  await testResidentPushDelivery();
   const progressClient = mock(), progressRead = progressClient.request.bind(progressClient);
   progressClient.request = async (name,...args) => name === 'GameEffectRequest' ? { effects:[{id:18,value:3}] }
     : name === 'OnWaterRequest' ? { ...await progressRead(name,...args), orderOfTheDay:{orderNum:7,rewardedNum:5} }
@@ -101,6 +103,43 @@ export async function testResidentOrders() {
   assert(!noAck.results[0].ok);
   assert.match(noAck.results[0].error, /未返回.*奖励/);
   await testHarvestOrders();
+}
+
+async function testResidentPushDelivery() {
+  const realNow = Date.now, start = Math.floor(realNow()/1000)*1000;
+  for (const scenario of ['stock','order','reserved','unrelated']) {
+    let clock = start, pushed = false;
+    const client = Object.assign(new EventEmitter(),mock(),{connectionEpoch:1,stock:scenario==='order'?3:0,
+      onWater:scenario==='order'?[]:[order],weekly:scenario==='reserved'?3:0});
+    client.setMaxListeners(50);
+    const request = client.request.bind(client), deliveries = [];
+    client.request = async (name,...args) => {
+      const body = await request(name,...args);
+      if (name === 'OnWaterRequest' || name === 'AllItemRequest') client.emit('message',{name:name.replace('Request','Response'),body});
+      if (name === 'FinishWorkerOrderRequest') { deliveries.push(clock - start); client.onWater=[]; client.stock-=3; }
+      return body;
+    };
+    Date.now = () => clock;
+    try {
+      await runLoop(client,protocol,{rounds:2,everyMs:20000,allowMutate:true,config,player:{level:16},
+        isEnabled:key=>key==='finishOrder',sleep:async ms=>{
+          if (pushed || clock + ms < start+1000) { clock+=ms; return; }
+          pushed=true;clock=start+1000;
+          if (scenario==='order') {
+            client.onWater=[order];
+            client.emit('message',{name:'SCWorkerOrder',body:{order:[order]}});
+          } else {
+            if (scenario!=='unrelated') client.stock=3;
+            const body={items:[{itemId:scenario==='unrelated'?'无关材料':'烤鱼',num:3}]};
+            client.emit('message',{name:'SCUpdateItem',body});
+            client.emit('message',{name:'SCUpdateItem',body});
+          }
+        }});
+    } finally { Date.now=realNow; }
+    assert.deepEqual(deliveries,['stock','order'].includes(scenario)?[3000]:[],scenario);
+    assert(!client.calls.some(name=>/GainFactory|StartFactory|DenyWorker/.test(name)));
+  }
+  console.log('通过：工厂关闭时订单刷新和相关入库唤醒交单，预留和无关推送仍保护');
 }
 
 async function testManualResidentOrder() {

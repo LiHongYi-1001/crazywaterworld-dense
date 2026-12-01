@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -7,6 +6,7 @@ import { hasReward } from './activity-actions.mjs';
 import { rewardData } from './missing-rewards.mjs';
 import { beijingDay } from './automation-settings.mjs';
 import { giftCodeCatalog } from './gift-code-catalog.mjs';
+import { readLedgerJson, writeLedgerJson } from './business-ledger-store.mjs';
 
 const messages = {
   GIFT_CODE_EXPIRED:'礼包码已过期', GIFT_CODE_INVALID:'礼包码无效',
@@ -36,15 +36,10 @@ export function parseCodes(input) {
 }
 const fileFor = id => path.join(DATA_DIR, 'gift-codes-' + encodeURIComponent(id) + '.json');
 function store(id, rows) {
-  fs.mkdirSync(DATA_DIR, {recursive:true});
-  const file = fileFor(id), tmp = file + '.' + randomUUID() + '.tmp';
-  try { fs.writeFileSync(tmp, JSON.stringify(rows)); fs.renameSync(tmp,file); }
-  finally { fs.rmSync(tmp,{force:true}); }
+  writeLedgerJson(fileFor(id), rows);
 }
 function read(id) {
-  let rows;
-  try { rows=JSON.parse(fs.readFileSync(fileFor(id),'utf8')); }
-  catch(error) { if(error.code==='ENOENT')return []; throw error; }
+  const rows = readLedgerJson(fileFor(id), []);
   if(!Array.isArray(rows))throw Error('兑换记录格式异常');
   // 服务被中断时，已落盘的发送意图不能被当成未兑换再发一次。
   for(const r of rows) {

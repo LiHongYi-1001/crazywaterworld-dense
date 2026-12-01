@@ -66,12 +66,12 @@ APP 实际 `LoginRequest.eworldClientInfo`：
   "clientVersion": "1.12.9",
   "networkType": "Wifi",
   "platform": "1",
-  "did": "0123456789ABCDEF0123456789ABCDEF",
+  "did": "<设备标识>",
   "sc": "261390",
   "extc": "261390",
   "biz": "102",
   "isAuth": true,
-  "birthday": "2000-10-13",
+  "birthday": "<生日 YYYY-MM-DD>",
   "originVersion": "1.11.6.480"
 }
 ```

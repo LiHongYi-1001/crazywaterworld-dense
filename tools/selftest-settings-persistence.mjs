@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createTestArtifactDirectory } from './test-artifacts.mjs';
 
@@ -43,6 +44,9 @@ initial.ads.waitSeconds = 27;
 saveAutomationSettings('detailed', initial, { revision: 0 });
 saveAutomationSettings('other', settingsFromNative(accountTasks, { rounds: 8, everySeconds: 51 }), { revision: 0 });
 const beforeOther = loadAutomationSettings('other');
+const { createAccountOwnership,GUEST_OWNER }=await import('../src/account-ownership.mjs');
+const ownership=createAccountOwnership(directory);
+for (const id of ids) ownership.bindLegacy(id,GUEST_OWNER);
 const readAccount = id => loadStore().accounts.find(row => row.id === id).automation;
 
 let app, origin, passed = 0;
@@ -285,6 +289,43 @@ try {
     assert.equal(legacy.revision, 0);
     assert.equal(legacy.recovery, undefined);
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).accounts.other, other);
+  });
+  await check('控制台复用配置快照，其他进程保存后下一次读取采用新配置', async () => {
+    const file = path.join(directory, 'automation-settings.json');
+    const account = 'other';
+    const initial = await call('settings', account);
+    const waitSeconds = initial.settings.ads.waitSeconds === 26 ? 27 : 26;
+    const readFile = fs.readFileSync;
+    let reads = 0;
+    try {
+      fs.readFileSync = (target, ...args) => {
+        if (typeof target === 'string' && path.resolve(target) === path.resolve(file)) reads++;
+        return readFile(target, ...args);
+      };
+      for (let index = 0; index < 8; index++) {
+        const current = await call('settings', account);
+        assert.equal(current.revision, initial.revision);
+        assert.equal(current.settings.ads.waitSeconds, initial.settings.ads.waitSeconds);
+      }
+      assert.equal(reads, 0, '文件标识未变化时应直接复用配置快照');
+
+      const writer = `
+        const [moduleUrl, file, account, seconds] = process.argv.slice(1);
+        const { loadAutomationSettings, saveAutomationSettings } = await import(moduleUrl);
+        const { settings, revision, recovery } = loadAutomationSettings(account, { file });
+        settings.ads.waitSeconds = Number(seconds);
+        saveAutomationSettings(account, settings, { file, revision, recoveryId: recovery?.id });
+      `;
+      const moduleUrl = new URL('../src/automation-settings.mjs', import.meta.url).href;
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', writer, moduleUrl, file, account, String(waitSeconds)],
+        { encoding:'utf8', timeout:10000 });
+      assert.equal(child.status, 0, child.stderr || child.error?.message);
+
+      const saved = await call('settings', account);
+      assert.equal(saved.revision, initial.revision + 1);
+      assert.equal(saved.settings.ads.waitSeconds, waitSeconds);
+      assert.equal(reads, 1, '首次读取变更后的文件应重新加载一次');
+    } finally { fs.readFileSync = readFile; }
   });
   await check('按内容兼容高版本并保留账号元数据、修订号与其他账号原值', async () => {
     const file = path.join(directory, 'automation-settings.json');

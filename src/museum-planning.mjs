@@ -17,6 +17,42 @@ export function museumMatchesTarget(config,stage,targets) {
     row.randomRewards?.some(([id,num],index)=>targets.includes(id)&&positive(num)&&row.randomRewardWeights?.[index]>0));
 }
 
+// 整本和末本分开分配，优先把有限指南给实际省时更多的探宝。
+export function planMuseumGuides(config, stages, pref, now, available) {
+  const portions = [], selected = new Map(), notes = [];
+  if (!natural(available) || !natural(now)) return { selected:[], notes:['探险指南库存、时段或可用额度未确认'] };
+  const minimum = (pref.guideMinMinutes ?? 0) * 60;
+  const seen = new Set(), duplicate = new Set();
+  for (const stage of stages) {
+    if (seen.has(stage.stageId)) duplicate.add(stage.stageId);
+    seen.add(stage.stageId);
+  }
+  if (duplicate.size) notes.push('重复的探宝地图已跳过，等待状态同步');
+  for (const stage of stages) {
+    const remaining = stage.expedition?.endTime - now;
+    if (!positive(stage.stageId) || duplicate.has(stage.stageId) || !positive(remaining) || (pref.maps.length && !pref.maps.includes(String(stage.stageId)))) continue;
+    if (pref.guideTargetOnly !== false && !museumMatchesTarget(config, stage, pref.targetFragments)) {
+      notes.push('地图 ' + stage.stageId + ' 未命中目标碎片，等待自然返航');
+      continue;
+    }
+    const full = Math.floor(remaining / 1800), tail = remaining % 1800;
+    if (full) portions.push({stage, count:full, seconds:1800});
+    if (tail && tail >= minimum) portions.push({stage, count:1, seconds:tail});
+    else if (tail && !full) notes.push('地图 ' + stage.stageId + ' 剩余时长低于每本指南门槛，等待自然返航');
+  }
+  if (portions.length && !available) notes.push('探险指南库存、保留量或每日额度不足');
+  for (const {stage, count, seconds} of portions.sort((a,b) => b.seconds-a.seconds)) {
+    if (available <= 0) break;
+    const take = Math.min(available, count);
+    const row = selected.get(stage.stageId) ?? { stage, useNum:0, savedSeconds:0 };
+    row.useNum += take;
+    row.savedSeconds += take * seconds;
+    available -= take;
+    selected.set(stage.stageId, row);
+  }
+  return { selected:[...selected.values()], notes };
+}
+
 export function museumDropPreview(config,museum,targets) {
   if (!museum || !targets?.length) return [];
   const levels=rows(config,'MuseumStageStarCfg'), rewardRows=rows(config,'MuseumExpeditionRewardCfg');
@@ -124,7 +160,7 @@ export async function settleMuseumTrip(client,step,player,ledger,enabled) {
   const {stageId}=step.body,end=step.verify?.finish;
   if(!world||!role||!positive(end)||!ledger)return {ok:false,skipped:true,reason:'探宝批次待核对'};
   const key=['museum-trip',world,role,stageId,end].join(':');
-  let record=ledger.keyRecords()[key];
+  let record=ledger.keyRecord(key);
   if(record?.confirmed)return {skipped:true,reason:'该次探宝已领取'};
   const beforeSend=()=>enabled()&&client.connected!==false;
   const get=async()=>normalize(await client.request('MuseumInfoRequest',{},'MuseumInfoResponse',8000,{beforeSend}));
@@ -150,7 +186,7 @@ export async function settleMuseumTrip(client,step,player,ledger,enabled) {
       if(error.notSent||error.prompt&&error.request===step.request)ledger.cancel(ticket);
       throw error;
     }
-    record=ledger.keyRecords()[key];
+    record=ledger.keyRecord(key);
   }
   if(!beforeSend())return {skipped:true,reason:'探宝已结算，待恢复后领奖'};
   ledger.updateKeyDetails(key,{...record.details,phase:'claiming'});

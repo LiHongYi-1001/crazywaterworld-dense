@@ -3,7 +3,7 @@ import { resourceVersionView } from '../src/config.mjs';
 
 try {
   const args = process.argv.slice(2);
-  if (args.length && (args.length !== 2 || args[0] !== '--version')) throw new Error('用法：npm run sync-resources [-- --version 1.14.5]');
+  if (args.length && (args.length !== 2 || args[0] !== '--version')) throw new Error('用法：npm run sync-resources [-- --version 客户端版本]');
   const result = await syncResources({ appVersion: args[1] });
   console.log(result.status === 'updated'
     ? `已同步 ${result.version}，${result.tables} 张配置表、${result.maps} 张地图`

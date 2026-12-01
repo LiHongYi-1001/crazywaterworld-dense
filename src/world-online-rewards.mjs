@@ -63,7 +63,7 @@ export async function claimWorldOnlineReward(client, config, player, { ledger, e
     const world = exactAutomationId(player.worldId), owner = exactAutomationId(player.playerId);
     if (!world || !owner) return { title, skipped: true, reason: '角色或区服身份未确认' };
     const key = worldOnlineRewardKey(player, state);
-    if (ledger.keyRecords()[key]) return { title, skipped: true, reason: '本档已发送领取，等待服务器计数更新，不重复提交' };
+    if (ledger.keyRecord(key)) return { title, skipped: true, reason: '本档已发送领取，等待服务器计数更新，不重复提交' };
     const fresh = await readWorldOnlineReward(client, config, player);
     if (!enabled() || !client.connected || !fresh.ready || fresh.stage !== state.stage || fresh.startTime !== state.startTime || nowOf(client) >= fresh.endTime || exactAutomationId(player.worldId) !== world || exactAutomationId(player.playerId) !== owner) return { title, skipped: true, reason: '领取前状态已变化，下次重新核对' };
     const ticket = ledger.reserve({}, {}, {}, { uniqueKey: key, details: { kind: 'worldOnlineReward', stage: fresh.stage, startTime: fresh.startTime } });

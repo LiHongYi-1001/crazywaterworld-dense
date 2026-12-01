@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../src/page.mjs', import.meta.url), 'utf8');
-function part(from, to) {
-  const start = source.indexOf(from), end = source.indexOf(to, start + from.length);
-  assert(start >= 0 && end > start);
-  return source.slice(start, end);
+function part(from, to, code = source) {
+  const start = code.indexOf(from), end = code.indexOf(to, start + from.length);
+  assert(start >= 0 && end > start, '未找到测试源码片段：' + from + ' / ' + to);
+  return code.slice(start, end);
 }
 
 const alpha = {id:'alpha', title:'甲', status:{connected:false}};
@@ -14,15 +14,15 @@ const beta = {id:'beta', title:'乙', status:{connected:false, loginBlocked:true
 const nodes = {disconnect:{}, 'account-pause':{}};
 const requests = [];
 const scope = vm.createContext({
-  current:alpha.id, snapshot:alpha.status, accounts:[alpha,beta], disconnected:new Set(['beta']),
+  current:alpha.id, snapshot:alpha.status, accounts:[alpha,beta], pendingAccounts:[], disconnected:new Set(['beta']),
   document:{hidden:false}, encodeURIComponent, Date,
   $: id => nodes[id],
   call(route, options) { return new Promise((resolve, reject) => requests.push({route, options, resolve, reject})); },
-  renderAccountSelect(){}, paintReconnectStatus(){}, refreshManualWorld(){}, refreshProgression(){},
+  renderAccountSelect(){}, refreshManualWorld(){}, refreshProgression(){},
   refreshOverview(){}, refreshLoop(){}, refreshWeekOrder(){},
 });
 vm.runInContext([
-  part('const accountOperations =', 'function paintReconnectStatus'),
+  part('const accountOperations =', 'let resourceVersion ='),
   part('function accountOptionStatus', 'function renderAccountSelect'),
   part('function beginAccountOperation', '// ---- 总览'),
 ].join('\n'), scope);
@@ -63,7 +63,7 @@ const cardButton = { dataset:{ accountManagement:beta.id }, textContent:'', setA
 const presenceMarkers = [alpha, beta].map(row => ({dataset:{accountPresence:row.id}, setAttribute(name,value) { this[name]=value; }}));
 alpha.status = { connected:true };
 nodes.accounts = {
-  cardSnapshot:JSON.stringify([scope.current, scope.accounts.map(account => [account.id,account.label,account.title,account.roleId,account.lastSeen])]),
+  cardSnapshot:JSON.stringify([scope.current, scope.accounts.map(account => [account.id,account.label,account.title,account.roleId,account.lastSeen]), scope.pendingAccounts]),
   querySelectorAll:selector => selector === '[data-account-presence]' ? presenceMarkers : [cardButton],
 };
 nodes['export-accounts'] = {};
@@ -161,7 +161,7 @@ const controlNodes = {
 };
 const controlReads = [];
 const loopScope = vm.createContext({
-  current:'alpha', overviewLoopOwner:'alpha', activityAutomationEditors:new Map(),
+  current:'alpha', overviewLoopOwner:'alpha', activityAutomationEditors:new Map(), URLSearchParams,
   document:{
     hidden:false,
     querySelectorAll:selector => selector === '[data-auto-task]' ? controls : [],
@@ -170,7 +170,7 @@ const loopScope = vm.createContext({
   $: id => controlNodes[id] ?? (id.startsWith('tab-') ? { classList:{ contains:() => true } } : null),
   renderAutomationOverview(){}, paintMenuStatus(){}, renderPirateAdvance(){},
   call(route) {
-    assert.equal(route, '/api/loop');
+    assert.match(route, /^\/api\/loop\?view=live&delta=1&account=alpha(?:&since=1)?$/);
     return new Promise(resolve => controlReads.push(resolve));
   },
 });
@@ -183,14 +183,130 @@ vm.runInContext([
 const refreshControls = () => vm.runInContext('refreshLoop()', loopScope);
 const controlView = { settingsRevision:1, controls:controls.map(input => ({ key:input.dataset.autoTask, enabled:true })) };
 const loadControls = refreshControls();
-controlReads.shift()(controlView);
+controlReads.shift()({revision:1, state:controlView});
 await loadControls;
 assert.equal(fieldSwitch.getAttribute('aria-checked'), 'true');
 const pollControls = refreshControls();
 assert.equal(fieldSwitch.getAttribute('aria-checked'), 'true', '同账号后台刷新期间维持已保存的开关状态');
 assert.equal(fieldSwitch.disabled, false);
-controlReads.shift()(controlView);
+controlReads.shift()({revision:1, unchanged:true});
 await pollControls;
 assert.equal(idleRow.hidden, false);
 assert.equal(fieldSwitch.getAttribute('aria-checked'), 'true');
 console.log('通过：基地独立开关不会影响挂机列表过滤，轮询期间维持当前值');
+
+const settingsSource = readFileSync(new URL('../src/settings-ui.js', import.meta.url), 'utf8');
+const makeSettings = (reserve, quantity) => ({
+  resources:{ diamondThreshold:reserve }, cityWar:{ checkEverySeconds:5 },
+  shopSweep:{ arena:{ rules:[{ id:7, quantity }], budgets:{ RUBY:100 }, times:[720], enabled:true } },
+  activityAutomation:{ adRewards:false }, ads:{},
+});
+const savedByRole = {
+  alpha:{ revision:1, settings:makeSettings(10,1) },
+  beta:{ revision:4, settings:makeSettings(40,5) },
+};
+const savedRequests = [], picks = [];
+const modalOk = {};
+let applyChoices;
+const editor = { serial:0, selectedGroups:{}, fields:new Map(), groups:new Map(), widgets:new Map() };
+const noOp = () => {};
+const draftContext = vm.createContext({
+  current:'alpha', accounts:[alpha,beta], structuredClone, clearTimeout, configEditor:editor,
+  configFoldedFields:new Set(), defaultFoldedFields:[], activityHubDefinitions:new Map(), menuActivityBoundaryTimer:null,
+  scheduledShops:[{id:'arena',name:'竞技场'}], readLoopStatus:async()=>null,
+  resetWorldMap:noOp, resetActivityRanks:noOp, releaseActivitySettings:noOp, paintMenuStatus:noOp,
+  configBusy:value=>{editor.busy=value;}, configMessage:noOp, configRender:noOp, configUpdateState:noOp,
+  configVisible:()=>false, activityHubVisible:()=>false, configCheckForm:()=>true, feedbackKind:()=>null,
+  configErrors:error=>{throw error;}, configClearFieldErrors:noOp, paintCityWarAssignment:noOp,
+  configUpdateVisibility:noOp, configRenderUsage:noOp, clear:node=>node,
+  $:id=>id==='m-ok'?modalOk:{classList:{contains:()=>true},append:noOp},
+  el(tag) {
+    if (tag !== 'select') return {};
+    const select = { value:'', add:noOp, setAttribute(name,value){ this[name]=value; } };
+    picks.push(select);
+    return select;
+  },
+  table:noOp, Option:class {},
+  openConfirm(title, body, action) { assert.equal(title,'核对草稿冲突'); applyChoices=action; },
+  async call(route, options) {
+    assert.equal(route,'/api/settings');
+    const data=savedByRole[draftContext.current];
+    if (options?.method === 'POST') {
+      const payload=JSON.parse(options.body);
+      if (payload.revision !== data.revision) throw Object.assign(new Error('配置已变化'), { fields:{revision:'配置已变化'} });
+      savedRequests.push({role:draftContext.current,payload});
+      data.settings=payload.settings;data.revision++;
+    }
+    return structuredClone(data);
+  },
+});
+vm.runInContext([
+  part('const parkedConfigDrafts =','const overviewConfigCategories',settingsSource),
+  part('function configValueAt','function configLineupOptions',settingsSource),
+  part('function configIsDirty','function configVisible',settingsSource),
+  part('async function configLoad','function configErrors',settingsSource),
+  part('async function configSave','async function openConfigHistory',settingsSource),
+].join('\n'),draftContext);
+const inDraft = script => vm.runInContext(script,draftContext);
+async function selectRole(id) {
+  assert.equal(inDraft('configMayChangeAccount('+JSON.stringify(id)+')'),true);
+  draftContext.current=id;
+  inDraft('configAccountChanged()');
+  await inDraft('configLoad(true)');
+  assert.equal(editor.owner,id);
+}
+await selectRole('alpha');
+editor.draft.shopSweep.arena.budgets.RUBY=65;
+editor.draft.resources.diamondThreshold=15;
+editor.draft.cityWar.checkEverySeconds=10;
+await selectRole('beta');
+assert.equal(editor.draft.shopSweep.arena.budgets.RUBY,100);
+editor.draft.shopSweep.arena.times=[1320];
+savedByRole.alpha.settings.shopSweep.arena.rules=[{id:9,quantity:3}];
+savedByRole.alpha.settings.resources.diamondThreshold=20;
+savedByRole.alpha.settings.cityWar.checkEverySeconds=30;
+savedByRole.alpha.revision++;
+await selectRole('alpha');
+assert.deepEqual(editor.draft.shopSweep.arena,{...savedByRole.alpha.settings.shopSweep.arena,budgets:{RUBY:65}});
+assert.equal(editor.draft.resources.diamondThreshold,15);
+assert.equal(editor.draft.cityWar.checkEverySeconds,10);
+assert.equal(savedRequests.length,0);
+await inDraft('configSave()');
+assert.equal(savedRequests.length,0);
+assert.equal(modalOk.disabled,true);
+const obsoleteDialog=applyChoices;
+await selectRole('beta');
+assert.equal(editor.draft.shopSweep.arena.times[0],1320);
+assert.equal(editor.draft.resources.diamondThreshold,40);
+assert.throws(obsoleteDialog,/角色或配置已变化/);
+await selectRole('alpha');
+assert.deepEqual([...inDraft('configDraftConflicts.keys()')].sort(),['cityWar.checkEverySeconds','resources.diamondThreshold']);
+picks.length=0;
+await inDraft('configSave()');
+assert.equal(picks.length,2);
+for (const pick of picks) {
+  pick.value=pick['aria-label'].includes('diamondThreshold')?'saved':'draft';
+  pick.onchange();
+}
+assert.equal(modalOk.disabled,false);
+applyChoices();
+assert.equal(savedRequests.length,0,'核对应用到当前草稿，必须显式保存才写配置');
+await inDraft('configSave()');
+assert.deepEqual(savedRequests.map(r=>[r.role,r.payload.revision]),[['alpha',2]]);
+assert.equal(savedByRole.alpha.settings.resources.diamondThreshold,20);
+assert.equal(savedByRole.alpha.settings.cityWar.checkEverySeconds,10);
+assert.equal(savedByRole.alpha.settings.shopSweep.arena.budgets.RUBY,65);
+assert.deepEqual(savedByRole.alpha.settings.shopSweep.arena.rules,[{id:9,quantity:3}]);
+assert.deepEqual(savedByRole.beta.settings.shopSweep.arena.times,[720]);
+console.log('通过：按角色暂存字段草稿，切回合并最新清单、保留本地预算，同字段冲突逐项核对后显式保存');
+
+editor.draft.resources.diamondThreshold = 35;
+savedByRole.alpha.settings.resources.diamondThreshold = 45;
+savedByRole.alpha.revision++;
+await inDraft('configSave()');
+assert.equal(savedRequests.length,1);
+assert.equal(editor.data.revision,savedByRole.alpha.revision);
+assert.equal(editor.baseline.resources.diamondThreshold,45);
+assert.equal(editor.draft.resources.diamondThreshold,35);
+assert.deepEqual([...inDraft('configDraftConflicts.keys()')],['resources.diamondThreshold']);
+console.log('通过：其他页面抢先保存时，合并最新版本并保留当前角色的草稿，等待用户核对');

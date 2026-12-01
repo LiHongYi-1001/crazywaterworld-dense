@@ -1,6 +1,7 @@
 import{read,table,clock,dayOf,natural,positive,moduleOpen,waiting}from './activity-actions.mjs';import{exactAutomationId,automationWireId}from './automation-policy.mjs';
 import { claimableLeaguePassTiers } from './missing-rewards.mjs';
 import { compareLeagueOrders, readLeagueInfo, recoverLeagueOrder, withLeagueOrder } from './league-order.mjs';
+import { leagueFightLimitText } from './automation-settings.mjs';
 const hours=time=>{const sec=(time+28800)%86400;return sec>=21600&&sec<86370;};
 const fightDate = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric',
@@ -133,7 +134,18 @@ async function leagueOverview(client, config, info, points, owned) {
   return summary;
 }
 
-export async function readLeagueBattles(client,config,player,options,excludedTargets=[],{preview=false,omitRivals=false}={}){
+function freeRefreshState(options, rivals, player, info, ledger, now) {
+  const scope = leagueScope(player, info.settleTime);
+  const key = scope + ':refresh:' + dayOf(now) + ':' + rivals.refreshTimes;
+  if (ledger?.hasKey(key)) return { pending:true, note:'已有本档免费刷新记录，等待名单更新' };
+  if (!options.freeRefresh || !positive(options.refreshDailyLimit)) return { note:'未授权免费刷新' };
+  if (rivals.refreshTimes > 1) return { note:'服务器免费刷新已用完' };
+  const used = ledger?.snapshot().counters.leagueFreeRefresh ?? 0;
+  if (used >= options.refreshDailyLimit) return { note:'今日免费刷新额度已用完（' + used + '/' + options.refreshDailyLimit + '）' };
+  return { available:true, key, note:'可先使用已有授权的免费刷新' };
+}
+
+export async function readLeagueBattles(client,config,player,options,excludedTargets=[],{preview=false,omitRivals=false,ledger}={}){
   if(!moduleOpen(config,player,'跨服积分赛'))return{actions:[],notes:['跨服积分赛等级条件未满足']};
   const open=hours(clock(client)), openNote='等待积分赛开放时段 06:00–23:59:30';
   if(!open&&!preview)return{actions:[],notes:[openNote]};
@@ -148,23 +160,54 @@ export async function readLeagueBattles(client,config,player,options,excludedTar
   const owned=mine&&exactAutomationId(info.mine?.playerId)===mine;
   const view=preview?{overview:await leagueOverview(client,config,info,points,owned)}:{};
   if(!open||omitRivals)return{...view,actions:[],notes:open?[]:[openNote]};
-  if(!positive(info.settleTime)||info.settleTime<=clock(client)||!positive(info.mine?.power)||!owned||!positive(teams)||!Array.isArray(info.ownFormations)||info.ownFormations.length<teams||!Array.isArray(rivals?.rivals)||!natural(rivals.refreshTimes)||!natural(points))return{...view,actions:[],notes:['积分赛编队、挑战券、结算时间或对手数据未确认']};
-  const candidates=rivals.rivals.filter(r=>exactAutomationId(r.playerId)&&exactAutomationId(r.playerId)!==mine&&!excludedTargets.includes(exactAutomationId(r.playerId))&&positive(r.power)&&natural(r.score)&&info.mine.power*100>=r.power*options.minPowerPercent).sort((a,b)=>b.score-a.score||a.power-b.power);
-  const notes=[];if(points<1+options.keepPoints)notes.push('挑战券不足或达到保留线');if(!candidates.length)notes.push('没有满足战力比例且无历史待核实记录的对手');
-  if(excludedTargets.length)notes.push('旧日挑战保留待核实，本期避开其对手；今日新挑战按原日限检查');
-  const order = (preview || options.autoOrder) && points >= 1 + options.keepPoints
-    ? await compareLeagueOrders(client,config,player,info,candidates) : null;
-  if (preview && order) {
-    const { best, reason, compared, total } = order;
-    view.overview.order = best ? { name:best.name, order:best.order, own:best.own, rival:best.rival,
-      wins:best.wins, compared, total } : { reason };
+  const now = clock(client);
+  if(!positive(info.settleTime)||info.settleTime<=now||!positive(info.mine?.power)||!owned||!positive(teams)||!positive(options.minPowerPercent)||!Array.isArray(info.ownFormations)||info.ownFormations.length<teams||!Array.isArray(rivals?.rivals)||!natural(rivals.refreshTimes)||!natural(points))return{...view,actions:[],notes:['积分赛编队、挑战券、结算时间或对手数据未确认']};
+  const eligible = rivals.rivals.filter(row => {
+    const id = exactAutomationId(row?.playerId);
+    return id && id !== mine && !excludedTargets.includes(id) && positive(row.power) && natural(row.score);
+  }).sort((a,b)=>b.score-a.score||a.power-b.power);
+  const candidates = [], aboveCap = [];
+  for (const row of eligible) {
+    const withinCap = BigInt(info.mine.power) * 100n >= BigInt(row.power) * BigInt(options.minPowerPercent);
+    (withinCap ? candidates : aboveCap).push(row);
   }
-  const proposal = options.autoOrder ? order?.best : null;
-  const chosen = options.autoOrder ? proposal && proposal.wins >= Math.ceil(teams/2)
-    && candidates.find(row => exactAutomationId(row.playerId) === proposal.id) : candidates[0];
-  if (options.autoOrder && order && !chosen) notes.push(order.reason || '当前对手暂无预计能争胜或争平的队序');
-  const actions=chosen&&points>=1+options.keepPoints?[{kind:'leagueFight',playerId:exactAutomationId(chosen.playerId),worldId:exactAutomationId(chosen.worldId),name:chosen.nickname,power:chosen.power,score:chosen.score,label:'积分赛挑战 '+chosen.nickname,costs:[{id:'LEAGUE_POINT',num:1}]}]:[];
-  return{info,rivals,points,actions,notes,proposal,orderPending:!!(options.autoOrder&&order?.pending),...view};
+  const ticketsReady = points >= 1 + options.keepPoints;
+  const refresh = freeRefreshState(options,rivals,player,info,ledger,now);
+  const fallbackAllowed = options.allowAboveCapTie === true && !refresh.available && !refresh.pending
+    && (options.autoOrder || !candidates.length);
+  const fallback = fallbackAllowed ? aboveCap.filter(row => exactAutomationId(row.worldId)) : [];
+  const requiredWins = Math.ceil(teams / 2);
+  const notes = [];
+  if (!ticketsReady) notes.push('挑战券不足或达到保留线');
+  notes.push('总战力筛选线内 ' + candidates.length + '/' + eligible.length + ' 人');
+  if(excludedTargets.length)notes.push('旧日挑战保留待核实，本期避开其对手；今日新挑战按原日限检查');
+  const order = ticketsReady && (preview || options.autoOrder || fallback.length)
+    ? await compareLeagueOrders(client,config,player,info,candidates,{aboveCap:fallback,requiredWins,allowFallbackMoves:options.autoOrder === true}) : null;
+  const inCap = options.autoOrder ? order?.best?.wins >= requiredWins
+    && candidates.find(row => exactAutomationId(row.playerId) === order.best.id) : candidates[0];
+  const beyond = !inCap && order?.fallback?.best?.wins >= requiredWins
+    && fallback.find(row => exactAutomationId(row.playerId) === order.fallback.best.id);
+  const chosen = inCap || beyond;
+  const proposal = beyond ? order.fallback.best : inCap && options.autoOrder ? order.best : null;
+  const orderPending = !!((options.autoOrder || fallback.length) && order?.pending);
+  if (order?.compared !== undefined && order.total) notes.push('筛选线内分队战力已核对 ' + order.compared + '/' + order.total + ' 人');
+  if (order?.fallback) notes.push('超线候选分队战力已核对 ' + order.fallback.compared + '/' + order.fallback.total + ' 人');
+  if (beyond) notes.push('超出总战力筛选线，预计 ' + proposal.wins + '/' + teams + ' 路战力占优');
+  if (!chosen && ticketsReady) {
+    if (order?.reason) notes.push(order.reason);
+    else if (!candidates.length && !fallback.length) notes.push('没有符合当前规则的对手');
+    else notes.push('当前已核对的对手暂无可争胜或争平的队序');
+    notes.push(refresh.available && orderPending ? '等待分队战力核对，暂缓免费刷新' : refresh.note);
+    if (!refresh.available || orderPending) notes.push('保留挑战券');
+  }
+  if (preview && order) {
+    const comparison = beyond ? order.fallback : order;
+    const { best, compared, total } = comparison;
+    view.overview.order = best ? { name:best.name, order:best.order, own:best.own, rival:best.rival,
+      wins:best.wins, compared, total, ...(beyond && {aboveCap:true}) } : { reason:order.reason };
+  }
+  const actions=chosen&&ticketsReady?[{kind:'leagueFight',playerId:exactAutomationId(chosen.playerId),worldId:exactAutomationId(chosen.worldId),name:chosen.nickname,power:chosen.power,score:chosen.score,aboveCap:!!beyond,label:(beyond?'积分赛超线争平 ':'积分赛挑战 ')+chosen.nickname,costs:[{id:'LEAGUE_POINT',num:1}]}]:[];
+  return{info,rivals,points,actions,notes,proposal,refresh,orderPending,...view};
 }
 export async function serviceLeagueBattles(client,config,{player,getSettings,ledger,enabled,report}){
   const initial=getSettings(),options=initial.leagueBattle;if(!options?.enabled||!ledger)return;
@@ -195,7 +238,7 @@ export async function serviceLeagueBattles(client,config,{player,getSettings,led
     if (handled) return;
   }
   const excludedTargets=pendingFights.filter(entry=>!entry.evidence&&entry.historical&&entry.settle>clock(client)).map(entry=>entry.details.target);
-  const state=await readLeagueBattles(client,config,player,options,excludedTargets);
+  const state=await readLeagueBattles(client,config,player,options,excludedTargets,{ledger});
   if(!state.info)return waiting(ctx,state.notes.join('；'));
   const scope=leagueScope(player,state.info.settleTime);
   if (!scope) return waiting(ctx,'积分赛区服或角色身份未确认');
@@ -207,28 +250,32 @@ export async function serviceLeagueBattles(client,config,{player,getSettings,led
     } else report({label:ctx.label,skipped:true,status:'pending',reason:'前次免费刷新待核实，缺少同日刷新次数增加的证据，暂停新增挑战和刷新'});
     return;
   }
+  const used = ledger.snapshot().counters.leagueFights ?? 0;
+  if (!options.dailyLimit || used >= options.dailyLimit) return waiting(ctx,leagueFightLimitText(used,options.dailyLimit));
   const action=state.actions[0];
   if(!action){
-    if(state.orderPending||!options.dailyLimit||(ledger.snapshot().counters.leagueFights??0)>=options.dailyLimit||!options.freeRefresh||!options.refreshDailyLimit||!natural(state.rivals?.refreshTimes)||state.rivals.refreshTimes>1||state.points<1+options.keepPoints)return waiting(ctx,state.notes.join('；')||'等待对手刷新，不使用付费刷新');
-    const fresh=await read(client,'LeagueRefreshRival',{isRefresh:false});if(!allowed()||fresh.refreshTimes!==state.rivals.refreshTimes)return;
-    const key=scope+':refresh:'+dayOf(clock(client))+':'+fresh.refreshTimes;if(ledger.hasKey(key))return waiting(ctx,'此免费刷新已有记录，等待核实');let ticket;
+    if(state.orderPending||!state.refresh?.available||state.points<1+options.keepPoints)return waiting(ctx,state.notes.join('；')||'等待对手刷新，保留挑战券');
+    const fresh=await read(client,'LeagueRefreshRival',{isRefresh:false}), time = clock(client);
+    if(!allowed()||state.info.settleTime<=time||!Array.isArray(fresh.rivals)||fresh.refreshTimes!==state.rivals.refreshTimes)return;
+    const key=scope+':refresh:'+dayOf(time)+':'+fresh.refreshTimes;
+    if(key!==state.refresh.key||ledger.hasKey(key))return waiting(ctx,'此免费刷新上限或记录已变化，等待核实');let ticket;
     try{ticket=ledger.reserve({leagueFreeRefresh:1},{leagueFreeRefresh:options.refreshDailyLimit},{},{uniqueKey:key,details:{scope,kind:'refresh',before:fresh.refreshTimes}});}catch(error){return waiting(ctx,error.message);}
-    try{const reply=await client.request('LeagueRefreshRivalRequest',{isRefresh:true},'LeagueRefreshRivalResponse',8000,{beforeSend:()=>{if(!allowed())throw Object.assign(new Error('积分赛刷新已取消'),{notSent:true});return true;}});if(!Array.isArray(reply.rivals)||reply.refreshTimes<=fresh.refreshTimes)throw new Error('刷新次数未确认');ledger.confirm(ticket);report({label:ctx.label,ok:true,reason:'已使用服务器确认的免费刷新'});}
+    try{const reply=await client.request('LeagueRefreshRivalRequest',{isRefresh:true},'LeagueRefreshRivalResponse',8000,{beforeSend:()=>{if(!allowed()||state.info.settleTime<=clock(client)||dayOf(time)!==dayOf(clock(client)))throw Object.assign(new Error('积分赛刷新已取消'),{notSent:true});return true;}});if(!Array.isArray(reply.rivals)||!natural(reply.refreshTimes)||reply.refreshTimes<=fresh.refreshTimes)throw new Error('刷新次数未确认');ledger.confirm(ticket);report({label:ctx.label,ok:true,reason:'已使用服务器确认的免费刷新'});}
     catch(error){const reject=error.notSent||(error.prompt&&error.request==='LeagueRefreshRivalRequest');if(reject)ledger.cancel(ticket);report({label:ctx.label,ok:false,status:reject?'rejected':'unknown',error:error.message});}return;
   }
-  if(!options.dailyLimit)return waiting(ctx,'积分赛每日挑战上限为0');
-  const fresh=await readLeagueBattles(client,config,player,options,excludedTargets);
-  if(!allowed()||fresh.info?.settleTime!==state.info.settleTime||!fresh.actions.some(r=>r.playerId===action.playerId&&r.power===action.power&&r.score===action.score))return waiting(ctx,'对手、编队或活动状态已变化');
+  const fresh=await readLeagueBattles(client,config,player,options,excludedTargets,{ledger});
+  const target = fresh.actions.find(row=>row.playerId===action.playerId&&row.worldId===action.worldId
+    &&row.power===action.power&&row.score===action.score&&row.aboveCap===action.aboveCap);
+  if(!allowed()||fresh.info?.settleTime!==state.info.settleTime||!target)return waiting(ctx,'对手、编队或活动状态已变化');
   const fight = async pointsBefore => {
-  if (!allowed()) return waiting(ctx,'积分赛挑战条件已变化');
+  if (!allowed() || fresh.info.settleTime <= clock(client)) return waiting(ctx,'积分赛挑战条件已变化');
   const count=ledger.snapshot().counters.leagueFights??0,key=scope+':fight:'+dayOf(clock(client))+':'+count;
   if(ledger.hasKey(key))return waiting(ctx,'此挑战已有记录');let ticket;
-  const target = fresh.actions.find(row => row.playerId === action.playerId);
   const details = {scope,kind:'fight',target:action.playerId,points:pointsBefore,
-    opponent:opponentSnapshot(target.name,target.worldId,target.power)};
+    opponent:opponentSnapshot(target.name,target.worldId,target.power),...(target.aboveCap&&{aboveCap:true})};
   try{ticket=ledger.reserve({leagueFights:1},{leagueFights:options.dailyLimit},{},{uniqueKey:key,details});}catch(error){return waiting(ctx,error.message);}
   try{
-    const reply=await client.request('LeagueFightRequest',{playerId:automationWireId(action.playerId)},'LeagueFightResponse',15000,{beforeSend:()=>{if(!allowed())throw Object.assign(new Error('积分赛挑战已取消'),{notSent:true});return true;}});
+    const reply=await client.request('LeagueFightRequest',{playerId:automationWireId(action.playerId)},'LeagueFightResponse',15000,{beforeSend:()=>{if(!allowed()||fresh.info.settleTime<=clock(client))throw Object.assign(new Error('积分赛挑战已取消'),{notSent:true});return true;}});
     const battleConfirmed=exactAutomationId(reply?.lPlayer?.playerId)===exactAutomationId(player.playerId)
       && exactAutomationId(reply?.rPlayer?.playerId)===action.playerId && validWin(reply) && Array.isArray(reply.records);
     if (battleConfirmed) {
@@ -243,9 +290,9 @@ export async function serviceLeagueBattles(client,config,{player,getSettings,led
   const proposal = fresh.proposal;
   if (!proposal?.moves) return fight(fresh.points);
   return withLeagueOrder(client,config,player,ledger,proposal,allowed,canRestore,async () => {
-    const current = await readLeagueBattles(client,config,player,{...options,autoOrder:false},excludedTargets);
+    const current = await readLeagueBattles(client,config,player,{...options,autoOrder:false,allowAboveCapTie:false},excludedTargets,{ledger});
     const rival = current.rivals?.rivals?.find(row => exactAutomationId(row.playerId) === action.playerId
-      && row.power === action.power && row.score === action.score);
+      && exactAutomationId(row.worldId) === action.worldId && row.power === action.power && row.score === action.score);
     if (!allowed() || current.info?.settleTime !== fresh.info.settleTime || !rival || current.points < 1 + options.keepPoints)
       return waiting(ctx,'换位后对手、挑战券或赛期已变化');
     const { best } = await compareLeagueOrders(client,config,player,current.info,[rival]);

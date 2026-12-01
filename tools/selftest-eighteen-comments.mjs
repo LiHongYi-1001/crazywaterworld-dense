@@ -281,7 +281,8 @@ await test('进度和条件分列，真实开关限制不被执行成功覆盖',
 await test('页面脚本可解析，已覆盖的旧入口移除且独有编队保留',()=>{
  for(const m of PAGE.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g))new vm.Script(m[1]);
  for(const id of ['loot-run','tasks-plan','tasks-run','hunt-view','pirate-tracker','activities-list'])assert(!PAGE.includes('id="'+id+'"'),id);
- for(const id of ['formation-view','activity-stats-table','inventory-query','world-map-fleets'])assert.equal((PAGE.match(new RegExp('id="'+id+'"','g'))??[]).length,1,id);
+ for(const id of ['lineup-game-view','activity-stats-table','inventory-query','world-map-fleets'])assert.equal((PAGE.match(new RegExp('id="'+id+'"','g'))??[]).length,1,id);
+ assert.doesNotMatch(PAGE,/id="formation-view"/);
  assert(PAGE.includes('当前进度'));assert(PAGE.includes('当前条件'));assert(PAGE.includes('width:165px'));assert(PAGE.includes('width:100px'));
 });
 await test('英雄与藏品免广告招募分别按游戏计数及配置上限显示',async()=>{

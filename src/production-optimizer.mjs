@@ -144,7 +144,8 @@ function prepare(input) {
     ...Object.values(capacityReservations).flatMap(entries => entries.map(entry => entry.until))]
     .filter(Number.isFinite))].sort((a,b) => a-b);
   const data = { inventory, machines, recipes, recipeByItem, incoming, orders, priorityLevels, caps, stockCapMode, orderDemand, capacityReservations, calendarTimes,
-    topological: postorder.reverse(), items, errors, constructionBudget };
+    topological: postorder.reverse(), items, errors, constructionBudget,
+    gatherable: new Set(input.gatherableItemIds ?? []), rawMaterialCap: positiveQuantity(input.rawMaterialCap) ? input.rawMaterialCap : null };
   data.maxBatches = expandDemand(data, orderDemand, inventory, false).batches;
   if (hasRelevantCaps) for (const recipe of recipes) {
     if (visited.has(recipe.itemId)) data.maxBatches[recipe.index] = Infinity;
@@ -163,13 +164,22 @@ function expandDemand(data, requested, available, reportBlocked) {
     if (!shortage) continue;
     const recipe = data.recipeByItem.get(id);
     if (!recipe?.usable) {
-      if (reportBlocked) blocked.push({ itemId: id, missingQuantity: shortage,
-        incomplete: !!recipe && recipe.enabled !== false && !recipe.durationKnown,
-        reason: recipe?.blockedReason || (recipe && !recipe.durationKnown ? '生产时长未确认'
-          : recipe ? '配方未解锁或当前没有可用加工设施' : '外部原料不足，快照中没有确定到货') });
+      if (reportBlocked) {
+        if (!recipe && data.gatherable.has(id)) blocked.push({ kind:'gathering', itemId:id, missingQuantity:shortage,
+          incomplete:true, reason:'基础原料待采集' });
+        else blocked.push({ itemId:id, missingQuantity:shortage,
+          incomplete:!!recipe && recipe.enabled !== false && !recipe.durationKnown,
+          reason:recipe?.blockedReason || (recipe && !recipe.durationKnown ? '生产时长未确认'
+            : recipe ? '配方未解锁或当前没有可用加工设施' : '外部原料不足，快照中没有确定到货') });
+      }
       continue;
     }
     const count = Math.ceil(shortage / recipe.outputQuantity);
+    if (reportBlocked && data.rawMaterialCap !== null && [...recipe.inputs].some(([material, perBatch]) =>
+      data.gatherable.has(material) && perBatch > data.rawMaterialCap && perBatch * count > (available.get(material) ?? 0))) {
+      blocked.push({ itemId:id, reason:'单批配方用量超过原料仓储上限' });
+      continue;
+    }
     batches[recipe.index] = count;
     for (const [material, quantity] of recipe.inputs) {
       const total = (demand.get(material) ?? 0) + count * quantity;
@@ -479,7 +489,8 @@ function blockers(data) {
   const blocked = expandDemand(data, data.orderDemand, available, true).blocked;
   // Existing stock and already-paid arrivals may exceed a production cap. A
   // start-only cap can also be crossed by the last legal production batch.
-  const maximumStock = id => Math.max(available.get(id) ?? 0, (data.caps.get(id) ?? Infinity)
+  const maximumStock = id => Math.max(available.get(id) ?? 0, (data.caps.get(id)
+    ?? (data.gatherable.has(id) ? data.rawMaterialCap : null) ?? Infinity)
     + (data.stockCapMode === 'start-projected' ? (data.recipeByItem.get(id)?.outputQuantity ?? 1) - 1 : 0));
   const held = new Map();
   for (const order of data.orders) if (order.deadline != null && order.deadline < -EPSILON) {
@@ -494,6 +505,31 @@ function blockers(data) {
     blocked.push({ itemId: id, reason: '需保留的订单产物总量超过可达仓存上限', missingQuantity: quantity - maximumStock(id) });
   }
   return blocked;
+}
+
+function diagnoseBlockedOrders(data, result, limits, expired) {
+  const gatheringOnly = result.blockedOrders.every(row => row.kind === 'gathering');
+  let state = initialState(data);
+  for (let step = 0; step < Math.min(limits.maxNodes, 10000) && !expired() && !data.errors.length; step++) {
+    if (state.delivered.every(Boolean)) break;
+    if (gatheringOnly && data.orders.some((order,index) => !state.delivered[index] && state.time > (order.deadline ?? Infinity) + EPSILON)) break;
+    const actions = actionsAt(data, state, true);
+    const action = gatheringOnly ? actions[0] : actions.find(row => row.kind === 'delivery');
+    const next = action ? applyAction(data,state,action) : gatheringOnly ? advance(data,state) : null;
+    if (!next) break;
+    state = next;
+  }
+  result.timeline = attributedTimeline(data,state).sort((a,b) => a.start - b.start || a.machineId.localeCompare(b.machineId));
+  result.orderCompletions = state.orderCompletions.map(({ sequence, ...order }) => order);
+  for (const [index, order] of data.orders.entries()) {
+    if (state.delivered[index] || expired()) continue;
+    const available = new Map(state.stock);
+    for (const event of state.events) if (event.time <= (order.deadline ?? Infinity) + EPSILON)
+      available.set(event.itemId, (available.get(event.itemId) ?? 0) + event.quantity);
+    // 两笔需求可能各自有料，同时完成需要的公共缺口留在整份计划。
+    for (const row of expandDemand(data,order.requirements,available,true).blocked)
+      result.orderShortages.push({ ...row, orderId:order.id });
+  }
 }
 
 /**
@@ -511,7 +547,7 @@ export function optimizeProductionSchedule(input, options = {}) {
   const limits = { ...DEFAULT_LIMITS, ...options };
   const data = prepare(input ?? {});
   const result = { status: 'incomplete', scope: 'all-orders', snapshotTime: input?.snapshotTime ?? null,
-    lowerBound: null, upperBound: null, timeline: [], orderCompletions: [], blockedOrders: [],
+    lowerBound: null, upperBound: null, timeline: [], orderCompletions: [], blockedOrders: [], orderShortages: [],
     reasons: [], objective: data.priorityLevels.length > 1 ? 'priority-makespan' : 'makespan', deadlinesEnforced: true,
     priorityLevels: data.priorityLevels, objectiveLowerBound: null, objectiveUpperBound: null,
     priorityBounds: data.priorityLevels.map(priority => ({ priority, lowerBound: null, upperBound: null })),
@@ -528,11 +564,15 @@ export function optimizeProductionSchedule(input, options = {}) {
     return finish();
   }
   if (data.errors.length) { result.reasons = data.errors; return finish(); }
+  const expired = () => clock() - startedAt >= limits.maxMilliseconds;
   const blocked = blockers(data);
   if (blocked.length) {
-    result.status = blocked.some(entry => entry.incomplete) ? 'incomplete' : 'infeasible';
+    const hard = limits.diagnoseOrders
+      ? blocked.some(entry => !entry.incomplete) : !blocked.some(entry => entry.incomplete);
+    result.status = hard ? 'infeasible' : 'incomplete';
     result.blockedOrders = blocked;
     result.reasons = [...new Set(blocked.map(entry => entry.reason))];
+    if (limits.diagnoseOrders) diagnoseBlockedOrders(data,result,limits,expired);
     result.stats.exhausted = result.status === 'infeasible';
     return finish();
   }
@@ -543,7 +583,6 @@ export function optimizeProductionSchedule(input, options = {}) {
   result.objectiveLowerBound = rootObjective.map(value => Number.isFinite(value) ? value : null);
   result.priorityBounds.forEach((tier, index) => { tier.lowerBound = result.objectiveLowerBound[index]; });
   let best = null;
-  const expired = () => clock() - startedAt >= limits.maxMilliseconds;
   const complete = state => state.delivered.every(Boolean);
   const missedDeadline = state => data.orders.some((order, index) => !state.delivered[index]
     && state.time > (order.deadline ?? Infinity) + EPSILON);
