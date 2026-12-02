@@ -1003,6 +1003,8 @@ export function planWorld(survey, {
     }
   }
   const incoming = new Map();
+  const activeFactoryOutput = new Map();
+  const productionNow = survey.serverNow ?? now;
   // 留在建筑里的成品仍占游戏仓容，入库后才可用于订单或施工。
   const collectibleIncoming = new Map();
   const addIncoming = (id, num, collectible) => {
@@ -1013,7 +1015,11 @@ export function planWorld(survey, {
   const replacementJobs = new Map();
   for (const building of survey.factories) {
     const collectible = canCollect(building);
-    for (const job of building.factory.factoryQ ?? []) addIncoming(job.productId, 1, collectible);
+    for (const job of building.factory.factoryQ ?? []) {
+      addIncoming(job.productId, 1, collectible);
+      if (collectible && job.finishTime > productionNow)
+        activeFactoryOutput.set(job.productId, (activeFactoryOutput.get(job.productId) ?? 0) + 1);
+    }
     for (const item of building.factory.finishedProducts ?? []) addIncoming(item.id, Number(item.num), collectible);
   }
   const activeNativeProduction = survey.autoProduceForever || survey.autoProduceEndTime > (survey.serverNow ?? now);
@@ -1038,20 +1044,30 @@ export function planWorld(survey, {
     let move;
     if (!(activeNativeProduction && b.factory.autoProductId) && !batches.has(b.buildingId)) {
       const priority = settings.factory.demandPriority;
+      const waitingProducts = new Set(queue.filter(job => !job.finishTime).map(job => job.productId));
       const rank = id => {
         const forcedRank = refillRank(b,id,projectedStock(id),true);
         if (Number.isFinite(forcedRank)) return forcedRank;
         if (!settings.factory.demandFirst || !canCollect(b)) return Infinity;
         const need = detailedNeeds?.get(id);
-        const index = priority.findIndex(source => source !== 'factory' &&
-          ((need?.productionBySource?.[source] ?? 0) > 0 || (need?.queuedBySource?.[source] ?? 0) > 0));
-        return index < 0 ? Infinity : index;
+        if (!need) return Infinity;
+        const waiting = waitingProducts.has(id);
+        // 在产先按来源优先级覆盖需求，仍依赖本厂待开工任务的份额才参与抢占。
+        let active = activeFactoryOutput.get(id) ?? 0;
+        for (const [index, source] of priority.entries()) {
+          if (source === 'factory') continue;
+          const queued = need.queuedBySource[source] ?? 0;
+          if (need.productionBySource[source] > 0 || (waiting && queued > active)) return index;
+          active = Math.max(0, active - queued);
+        }
+        return Infinity;
       };
       const target = produceRows.filter(recipe => recipe.buildType === b.type && recipe.unlockLevel <= b.level &&
-        Number.isFinite(rank(recipe.itemId)) && (queue.some(job => !job.finishTime && job.productId === recipe.itemId)
+        Number.isFinite(rank(recipe.itemId)) && (waitingProducts.has(recipe.itemId)
           || projectedStock(recipe.itemId) < survey.stockCap &&
             (recipe.costItem ?? []).every(([id,num]) => free(id,priority[rank(recipe.itemId)] ?? 'factory') >= num)))
-        .sort((a,other) => rank(a.itemId)-rank(other.itemId))[0];
+        .sort((a,other) => Number(fastProduction(duration(other.itemId))) - Number(fastProduction(duration(a.itemId)))
+          || rank(a.itemId)-rank(other.itemId))[0];
       const lanes = timing.lanes(b);
       if (target && (lanes.expiresAt == null || lanes.expiresAt > Math.max(...queue.map(job=>job.finishTime))))
         move = factoryPriorityDeferral(queue,target.itemId,rank,duration,lanes.count,survey.serverNow ?? now);
@@ -1140,7 +1156,7 @@ export function planWorld(survey, {
       ? recipes.find(recipe => {
         const id = recipe.itemId;
         if (!deferrals.some(row => row.confirmed && row.buildingId === b.buildingId && row.priorityTarget === id) ||
-          queue?.some(job => job.productId === id) || !actualDemand(recipe) || projectedStock(id) >= survey.stockCap) return false;
+          queue?.some(job => !job.finishTime && job.productId === id) || !actualDemand(recipe) || projectedStock(id) >= survey.stockCap) return false;
         const source = factoryMaterialSource(detailedNeeds?.get(id));
         return (recipe.costItem ?? []).every(([item,num]) => free(item,source) >= num);
       }) : null;
@@ -1163,7 +1179,8 @@ export function planWorld(survey, {
       if (projectedStock(id) >= survey.stockCap) return '库存、待收和在产合计已达 ' + survey.stockCap;
       if (forcedTarget && projectedStock(forcedTarget.productId) < forcedTarget.goal && id !== forcedTarget.productId &&
           refillMaterialsReady(forcedTarget.recipe)) return '本厂优先强制补库';
-      if (promoted && id !== promoted.itemId && !planned.includes(promoted.itemId)) return '先安排优先级已上调的产物';
+      if (promoted && id !== promoted.itemId && !planned.includes(promoted.itemId)
+        && (fast(promoted.itemId) || !fast(id))) return '先安排优先级已上调的产物';
       if (deferred && ((queue ?? []).some(job => fast(job.productId)) || planned.some(fast))) return '等待本厂秒级产物完成后重排';
       const unblocksFactory = (need?.dependency ?? 0) > 0;
       if (!deferred && cooperate && demandKnown && !hasActualDemand && !unblocksFactory && !quick(id)) return '原生满仓自动换产负责常规备货';

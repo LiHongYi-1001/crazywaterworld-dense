@@ -6,7 +6,7 @@ import { normalize } from './worlds.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { fleetRecordReason, dispatchReservationReason, fleetDispatchView, readFleetOccupancyRecords } from './fleet-availability.mjs';
 import { worldGuildNames } from './world-guild-names.mjs';
-import { clock } from './activity-actions.mjs';
+import { clock, dayOf } from './activity-actions.mjs';
 import { mineOpeningReason } from './world-extras.mjs';
 
 const mapBases = new WeakMap();
@@ -33,13 +33,90 @@ function overviewMapBase(map, config, worldId, scenario, cityCfg) {
  return base;
 }
 
-// 只读概览：静态资源只提供位置，归属和状态仅取本次服务器返回。
-export async function readWorldOverview(client,config,player,settings,ledger,{mapLoader=loadMapAsset,pirateSpent=0}={}) {
+const displayReads = new WeakMap();
+const DISPLAY_REUSE_MS = 2000;
+const GUILD_NAMES_REUSE_MS = 60000;
+
+export function invalidateWorldOverviewDisplay(session) {
+ const cache = displayReads.get(session);
+ if (!cache) return;
+ clearTimeout(cache.expiry);
+ cache.expiry = null;
+ cache.view = null;
+}
+
+export async function readWorldOverviewDisplay(session,config,settings,ledger,{
+ force=false,current=()=>true,run=task=>task(),settingsRevision=settings,pirateSpent=0,mapLoader=loadMapAsset,
+}={}) {
+ const {client,player,generation}=session,epoch=client?.connectionEpoch;
+ const roleKey=()=>[exactAutomationId(player?.worldId),exactAutomationId(player?.playerId),
+  exactAutomationId(player?.guildId),player?.scenarioId||1].join(':');
+ const identity=roleKey(),knownRole=!!(exactAutomationId(player?.worldId)&&exactAutomationId(player?.playerId));
+ const assertCurrent=()=>{
+  if(!client?.connected||!player||session.client!==client||session.player!==player||session.paused||session.disconnecting||
+    session.generation!==generation||client.connectionEpoch!==epoch||roleKey()!==identity||!current())
+   throw Error('账号已切换，请刷新世界概览');
+ };
+ assertCurrent();
+ let cache=displayReads.get(session);
+ if(!cache||cache.client.deref()!==client||cache.player.deref()!==player||cache.generation!==generation||cache.epoch!==epoch||
+   cache.identity!==identity||cache.config?.deref()!==(config??undefined)) {
+  invalidateWorldOverviewDisplay(session);
+  cache={client:new WeakRef(client),player:new WeakRef(player),config:config?new WeakRef(config):null,generation,epoch,identity};
+  displayReads.set(session,cache);
+ }
+ const day=dayOf(clock(client)),existing=cache.view;
+ if(existing&&existing.settingsRevision===settingsRevision&&existing.pirateSpent===pirateSpent&&existing.day===day&&
+    (!force||existing.force)&&(existing.pending||(knownRole&&!force&&performance.now()<existing.until))) {
+  const data=await existing.result;
+  assertCurrent();
+  return data;
+ }
+
+ invalidateWorldOverviewDisplay(session);
+ const view={force,settingsRevision,pirateSpent,day,pending:true};
+ cache.view=view;
+ let freshGuilds;
+ const guildList=async read=>{
+  const saved=cache.guilds;
+  if(knownRole&&!force&&saved&&performance.now()<saved.until) return saved.data;
+  const data=await read();
+  freshGuilds=Array.isArray(data?.guilds)?data.guilds.map(row=>({id:exactAutomationId(row?.id),name:row?.name})):null;
+  return data;
+ };
+ view.result=Promise.resolve().then(()=>run(async()=>{
+  assertCurrent();
+  const data=await readOverview(client,config,player,settings,ledger,{mapLoader,pirateSpent,guildList});
+  assertCurrent();
+  if(knownRole&&cache.view===view&&freshGuilds!==undefined)
+   cache.guilds=freshGuilds?{data:{guilds:freshGuilds},until:performance.now()+GUILD_NAMES_REUSE_MS}:null;
+  // 每个结果都有一条固定说明，额外的同步失败提示不进入短时间复用。
+  if(knownRole&&cache.view===view&&data.notes.length===1&&dayOf(data.checkedAt)===day) {
+   view.until=performance.now()+DISPLAY_REUSE_MS;
+   cache.expiry=setTimeout(()=>{cache.view=null;cache.expiry=null;},DISPLAY_REUSE_MS);
+   cache.expiry.unref();
+  }
+  return data;
+ })).finally(()=>{
+  view.pending=false;
+  if(cache.view===view&&!view.until)cache.view=null;
+ });
+ const data=await view.result;
+ assertCurrent();
+ return data;
+}
+
+// 操作前核对仍直接从服务器读取各项状态。
+export function readWorldOverview(client,config,player,settings,ledger,options) {
+ return readOverview(client,config,player,settings,ledger,options);
+}
+
+async function readOverview(client,config,player,settings,ledger,{mapLoader=loadMapAsset,pirateSpent=0,guildList:readGuildList=read=>read()}={}) {
  const scenario=player.scenarioId||1,notes=[],layers={};
  const mineReason=mineOpeningReason(config,player,clock(client));
  const get=async(name,body={})=>{try{return await client.request(name,body,name.replace(/Request$/,'Response'),8000);}catch{notes.push(({WorldInfoRequest:'城池',MyFleetsRequest:'舰队',AllItemRequest:'资源库存',MyResFieldsRequest:'本人资源田',TreasureLootListRequest:'巨轮',AllPirateRequest:'海盗',RadarInfoRequest:'情报',WorldBossInfoRequest:'世界Boss',AllGuildAbstractionRequest:'联盟名称',WarDeclarationRequest:'城战宣战',ChipMineListRequest:'硅矿列表'})[name]+'未同步');return null;}};
  const [map,world,own,bag,fields,treasure,pirates,radar,boss,guildList,war,mineList]=await Promise.all([
-  mapLoader(scenario,config?.resources).catch(()=>null),get('WorldInfoRequest',{screenCenter:{x:0,y:0}}),get('MyFleetsRequest'),get('AllItemRequest'),get('MyResFieldsRequest'),get('TreasureLootListRequest'),get('AllPirateRequest'),get('RadarInfoRequest'),get('WorldBossInfoRequest'),get('AllGuildAbstractionRequest'),get('WarDeclarationRequest'),mineReason?null:get('ChipMineListRequest')]);
+  mapLoader(scenario,config?.resources).catch(()=>null),get('WorldInfoRequest',{screenCenter:{x:0,y:0}}),get('MyFleetsRequest'),get('AllItemRequest'),get('MyResFieldsRequest'),get('TreasureLootListRequest'),get('AllPirateRequest'),get('RadarInfoRequest'),get('WorldBossInfoRequest'),readGuildList(()=>get('AllGuildAbstractionRequest')),get('WarDeclarationRequest'),mineReason?null:get('ChipMineListRequest')]);
  const now=clock(client),points=[],routes=[];
  const pos=grid=>mapPosition(map,grid);
  const add=(layer,key,name,grid,detail,extra={})=>{const at=pos(grid);if(at && (['cities','fields'].includes(layer)||grid>0))points.push({layer,key,name,grid,...at,detail,...extra});};

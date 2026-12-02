@@ -356,6 +356,14 @@ export function sqliteUsageStorage(db) {
       }));
       return { version:1, accounts, ...(usageSQLiteMetadata(db, 'legacyExtra') ?? {}) };
     },
+    todayCounters(marker, account, day) {
+      return usageSQLiteTransaction(db, false, () => {
+        checked(marker);
+        const found = query('SELECT payload FROM ledger_account WHERE account=?').get(account);
+        const counters = found && data(found.payload).day === day ? readCounters(query, account, day, 'counters') : {};
+        return { day, counters };
+      });
+    },
     read(marker, account, visit) {
       return usageSQLiteTransaction(db, false, () => {
         checked(marker);

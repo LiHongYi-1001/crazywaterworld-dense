@@ -49,7 +49,7 @@ assert.equal(scope.disconnected.has('beta'), true);
 console.log('通过：切号后开始挂机的结果更新发起账号，旧轮询响应不覆盖当前状态');
 
 const refresh = readStatuses(), request = requests.shift();
-assert.equal(request.route, '/api/accounts');
+assert.equal(request.route, '/api/accounts?view=status');
 request.resolve({accounts:[{id:alpha.id,status:{connected:false,reconnect:{pending:true,nextAt:Date.now()+59000}}}]});
 await refresh;
 assert.equal(scope.current, 'beta');
@@ -371,3 +371,61 @@ assert.equal(blanked, true);
 assert.equal(invalidations, 1);
 assert.equal(reloads, 1);
 console.log('通过：闲置后聚焦与认证轮询共用回读，页面保持可见，身份变化仍清空并重载');
+
+const logRetries = new Map(), receivedLogs = [];
+let logTimerId = 0, failLogAuthRead = false;
+class TestLogSource {
+  static CONNECTING = 0;
+  static CLOSED = 2;
+  handlers = new Map();
+  readyState = 1;
+  constructor(url) { this.query = new URL(url, 'http://localhost').searchParams; }
+  addEventListener(name, handler) { this.handlers.set(name, handler); }
+  close() { this.readyState = TestLogSource.CLOSED; }
+  context(data) { this.handlers.get('log-context')({data}); }
+  log(id, cursor) { this.onmessage({data:JSON.stringify({id}), lastEventId:cursor}); }
+}
+const logContext = vm.createContext({
+  EventSource:TestLogSource, URLSearchParams, current:'alpha', stream:null, journalContext:undefined, journalCursor:'',
+  document:{hidden:false}, consoleSuspended:false, consoleIdentity:new AbortController(),
+  configGuildShipPreviewSyncLost:noOp, appendLog:entry => receivedLogs.push(entry.id),
+  queuedLogs:new Map(), seen:new Set(), logClearances:new Map(), logEl:{}, clear:noOp, updateLogSummary:noOp,
+  window:{systemAuth:{async check() { if (failLogAuthRead) throw Error('临时断线'); return signedIn; }}},
+  setTimeout(job) { const id = ++logTimerId; logRetries.set(id, job); return id; },
+  clearTimeout:id => logRetries.delete(id),
+});
+vm.runInContext(part('let logReconnectTimer = 0;', '// ---- 账号'), logContext);
+logContext.subscribe();
+const firstLogSource = logContext.stream;
+firstLogSource.context('current-run');
+firstLogSource.log(41, 'current-run:41');
+firstLogSource.readyState = TestLogSource.CONNECTING;
+firstLogSource.onerror();
+assert.equal(logContext.stream, firstLogSource, '原生 EventSource 重连时不能清掉浏览器的游标');
+assert.equal(logRetries.size, 0);
+
+firstLogSource.readyState = TestLogSource.CLOSED;
+firstLogSource.onerror();
+const runLogRetry = async () => {
+  assert.equal(logRetries.size, 1);
+  const [[id, job]] = logRetries;
+  logRetries.delete(id);
+  await job();
+};
+failLogAuthRead = true;
+await runLogRetry();
+assert.equal(logContext.stream, null);
+failLogAuthRead = false;
+await runLogRetry();
+assert.equal(logContext.stream.query.get('cursor'), 'current-run:41');
+firstLogSource.log(42, 'current-run:42');
+assert.deepEqual(receivedLogs, [41], '已关闭订阅的迟到消息不能推进游标');
+logContext.stream.context('new-run');
+assert.equal(logContext.journalCursor, '', '日志上下文变化后清掉旧服务的游标');
+logContext.stream.log(1, 'new-run:1');
+logContext.current = 'beta';
+logContext.subscribe();
+assert.equal(logContext.stream.query.get('account'), 'beta');
+assert.equal(logContext.stream.query.get('cursor'), 'new-run:1');
+assert.deepEqual(receivedLogs, [41,1]);
+console.log('通过：日志断线保留已收游标，临时核对失败会重试，切号和服务上下文变化正确处理');

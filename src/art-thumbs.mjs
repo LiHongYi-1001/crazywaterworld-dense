@@ -132,16 +132,31 @@ export function shrink(image, maxSide = MAX_SIDE) {
 }
 
 const decoded = new Map();
+const DECODED_IDLE_MS = 60_000;
+
+function discardAtlas(file) {
+  clearTimeout(decoded.get(file)?.idle);
+  decoded.delete(file);
+}
+
 function loadAtlas(file) {
   const stat = fs.statSync(file);
   if (stat.size > 32 * 1024 * 1024) throw new Error('图集文件过大');
   const version = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   const hit = decoded.get(file);
-  if (hit?.version === version) return hit.atlas;
+  if (hit?.version === version) {
+    hit.idle.refresh();
+    decoded.delete(file);
+    decoded.set(file, hit);
+    return hit.atlas;
+  }
+  if (hit) discardAtlas(file);
+  // 解码页只服务于尚未生成的缩略图，磁盘命中不延长这部分内存的存活时间。
+  if (decoded.size >= 2) discardAtlas(decoded.keys().next().value);
   const atlas = decodePng(fs.readFileSync(file));
-  decoded.set(file, { version, atlas });
-  // 一张解码后约 16MB，只留最近两张。
-  if (decoded.size > 2) decoded.delete(decoded.keys().next().value);
+  const idle = setTimeout(() => decoded.delete(file), DECODED_IDLE_MS);
+  idle.unref();
+  decoded.set(file, { version, atlas, idle });
   return atlas;
 }
 

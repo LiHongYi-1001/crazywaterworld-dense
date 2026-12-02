@@ -1,7 +1,7 @@
 // 实时地图只读表达：时间位置推算、官方默认名称、汽油记账和城战数据。
 import assert from 'node:assert/strict';import vm from 'node:vm';
 import {mapMotionPosition,mapPosition} from '../src/world-map-geometry.mjs';
-import {readWorldOverview} from '../src/world-overview.mjs';
+import {invalidateWorldOverviewDisplay,readWorldOverview,readWorldOverviewDisplay} from '../src/world-overview.mjs';
 import { readChipMineChoices, readChipMineOverview } from '../src/chip-mine-overview.mjs';
 import {commentsEighteenFixture} from './fixtures/comments-eighteen.mjs';
 import {PAGE} from '../src/page.mjs';
@@ -17,6 +17,47 @@ await test('空联盟名按游戏出生主城取名，不再使用联盟2/4；�
  for(const id of [3,4])f.responses.WorldInfoRequest.cities.push({id:cities.find(c=>c.guildIndex===id).id,guildIdx:id,battlePoints:[],attackFleetNum:0,defenceFleetNum:0});
  f.responses.AllGuildAbstractionRequest.guilds=[{id:1001,name:'自定义联盟'},{id:1002},{id:1003,name:'青玄'},{id:1004}];
  const d=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map});assert.equal(d.owners.find(o=>o.id===2).name,'铁锈湾');assert.equal(d.owners.find(o=>o.id===4).name,'风栖港');assert.match(d.owners.find(o=>o.id===1).name,/自定义联盟/);
+});
+await test('世界概览合并重复读取，推送只刷新动态状态，手动刷新和操作核对仍读取联盟名称',async()=>{
+ const f=await commentsEighteenFixture(),session={client:f.client,player:f.player,generation:1};
+ const mapLoader=async()=>f.map;
+ const load=(options={})=>readWorldOverviewDisplay(session,f.config,f.settings,ledger,{mapLoader,...options});
+ const reads=name=>f.reads.filter(row=>row.name===name).length;
+ f.responses.AllGuildAbstractionRequest.guilds=[{id:1001,name:'联盟旧名'}];
+ const [first,same]=await Promise.all([load(),load()]);
+ assert.equal(first,same);assert.equal(reads('WorldInfoRequest'),1);assert.equal(reads('AllGuildAbstractionRequest'),1);
+ assert.equal(await load(),first);assert.equal(reads('WorldInfoRequest'),1);
+ f.responses.MyFleetsRequest.fleets[0].durability=1900;
+ f.responses.AllGuildAbstractionRequest.guilds[0].name='联盟新名';
+ invalidateWorldOverviewDisplay(session);
+ const updated=await load();
+ assert.equal(updated.fleets[0].durability,1900);assert.match(updated.owners[0].name,/联盟旧名/);
+ assert.equal(reads('WorldInfoRequest'),2);assert.equal(reads('AllGuildAbstractionRequest'),1);
+ assert.match((await load({force:true})).owners[0].name,/联盟新名/);
+ assert.equal(reads('WorldInfoRequest'),3);assert.equal(reads('AllGuildAbstractionRequest'),2);
+ await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader});
+ assert.equal(reads('WorldInfoRequest'),4);assert.equal(reads('AllGuildAbstractionRequest'),3);
+});
+
+await test('世界概览账号重连、范围变更和不完整响应均无旧快照复用',async()=>{
+ const f=await commentsEighteenFixture(),session={client:f.client,player:f.player,generation:1};
+ const mapLoader=async()=>f.map;
+ const load=(options={})=>readWorldOverviewDisplay(session,f.config,f.settings,ledger,{mapLoader,...options});
+ f.fail.add('WorldInfoRequest');
+ assert.equal((await load()).layers.cities,'未同步');
+ f.fail.clear();
+ assert.equal((await load()).layers.cities,'已同步');
+ await assert.rejects(load({current:()=>false}),/账号已切换/);
+ f.client.connectionEpoch=1;
+ const next=await load({run:async work=>{
+  const data=await work();f.client.connectionEpoch=2;return data;
+ }}).catch(error=>error);
+ assert.match(next.message,/账号已切换/);
+ f.responses.AllGuildAbstractionRequest.guilds=[{id:1001,name:'新连接联盟'}];
+ const refreshed=await load();assert.match(refreshed.owners[0].name,/新连接联盟/);
+ const differentSettings=await load({settingsRevision:'new-settings'});
+ assert.notEqual(refreshed,differentSettings);
+ assert.equal(f.reads.filter(row=>row.name==='WorldInfoRequest').length,5);
 });
 await test('同区服复用底图，并从新快照更新资源田归属',async()=>{
  const f=await commentsEighteenFixture();

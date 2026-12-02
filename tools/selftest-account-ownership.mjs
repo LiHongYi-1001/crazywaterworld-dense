@@ -220,6 +220,93 @@ try {
       assert(app.sessions.get('b1').log.some(row=>row.message==='foreign-b1-history'));
     } finally { abort.abort(); await drain; }
   });
+  await test('多账号回放超过 64 KiB 后失去 drain，超时按已收到的游标续读并补齐实时日志', async () => {
+    const foreign = app.emit(app.sessions.get('b1'), 'info', 'replay-fixture-foreign');
+    const expected = Array.from({length:180}, (_, index) => app.emit(
+      app.sessions.get(index % 2 ? 'a1' : 'a2'), 'info', `replay-fixture-${index} ` + 'a'.repeat(640),
+    ));
+    const readers = [];
+    let blockedFrame, blockedAt;
+    const blockOnce = (req, res) => {
+      if (req.headers['x-fixture-stall'] !== '1') return;
+      const write = res.write;
+      let bytes = 0;
+      res.write = function(chunk, ...args) {
+        if (typeof chunk === 'string' && chunk.startsWith('id: ')) {
+          if (bytes >= 64 * 1024) {
+            blockedFrame = Number(chunk.slice(0, chunk.indexOf('\n')).split(':').at(-1));
+            blockedAt = Date.now();
+            Object.defineProperty(res, 'writableNeedDrain', { value:true, configurable:true });
+            // 模拟这一帧未真正送达、且这个响应后续一直等不到 drain。
+            return false;
+          }
+          bytes += Buffer.byteLength(chunk);
+        }
+        return write.call(this, chunk, ...args);
+      };
+    };
+    const openLogs = async (actor, account, { cursor, headers = {} } = {}) => {
+      const request = new URL('/api/events?scope=owned&account=' + account, base);
+      if (cursor) request.searchParams.set('cursor', cursor);
+      const abort = new AbortController(), frames = [];
+      const read = { abort, frames, closed:false, bytes:0 };
+      readers.push(read);
+      const response = await fetch(request, { headers:{ cookie:actor.cookie, ...headers }, signal:abort.signal });
+      assert.equal(response.status, 200);
+      const decoder = new TextDecoder();
+      let remainder = '';
+      read.finished = (async () => {
+        try {
+          for await (const chunk of response.body) {
+            read.bytes += chunk.byteLength;
+            remainder += decoder.decode(chunk, { stream:true });
+            let split;
+            while ((split = remainder.indexOf('\n\n')) >= 0) {
+              const frame = /^id: ([^\n]+)\ndata: (.+)$/.exec(remainder.slice(0, split));
+              if (frame) frames.push({ cursor:frame[1], ...JSON.parse(frame[2]) });
+              remainder = remainder.slice(split + 2);
+            }
+          }
+        } catch (error) {
+          if (!abort.signal.aborted && error.name !== 'TypeError') throw error;
+        } finally { read.closed = true; }
+      })();
+      return read;
+    };
+    const fixtureIds = read => read.frames.filter(frame => frame.message.startsWith('replay-fixture-')).map(frame => frame.id);
+    app.server.prependListener('request', blockOnce);
+    try {
+      const first = await openLogs(alpha, 'a1', { headers:{ 'x-fixture-stall':'1' } });
+      await until(() => blockedFrame, '没有触发缓冲区卡住');
+      expected.push(app.emit(app.sessions.get('a2'), 'info', 'replay-fixture-live-during-stall'));
+      await until(() => first.closed, '回放卡住后连接没有超时关闭');
+      assert(Date.now() - blockedAt < 5000, '回放超时未及时触发');
+      assert(first.bytes >= 64 * 1024);
+      const lastReceived = first.frames.at(-1);
+      assert(lastReceived.id < blockedFrame && !fixtureIds(first).includes(blockedFrame));
+
+      const resumed = await openLogs(alpha, 'a2', {
+        cursor:first.frames[0].cursor, headers:{ 'Last-Event-ID':lastReceived.cursor },
+      });
+      await until(() => resumed.frames.some(frame => frame.id === expected.at(-1).id), '续读没有补齐回放期间产生的日志');
+      assert.deepEqual([...fixtureIds(first), ...fixtureIds(resumed)], expected.map(entry => entry.id));
+      assert.equal(resumed.frames[0].id, blockedFrame);
+
+      const latestCursor = resumed.frames.at(-1).cursor;
+      const rebuilt = await openLogs(alpha, 'a1', { cursor:latestCursor });
+      const next = app.emit(app.sessions.get('a1'), 'info', 'replay-fixture-live-after-resume');
+      await until(() => rebuilt.frames.some(frame => frame.id === next.id), '重建订阅后未收到实时日志');
+      assert.deepEqual(fixtureIds(rebuilt), [next.id]);
+
+      const otherUser = await openLogs(beta, 'b1', { cursor:latestCursor });
+      await until(() => otherUser.frames.some(frame => frame.id === foreign.id), '其他用户的游标错误截断了本用户的历史');
+      assert.deepEqual(fixtureIds(otherUser), [foreign.id]);
+    } finally {
+      app.server.off('request', blockOnce);
+      for (const read of readers) read.abort.abort();
+      await Promise.all(readers.map(read => read.finished));
+    }
+  });
   await test('同一用户两个账号与另一用户账号可同时挂机，彼此切换和停止不串号', async () => {
     for(const [actor,id] of [[alpha,'a1'],[alpha,'a2'],[beta,'b1']]){
       assert.equal((await req('/api/accounts/pause?account='+id,{actor,method:'POST',body:{paused:false}})).status,200);

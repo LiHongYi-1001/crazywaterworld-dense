@@ -124,6 +124,7 @@ try {
   for (const [account, entry] of originalEntries) {
     const ledger = createUsageLedger(account, { file, now:() => versionAt(entry.day) });
     assert(isDeepStrictEqual(ledger.snapshot().counters, entry.counters), '迁移后的原用量不一致');
+    assert.deepEqual(ledger.todayCounters(), { day:entry.day, counters:entry.counters });
     assert(isDeepStrictEqual(ledger.confirmedCounters(), entry.confirmed), '迁移后的已确认用量不一致');
     assert(isDeepStrictEqual(ledger.keyRecords(), entry.keys ?? {}), '迁移后的防重记录不一致');
     assert(isDeepStrictEqual(Object.keys(ledger.keyRecords()), Object.keys(entry.keys ?? {})), '防重记录顺序不一致');
@@ -133,6 +134,7 @@ try {
   for (const [account, entry] of originalEntries) {
     const ledger = createUsageLedger(account, { file, now:() => versionAt(entry.day) + 86400000 });
     assert.equal(ledger.snapshot().uncertain, Object.values(entry.pending).filter(x => x.uniqueKey).length);
+    assert.deepEqual(ledger.todayCounters(), { day:ledger.snapshot().day, counters:{} });
     for (const re of Object.values(entry.pending)) {
       if (!re.uniqueKey || !Object.hasOwn(entry.keys ?? {}, re.uniqueKey)) continue;
       assert.equal(ledger.reservationTime(re.uniqueKey), re.at);

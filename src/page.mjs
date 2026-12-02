@@ -485,6 +485,7 @@ let onlyIssues = false;
 let logCategory = 'all';
 let logReturnFocus;
 let journalContext;
+let journalCursor = '';
 let canClearSystemLogs = false;
 function openJournal() {
   if ($('journal-dialog').open) return;
@@ -806,15 +807,30 @@ function stopConsoleLogStream(account = current) {
   stream.close(); stream = null;
   configGuildShipPreviewSyncLost(account);
 }
+function retryConsoleLogStream(account) {
+  logReconnectTimer = setTimeout(async () => {
+    logReconnectTimer = 0;
+    const canRetry = () => !stream && current === account && !document.hidden && !consoleSuspended && !consoleIdentity.signal.aborted;
+    if (!canRetry()) return;
+    const state = await window.systemAuth.check().catch(() => null);
+    if (!canRetry() || logReconnectTimer) return;
+    if (!state) retryConsoleLogStream(account);
+    else if (state.authenticated || !state.enabled) subscribe();
+  }, 3000);
+}
 function subscribe() {
   const account = current;
   stopConsoleLogStream(account);
   if (document.hidden || consoleSuspended || consoleIdentity.signal.aborted) return;
-  const source = new EventSource('/api/events?scope=owned' + (account ? '&account=' + encodeURIComponent(account) : ''));
+  const query = new URLSearchParams({ scope: 'owned' });
+  if (account) query.set('account', account);
+  if (journalCursor) query.set('cursor', journalCursor);
+  const source = new EventSource('/api/events?' + query);
   stream = source;
   source.addEventListener('log-context', event => {
     if (stream !== source) return;
     if (journalContext && journalContext !== event.data) {
+      journalCursor = '';
       queuedLogs.clear(); seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
     }
     journalContext = event.data;
@@ -822,6 +838,7 @@ function subscribe() {
   source.addEventListener('auth-required', () => {
     if (stream !== source) return;
     stopConsoleLogStream(account);
+    journalCursor = '';
     resetChatView();
     queuedLogs.clear(); seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
     void window.systemAuth.revalidate().then(state => {
@@ -834,12 +851,7 @@ function subscribe() {
     void window.systemAuth.check().catch(() => {});
     if (source.readyState === EventSource.CLOSED) {
       stopConsoleLogStream(account);
-      logReconnectTimer = setTimeout(async () => {
-        logReconnectTimer = 0;
-        if (stream || current !== account || document.hidden || consoleSuspended) return;
-        const state = await window.systemAuth.check().catch(() => null);
-        if (state && (state.authenticated || !state.enabled) && !stream && current === account) subscribe();
-      }, 3000);
+      retryConsoleLogStream(account);
     }
   };
   source.addEventListener('logs-cleared', event => { if (stream === source) clearLogBefore(JSON.parse(event.data)); });
@@ -877,6 +889,7 @@ function subscribe() {
     if (stream !== source) return;
     const entry = JSON.parse(event.data);
     appendLog(entry);
+    if (event.lastEventId) journalCursor = event.lastEventId;
     if (entry.extra?.pauseChanged && entry.account) void loadAccounts(false);
     if (entry.extra?.worldUpdated && entry.account === current && Date.now() - entry.t < 10_000) queueManualWorldRefresh();
     if ((entry.extra?.cityWarSettingsChanged || entry.extra?.settingsCopied) && entry.account === current && Date.now() - entry.t < 10_000) {
@@ -1103,11 +1116,12 @@ function updateAccountStatus(account, status) {
 function refreshAccountStatuses() {
   if (document.hidden || !accounts.length || accountListsLoading || accountStatusRead) return accountStatusRead;
   const revision = accountStatusRevision;
-  accountStatusRead = call('/api/accounts').then(data => {
+  accountStatusRead = call('/api/accounts?view=status').then(data => {
     if (revision !== accountStatusRevision) return;
+    const statuses = new Map(data.accounts.map(({id,status})=>[id,status]));
     let changed = false;
     for (const row of accounts) {
-      const status = data.accounts.find(item => item.id === row.id)?.status;
+      const status = statuses.get(row.id);
       const previous = row.id === current ? snapshot : row.status;
       if (!status || accountOperations.has(row.id) || JSON.stringify(status) === JSON.stringify(previous)) continue;
       updateAccountStatus(row.id, status);
@@ -5003,6 +5017,7 @@ function resumeConsolePage() {
 window.addEventListener('cw-system-identity-invalidated', () => {
   consoleIdentity.abort();
   suspendConsolePage();
+  journalCursor = '';
   resetChatView();
   queuedLogs.clear();
   seen.clear();

@@ -4,6 +4,10 @@ import { exactAutomationId } from './automation-policy.mjs';
 const histories = new WeakMap();
 const historyLimit = 8;
 
+export function readLiveViewSnapshot(session, name, revision) {
+  return histories.get(session)?.get(name)?.snapshots.get(revision);
+}
+
 function rowChanges(previous, next, key) {
   if (!Array.isArray(previous) || !Array.isArray(next)) return null;
   const keyed = rows => new Map(rows.map(row => [row?.[key],row]));

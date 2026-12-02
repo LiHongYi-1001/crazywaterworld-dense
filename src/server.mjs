@@ -70,7 +70,7 @@ import {runWorldCityAction} from './world-city-actions.mjs';
 import { readWorldBoss, runWorldBoss, worldBossQuote } from './world-boss.mjs';
 import { recoverWorldBossLineups } from './world-boss-lineups.mjs';
 import { readWeekCalendar, claimReportRewards, rewardData } from './missing-rewards.mjs';
-import { readWorldOverview } from './world-overview.mjs';
+import { readWorldOverviewDisplay, invalidateWorldOverviewDisplay } from './world-overview.mjs';
 import { readAllianceRadar } from './alliance-radar.mjs';
 import { readRadarBatchEntitlement } from './radar-rewards.mjs';
 import { planRadarPreview, pendingPetrol } from './dispatch-preview.mjs';
@@ -112,7 +112,7 @@ import { readFleetFormations, initializeFleetFormation, readFleetFormationEditor
 import { loadProtocol } from './proto.mjs';
 import { PAGE,CHAT_ASSET } from './page.mjs';
 import { configuredMaterialRecipes, productionPreviewFingerprint, productionPreviewValidUntil, readProductionLedger, readStableProductionSnapshot, residentProductionDetail } from './production-snapshot.mjs';
-import { liveViewResponse } from './live-view.mjs';
+import { liveViewResponse, readLiveViewSnapshot } from './live-view.mjs';
 import { createSettingsHistory } from './settings-history.mjs';
 import { fleetScanView } from './fleet-scan-schedule.mjs';
 import { listWorlds, describeRole, describeWorld } from './worlds.mjs';
@@ -184,6 +184,8 @@ import { createConsoleBuildStatus } from './console-build-status.mjs';
 
 const LOG_LIMIT = 400;
 const STREAM_BUFFER_LIMIT = 1024 * 1024;
+const LOG_REPLAY_BATCH_BYTES = 32 * 1024;
+const LOG_DRAIN_TIMEOUT_MS = 2000;
 const RUN_VERSION = new Date().toISOString();
 const readConsoleBuildStatus = createConsoleBuildStatus({ page:PAGE, startedAt:RUN_VERSION });
 const overviewQueries = ENTRY_QUERIES.filter(({ name }) => [
@@ -734,6 +736,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   }
 
   function notifyWorldUpdated(session) {
+    invalidateWorldOverviewDisplay(session);
     for (const stream of streams) if (stream.account === session.id) writeStream(stream, 'event: world-updated\ndata: {}\n\n');
   }
 
@@ -755,30 +758,49 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     return revision;
   }
 
-  function replayLogHistory(res, entries, prefix) {
+  function replayLogHistory(res, entries) {
     const pending = { frames: [], bytes: 0 };
     res.logReplay = pending;
+    const batchLimit = Math.max(1, Math.min(LOG_REPLAY_BATCH_BYTES, res.writableHighWaterMark / 2));
     let cursor = 0;
+    let nextBatch, drainTimer;
     const finish = () => {
+      clearImmediate(nextBatch);
+      clearTimeout(drainTimer);
       res.logReplay = null;
       res.off('drain', pump);
       res.off('close', finish);
     };
     const pump = () => {
+      clearTimeout(drainTimer);
+      let written = 0;
       // 实时事件暂存在历史回放之后，重连游标按发送顺序递增。
       while (!res.destroyed && !res.writableEnded) {
-        if (res.writableNeedDrain) { res.once('drain', pump); return; }
+        if (res.writableNeedDrain) {
+          res.once('drain', pump);
+          drainTimer = setTimeout(() => {
+            finish();
+            streams.delete(res);
+            // 浏览器携带最后收到的事件 ID 重连，尚未送达的日志仍可回放。
+            res.destroy();
+          }, LOG_DRAIN_TIMEOUT_MS).unref();
+          return;
+        }
+        if (written >= batchLimit) { nextBatch = setImmediate(pump); return; }
         const entry = entries[cursor];
         if (entry) {
           cursor++;
           if (entry.account && logOwner(entry.account) !== res.owner) continue;
-          if (!writeStream(res, `id: ${prefix}${entry.id}\ndata: ${JSON.stringify(entry)}\n\n`, true)) break;
+          const payload = `id: ${res.logPrefix}${entry.id}\ndata: ${JSON.stringify(entry)}\n\n`;
+          if (!writeStream(res, payload, true)) break;
+          written += Buffer.byteLength(payload);
           continue;
         }
         const frame = pending.frames.shift();
         if (!frame) break;
         pending.bytes -= frame.bytes;
         if (!writeStream(res, frame.payload, true)) break;
+        written += frame.bytes;
       }
       finish();
     };
@@ -787,6 +809,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   }
 
   function emit(session, level, message, extra, owner = session ? logOwner(session.id) : auth.requestPrincipal()) {
+    if (session && extra?.worldUpdated) invalidateWorldOverviewDisplay(session);
     const safeExtra = redactLog(extra);
     const display = describeLogError(redactText(message), safeExtra);
     const detail = [safeExtra?.diagnostic, display.detail].filter(Boolean).join('\n');
@@ -797,12 +820,11 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     list.push(entry);
     logLimit(list);
     try { if(onLog) Promise.resolve(onLog(entry)).catch(()=>{}); } catch { /* 终端日志异常不影响挂机。 */ }
-    const payload = `id: ${entry.id}\ndata: ${JSON.stringify(entry)}\n\n`;
-    const ownedPayload = `id: ${RUN_VERSION}:${entry.id}\ndata: ${JSON.stringify(entry)}\n\n`;
+    const payload = `data: ${JSON.stringify(entry)}\n\n`;
     for (const res of streams) {
       if (entry.owner !== null && entry.owner !== res.owner) continue;
       if (entry.account !== null && res.account !== entry.account && (!res.ownedLogs || entry.owner !== res.owner)) continue;
-      writeStream(res, res.ownedLogs ? ownedPayload : payload);
+      writeStream(res, `id: ${res.logPrefix}${entry.id}\n${payload}`);
     }
     return entry;
   }
@@ -1137,12 +1159,17 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     return saved;
   }
 
-  function settingsView(session, { editable = false } = {}) {
+  function effectiveConsoleSettings(session, editable = false) {
     const saved = syncSavedSettings(session);
     const assignment = activeCityWarAssignment(session);
     const settings = session.preferences ? (editable ? session.preferences : applyCityWarAssignment(session.preferences, assignment)) : settingsFromNative(session.loop.tasks, {
       rounds: session.loop.rounds, everySeconds: session.loop.everyMs / 1000, fishingGoldReserve: session.loop.fishingGoldReserve,
     });
+    return { saved, assignment, settings };
+  }
+
+  function settingsView(session, { editable = false } = {}) {
+    const { saved, assignment, settings } = effectiveConsoleSettings(session, editable);
     const baseRevision = createHash('sha256').update(JSON.stringify([session.loop.tasks, session.loop.rounds, session.loop.everyMs, session.loop.fishingGoldReserve])).digest('hex');
     return { settings, revision: saved.revision, savedAt: saved.savedAt, baseRevision, recovery:saved.recovery,
       catalog: settingsCatalog(loadConfigSafe(), {guildAidSeason:guildAidSeason(session.player)}),
@@ -1356,7 +1383,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     let settlementTimer=null, settlementBusy=false, settlementDirty=false;
     const current=()=>session.client===instance && instance.connected && session.player && !session.paused;
     const fleetMapChanged = () => {
-      if (current()) for (const stream of streams) {
+      if (!current()) return;
+      invalidateWorldOverviewDisplay(session);
+      for (const stream of streams) {
         if (stream.account === session.id) writeStream(stream, 'event: fleets-changed\ndata: {}\n\n');
       }
     };
@@ -3064,6 +3093,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         res.owner = currentOwner();
         res.account = parsed.searchParams.get('account') ? ownedAccount(loadStore(), parsed.searchParams.get('account')).id : null;
         res.ownedLogs = parsed.searchParams.get('scope') === 'owned';
+        // 重建订阅时允许传入游标，但只能沿用本次服务及当前系统用户的游标。
+        res.logPrefix = res.ownedLogs
+          ? createHash('sha256').update(RUN_VERSION).update('\0').update(res.owner).digest('base64url') + ':' : '';
         const logSession = sessions.get(res.account);
         const allowedSessions = res.ownedLogs
           ? visibleStore(res.owner).accounts.map(account => sessions.get(account.id)).filter(Boolean)
@@ -3076,12 +3108,12 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         });
         streams.add(res);
         res.once('close', () => streams.delete(res));
-        const cursor = String(req.headers['last-event-id'] ?? '');
-        const prefix = RUN_VERSION + ':';
+        const cursor = String(req.headers['last-event-id'] ?? (res.ownedLogs ? parsed.searchParams.get('cursor') : null) ?? '');
+        const ownedSequence = res.ownedLogs && cursor.startsWith(res.logPrefix) ? Number(cursor.slice(res.logPrefix.length)) : 0;
         const since = res.ownedLogs
-          ? (cursor.startsWith(prefix) ? Number(cursor.slice(prefix.length)) || 0 : 0)
+          ? (Number.isSafeInteger(ownedSequence) && ownedSequence > 0 && ownedSequence <= logId ? ownedSequence : 0)
           : Math.max(Number(cursor) || 0, logSession?.logClearBefore ?? 0);
-        if (res.ownedLogs && !writeStream(res, `event: log-context\ndata: ${JSON.stringify({ version: RUN_VERSION, owner: res.owner })}\n\n`)) return;
+        if (res.ownedLogs && !writeStream(res, `retry: 1000\nevent: log-context\ndata: ${JSON.stringify({ version: RUN_VERSION, owner: res.owner })}\n\n`)) return;
         if (logSession?.client) {
           const revision = observeGuildShipPreview(logSession, logSession.client, { announce: false });
           if (!writeStream(res, guildShipPreviewEvent(revision))) return;
@@ -3099,7 +3131,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           .sort((a, b) => a.id - b.id).slice(-LOG_LIMIT * (res.ownedLogs ? allowedSessions.length + 1 : 1));
         if (res.ownedLogs) {
           res.flushHeaders();
-          replayLogHistory(res, entries.filter(entry => entry.id > since), prefix);
+          replayLogHistory(res, entries.filter(entry => entry.id > since));
           return;
         }
         for (const entry of entries) {
@@ -3139,6 +3171,10 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       // ---- 账号 ----
       if (route === 'GET /api/accounts') {
         const store = visibleStore();
+        if (parsed.searchParams.get('view') === 'status') {
+          json({ accounts:store.accounts.map(({ id })=>({ id,status:accountStatus(sessionFor(id)) })) });
+          return;
+        }
         store.accounts.forEach(rememberLogName);
         json({
           activeId: store.activeId,
@@ -4601,20 +4637,27 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         return;
       }
       if (route === 'GET /api/world/overview') {
-        const {session}=scoped_(parsed);
-        if(!session.client?.connected||session.paused)throw new Error('请先连接当前账号，再读取世界概览');
-        if(!session.mapRead) {
-          const { client, player, generation } = session;
-          const current = () => session.client === client && client.connected && !session.paused && session.player === player && session.generation === generation;
-          const job=readJob(session,async()=>{
-            if (!current()) throw Error('账号已切换，请刷新世界概览');
-            const overview=await readWorldOverview(client,loadConfigSafe(),player,settingsView(session).settings,usageFor(session),{pirateSpent:session.pirateAdvance.view().spent??0});
-            if (!current()) throw Error('账号已切换，请刷新世界概览');
-            return overview;
-          }).finally(()=>{if(session.mapRead===job)session.mapRead=null;});
-          session.mapRead=job;
-        }
-        const overview = await session.mapRead;
+        const { session } = scoped_(parsed);
+        const { client, player, generation } = session;
+        if (!client?.connected || session.paused) throw new Error('请先连接当前账号，再读取世界概览');
+        const checkAuth = auth.requestCheck();
+        const owner = assertRunnableAccount(session.id, auth.activePrincipal());
+        const epoch = client.connectionEpoch;
+        const current = () => {
+          checkAuth();
+          assertRunnableAccount(session.id, owner);
+          return session.client===client && client.connected && client.connectionEpoch===epoch
+            && !session.paused && !session.disconnecting && session.player===player && session.generation===generation;
+        };
+        const { saved, assignment, settings } = effectiveConsoleSettings(session);
+        const { loop } = session;
+        const settingsRevision = JSON.stringify([saved.revision,assignment,
+          session.preferences ? null : [loop.tasks,loop.rounds,loop.everyMs,loop.fishingGoldReserve]]);
+        const overview = await readWorldOverviewDisplay(session,loadConfigSafe(),settings,usageFor(session),{
+          force:parsed.searchParams.get('refresh')==='1',current,run:task=>readJob(session,task),
+          pirateSpent:session.pirateAdvance.view().spent??0,settingsRevision,
+        });
+        if (!current()) throw Error('账号已切换，请刷新世界概览');
         json(parsed.searchParams.get('delta') === '1' ? liveViewResponse(session,'map',overview,parsed.searchParams.get('since'),{
           delta:true, rows:{ points:'key', routes:'key', fleets:'id', regions:'cityId', cityWars:'cityId' },
         }) : overview);
@@ -6021,9 +6064,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           }).catch(() => {});
         }
         if (parsed.searchParams.get('view') === 'live') {
-          json(liveViewResponse(session,'loop',loopView(session,{includeHistory:false}),parsed.searchParams.get('since'),{
-            delta:parsed.searchParams.get('delta') === '1', rows:{ controls:'key', tasks:'key' },
-          }));
+          json(loopLiveResponse(session,parsed.searchParams.get('since'),parsed.searchParams.get('delta') === '1'));
         } else json(loopView(session));
         return;
       }
@@ -6579,20 +6620,40 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       endTime:window.event?.endTime??null, text:overview.progress??overview.observation?.text??'' };
   }
 
+  function loopLiveResponse(session, since, delta) {
+    const { client, player, loop } = session, now = performance.now();
+    const context = [client,player,client?.connectionEpoch,client?.connected,session.generation,
+      session.preferencesRevision,session.paused,session.loginBlocked,loop.running,loop.completed,
+      loop.controller?.signal.aborted,loop.error,logId];
+    const previous = session.loopLiveView;
+    const current = previous && now - previous.at < 1000
+      && context.every((value,index)=>value===previous.context[index]);
+    if (current && since === previous.revision) return {revision:previous.revision,unchanged:true};
+    const state = current ? previous.state : loopView(session,{includeHistory:false});
+    const response = liveViewResponse(session,'loop',state,since,{
+      delta, rows:{ controls:'key', tasks:'key' },
+    });
+    if (!current) {
+      const snapshot = readLiveViewSnapshot(session,'loop',response.revision) ?? JSON.parse(JSON.stringify(state));
+      session.loopLiveView = { at:now,context,state:snapshot,revision:response.revision };
+    }
+    return response;
+  }
+
   function loopView(session, { includeHistory = true } = {}) {
     const loop = session.loop;
     const client = session.client, connected = !!client?.connected;
     const now = connected ? rewardClock(client) : Date.now();
     const nowSeconds = Math.floor(now / 1000);
     const rewards = client ? rewardSchedule(client) : null;
-    const displayUsage=usageFor(session).snapshot();
+    const displayUsage = usageFor(session).todayCounters();
     const observedReward = connected ? treasureRewards.get(client) : null;
     const treasureReward = observedReward && observedReward.day === displayUsage.day ? observedReward.text : '今日奖励未同步';
     const config = connected ? loadConfigSafe() : null;
     const sameDayAd = connected && client.adRecruitToday?.day === displayUsage.day ? client.adRecruitToday.adv : null;
     const adRecruit = adRecruitCounts(Array.isArray(sameDayAd) ? sameDayAd : null, config);
     const merchantWindow = sessionMerchantWindow(session,config,nowSeconds);
-    const settings = settingsView(session).settings;
+    const { settings } = effectiveConsoleSettings(session);
     return {
       runVersion: RUN_VERSION,
       merchantOverview:merchantOverviewSummary(merchantWindow,nowSeconds),

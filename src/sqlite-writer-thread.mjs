@@ -32,7 +32,7 @@ async function dispatch(command,args) {
   if (command === 'usage' && kind === 'usage') {
     if (!usageMethods.has(args.method) || canonicalDatabasePath(sqliteLedgerPath(args.file)) !== file)
       throw Error('SQLite 用量写入路由不匹配');
-    createUsageLedger ??= (await import('./automation-settings.mjs')).createUsageLedger;
+    createUsageLedger ??= (await import('./usage-ledger.mjs')).createUsageLedger;
     return createUsageLedger(args.account,{
       file:args.file,now:()=>args.now,
       sqliteStorage:()=>usageStorage ??= sqliteUsageStorage(connection(false)),

@@ -69,9 +69,13 @@ export function factoryPriorityDeferral(queue, targetId, rank, duration, lanes, 
   };
   const normal = starts(null);
   if (normal == null) return null;
+  const targetFast = fastProduction(duration(targetId)), targetRank = rank(targetId);
   let best = normal, selected;
   for (const job of waiting.toReversed()) {
-    if (job === target || !(rank(job.productId) > rank(targetId))) continue;
+    if (job === target) continue;
+    const jobFast = fastProduction(duration(job.productId));
+    const lowerPriority = jobFast === targetFast ? rank(job.productId) > targetRank : targetFast;
+    if (!lowerPriority) continue;
     const next = starts(job);
     if (next != null && next < best) { best = next; selected = job; }
   }

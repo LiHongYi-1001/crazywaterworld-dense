@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EventEmitter } from 'node:events';
+import { mock } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import vm from 'node:vm';
@@ -156,6 +157,22 @@ try{
     assert.equal(calls.length,before,'generation变化后不发读取');
     round.resolve();round=null;session.queueTail=null;
   });
+  await test('地图接口合并同账号重复刷新，主动刷新仍读取当前游戏状态',async()=>{
+    const route='/api/world/overview?account=a',request=client.request;
+    client.request=async(name,...args)=>{
+      if(name==='MyResFieldsRequest'){calls.push(name);return {info:{fields:[]}};}
+      return request.call(client,name,...args);
+    };
+    const before=calls.length,counts=()=>['WorldInfoRequest','AllGuildAbstractionRequest'].map(name=>calls.slice(before).filter(row=>row===name).length);
+    try{
+      const response=await get(route);assert.equal(response.status,200);const first=await response.json();
+      assert.equal(first.layers.cities,'已同步');assert.equal(first.notes.length,1);
+      const second=await get(route);assert.equal(second.status,200);assert.deepEqual(await second.json(),first);
+      assert.deepEqual(counts(),[1,1]);
+      const refreshed=await get(route+'&refresh=1');assert.equal(refreshed.status,200);await refreshed.text();
+      assert.deepEqual(counts(),[2,2]);
+    }finally{client.request=request;}
+  });
 
   await test('挂机中活动请求共用安全读取，目录和进度保留各自响应',async()=>{
     round=deferred();session.queueTail=round.promise;
@@ -232,9 +249,32 @@ try{
     assert.deepEqual([...small.pixels],[200,100,50,128]);
     assert.throws(()=>cropIcon(atlas,{x:0,y:0,w:0,h:1}),/尺寸/);
   });
+  await test('解码图集空闲后释放，磁盘缩略图继续命中且不延长解码缓存',async()=>{
+    const bundle=path.join(ART_DIR,'idle');fs.mkdirSync(bundle,{recursive:true});
+    const file=path.join(bundle,'atlas.png'),names=['idleFirst','idleSecond','idleThird'];
+    const icons=Object.fromEntries(names.map(name=>[name,{bundle:'idle',page:'atlas.png',x:0,y:0,w:2,h:2,rotated:false}]));
+    fs.writeFileSync(path.join(ART_DIR,'index.json'),JSON.stringify({icons,pages:[]}));resetCache();
+    fs.writeFileSync(file,encodePng(rgba(2,2,()=>[200,10,20,255])));
+    const readFile=fs.readFileSync;let atlasReads=0;
+    const spy=mock.method(fs,'readFileSync',(name,...args)=>{if(name===file)atlasReads++;return readFile(name,...args);});
+    mock.timers.enable({apis:['setTimeout']});
+    try{
+      const first=await iconThumb(names[0]);assert.equal(atlasReads,1);
+      mock.timers.tick(59_000);
+      assert((await iconThumb(names[1])).equals(first));assert.equal(atlasReads,1);
+      mock.timers.tick(59_000);
+      assert((await iconThumb(names[0])).equals(first));assert.equal(atlasReads,1);
+      mock.timers.tick(1_001);
+      assert((await iconThumb(names[1])).equals(first));assert.equal(atlasReads,1);
+      assert((await iconThumb(names[2])).equals(first));assert.equal(atlasReads,2);
+      mock.timers.tick(60_000);
+      assert.equal(fs.readdirSync(path.join(ART_DIR,'.thumbs')).length,3);
+    }finally{mock.timers.reset();spy.mock.restore();}
+  });
   await test('同位置图集内容变化使解码/缩略图磁盘缓存失效',async()=>{
     const bundle=path.join(ART_DIR,'fixture');fs.mkdirSync(bundle,{recursive:true});
-    const file=path.join(bundle,'atlas.png');
+    const file=path.join(bundle,'atlas.png'),cacheDir=path.join(ART_DIR,'.thumbs');
+    const existing=fs.existsSync(cacheDir)?fs.readdirSync(cacheDir).length:0;
     const index={icons:{fixture:{bundle:'fixture',page:'atlas.png',x:0,y:0,w:2,h:2,rotated:false}},pages:[]};
     fs.writeFileSync(path.join(ART_DIR,'index.json'),JSON.stringify(index));resetCache();
     fs.writeFileSync(file,encodePng(rgba(2,2,()=>[200,10,20,255])));
@@ -244,7 +284,7 @@ try{
     fs.writeFileSync(file,encodePng(rgba(2,2,()=>[10,20,200,255])));fs.utimesSync(file,changedAt,changedAt);
     const second=await iconThumb('fixture');assert(!first.equals(second),'同位置新图不能返回旧缩略图');
     assert.deepEqual([...decodePng(second).pixels.subarray(0,4)],[10,20,200,255]);
-    assert.equal(fs.readdirSync(path.join(ART_DIR,'.thumbs')).length,2);
+    assert.equal(fs.readdirSync(cacheDir).length,existing+2);
   });
   await test('图标名称/图集路径白名单阻止原型或目录穿越',async()=>{
     for(const name of ['不存在','__proto__','constructor','../../data/accounts'])assert.equal(await iconThumb(name),null,name);

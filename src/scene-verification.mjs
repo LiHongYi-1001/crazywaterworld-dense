@@ -121,13 +121,15 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
     if (target && !registrations.has(target)) registrations.set(target,registerSQLiteWriter(target,writerKind));
     return target;
   };
-  const read = (target, work, retain = true) => {
+  const read = (target, work, retain = true, sweepReaders) => {
     if (!target) return null;
     const shard = shardDirectory && path.dirname(path.dirname(target))===shardDirectory;
     if (!fs.existsSync(target)) {
       if (shard) throw Error('用量分库缺失，已停止当前账本操作');
       return null;
     }
+    const sweepDb = sweepReaders?.get(target);
+    if (sweepDb) return work(sweepDb);
     const cached = readers.get(target);
     if (cached) {
       if (retain) cached.usedAt = performance.now();
@@ -142,14 +144,11 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
             meta.accountHash!==path.basename(path.dirname(target))) throw Error('用量分库与索引不一致，已停止当前账本操作');
       }
     } catch (error) { db.close(); throw error; }
-    if (retain) {
-      readers.set(target,{db,usedAt:performance.now()});
-      return work(db);
-    }
-    try { return work(db); } finally { db.close(); }
+    if (retain) readers.set(target,{db,usedAt:performance.now()});
+    else if (sweepReaders) sweepReaders.set(target,db);
+    else { try { return work(db); } finally { db.close(); } }
+    return work(db);
   };
-  // 巡检借用前台连接时不延长其生命周期。冷库的只读探测结束后立即关闭。
-  const inspect = (target, work) => read(target,work,false);
   function releaseIdleReaders() {
     const cutoff = performance.now() - readerIdleMs;
     for (const [target,{db,usedAt}] of readers) {
@@ -188,6 +187,14 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
   let relay = null, stopped = false;
   async function sync() {
     if (relay || stopped) return relay;
+    const sweepReaders = new Map();
+    // 同轮复用连接，查询都同步取完结果，等待写线程期间不持有读事务。
+    const inspect = (target,work) => read(target,work,false,sweepReaders);
+    const closeInspection = target => {
+      const db = sweepReaders.get(target);
+      sweepReaders.delete(target);
+      db?.close();
+    };
     relay = (async () => {
       releaseIdleReaders();
       const shards = layout ? listUsageShardFiles(usage) : [];
@@ -243,8 +250,9 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       const byHash = new Map(assigned.map(entry=>[usageShardKey(entry.account),entry]));
       for (const leaf of shards) {
         if (stopped) return;
+        let target;
         try {
-          const target = shardTarget(leaf);
+          target = shardTarget(leaf);
           const ensureWriter = ()=>ensureUsageShardWriter(leaf);
           await trimUsage(target,ensureWriter);
           const key = path.basename(path.dirname(leaf));
@@ -254,6 +262,7 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
           const baseline = Object.hasOwn(layout.shardStates,key) ? cursor(history,'verification-core') ?? 0 : 0;
           await project(`verification-core:${layout.migrationId}:${key}`,target,{history,baseline,shardKey:key,account:entry?.account,ensureWriter});
         } catch (error) { warn(error.message); }
+        finally { closeInspection(target); }
       }
       if (!tenant) {
         for (const type of ['rewards','challenge'])
@@ -263,8 +272,9 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       }
       for (const {account,owner} of assigned) {
         if (stopped) return;
+        let targets;
         try {
-          let targets=accountFiles(account,false,owner);
+          targets=accountFiles(account,false,owner);
           if (core) {
             await project('verification-core',core,{history:targets?.history,account});
             targets=accountFiles(account,false,owner);
@@ -274,8 +284,12 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
             await project('verification-'+type,targets[type],{history:targets.history,account,ensureWriter:()=>registered(type,type,targets[type])});
           await trimHistory(targets.history);
         } catch (error) { warn(error.message); }
+        finally { for (const file of Object.values(targets??{})) closeInspection(file); }
       }
-    })().catch(error=>warn(error.message)).finally(()=>{ relay=null; });
+    })().catch(error=>warn(error.message)).finally(()=>{
+      relay=null;
+      for (const target of sweepReaders.keys()) closeInspection(target);
+    });
     return relay;
   }
   try {

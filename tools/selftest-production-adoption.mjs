@@ -163,6 +163,80 @@ test('库存需求改变时只撤下确实可让目标提前开工的等待项�
   queue[1].finishTime = 60;
   assert.equal(factoryPriorityDeferral(queue,'目标乙',rank,()=>({seconds:36,source:'observed'}),2,1)?.job.idx,2);
 });
+function priorityQueueFixture(quantity, products, {capacity = 6, quick = false} = {}) {
+  const {config,settings,survey,building,stock,recipes} = fixture();
+  if (!quick) recipes[0].produceTime = 600;
+  Object.assign(settings.factory, {keepStock:50,cooperateNative:false,demandPriority:['resident']});
+  Object.assign(survey, {autoProduceForever:false,factorySlots:capacity});
+  Object.assign(survey.player, {worldId:31,playerId:32});
+  survey.orders = [{workerName:'测试居民',index:1,orderKey:'priority-order',requirements:[{id:'高级丙',num:quantity}]}];
+  stock.set('低级甲',0);
+  stock.set('低级乙',50);
+  const queue = products.map((productId,idx)=>({idx,productId,finishTime:idx===0 ? 2000 : 0}));
+  Object.assign(building.factory, {autoProductId:'',factoryQ:queue});
+  const plan = (factoryDeferrals = [], jointPreview = false) => planWorld(survey,{
+    config,settings,usage:{counters:{},factoryDeferrals},jointPreview,enabled:kind=>kind==='startProduce',
+  }).actions;
+  const deferred = job => ({key:'deferred-'+job.idx,confirmed:true,worldId:'31',playerId:'32',buildingId:building.buildingId,
+    productId:job.productId,priorityTarget:'高级丙'});
+  return {building,survey,queue,plan,deferred};
+}
+test('在产已覆盖订单时补回旧退队项，下一轮不会再撤单', () => {
+  const {building,queue,plan,deferred} = priorityQueueFixture(1,['高级丙',...Array(5).fill('低级甲')]);
+  assert(!plan().some(step=>step.request==='CancelFactoryProduceRequest'));
+  assert(!plan([],true).some(step=>step.request==='CancelFactoryProduceRequest'));
+
+  building.factory.factoryQ = [queue[0]];
+  const restore = plan(queue.slice(1).map(deferred)).filter(step=>step.request==='StartFactoryProduceRequest');
+  assert.equal(restore.length,5);
+  assert(restore.every(step=>step.body.productId==='低级甲' && step.deferredFactoryKey));
+  building.factory.factoryQ = queue;
+  assert(!plan().some(step=>step.request==='CancelFactoryProduceRequest'));
+
+  building.factory.factoryQ = [...queue.slice(0,5),{idx:5,productId:'高级丙',finishTime:0}];
+  assert(!plan().some(step=>step.request==='CancelFactoryProduceRequest'), '已被在产覆盖的同款等待项也无需提前');
+});
+test('同款在产仍有缺口时，腾出的空位先排优先商品，再恢复低优先任务', () => {
+  const {building,survey,queue,plan,deferred} = priorityQueueFixture(2,['高级丙','低级甲'],{capacity:2});
+  const move = plan().find(step=>step.request==='CancelFactoryProduceRequest');
+  assert.equal(move?.body.index,1);
+  assert.deepEqual(move.verify.fastProducts,['高级丙']);
+  assert.equal(move.verify.priorityShift,true);
+
+  building.factory.factoryQ = [queue[0]];
+  const next = plan([deferred(queue[1])]).filter(step=>step.request==='StartFactoryProduceRequest');
+  assert.deepEqual(next.map(step=>step.body.productId),['高级丙']);
+  building.factory.factoryQ = [queue[0],{idx:1,productId:'高级丙',finishTime:0}];
+  survey.factorySlots = 3;
+  assert.equal(plan([deferred(queue[1])]).find(step=>step.deferredFactoryKey)?.body.productId,'低级甲');
+  building.factory.factoryQ.push({...queue[1],idx:2});
+  assert(!plan().some(step=>step.request==='CancelFactoryProduceRequest'));
+});
+test('订单由等待中的高优先任务覆盖时，仍可退回前面挡路的低优先任务', () => {
+  const {plan} = priorityQueueFixture(1,['低级乙','低级甲','高级丙'],{capacity:3});
+  for (const preview of [false,true]) {
+    const move = plan([],preview).find(step=>step.request==='CancelFactoryProduceRequest');
+    assert.equal(move?.body.index,1);
+    assert.deepEqual(move.verify.fastProducts,['高级丙']);
+    assert.equal(move.verify.priorityShift,true);
+  }
+});
+test('秒级补库先于普通订单，普通缺口不会撤掉已经排队的秒级产物', () => {
+  const {building,queue,plan,deferred} = priorityQueueFixture(2,['高级丙','低级甲'],{capacity:2,quick:true});
+  assert(!plan().some(step=>step.request==='CancelFactoryProduceRequest'));
+
+  building.factory.factoryQ = [queue[0]];
+  const restore = plan([deferred(queue[1])]).find(step=>step.request==='StartFactoryProduceRequest');
+  assert.equal(restore?.body.productId,'低级甲');
+  assert.equal(restore.deferredFactoryKey,'deferred-1');
+
+  building.factory.factoryQ = [queue[0],{idx:1,productId:'高级丙',finishTime:0}];
+  const actions = plan();
+  assert.equal(actions.find(step=>step.request==='CancelFactoryProduceRequest')?.verify.refill?.id,'低级甲');
+  assert.equal(actions.find(step=>step.request==='StartFactoryProduceRequest')?.body.productId,'低级甲');
+  building.factory.factoryQ = queue;
+  assert(!plan().some(step=>step.request==='CancelFactoryProduceRequest'), '补入秒级产物后，普通订单不会再撤回它');
+});
 test('共享库存优先分配给可交居民单及齐套船，重复舱位合计且跨来源保留优先级', () => {
   const f = fixture();
   Object.assign(f.settings.factory,{demandPriority:['resident','cargo']});
