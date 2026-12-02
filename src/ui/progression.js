@@ -927,10 +927,10 @@ function renderEquipment(box, data, account) {
   box.append(resources, tabs, panel);
 }
 
-const guildSelections = new Map(),guildPages=new Map();
+const guildSelections = new Map(),guildPages=new Map(),guildAidFilters=new Map();
 const mutualWidgets = new Map();
 let mutualPoll = null;
-function renderGuildMutual(box, state = {}, account) {
+function renderGuildMutual(box, state = {}, account, guild) {
   const root = el('section', 'guild-mutual-panel');
   root.setAttribute('aria-label', '单次联盟互助');
   const heading = el('div', 'title-with-help');
@@ -944,21 +944,24 @@ function renderGuildMutual(box, state = {}, account) {
   stats.append(el('dt', '', '今日累计'), today, resultLabel, result, el('dt', '', '待确认'), pending);
   status.append(stats, notice);
   const start = smallButton('开始本次互助'), stop = smallButton('停止互助'), refresh = smallButton('刷新求助');
+  const cancelAll = smallButton('撤销全部求助');
   start.setAttribute('aria-label', '开始本次联盟互助');
   stop.setAttribute('aria-label', '停止本次联盟互助');
   const actions = el('div', 'bar guild-mutual-actions');
-  actions.append(start, stop, refresh, menuAction('互助配置', '#config-group-guild-mutual'));
+  actions.append(start, stop, refresh, cancelAll, menuAction('互助配置', '#config-group-guild-mutual'));
   root.append(heading, actions, status);
   box.append(root);
 
-  let currentState = state, loading = false, manualBusy = false;
+  let currentState = state, currentGuild = guild, loading = false, manualBusy = false;
+  const cancellable = () => (currentGuild?.myRequests ?? []).filter(row => row.id && row.status === '等待援助');
   const visible = () => account === current && root.isConnected;
   const write = (node, value) => { if (node.textContent !== value) node.textContent = value; };
   const resultCount = (used, goal, unit) => (used ?? 0) + (goal == null ? '' : '/' + goal) + ' ' + unit;
-  function paint(data) {
+  function paint(data, guildView = currentGuild) {
     const running = Boolean(data.running || data.automatic?.running);
     const changed = running !== Boolean(currentState.running || currentState.automatic?.running);
     currentState = data;
+    currentGuild = guildView;
     const configured = data.configured;
     const active = data.running && data.options;
     const settings = active || configured;
@@ -997,6 +1000,10 @@ function renderGuildMutual(box, state = {}, account) {
       '发起求助 ' + (run.published ?? 0) + ' 次',
       '已确认领取 ' + resultCount(run.received, run.options?.claimCount ?? run.claimCount, '件')].filter(Boolean).join(' · ') : '尚未运行');
     const unknown = data.pendingOperations ?? {};
+    const cannotCancel = running ? '请先停止本次互助' : unknown.asks || unknown.claims ? '有求助或领取结果待确认'
+      : currentGuild?.myAidError ? '请先刷新我的求助' : !cancellable().length ? '当前没有等待援助的求助' : '';
+    cancelAll.disabled = loading || manualBusy || snapshot.paused || disconnected.has(account) || Boolean(cannotCancel);
+    cancelAll.title = cannotCancel;
     const waiting = [unknown.gifts ? '赠送 ' + unknown.gifts + ' 次' : '', unknown.asks ? '求助 ' + unknown.asks + ' 次' : '',
       unknown.claims ? '领取 ' + unknown.claims + ' 份' : ''].filter(Boolean);
     write(pending, waiting.join(' · ') || '无');
@@ -1046,6 +1053,24 @@ function renderGuildMutual(box, state = {}, account) {
     catch (error) { if (visible()) showFeedback('guild-mutual', error.message, 'error'); }
     finally { if (visible()) await refreshGuildMutualState(); }
   };
+  cancelAll.onclick = () => {
+    if (!visible() || cancelAll.disabled) return;
+    const requestIds = cancellable().map(row => row.id);
+    openConfirm('撤销全部求助', [el('p','',`撤销当前 ${requestIds.length} 条等待援助的个人求助？`),
+      el('p','dim','已获助的物资保留领取，今日求助次数以游戏记录为准。')], async () => {
+      if (!visible() || cancelAll.disabled) return;
+      manualBusy = true; paint(currentState);
+      try {
+        const result = await call('/api/guild/aid/cancel-all', {method:'POST', body:JSON.stringify({confirm:true,requestIds})});
+        if (visible()) showFeedback('guild-mutual', result.label, result.ok ? 'success' : 'error');
+      } catch (error) { if (visible()) showFeedback('guild-mutual', error.message, 'error'); }
+      finally {
+        if (visible()) await refreshProgression('guild');
+        manualBusy = false;
+        if (visible()) paint(currentState);
+      }
+    }, '确认撤销');
+  };
   mutualWidgets.set(account, {root, paint});
   paint(state);
   void refreshGuildMutualState();
@@ -1079,13 +1104,35 @@ function renderGuild(box, data, account) {
   box.append(summary);
   box=$('guild-aid-view');
   const oldWidget=mutualWidgets.get(account);
-  if(!oldWidget?.root.isConnected){clear(box);renderGuildMutual(box,data.mutualAid,account);}
-  else oldWidget.paint(data.mutualAid||{});
+  if(!oldWidget?.root.isConnected){clear(box);renderGuildMutual(box,data.mutualAid,account,data);}
+  else oldWidget.paint(data.mutualAid||{},data);
   for(const e of box.querySelectorAll(':scope > .guild-tabs,:scope > [role=tabpanel]'))e.remove();
   const tabs = el('div', 'log-filter guild-tabs'), panel = el('div');
   const mutualBusy = data.mutualAid?.running || data.mutualAid?.automatic?.running;
   tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', '联盟求助');
   panel.id = 'guild-aid-panel'; panel.setAttribute('role', 'tabpanel');
+  const filterKey = JSON.stringify([account,data.id]), memberPage = account + ':0';
+  let ally = guildAidFilters.get(filterKey);
+  const members = data.aidMembers;
+  if (ally && members && !members.some(member=>member.id===ally.id)) {
+    guildAidFilters.delete(filterKey); guildPages.delete(memberPage); ally = undefined;
+  }
+  const allies = [...(members ?? (ally ? [ally] : []))].sort((a,b) => {
+    const left = configPlayerPower(a.power) ?? -1n, right = configPlayerPower(b.power) ?? -1n;
+    return left === right ? a.name.localeCompare(b.name,'zh-CN') : left > right ? -1 : 1;
+  });
+  const optionCounts = new Map();
+  const filterBar = el('div','bar'), rows = el('div');
+  const memberFilter = choice(filterBar,'筛选盟友',[{value:'',text:'全部盟友'}, ...allies.map(member=>{
+    const label = member.name + ' · ' + configPlayerPowerLabel(member.power);
+    const count = (optionCounts.get(label) ?? 0) + 1;
+    optionCounts.set(label,count);
+    return {value:member.id,text:label + (count > 1 ? ' · 第 ' + count + ' 位' : '')};
+  })]);
+  memberFilter.value = ally?.id ?? '';
+  memberFilter.disabled = !allies.length;
+  if (!members) filterBar.append(el('span','dim','盟友名单待同步'));
+  panel.append(filterBar,rows);
   const buttons = [];
   const draw = selected => {
     guildSelections.set(account, selected);
@@ -1093,8 +1140,10 @@ function renderGuild(box, data, account) {
       button.setAttribute('aria-selected', String(index === selected)); button.tabIndex = index === selected ? 0 : -1;
     });
     panel.setAttribute('aria-labelledby', buttons[selected].id);
-    clear(panel);
-    const entries=(selected?data.myRequests:data.requests)||[],key=account+':'+selected;
+    filterBar.hidden = Boolean(selected);
+    clear(rows);
+    const entries = selected ? data.myRequests ?? [] : (data.requests ?? []).filter(row=>!ally || row.memberId===ally.id);
+    const key=account+':'+selected;
     const pages=Math.max(1,Math.ceil(entries.length/10));
     const page=Math.min(guildPages.get(key)||1,pages);guildPages.set(key,page);
     const visible=entries.slice((page-1)*10,page*10);
@@ -1104,22 +1153,29 @@ function renderGuild(box, data, account) {
       prev.disabled=page<=1;next.disabled=page>=pages;
       prev.onclick=()=>{guildPages.set(key,page-1);draw(selected)};
       next.onclick=()=>{guildPages.set(key,page+1);draw(selected)};
-      bar.append(prev,el('span','dim',page+' / '+pages+' 页 · '+entries.length+' 条'),next);panel.append(bar);
+      bar.append(prev,el('span','dim',page+' / '+pages+' 页 · '+entries.length+' 条'),next);rows.append(bar);
     }
     if (!selected) {
-      if (data.aidError) panel.appendChild(el('p','bad','成员求助读取失败：'+data.aidError+'；请刷新重试'));
-      if (data.requests.length) panel.appendChild(table(['求助成员', '所需材料', '需要数量', '操作'], visible.map(r => [r.requester, r.material, fmt(r.quantity), progressionAction('赠送', '/api/guild/aid/gift', {requestId:r.id,memberId:r.memberId,itemId:r.itemId}, account,
+      if (data.aidError) rows.appendChild(el('p','bad','成员求助读取失败：'+data.aidError+'；请刷新重试'));
+      if (entries.length) rows.appendChild(table(['求助成员', '所需材料', '需要数量', '操作'], visible.map(r => [r.requester, r.material, fmt(r.quantity), progressionAction('赠送', '/api/guild/aid/gift', {requestId:r.id,memberId:r.memberId,itemId:r.itemId}, account,
         mutualBusy?'请先停止本次互助':!r.id||!r.memberId||data.requests.filter(row=>row.id===r.id).length!==1?'求助标识未确认，请刷新':'')])));
-      else panel.appendChild(el('p', 'dim', data.aidError ? '成员求助读取失败，请刷新重试' : '目前没有成员求助'));
+      else if (!data.aidError) rows.appendChild(el('p','dim',ally ? '该盟友暂无求助' : '目前没有成员求助'));
       pager();return;
     }
-    if (data.myAidError) { panel.appendChild(el('p', 'bad', '我的求助读取失败：' + data.myAidError)); return; }
-    if (data.myAidPending) panel.appendChild(el('p', 'dim', '上次领取结果待确认，请稍后刷新'));
-    if (data.myAidCount > 0) panel.appendChild(progressionAction('领取待领物资（' + data.myAidCount + '）', '/api/guild/aid/claim', {}, account,
+    if (data.myAidError) { rows.appendChild(el('p', 'bad', '我的求助读取失败：' + data.myAidError)); return; }
+    if (data.myAidPending) rows.appendChild(el('p', 'dim', '上次领取结果待确认，请稍后刷新'));
+    if (data.myAidCount > 0) rows.appendChild(progressionAction('领取待领物资（' + data.myAidCount + '）', '/api/guild/aid/claim', {}, account,
       mutualBusy ? '请先停止本次互助' : data.myAidPending ? '上次领取结果仍待确认' : ''));
-    if (data.myRequests?.length) panel.appendChild(table(['所需材料', '数量', '状态', '协助者'], visible.map(r => [r.material, fmt(r.quantity), r.status, r.helper || '—'])));
-    else panel.appendChild(el('p', 'dim', '目前没有自己的求助记录'));
+    if (entries.length) rows.appendChild(table(['所需材料', '数量', '状态', '协助者'], visible.map(r => [r.material, fmt(r.quantity), r.status, r.helper || '—'])));
+    else rows.appendChild(el('p', 'dim', '目前没有自己的求助记录'));
     pager();
+  };
+  memberFilter.onchange = () => {
+    ally = allies.find(member=>member.id===memberFilter.value);
+    if (ally) guildAidFilters.set(filterKey,ally);
+    else guildAidFilters.delete(filterKey);
+    guildPages.delete(memberPage);
+    draw(0);
   };
   ['成员求助', '我的求助'].forEach((label, index) => {
     const button = smallButton(label); button.id = 'guild-aid-tab-' + index;

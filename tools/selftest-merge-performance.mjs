@@ -252,11 +252,11 @@ try{
     const response=await raw('/api/art/icon/__proto__');assert.equal(response.status,404);
   });
   await test('按实际安装路径发现浏览器，不凭命令名宣称可用',()=>{
-    const root=path.join(dir,'Program Files');assert.equal(findAppBrowser({ProgramFiles:root}),null);assert.equal(findAppBrowser({}),null);
+    const root=path.join(dir,'Program Files');assert.equal(findAppBrowser({ProgramFiles:root},'win32'),null);assert.equal(findAppBrowser({},'win32'),null);
     const chrome=path.join(root,'Google','Chrome','Application','chrome.exe');fs.mkdirSync(path.dirname(chrome),{recursive:true});fs.writeFileSync(chrome,'');
-    assert.equal(findAppBrowser({ProgramFiles:root}),chrome);
+    assert.equal(findAppBrowser({ProgramFiles:root},'win32'),chrome);
     const edge=path.join(root,'Microsoft','Edge','Application','msedge.exe');fs.mkdirSync(path.dirname(edge),{recursive:true});fs.writeFileSync(edge,'');
-    assert.equal(findAppBrowser({ProgramFiles:root}),edge);
+    assert.equal(findAppBrowser({ProgramFiles:root},'win32'),edge);
   });
   await test('合并后的原页面脚本可解析，不强制引入主题/导航改版',()=>{
     for(const script of PAGE.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g))new vm.Script(script[1]);

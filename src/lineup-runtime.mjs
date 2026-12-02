@@ -29,7 +29,7 @@ function readOwner(file) {
 function claimOwner(file) {
   return withFileLock(file, () => {
     const previous = readOwner(file);
-    if (previous && processAlive(previous.pid)) throw new Error('该账号正在使用共享阵容，请等待当前任务完成');
+    if (previous && processAlive(previous.pid)) throw Object.assign(new Error('该账号正在使用共享阵容，请等待当前任务完成'), { code:'LINEUP_BUSY' });
     const owner = { version: 1, pid: process.pid, token: randomUUID(), startedAt: Date.now() };
     atomicJson(file, owner);
     return owner;
@@ -185,7 +185,7 @@ async function recover(client, { accountId, role, resolution = 'auto', expectedT
   }
 }
 
-async function exclusive(accountId, work) {
+export async function withLineupLock(accountId, work) {
   accountKey(accountId);
   const file = ownerFile(accountId);
   // The short file transaction protects the claim. The persisted owner keeps
@@ -208,12 +208,12 @@ async function exclusive(accountId, work) {
 
 export async function recoverLineup(client, options) {
   const role = identity(options.role);
-  return exclusive(options.accountId, () => recover(client, { ...options, role }));
+  return withLineupLock(options.accountId, () => recover(client, { ...options, role }));
 }
 
 export async function withTemporaryLineup(client, { accountId, role, formation, enabled = () => true, canRestore, onPhase }, work) {
   const target = formation == null ? null : normalizeFormation(formation);
-  return exclusive(accountId, async () => {
+  return withLineupLock(accountId, async () => {
     const pending = recordFor(readStore(), accountId);
     if (target || pending) role = identity(role);
     if (pending) await recover(client, { accountId, role, onPhase, canRestore });

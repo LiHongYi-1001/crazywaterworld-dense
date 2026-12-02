@@ -38,6 +38,13 @@ export function militaryScoreTiers(config, subjectId, roomLevel) {
   const room = Math.max(0, ...levels.map(row => row.level));
   return levels.filter(row => row.level === room && natural(row.needScore)).sort((a, b) => a.needScore - b.needScore);
 }
+export function militaryScoreProgress(config, rank, player, configuredTarget) {
+  const actor = exactAutomationId(player.playerId);
+  const own = actor && Array.isArray(rank.rankList) ? rank.rankList.filter(row => exactAutomationId(row.playerId) === actor) : [];
+  const tiers = militaryScoreTiers(config, rank.subjectId, rank.roomLevel).map(row => row.needScore);
+  return { score: own.length === 1 && natural(own[0].score) ? own[0].score : null,
+    tiers, target: configuredTarget || tiers.at(-1) || null };
+}
 
 export async function militaryRewards(client, config, ctx) {
   if (!rankWindow(client, config, ctx.player)) return waiting(ctx, '军备竞赛尚未开放');

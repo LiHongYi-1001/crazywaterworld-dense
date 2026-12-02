@@ -21,30 +21,12 @@ export function initialiseVerificationHistory(db) {
 
 const terminalTime = usageHistoryClosure('e');
 
-export function usageHistoryRows(db, after, limit) {
-  return usageSQLiteTransaction(db,false,()=>{
-    const rows = db.prepare('SELECT seq,account,operation,payload FROM ledger_event WHERE seq>? ORDER BY seq LIMIT ?').all(after,limit);
-    const completion = db.prepare(`SELECT MAX(${terminalTime}) confirmed,
-      MAX(CAST(json_extract(e.payload,'$.observedAt') AS INTEGER)) latest
-      FROM ledger_event e WHERE e.account=? AND e.operation=?`);
-    const operations = new Map();
-    return rows.map(row=>{
-      const key = row.account+'\0'+row.operation;
-      if (!operations.has(key)) {
-        const {confirmed,latest} = completion.get(row.account,row.operation);
-        operations.set(key,confirmed===null ? null : latest);
-      }
-      return { ...JSON.parse(row.payload),seq:row.seq,account:row.account,closedAt:operations.get(key) };
-    });
-  });
-}
-
 export function initialiseUsageHistoryIndex(db) {
   db.exec("CREATE INDEX IF NOT EXISTS ledger_event_observed ON ledger_event(CAST(json_extract(payload,'$.observedAt') AS INTEGER),seq)");
   db.exec(`CREATE INDEX IF NOT EXISTS ledger_event_diamonds ON ledger_event(account,seq DESC) WHERE ${diamondLedgerEntry}`);
 }
 
-export function trimUsageHistory(db,{ now, through, limit = 200 }) {
+export function trimUsageHistory(db,{ now, limit = 200 }) {
   const cutoff = historyCutoff(now);
   // The last terminal event represents the whole operation. Walking the time
   // index in order lets the limit stop the scan without grouping all old rows.
@@ -53,17 +35,17 @@ export function trimUsageHistory(db,{ now, through, limit = 200 }) {
     WHERE CAST(json_extract(e.payload,'$.observedAt') AS INTEGER)<=?
     AND ${terminalTime} IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM ledger_event other WHERE other.account=e.account AND other.operation=e.operation
-      AND (other.seq>? OR CAST(json_extract(other.payload,'$.observedAt') AS INTEGER)>?
+      AND (CAST(json_extract(other.payload,'$.observedAt') AS INTEGER)>?
         OR (other.seq>e.seq AND ${usageHistoryClosure('other')} IS NOT NULL)))
     ORDER BY CAST(json_extract(e.payload,'$.observedAt') AS INTEGER),e.seq LIMIT ?`);
-  if (!eligible.get(cutoff,through,cutoff,1)) return 0;
+  if (!eligible.get(cutoff,cutoff,1)) return 0;
 
   return usageSQLiteTransaction(db,true,() => {
     // Recheck the batch inside the write transaction before deleting any rows.
-    const rows = eligible.all(cutoff,through,cutoff,limit);
+    const rows = eligible.all(cutoff,cutoff,limit);
     if (!rows.length) return 0;
     // Retain the rowid high water mark even when the last row is removed.
-    // The projection's cursor must never skip a re-used sequence number.
+    // Keep source event sequence numbers monotonic after deleting the tail.
     const floor = usageSQLiteMetadata(db,'retired-event-seq') ?? 0;
     const {seq} = db.prepare('SELECT MAX(seq) seq FROM ledger_event').get();
     const del = db.prepare('DELETE FROM ledger_event WHERE account=? AND operation=?');
@@ -74,6 +56,7 @@ export function trimUsageHistory(db,{ now, through, limit = 200 }) {
 }
 
 export function projectVerificationHistory(db,{ source, rows, now }) {
+  if (source === 'usage') throw Error('用量流水从源库查询');
   return usageSQLiteTransaction(db,true,() => {
     const op = db.prepare(`INSERT INTO history_operation(source,operation,account,scope,updated_at,closed_at) VALUES (?,?,?,?,?,?)
       ON CONFLICT(source,operation) DO UPDATE SET scope=CASE WHEN scope='usage' THEN excluded.scope ELSE scope END,

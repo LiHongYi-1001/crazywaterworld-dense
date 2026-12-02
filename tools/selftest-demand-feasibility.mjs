@@ -185,7 +185,7 @@ await test('贸易港预览不会为整单受限的船装入其余材料',async(
   assert.deepEqual(sent.filter(a=>a.kind==='cargoLoad').map(a=>a.body.shipIndex),[1]);
 });
 const protocol=loadProtocol(),now=Math.floor(Date.now()/1000),day=Math.floor((now+28800)/86400);
-await test('红卡订单在登录同步后已有需求，开场更新不重复，关闭时清空',async()=>{
+await test('超凡英雄订单在登录同步后已有需求，已确认交单更新排产，关闭时清空',async()=>{
   const f=fixture();
   f.settings.factory.demandPriority=['heroRaid'];
   f.config.tables.HeroRaidOrderCfg={data:[
@@ -199,12 +199,18 @@ await test('红卡订单在登录同步后已有需求，开场更新不重复�
   const lookup=async()=>baseDemands(await surveyBaseAutomation(client,protocol,f.config,survey.player,f.settings,survey),f.config,f.settings);
   const emit=(name,value)=>{
     const message=protocol[name];
-    client.emit('message',{name,body:message.decode(message.encode(value).finish())});
+    const body=message.decode(message.encode(value).finish());
+    client.emit('message',{name,body});
+    return body;
   };
   const demands=num=>[{source:'heroRaid',requirements:[{id:'面包',num}]}];
   client.emit('login');
-  emit('SCAllActivity',{raid:[active]});
+  const initial=emit('SCAllActivity',{raid:[active]});
   assert.deepEqual(await lookup(),demands(2));
+  initial.raid[0].order={orderId:2,gotOrderId:1};
+  assert.deepEqual(await lookup(),demands(3));
+  initial.raid[0].order={orderId:2,gotOrderId:2};
+  assert.deepEqual(await lookup(),[]);
   emit('SCHeroRaidOpen',{raid:{...active,order:{orderId:2,gotOrderId:1}}});
   assert.deepEqual(await lookup(),demands(3));
   emit('SCAllActivity',{raid:[]});

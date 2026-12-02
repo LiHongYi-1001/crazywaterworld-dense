@@ -73,6 +73,30 @@ export function readUnresolvedVerification(db, { account, world, player, kind, s
 
 export function writeVerification(db, command, input) {
   return usageSQLiteTransaction(db,true,() => {
+    if (command !== 'mail-batch') return writeOperation(db,command,input);
+    const {account,world,player,kind,at,source,entries}=input;
+    if(kind!=='mail'||!Array.isArray(entries))throw Error('邮件核验数据无效');
+    const owner={account,world,player,kind,at};
+    const legacy=entries.some(e=>e.command==='prepare')
+      ? readUnresolvedVerification(db,{...owner,scope:'mailbox'}) : [];
+    const oldIds=new Set(legacy.flatMap(r=>r.targets.map(t=>t.id)));
+    return entries.map(entry=>{
+      if(entry.command==='transition')return writeOperation(db,'transition',{...owner,id:entry.id,status:entry.status,evidence:entry.evidence});
+      const target=entry.facts?.targets?.[0];
+      if(entry.command!=='prepare'||!target||entry.facts.targets.length!==1||!/^\d+$/.test(target.id))throw Error('邮件核验缺少编号');
+      if(oldIds.has(target.id))return null;
+      try {
+        return writeOperation(db,'prepare',{...owner,scope:'mail:'+target.id,guardKey:target.id+(target.attachment?':attachment':':read'),
+          guardUntil:at+hours48,facts:{...entry.facts,source}});
+      }catch(error){
+        if(['VERIFICATION_PENDING','VERIFICATION_DUPLICATE'].includes(error.code))return null;
+        throw error;
+      }
+    });
+  });
+}
+
+function writeOperation(db, command, input) {
     const { account, world, player, kind, scope, at } = input;
     const owner = [account,world,player,kind];
     if (command === 'prepare') {
@@ -106,7 +130,6 @@ export function writeVerification(db, command, input) {
         .run(...owner,row.guard_key,row.guard_until);
     }
     return { status:input.status };
-  });
 }
 
 function eventView(row) {

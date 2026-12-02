@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {EventEmitter} from 'node:events';
-import {loadProtocol} from '../src/proto.mjs';import {defaultSettings,createUsageLedger,validateSettings} from '../src/automation-settings.mjs';import {automationWireId} from '../src/automation-policy.mjs';import {readChipMine,serviceWorldExtra} from '../src/world-extras.mjs';import {mineOccupantIdentity} from '../src/chip-mine-combat.mjs';import {fleetRecordReason} from '../src/fleet-availability.mjs';import {settleFleetSnapshot} from '../src/fleet-settlement.mjs';
+import {loadProtocol} from '../src/proto.mjs';import {defaultSettings,createUsageLedger,validateSettings} from '../src/automation-settings.mjs';import {automationWireId} from '../src/automation-policy.mjs';import {chipMineCheckAt,readChipMine,serviceWorldExtra} from '../src/world-extras.mjs';import {mineOccupantIdentity} from '../src/chip-mine-combat.mjs';import {fleetRecordReason} from '../src/fleet-availability.mjs';import {settleFleetSnapshot} from '../src/fleet-settlement.mjs';
 import {runLoop} from '../src/loop.mjs';
 const protocol=loadProtocol(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-mine-combat-'));let total=0,serial=0;const test=async(name,fn)=>{await fn();console.log('通过：'+name);total++;};
 function fixture(){const settings=defaultSettings();Object.assign(settings.chipMine,{enabled:true,occupy:true,gridIds:['77'],fleetIds:['1远征船','2远征船'],attackPlayerIds:['9007199254741111'],dailyAttackLimit:5,dailyDispatchLimit:10,dailyPetrolLimit:5000,minPowerPercent:120});const time=Math.floor(Date.now()/1000),player={worldId:'3000001',worldOpenTime:time-86400,playerId:'9007199254740993',guildId:'9007199254741001',scenarioId:1,level:50},table=data=>({data}),config={tables:{ModuleOpenCfg:table([{moduleId:'世界',playerLevel:16}]),GameplayOpenCfg:table([{gameplay:'芯片',openDays:[0,0,1,1]}]),WorldParamCfg:table([{paramName:'采集硅矿消耗汽油',paramValue:500}])}},map={width:100,height:100,tileWidth:100,tileHeight:75,cityInfo:{}},enemy={nickname:'目标',power:100,guildIdx:2,skinId:'敌方舰船',fleetId:'',rewardTimes:1},positions=[{index:0,player:enemy}],fleets=[1,2].map(n=>({buildingId:n+'远征船',state:1,cityId:1,curGridIdx:0,targetGridIdx:0,power:500,durability:100,maxDura:100,chipWar:{rewardTs:0}})),world=[{buildingId:'3远征船',state:1,curGridIdx:77,power:100,skinId:'敌方舰船',chipWar:{rewardTs:time},owner:{nickname:'目标',playerId:automationWireId('9007199254741111'),guildId:automationWireId('9007199254741002')}}],reports=[],writes=[],observations=[],detail=new Map(),mine={gridId:77,color:4,occupiedNum:1,positionNum:1},game={fightTimes:0,maxFightTimes:10};let fuel=5000,mode='',hook=null;
@@ -10,7 +10,33 @@ function fixture(){const settings=defaultSettings();Object.assign(settings.chipM
  const ledger=createUsageLedger('qa',{file:path.join(dir,++serial+'.json')}),run=()=>serviceWorldExtra(client,config,player,{group:'chipMine',mapLoader:async()=>map,getSettings:()=>settings,ledger,enabled:()=>true,report:r=>observations.push(r)}).finally(()=>{client.serverClockOffsetMs=(client.serverClockOffsetMs??0)+601000;});
  const finish=(win=false,target='9007199254741111',fleetId='1远征船')=>{const id=String(9007199254750000n+BigInt(reports.length)),at=Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000);reports.push({uid:id,type:11,win,createTime:at,chipWar:{fleetId,color:mine.color},mySide:1});detail.set(id,{battles:[{leftCamp:{player:{playerId:player.playerId}},rightCamp:{player:{playerId:target}},win}]});Object.assign(fleets.find(f=>f.buildingId===fleetId),{state:1,curGridIdx:0,targetGridIdx:0});};
  return{settings,player,config,map,client,ledger,enemy,reward,merge,positions,fleets,world,reports,detail,mine,game,writes,observations,run,finish,mode:v=>mode=v,hook:v=>hook=v};}
+
+function addOpponent(f, {id, nickname, power, guildIdx = 2, identified = true}) {
+  const index = f.mine.positionNum++;
+  f.mine.occupiedNum++;
+  f.positions.push({index, player:{...f.enemy,nickname,power,guildIdx}});
+  if (identified) f.world.push({...f.world[0],power,owner:{nickname,playerId:automationWireId(id),
+    guildId:automationWireId(String(9007199254741000n+BigInt(guildIdx)))}});
+  return index;
+}
+
 await test('同矿公开快照唯一关联64位角色ID后才向指定矿位派遣',async()=>{const f=fixture();await f.run();assert.equal(f.writes.length,1,JSON.stringify(f.observations));assert.deepEqual(f.writes[0].body,{gridId:77,index:0,fleetId:'1远征船'});assert.equal(f.ledger.snapshot().counters.chipMineAttacks,1);assert.equal(Object.values(f.ledger.keyRecords())[0].details.targetPlayerId,'9007199254741111');});
+await test('抢占名单留空可以保存，按战力择弱并跳过受保护、身份待确认和超线目标', async () => {
+  const f = fixture(), preferences = f.settings.chipMine;
+  Object.assign(preferences,{attackPlayerIds:[],protectedPlayerNames:['受保护']});
+  addOpponent(f,{id:'9007199254741112',nickname:'第二目标',power:200});
+  addOpponent(f,{id:'9007199254741113',nickname:'本盟',power:20,guildIdx:1});
+  addOpponent(f,{id:'9007199254741114',nickname:'受保护',power:30});
+  addOpponent(f,{id:'9007199254741115',nickname:'身份未确认',power:40,identified:false});
+  addOpponent(f,{id:'9007199254741116',nickname:'战力超线',power:420});
+  Object.assign(f.settings,validateSettings(f.settings));
+  const preview = await readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{mapLoader:async()=>f.map});
+  assert.deepEqual([...new Set(preview.actions.map(row=>row.targetPlayerId))],['9007199254741111','9007199254741112']);
+  assert.match(preview.actions[0].label,/抢占矿位「目标」/);
+  assert.deepEqual(f.ledger.keyRecords(),{});
+  await f.run();
+  assert.deepEqual(f.writes.map(row=>row.body.index),[0]);
+});
 await test('抢占和追踪可仅用完整玩家名称，名称名单优先于旧角色 ID', async () => {
   for (const mode of ['occupy', 'chase']) {
     const f = fixture(), settings = f.settings.chipMine;
@@ -44,10 +70,37 @@ await test('本盟、安全角色、安全阵营、名单外目标与满员初�
 await test('真实战力比例、游戏剩余战次及工具日限同时限制',async()=>{for(const kind of ['power','game','day','fuel']){const f=fixture();if(kind==='power')f.fleets.forEach(x=>x.power=119);if(kind==='game')f.game.fightTimes=10;if(kind==='day')f.settings.chipMine.dailyAttackLimit=0;if(kind==='fuel')f.settings.chipMine.dailyPetrolLimit=499;await f.run();assert.equal(f.writes.length,0,kind);}});
 await test('只有新战报且本人、指定对手和舰队均匹配才核销胜败',async()=>{const f=fixture();await f.run();f.finish(false);await f.run();assert.equal(Object.values(f.ledger.keyRecords())[0].details.outcome,'lost');assert.equal(f.writes.length,1);await f.run();assert.equal(f.writes.length,1,'同一对手失败到限不重试');});
 await test('战报实际对手不同则保留未知，不能以返航或空闲猜胜败',async()=>{const f=fixture();await f.run();f.finish(true,'9007199254741999');await f.run();const d=Object.values(f.ledger.keyRecords())[0].details;assert.equal(d.outcome,'sent');settleFleetSnapshot(f.ledger,{worldId:f.player.worldId,fleets:f.fleets});assert.match(fleetRecordReason(f.ledger.keyRecords(),'1远征船',f.player.worldId),/未结束/);await f.run();assert.equal(f.writes.length,1);});
-await test('失败按对手和舰队分别累计，不换舰绕过对手上限',async()=>{const f=fixture();f.settings.chipMine.perTargetFailureLimit=2;await f.run();f.finish(false);await f.run();await f.run();assert.equal(f.writes[1].body.fleetId,'2远征船');f.finish(false,'9007199254741111','2远征船');await f.run();await f.run();assert.equal(f.writes.length,2);});
+await test('抢占战败后提前核对下一个合格目标，换舰或换矿位也不会重打原玩家', async () => {
+  for (const listed of [false,true]) {
+    const f = fixture(), p = f.settings.chipMine, next = '9007199254741112';
+    p.attackPlayerIds = listed ? ['9007199254741111',next] : [];
+    p.perTargetFailureLimit = 3;
+    p.perFleetFailureLimit = listed ? 3 : 1;
+    addOpponent(f,{id:next,nickname:'第二目标',power:200});
+    await f.run();
+    f.finish(false);
+    await serviceWorldExtra(f.client,f.config,f.player,{group:'chipMine',mapLoader:async()=>f.map,
+      getSettings:()=>f.settings,ledger:f.ledger,enabled:()=>true,report:row=>f.observations.push(row)});
+    assert.equal(f.writes.length,1);
+    assert(chipMineCheckAt(f.client,p) <= Date.now()+5000);
+    [f.positions[0].index,f.positions[1].index] = [f.positions[1].index,f.positions[0].index];
+    const preview = await readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{mapLoader:async()=>f.map});
+    assert(preview.actions.length > 0 && preview.actions.every(row=>row.targetPlayerId===next));
+    assert(preview.notes.some(note=>note.includes('本日确认战败')));
+    f.client.serverClockOffsetMs += 6000;
+    await f.run();
+    const fleetId = listed ? '1远征船' : '2远征船';
+    assert.deepEqual(f.writes[1].body,{gridId:77,index:0,fleetId});
+    f.finish(false,next,fleetId);
+    await f.run();
+    await f.run();
+    assert.equal(f.writes.length,2);
+  }
+});
+await test('追踪失败按对手和舰队分别累计，不换舰绕过对手上限',async()=>{const f=fixture();Object.assign(f.settings.chipMine,{occupy:false,chase:true,chasePlayerIds:f.settings.chipMine.attackPlayerIds,perTargetFailureLimit:2});await f.run();f.finish(false);await f.run();await f.run();assert.equal(f.writes[1].body.fleetId,'2远征船');f.finish(false,'9007199254741111','2远征船');await f.run();await f.run();assert.equal(f.writes.length,2);});
 await test('已发未知保留共享汽油及舰队，不换目标或重启再打',async()=>{const f=fixture();f.mode('unknown');await f.run();f.mode('');await f.run();assert.equal(f.writes.length,1);assert.equal(f.ledger.pendingCounters().chipMinePetrol,500);assert.equal(f.ledger.pendingCounters().chipMineAttacks,1);});
 await test('读取门后改设置或矿位推送使旧计划失效，未发释放预算',async()=>{for(const kind of ['settings','push']){const f=fixture();f.hook(()=>{if(kind==='settings')f.settings.chipMine={...f.settings.chipMine};else f.client.emit('message',{name:'SCChipMine',body:{}});});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.chipMineAttacks,0);assert.equal(f.ledger.pendingCounters().chipMinePetrol??0,0);}});
-await test('追踪只在所选矿区/ID/时段生效，时段外回到原空矿策略',async()=>{const f=fixture();Object.assign(f.settings.chipMine,{occupy:false,chase:true,chasePlayerIds:['9007199254741111']});await f.run();assert.equal(f.writes.length,1);const g=fixture(),minute=Math.floor(((Date.now()/1000+28800)%86400)/60);Object.assign(g.settings.chipMine,{occupy:false,chase:true,chasePlayerIds:['9007199254741111'],chaseWindowEnabled:true,chaseStartMinute:(minute+30)%1440,chaseEndMinute:(minute+60)%1440});await g.run();assert.equal(g.writes.length,0);});
+await test('追踪只在所选矿区/ID/时段生效，时段外回到原空矿策略',async()=>{const f=fixture();Object.assign(f.settings.chipMine,{occupy:false,chase:true,chasePlayerIds:['9007199254741111']});await f.run();assert.equal(f.writes.length,1);const g=fixture(),minute=Math.floor((((Date.now()+g.client.serverClockOffsetMs)/1000+28800)%86400)/60);Object.assign(g.settings.chipMine,{occupy:false,chase:true,chasePlayerIds:['9007199254741111'],chaseWindowEnabled:true,chaseStartMinute:(minute+30)%1440,chaseEndMinute:(minute+60)%1440});await g.run();assert.equal(g.writes.length,0);});
 await test('预览只读且非法角色ID/空追踪名单拒绝保存',async()=>{const f=fixture();await readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{mapLoader:async()=>f.map});assert.deepEqual(f.ledger.keyRecords(),{});assert.equal(f.writes.length,0);validateSettings(f.settings);f.settings.chipMine.chase=true;assert.throws(()=>validateSettings(f.settings));f.settings.chipMine.chasePlayerIds=['昵称'];assert.throws(()=>validateSettings(f.settings));});
 await test('只采空位的舰队不参加抢占，其他舰队继承精确角色名单', async () => {
   const f = fixture();

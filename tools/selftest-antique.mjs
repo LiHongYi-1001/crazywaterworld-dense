@@ -1,6 +1,7 @@
 import os from 'node:os';
 // 藏品养成专项：虚构账号与库存，真实协议编解码，不连接游戏。
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateSettings, importAutomationSettings, createUsageLedger } from '../src/automation-settings.mjs';
@@ -60,6 +61,52 @@ await check('升星按颜色碎片扣除，万能碎片只在允许时补足，�
   result = await run(f, s, u); assert.equal(result.results[0]?.status, 'confirmed'); assert.equal(f.state.antiques[0].star, 2);
   p = await plan(f, s, u); assert.equal(p.actions.length, 0);
   assert(f.client.writes.every(row => row.name === 'AntiqueStarUpRequest' && row.body.universal === true));
+});
+
+await check('同色万能碎片按最小缺口分配，预览与实际升星目标一致', async () => {
+  const config=antiqueConfig(), names=['神圣权杖','邪恶王冠','火焰文书'], universal='橙色万能碎片';
+  config.tables.AntiqueBaseCfg.data=names.map(id=>({antiqueId:id,showName:id,color:'ORANGE',colorIndex:3,universalItemId:universal}));
+  const f=antiqueFixture(config),s=antiqueSettings(),u=ledger();
+  Object.assign(s.antique,{activate:false,master:false,suit:false,starQualities:['ORANGE'],targetStar:1,universal:true});
+  f.state.antiques=names.map(id=>({id,star:0}));
+  f.client.setItem(universal,2);f.client.setItem(names[1]+'碎片',1);f.client.setItem(names[2]+'碎片',1);
+  assert.deepEqual((await plan(f,s,u)).actions.map(a=>a.antiqueId),[names[0]],'原图鉴顺序');
+  s.antique.smallGapFirst=true;
+  assert.deepEqual((await plan(f,s,u)).actions.map(a=>a.antiqueId),names.slice(1));
+  const pending=u.reserve({}, {}, {}, {uniqueKey:'antique:antiqueStar:'+player.worldId+':pending',details:{kind:'antiqueStar',antiqueId:'另一件藏品',costs:[{id:universal,num:1}]}});
+  assert.deepEqual((await plan(f,s,u)).actions.map(a=>a.antiqueId),[names[1]],'未决消耗不可重复分配');
+  u.cancel(pending);
+  const updates=new EventEmitter(),send=f.client.sendWatch;
+  f.client.on=updates.on.bind(updates);f.client.off=updates.off.bind(updates);
+  f.client.sendWatch=async(name,body,options)=>{
+    updates.emit('message',{name:'SCUpdateItem',body:{items:[{itemId:universal,num:1}]}});
+    if(!options.beforeSend())throw Object.assign(Error('碎片已变化'),{notSent:true});
+    return send(name,body,options);
+  };
+  await run(f,s,u);
+  assert.equal(f.client.writes.length,0,'发包前出现碎片更新，整轮重新排序');
+  assert.deepEqual(u.keyRecords(),{});
+  assert.equal(updates.listenerCount('message'),0);
+  for(const name of ['AllItemResponse','AllAntiqueResponse']){
+    f.client.sendWatch=async(n,b,options)=>{
+      const latest=name==='AllItemResponse'?{items:[{itemId:universal,num:2},{itemId:names[2]+'碎片',num:1}]}:
+        {antiques:f.state.antiques.map(row=>row.id===names[1]?{...row,star:1}:row)};
+      updates.emit('message',{name,body:latest});
+      if(!options.beforeSend())throw Object.assign(Error('完整快照变化'),{notSent:true});
+      return send(n,b,options);
+    };
+    await run(f,s,u);assert.equal(f.client.writes.length,0,name+' 改变原报价必须取消');assert.deepEqual(u.keyRecords(),{});
+  }
+  f.client.sendWatch=async(n,b,options)=>{
+    updates.emit('message',{name:'AllItemResponse',body:{items:[{itemId:'木材',num:999},...[...f.state.items].map(([itemId,num])=>({itemId,num}))]}});
+    updates.emit('message',{name:'AllAntiqueResponse',body:{antiques:[...f.state.antiques,{id:'其他品质',star:3}]}});
+    assert(options.beforeSend(),'相同碎片池的完整回读、池外变化均放行');
+    return send(n,b,options);
+  };
+  const result=await run(f,s,u);
+  assert.deepEqual(result.results.filter(r=>r.status==='confirmed').map(r=>r.step.antiqueId),names.slice(1));
+  assert.equal(f.state.items.get(universal),0);
+  assert.deepEqual(f.state.antiques.map(a=>a.star),[0,1,1]);
 });
 
 await check('结果未知不重发，服务器状态出现后自动核销', async () => {

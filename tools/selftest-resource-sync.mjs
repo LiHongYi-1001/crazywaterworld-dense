@@ -465,6 +465,16 @@ try {
       assert.equal(initialVersion.backgroundEnabled, false);
       assert.equal(initialVersion.background.blockedReason, '');
       for (const [key, value] of Object.entries(originalArt)) assert.equal(initialVersion.art[key], value);
+      assert.match(initialVersion.readiness.runtime.fingerprint, /^[a-f0-9]{12}$/);
+      assert(Number.isFinite(Date.parse(initialVersion.readiness.runtime.startedAt)));
+      assert(['current', 'stale', 'restart', 'missing', 'unverified'].includes(initialVersion.readiness.runtime.uiState));
+      assert.deepEqual(initialVersion.readiness.checks.map(check => check.label),
+        ['游戏协议', '配置与地图', '图片映射', '微信与益世界 APP', '支付宝扫码', '抖音扫码']);
+      assert(initialVersion.readiness.checks.every(check => ['ready','warning','unknown'].includes(check.status) && check.detail));
+      const checkedResponse = await fetch(origin + '/api/resources?check=1', { headers:admin });
+      assert.equal(checkedResponse.status, 200);
+      assert.equal((await checkedResponse.json()).readiness.runtime.fingerprint, initialVersion.readiness.runtime.fingerprint);
+      assert.equal((await fetch(origin + '/api/resources?check=1', { headers:member })).status, 403);
       const toggle = (headers, enabled = true) => fetch(origin + '/api/resources/auto-update', {
         method: 'POST', headers, body: JSON.stringify({ confirm: true, enabled }),
       });

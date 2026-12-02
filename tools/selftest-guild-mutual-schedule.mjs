@@ -217,6 +217,28 @@ await check('被动按盟友和物品触发，同批 ID 在结束及重启后不
   assert.equal(f.state.writes.length,0);
 });
 
+await check('被动互助有库存先赠送，没库存先求助；只读预览与执行顺序一致', async () => {
+  for (const stock of [1, 0]) {
+    const f = fixture('passive', {giftCount:1, claimCount:1});
+    f.state.stock.橡胶圈 = stock;
+    const preview = await readAutomaticGuildMutualPreview(f.ctx, f.settings);
+    assert.equal(preview.actions[0]?.kind, stock ? 'guildAidGift' : 'guildAidAsk');
+    assert.equal(f.state.writes.length, 0);
+    let task;
+    await f.run({startPassive:(options, context) => { task = {options, context}; }});
+    assert.ok(task);
+    let waits = 0;
+    const result = await runGuildMutual(task.context, task.options, {wait:async () => {
+      assert(++waits <= 4, '本次互赠应在已核对的赠送和回赠后结束');
+      f.assist();
+    }});
+    assert.deepEqual(f.state.writes.map(row=>row.name), stock
+      ? ['GuildAidHelpRequest','GuildAidAskRequest','GotMyGuildAidRequest']
+      : ['GuildAidAskRequest','GotMyGuildAidRequest','GuildAidHelpRequest']);
+    assert.deepEqual([result.sent,result.published,result.received], [1,1,1]);
+  }
+});
+
 await check('主动运行可中止，当日禁止重新发起', async () => {
   const f = fixture();
   await f.run();

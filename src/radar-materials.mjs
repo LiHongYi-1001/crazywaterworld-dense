@@ -6,7 +6,7 @@ import { productionSnapshotUpdate } from './production-snapshot.mjs';
 const sourceNames = new Map(DEMAND_SOURCES);
 const versions = new WeakMap();
 const orderChanges = new Set(['FinishWeekOrderResponse','FinishWorkerOrderResponse','FillCargoShipResponse',
-  'FinishGuildOrderResponse','MuseumStartExploreResponse']);
+  'FinishGuildOrderResponse','MuseumStartExploreResponse','HeroRaidOrderResponse']);
 
 export function radarStockVersion(client) {
   if (!versions.has(client)) {
@@ -18,8 +18,8 @@ export function radarStockVersion(client) {
   return versions.get(client);
 }
 
-export function pendingRadarMaterials(ledger,player) {
-  return new Set(pendingBaseMaterialSpends(ledger,player).flatMap(([,row]) => row.details.materials ?? []));
+export function pendingRadarMaterials(ledger,player,exceptKey) {
+  return new Set(pendingBaseMaterialSpends(ledger,player).flatMap(([key,row]) => key===exceptKey ? [] : row.details.materials ?? []));
 }
 
 // 货仓和基地来自本轮雷达回读。高优需求缺失时仅暂停耗料目标。

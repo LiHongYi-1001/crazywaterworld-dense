@@ -165,10 +165,8 @@ export function watchBasePushes(client) {
     } else if (name === 'SCHeroRaidOpen' && body?.raid) {
       raids = [body.raid];
     } else return;
-    for (const raw of raids) {
-      const raid = normalize(raw);
-      if (Number.isSafeInteger(raid?.raidId) && raid.raidId > 0) state.raids.set(raid.raidId, raid);
-    }
+    // 共用活动推送对象，已确认的交单回包会更新其 order，排产随后使用新需求。
+    for (const raid of raids) if (Number.isSafeInteger(raid?.raidId) && raid.raidId > 0) state.raids.set(raid.raidId, raid);
   });
   return state;
 }
@@ -220,7 +218,7 @@ export async function surveyBaseAutomation(client, protocol, config, player, set
   const redShipDemand = shipReadKnown && settings.guildShip?.produceMissing ?
     redShipSupplyDemand(guildShip, config, player, settings, waterSurvey, ledger, clock(client)) : null;
   return { now: waterSurvey.serverNow ?? waterSurvey.now, player, world: waterSurvey, demandKnown, guildRecruitRemaining, museum, heroes: heroes?.heroes ?? [], pets: pets?.pets ?? [], gold,
-    guildOrder, guildShip, redShipDemand, radar, choices: [...state.choices.values()], raids: [...state.raids.values()], choiceObserved: state.choiceObserved, notes, notesBySetting };
+    guildOrder, guildShip, redShipDemand, radar, choices: [...state.choices.values()], raids: [...state.raids.values()].map(raid=>normalize(raid)), choiceObserved: state.choiceObserved, notes, notesBySetting };
 }
 
 function museumFactor(stage, snapshot, config, settings, busy = new Set()) {
@@ -333,7 +331,7 @@ export function baseDemands(snapshot, config, settings) {
   for (const raid of snapshot.raids) {
     if (!(raid.finishTime > snapshot.now) || !(raid.startTime <= snapshot.now) || !raid.order) continue;
     const list = rows(config, 'HeroRaidOrderCfg').filter(r => r.raidId === raid.raidId);
-    if (list.at(-1)?.orderId === raid.order.gotOrderId) continue;
+    if (raid.order.orderId <= (raid.order.gotOrderId ?? 0)) continue;
     const row = list.find(r => r.orderId === raid.order.orderId);
     const days = Math.floor((snapshot.now + 28800) / 86400) - Math.floor((raid.startTime + 28800) / 86400) + 1;
     if (row && days >= row.unlockDay) add('heroRaid', row.orderList);
@@ -357,7 +355,7 @@ export function baseDemands(snapshot, config, settings) {
 }
 
 export async function previewNativeAutomation(client, config, player, settings, flags, world, usage, ledger) {
-  const actions = [], notes = [], gatherNotes = [];
+  const actions = [], cargoNotes = [], gatherNotes = [];
   const enabled = key => flags[key] === true && nativePreferenceEnabled(settings, key);
   const reads = new Set(['FishEncyclopediaRequest','OnWaterRequest', 'AllItemRequest', 'AllResourceRequest', 'GameEffectRequest', 'CargoShipsRequest', 'WeekInfoRequest', 'WeekOrderInfoRequest']);
   // 除 dryRun 分支外再限定请求白名单，预览路径始终不能发送游戏写入。
@@ -387,10 +385,10 @@ export async function previewNativeAutomation(client, config, player, settings, 
     enabled: () => enabled('cargo'), getSettings: () => settings, player, ledger: ledger ?? { snapshot: () => usage }, dryRun: true,
     log(label, details) {
       if (details?.action) actions.push(details.action);
-      else if (details?.skipped) notes.push(details.reason ? label + '，' + details.reason : label);
+      else if (details?.skipped) cargoNotes.push(details.reason ? label + '，' + details.reason : label);
     },
-  }), notes);
-  return { actions, notes: [...gatherNotes, ...notes], gatherNotes };
+  }), cargoNotes);
+  return { actions, notes: [...gatherNotes, ...cargoNotes], gatherNotes, cargoNotes };
 }
 
 export function planBaseAutomation(snapshot, config, settings, usage = {}, { ledger } = {}) {

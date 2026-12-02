@@ -11,7 +11,7 @@ const { file, kind, token } = workerData;
 acceptDatabaseWriter(file,token);
 const usageMethods = new Set(['reserve','resolveKey','confirm','cancel','updateKeyDetails','releaseCompletedKey',
   'recordJourney',
-  'markDailyCompletion','deferShopSweep','archiveCityWarHold','archiveHomelandDaily','archiveGuildAidAsk','rebaseFactoryProduction','archiveEndedFarmSpeedUp',
+  'markDailyCompletion','deferShopSweep','archiveCityWarHold','archiveHomelandDaily','archiveGuildAidAsk','archiveLeagueFight','rebaseFactoryProduction','archiveEndedFarmSpeedUp',
   'rebaseProductionAfterHandoff','archiveForgeAfterHandoff','reconcileMissingCleanup','rejectGuildAidGift']);
 let db, logicalUsage, verificationReady = false;
 
@@ -72,7 +72,15 @@ parentPort.on('message',({ id, command, args, reply, wake })=>{
   }
   let response;
   try { response = { id,result:dispatch(command,args) }; }
-  catch (error) { response = { id,error:{message:error.message,code:error.code,notSent:error.notSent} }; }
+  catch (error) {
+    // 内置 node:sqlite 在事务外也可能用 ERR_SQLITE_ERROR 携带 SQLite 锁错误码。
+    const busy = error.code === 'ERR_SQLITE_ERROR' && [5,6].includes(error.errcode & 255);
+    response = { id,error:{
+      message:busy ? 'SQLite 账本繁忙，等待原记录重新核对' : error.message,
+      code:busy ? 'USAGE_LEDGER_BUSY' : error.code,
+      notSent:error.notSent,
+    } };
+  }
   if (reply) {
     try { reply.postMessage(response); }
     finally {

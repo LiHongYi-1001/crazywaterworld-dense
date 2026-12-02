@@ -129,14 +129,20 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  if (!p.dailyAttackLimit || !p.perTargetFailureLimit || !p.perFleetFailureLimit)
    return { actions, notes: ['矿战每日尝试/对手失败/舰队失败上限为0'] };
  const day = dayOf(state.time), history = ledger.keyRecords(), returns = mineReturns(history, state.world, self);
- const ownRecords = Object.values(history).filter(r => !r.expired && r.details?.world === state.world && r.details.player === self);
- const records = ownRecords.filter(r => r.details.kind === 'chipMineCombat' && r.details.day === day);
+ const targetLosses = new Map(), fleetLosses = new Map();
+ for (const { confirmed, expired, details } of Object.values(history)) {
+   if (!confirmed || expired || details?.kind !== 'chipMineCombat' || details.world !== state.world ||
+       details.player !== self || (details.battleDay ?? details.day) !== day || details.outcome !== 'lost') continue;
+   const { targetPlayerId, buildingId } = details;
+   targetLosses.set(targetPlayerId, (targetLosses.get(targetPlayerId) ?? 0) + 1);
+   fleetLosses.set(buildingId, (fleetLosses.get(buildingId) ?? 0) + 1);
+ }
  const reservations = state.slotReservations ?? mineSlotReservations(history, { world:state.world, playerId:self,
    fleets:state.fleets, observedFleets:mineObservedFleets(state.mines) });
  const fleets = [];
  for (const fleet of state.fleets) {
    const id = fleet.buildingId, mode = mineCombatMode(client, p, id);
-   if (!p.fleetIds.includes(id) || !mode) continue;
+   if (!p.fleetIds.includes(id) || !mode || (fleetLosses.get(id) ?? 0) >= p.perFleetFailureLimit) continue;
    const pendingReturn = returns.find(([, row]) => row.details.buildingId === id);
    const returnKey = pendingReturn?.[0], intendedTarget = pendingReturn?.[1].details.intent;
    const ownMine = state.mines.find(mine => mine.gridId === fleet.curGridIdx);
@@ -155,11 +161,12 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    if (mineBudgetAllows(state, p, ledger, { attack: true, returnKey }))
      fleets.push({ fleet, mode, startReturn: canRecall, ownSlot, returnKey, intendedTarget });
  }
- if (!fleets.length) return { actions, notes: ['没有符合矿战条件的舰队，或汽油与次数已用完或留给返航舰队'] };
+ if (!fleets.length) return { actions, notes: ['没有符合矿战条件的舰队，检查可用舰队、失败上限及剩余汽油与次数'] };
  const ranks = names => new Map((names ?? []).map((name, index) => [mineRoleName(name), index]));
  const nameRanks = { occupy: ranks(p.attackPlayerNames), chase: ranks(p.chasePlayerNames) };
  const protectedNames = new Set((p.protectedPlayerNames ?? []).map(mineRoleName));
  const observedNames = new Map(), actionNames = new Map(), chaseRanks = new Map();
+ const lossNotes = new Set();
  const observeIdentity = (name, id) => {
    if (!name || !(nameRanks.occupy.has(name) || nameRanks.chase.has(name))) return;
    if (!observedNames.has(name)) observedNames.set(name, new Set());
@@ -195,20 +202,24 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    observeIdentity(targetName, linked?.playerId ?? null);
    if(!linked){notes.push('矿区 '+mine.gridId+' 槽位 '+pos.index+' 无法唯一关联角色ID，不进攻');continue;}
    if(linked.playerId===self||p.protectedPlayerIds.includes(linked.playerId))continue;
-   if(records.filter(r=>r.details.targetPlayerId===linked.playerId&&r.details.outcome==='lost').length>=p.perTargetFailureLimit){notes.push('所选对手本日失败已达上限');continue;}
    for (const { fleet, mode, startReturn, ownSlot, returnKey, intendedTarget } of eligibleFleets) {
      const chase = mode === 'chase', ids = chase ? p.chasePlayerIds : p.attackPlayerIds, id = fleet.buildingId;
      const byName = nameRanks[mode].size > 0;
+     const chooseByPower = !chase && !byName && ids.length === 0;
      const rank = byName ? nameRanks[mode].get(targetName) : ids.indexOf(linked.playerId);
-     if (rank === undefined || rank < 0 || !powerRatioAllows(fleet.power, occupant.power, p.minPowerPercent) ||
-         records.filter(row => row.details.buildingId === id && row.details.outcome === 'lost').length >= p.perFleetFailureLimit) continue;
+     if ((!chooseByPower && (rank === undefined || rank < 0)) ||
+         !powerRatioAllows(fleet.power, occupant.power, p.minPowerPercent)) continue;
+     if ((targetLosses.get(linked.playerId) ?? 0) >= (chase ? p.perTargetFailureLimit : 1)) {
+       lossNotes.add(chase ? '追踪目标本日失败已达上限' : '已跳过本日确认战败的抢占目标');
+       continue;
+     }
      const target = { grid: mine.gridId, index: pos.index, targetPlayerId: linked.playerId };
      if ((intendedTarget && !sameMineTarget(intendedTarget, target)) || targetsHeld(target, returnKey)) continue;
      const action = startReturn
        ? { kind: 'chipMineRecall', label: id + ' 发现名单目标，撤回后重新核对',
          grid: fleet.curGridIdx, index: ownSlot.index, buildingId: id, rewardTs: fleet.chipWar.rewardTs,
          intent: { ...target, signature: linked.signature, cost: state.cost }, costs: [] }
-       : { kind: 'chipMineCombat', label: id + (chase ? ' 追踪' : ' 抢占矿位') + (byName ? '「' + targetName + '」' : ''),
+       : { kind: 'chipMineCombat', label: id + (chase ? ' 追踪' : ' 抢占矿位') + (byName || chooseByPower ? '「' + targetName + '」' : ''),
          ...target, color: mine.color, buildingId: id, targetSignature: linked.signature, enemyPower: occupant.power, chase,
          ...(returnKey ? { returnKey } : {}), source: linked.source, costs: [{ id:'汽油', num:state.cost }] };
      actions.push(action);
@@ -229,20 +240,26 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    return false;
  });
  for (const name of ambiguous) notes.push('玩家名称「' + name + '」存在同名或身份不完整，暂缓派遣');
+ notes.push(...lossNotes);
  verified.sort((a, b) => priority(a) - priority(b) || targetRank(a) - targetRank(b)
    || (b.color ?? 0) - (a.color ?? 0) || a.grid - b.grid || a.index - b.index);
  return { actions: verified, notes };
 }
 export async function reconcileMineCombat(client,player,ledger,state,report){
  const actor=exactAutomationId(player.playerId),records=Object.entries(ledger.keyRecords()).filter(([,r])=>!r.expired&&r.details?.kind==='chipMineCombat'&&r.details.world===state.world&&r.details.player===actor&&r.details.active!==false);
- if(!records.length)return false;let rows;
+ if(!records.length)return null;let rows;
  for(const[key,record]of records){const d=record.details,f=state.fleets.find(f=>f.buildingId===d.buildingId);if(['won','lost'].includes(d.outcome)){if(fleetAtHome(f))ledger.updateKeyDetails(key,{...d,active:false});continue;}
   rows??=await campaignRows(client);const candidates=rows.filter(r=>r.type===11&&r.chipWar?.fleetId===d.buildingId&&r.chipWar.color===d.color&&natural(r.createTime)&&r.createTime>=d.sentAt&&!d.reportsBefore.includes(exactAutomationId(r.uid))&&typeof r.win==='boolean');
   const attributed=[];for(const row of candidates){const id=exactAutomationId(row.uid);if(!id)continue;const detail=await read(client,'CampaignReportDetail',{campaignId:automationWireId(id)});if(!Array.isArray(detail.battles)||!detail.battles.length)continue;const matches=detail.battles.every(b=>{const left=exactAutomationId(b.leftCamp?.player?.playerId),right=exactAutomationId(b.rightCamp?.player?.playerId);return left===actor&&right===d.targetPlayerId||right===actor&&left===d.targetPlayerId;});if(matches)attributed.push(row);}
-  if(attributed.length===1){const row=attributed[0];ledger.resolveKey(key,true,{...d,outcome:row.win?'won':'lost',reportId:exactAutomationId(row.uid),active:!fleetAtHome(f)});report({label:'硅矿矿战',ok:true,status:'confirmed',reason:row.win?'本人和指定对手战报确认获胜':'本人和指定对手战报确认未胜，累计失败限制继续生效'});return true;}
-  report({label:'硅矿矿战',skipped:true,status:'pending',reason:'前次矿战没有唯一匹配本人、目标角色和新战报，暂停新增矿战及采矿'});return true;
+  if (attributed.length === 1) {
+   const row = attributed[0], outcome = row.win ? 'won' : 'lost';
+   ledger.resolveKey(key, true, { ...d, outcome, reportId:exactAutomationId(row.uid), battleDay:dayOf(row.createTime), active:!fleetAtHome(f) });
+   report({ label:'硅矿矿战', ok:true, status:'confirmed', reason:row.win ? '战报确认获胜' : '战报确认战败，按当日失败记录继续筛选' });
+   return outcome;
+  }
+  report({label:'硅矿矿战',skipped:true,status:'pending',reason:'前次矿战没有唯一匹配本人、目标角色和新战报，暂停新增矿战及采矿'});return 'pending';
  }
- return false;
+ return null;
 }
 export async function executeMineCombat(client,config,player,{action,state,getSettings,ledger,enabled,report,readState}){
  const settings=getSettings(),p=settings.chipMine,actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)],ctx={report,label:'硅矿矿战'},version=watchMineCombat(client).revision,day=dayOf(clock(client));

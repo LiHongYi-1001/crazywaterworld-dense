@@ -1,5 +1,7 @@
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
+import { recruitRewardTiers } from './ticket-recruitment.mjs';
+import { seasonOf } from './reward-calendar.mjs';
 
 const rewardKey = 'heroRecruitRewards';
 const rewardRecheckSeconds = 180;
@@ -15,19 +17,9 @@ async function readRecruit(client) {
   return reply?.hero;
 }
 
-// 按游戏客户端规则，使用不高于角色赛季的最新招募奖励配置。
-function rewardTiers(config, player) {
-  const world = normalize(player?.worldId);
-  if (!Number.isSafeInteger(world) || world <= 0) return [];
-  const season = Math.floor(world / 1e6) % 1000;
-  const rows = config.tables.HeroRecruitTaskCfg?.data ?? [];
-  const eligible = rows.filter(row => row.season > 0 && row.season <= season);
-  const applicable = Math.max(0, ...eligible.map(row => row.season));
-  return eligible.filter(row => row.season === applicable).sort((a, b) => a.id - b.id);
-}
 
 async function claimRewards(client, state, config, player, enabled, report, scheduler) {
-  const tiers = rewardTiers(config, player);
+  const tiers = recruitRewardTiers(config,'hero',seasonOf(player));
   if (!tiers.length) { report(skip(rewardKey, '未找到当前赛季的招募奖励配置')); return; }
   let task = state?.task;
   let claimed = false;

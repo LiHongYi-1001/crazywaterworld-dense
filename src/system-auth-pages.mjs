@@ -1,4 +1,4 @@
-import { REMEMBER_LOGIN_DAYS } from './system-auth-store.mjs';
+import { ADMIN_SETUP_MINUTES, REMEMBER_LOGIN_DAYS } from './system-auth-store.mjs';
 import { feedbackCss, feedbackScript } from './ui/feedback.mjs';
 
 const style = `
@@ -79,7 +79,6 @@ function message(text,error=false){showFeedback('system-auth',text,error?'error'
 function report(error){message(error.message,true);}
 async function api(url,method='GET',body){
  const headers={};if(method!=='GET'){headers['content-type']='application/json';if(state?.csrf)headers['x-system-csrf']=state.csrf;}
- if(url==='/api/auth/bootstrap'&&method==='POST'){const ticket=await fetch('/api/auth/bootstrap',{cache:'no-store'});const data=await ticket.json();if(!ticket.ok)throw Error(data.error);headers['x-system-bootstrap']=data.token;}
  const res=await fetch(url,{method,headers,body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
  const data=await res.json();if(!res.ok){if(res.status===401&&location.pathname==='/system'){document.body.replaceChildren();location.replace('/login?next=%2Fsystem');}throw Error(data.error||'请求失败');}return data;
 }
@@ -102,7 +101,7 @@ export const loginPage = shell('系统登录', `
   </label>
   <button id="login-submit" type="submit" disabled>登录</button>
 </form>
-<div id="setup" hidden><p>尚未创建系统管理员。</p><a href="/#tab-general">前往通用 → 系统管理，在页面中设置</a><p class="muted">首次设置需在本机访问。</p></div>
+<div id="setup" hidden><p>尚未创建系统管理员。</p><a href="/#tab-general">使用一次性设置码创建管理员</a></div>
 </section></main>`, common() + `
 const next=new URLSearchParams(location.search).get('next')==='/system'?'/#tab-general':'/';
 const submit=$('login-submit');
@@ -129,10 +128,12 @@ const managementBody = `
 <p id="identity" class="muted">正在读取登录信息…</p>
 <form id="setup-form" hidden><p>首次使用，在这里创建系统管理员。登录保护默认关闭。</p><div class="fields">
 <div><label for="setup-user">管理员用户名</label><input id="setup-user" autocomplete="username" required pattern="[a-zA-Z0-9_.\\-]{3,40}" maxlength="40"></div>
+<div><label for="setup-code">一次性设置码</label><input id="setup-code" type="password" autocomplete="off" required minlength="43" maxlength="43"></div>
 <div><label for="setup-password">管理员密码</label><input id="setup-password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></div>
 <div><label for="setup-confirm">确认管理员密码</label><input id="setup-confirm" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></div></div>
-<p class="muted">用户名为 3 至 40 位字母、数字、点、下划线或短横线；密码为 12 至 128 个字符。</p><button type="submit">创建管理员并登录</button></form>
-<p id="local-only" hidden>请在运行服务的电脑上，通过 127.0.0.1 或 localhost 打开“通用 → 系统管理”完成首次设置。</p>
+<p class="muted">在部署机终端或 SSH 会话中运行下方命令获取设置码，${ADMIN_SETUP_MINUTES} 分钟内有效。</p>
+<p class="muted"><code id="setup-command" class="setup-command"></code></p>
+<p class="muted">用户名为 3 至 40 位字母、数字、点、下划线或短横线。密码为 12 至 128 个字符。</p><button type="submit">创建管理员并登录</button></form>
 <form id="inline-login" hidden><p>业务登录保护关闭时，管理系统用户仍需登录。</p><div class="fields"><div><label for="login-user">系统用户名</label><input id="login-user" autocomplete="username" required maxlength="40"></div><div><label for="login-password">系统密码</label><input id="login-password" type="password" autocomplete="current-password" required maxlength="128"></div></div><div class="actions"><button type="submit">登录系统管理</button></div></form>
 <div class="actions"><button id="logout" class="secondary" hidden>退出系统登录</button><button id="show-password" type="button" class="secondary" hidden>修改我的密码</button></div>
 <div id="admin" hidden>
@@ -188,8 +189,7 @@ $('users-prev').onclick=()=>{userPage--;renderUsers();};$('users-next').onclick=
 $('show-create').onclick=()=>{closeDialog('edit-dialog');$('create').reset();$('create-dialog').showModal();};$('cancel-create').onclick=()=>closeDialog('create-dialog');
 async function load(){
  state=await api('/api/auth/status');
- $('setup-form').hidden=state.initialized||!state.canInitialize;
- $('local-only').hidden=state.initialized||state.canInitialize;
+ $('setup-form').hidden=state.initialized;
  $('inline-login').hidden=!state.initialized||state.authenticated;
  $('logout').hidden=$('show-password').hidden=!state.authenticated;if(!state.authenticated)closeDialog('own');
  $('admin').hidden=!state.authenticated||state.user.role!=='admin';
@@ -209,7 +209,15 @@ async function load(){
  $('enabled').checked=settings.enabled;allUsers=list.users;renderUsers();
  allAudit=history.entries;renderAudit();
 }
-work($('setup-form'),async()=>{const username=$('setup-user').value,password=$('setup-password').value;await api('/api/auth/bootstrap','POST',{username,password,passwordConfirm:$('setup-confirm').value});await api('/api/auth/login','POST',{username,password});window.systemAuth.changeIdentity();});
+$('setup-command').textContent='node tools/system-admin.mjs setup-code '+location.origin;
+work($('setup-form'),async()=>{
+ const username=$('setup-user').value,password=$('setup-password').value;
+ await api('/api/auth/bootstrap','POST',{username,password,passwordConfirm:$('setup-confirm').value,setupCode:$('setup-code').value.trim()});
+ $('setup-form').reset();
+ try { await api('/api/auth/login','POST',{username,password}); }
+ catch(error) { await load(); throw Error('管理员已创建。请登录系统管理。'+error.message); }
+ window.systemAuth.changeIdentity();
+});
 work($('inline-login'),async()=>{await api('/api/auth/login','POST',{username:$('login-user').value,password:$('login-password').value});window.systemAuth.changeIdentity();});
 work($('settings'),async()=>{if(!$('enabled').checked&&!confirm('关闭后，未登录访问者可以使用独立访客账号区，不能访问系统用户的游戏账号。确认关闭？'))return;await api('/api/system/settings','POST',{enabled:$('enabled').checked});message('登录设置已保存，立即生效');await load();});
 work($('create'),async()=>{await api('/api/system/users','POST',{username:$('new-user').value,password:$('new-password').value,role:$('new-role').value});$('create').reset();closeDialog('create-dialog');userPage=Number.MAX_SAFE_INTEGER;message('用户已创建');await load();});
@@ -230,6 +238,7 @@ export const systemManagementCss = `
 #tab-general>div,[data-general-panel],[data-general-panel] [data-slot="card"],[data-general-panel] [data-slot="card-content"],.system-management{min-width:0;max-width:100%;box-sizing:border-box}
 .system-management .table-scroll{min-width:0;max-width:100%;overflow-x:auto}.system-management dialog .danger[type=submit]{background:#a22f25;border-color:#a22f25;color:#fff}
 .system-management .muted{color:var(--muted)}.system-management p{margin:6px 0 10px}
+.system-management .setup-command{overflow-wrap:anywhere}
 .system-management dialog{width:min(540px,94vw);max-height:90dvh;overflow:auto;padding:20px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);box-shadow:0 12px 40px #102d3930}.system-management dialog::backdrop{background:#102d398c}body:has(.system-management dialog[open]){overflow:hidden}
 .system-management section{border:0;border-top:1px solid var(--line);border-radius:0;padding:12px 0 0;margin:12px 0 0;background:transparent}
 .system-management h2{font-size:14px;margin:0 0 8px}.system-management .fields{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px}.system-management .fields>div{min-width:0}

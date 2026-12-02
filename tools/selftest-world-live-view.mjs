@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';import vm from 'node:vm';
 import {mapMotionPosition,mapPosition} from '../src/world-map-geometry.mjs';
 import {readWorldOverview} from '../src/world-overview.mjs';
-import { readChipMineOverview } from '../src/chip-mine-overview.mjs';
+import { readChipMineChoices, readChipMineOverview } from '../src/chip-mine-overview.mjs';
 import {commentsEighteenFixture} from './fixtures/comments-eighteen.mjs';
 import {PAGE} from '../src/page.mjs';
 let count=0;const test=async(name,fn)=>{await fn();count++;console.log('通过：'+name);};
@@ -141,6 +141,36 @@ await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟�
 await test('己方与其他行军都有起终点时间；静止舰队不生成虚构征程',async()=>{
  const f=await commentsEighteenFixture(),d=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map});assert.equal(d.fleets[0].journey,null);assert(d.fleets[1].journey.from);assert.equal(d.fleets[2].journey.to,'万吨货轮');
  const foreign=d.points.find(p=>p.layer==='traffic');assert(foreign.motion);assert.equal(foreign.motion.to,'万吨货轮');assert.equal(mapMotionPosition(foreign,foreign.motion.startAt).x,foreign.motion.start.x);
+});
+await test('指定矿区仅用列表和本地地图生成名称，重名按坐标区分', async () => {
+ const f=await commentsEighteenFixture();
+ f.player.worldId='2003001001';
+ const cityName=f.config.tables['1_CityCfg'].data.find(city=>city.id===f.targetCity).name;
+ f.responses.ChipMineListRequest={chipMines:[{gridId:23,color:4},{gridId:24,color:4},{gridId:25,color:5},
+  {gridId:26,color:3},{gridId:26,color:5}]};
+ const choices=await readChipMineChoices(f.client,f.config,f.player,{mapLoader:async()=>({width:20,height:20,cityAt:()=>f.targetCity})});
+ assert.deepEqual(choices,{options:[{value:'23',label:`中等硅矿 · ${cityName} · 坐标 4, 2`},
+  {value:'24',label:`中等硅矿 · ${cityName} · 坐标 5, 2`},{value:'25',label:`高等硅矿 · ${cityName}`}],reason:''});
+ assert.deepEqual(f.reads.map(row=>row.name),['ChipMineListRequest']);
+});
+await test('静止舰队按在场活动编号和坐标显示万吨、硅矿或城池，主城空闲留空', async () => {
+ const f=await commentsEighteenFixture(), now=Math.floor(Date.now()/1000), mineGrid=23;
+ f.player.worldId='2003001001';
+ const ship=f.responses.TreasureLootListRequest.treasure[0];
+ f.responses.ChipMineListRequest={chipMines:[{gridId:mineGrid,color:5,occupiedNum:1,positionNum:7}]};
+ f.responses.MyFleetsRequest.fleets=[
+  {...f.fleets[0],state:5,curGridIdx:ship.gridIdx,treasureLootUid:ship.uid},
+  {...f.fleets[1],state:1,curGridIdx:mineGrid,cityId:f.targetCity,chipWar:{rewardTs:now+60}},
+  {...f.fleets[2],state:5,curGridIdx:0,cityId:f.targetCity,treasureLootUid:0},
+  {...f.fleets[0],buildingId:'4远征船',cityId:f.targetCity},
+ ];
+ const data=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map});
+ const cityName=f.config.tables['1_CityCfg'].data.find(city=>city.id===f.targetCity).name;
+ assert.deepEqual(data.fleets.map(row=>row.location??null),['万吨货轮','高等硅矿',cityName,null]);
+ assert(data.fleets.every(row=>row.journey===null));
+ assert.equal(data.fleets[2].state,'城战 · 排队');
+ assert.equal(data.fleets[3].state,'主城空闲');
+ assert.equal(data.fleets[1].target,'高等硅矿');
 });
 await test('宣战/交战/集结及攻守优先+普通排队来自独立字段',async()=>{
  const f=await commentsEighteenFixture(),d=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map}),city=d.points.find(p=>p.cityId===f.targetCity);assert(city.declared&&city.fighting&&city.assemble);assert.equal(city.warRole,'attack');assert.deepEqual([city.cityInfo.priorityAttack,city.cityInfo.attack,city.cityInfo.priorityDefence,city.cityInfo.defence],[2,8,3,7]);assert.equal(city.cityInfo.fighters.length,1);

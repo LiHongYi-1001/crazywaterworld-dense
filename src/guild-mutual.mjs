@@ -1,4 +1,4 @@
-// 单次与常驻互助共用赠送额度和未知记录；常驻每轮只执行一步，不长期占用账号队列。
+// 单次与常驻互助共用赠送流水及待确认记录。
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
@@ -72,9 +72,14 @@ export function guildHelpMaterialChoice(config,player) {
   return {season,materials,recommended:current.length===1?current[0]:null,reason:current.length===1?'当前赛季材料已确认':'当前赛季未能唯一确定推荐材料，请手动选择'};
 }
 const helpMaterials=(config,player)=>guildHelpMaterialChoice(config,player).materials;
+function guildAidDailyLimit(config) {
+  const limit = config?.tables?.GuildParamCfg?.data?.find(row => row.paramName === '每日求助次数上限')?.paramValue;
+  return valid(limit) && limit > 0 ? limit : null;
+}
+
 export async function readGuildAidCounter(client, config) {
-  const limit=config?.tables?.GuildParamCfg?.data?.find(r=>r.paramName==='每日求助次数上限')?.paramValue;
-  if (!valid(limit) || limit<1) return {askUsed:null,askLimit:null,askReason:'游戏每日求助上限未确认'};
+  const limit = guildAidDailyLimit(config);
+  if (limit === null) return {askUsed:null,askLimit:null,askReason:'游戏每日求助上限未确认'};
   try {
     const reply=await client.request('CounterInfoRequest',{},'CounterInfoResponse');
     if (!Array.isArray(reply.counters)) throw new Error('求助计数未完整返回');
@@ -110,7 +115,8 @@ export async function readMutualOptions(client,config,player) {
 export async function readMutualAid(client, config, player, options) {
   const actor = identity(player), epoch = client.connectionEpoch, day = beijingDay(nowOf(client) * 1000);
   if (Object.values(actor).some(v => !v)) throw new Error('角色、区服或联盟身份未确认');
-  const readGifts = !options.continuous || options.target > 0;
+  const giftsEnabled = options.target > 0 || options.giftShareLimit > 0;
+  const readGifts = !options.continuous || giftsEnabled;
   const ownRead = !options.continuous || options.claimEnabled || options.askEnabled;
   const members = readGifts ? await readGuildMembers(client, config, player) : {state:'member', members:[]};
   if (members.state !== 'member') throw new Error(members.reason || '当前无法读取盟友');
@@ -125,7 +131,7 @@ export async function readMutualAid(client, config, player, options) {
   if (![asks.askItems,bag.items].every(Array.isArray)) throw new Error('求助或库存状态未完整返回');
   const roster = new Map(members.members.map(row => [row.id,row]));
   const selected = new Set(options.memberIds);
-  const staleMembers = options.target > 0 && options.mode === 'selected' && options.memberIds.some(id => !roster.has(id));
+  const staleMembers = giftsEnabled && options.mode === 'selected' && options.memberIds.some(id => !roster.has(id));
   if (staleMembers && !options.continuous) throw new Error('所选盟友已不在当前可互助名单，请重新选择');
   const stock = new Map();
   for (const item of bag.items) {
@@ -155,7 +161,10 @@ export async function readMutualAid(client, config, player, options) {
   candidates.sort((a,b)=>a.askTime-b.askTime || a.id.localeCompare(b.id));
   const ownRequests = ownAid.map(({ id, itemId, ready, endTime }) => ({ id, itemId, ready, endTime }));
   const ready = ownRequests.filter(row => row.ready).map(row => row.id);
-  return { ...actor, now, day, requests, candidates, ready, ownRequests, ownRead, liveIds:readGifts ? [...ids] : null, ...counter,
+  const shareMemberNames = options.giftShareLimit > 0
+    ? Object.fromEntries(options.memberIds.filter(id => roster.has(id)).map(id => [id, roster.get(id).name]))
+    : null;
+  return { ...actor, now, day, requests, candidates, ready, ownRequests, ownRead, liveIds:readGifts ? [...ids] : null, shareMemberNames, ...counter,
     reason:staleMembers ? '所选盟友已不在当前可互助名单，请重新选择' :
       requests.length ? '符合范围的求助暂时缺少库存材料' : '当前没有符合盟友范围的有效求助' };
 }
@@ -233,7 +242,19 @@ export function guildMutualTotals(ledger, player) {
   return { day, gifted, received, pending, dailyUsed:counters.guildAidGifts ?? 0 };
 }
 
-const askKey = state => 'guildAidAsk:' + state.worldId + ':' + state.playerId + ':' + state.day + ':' + state.askUsed;
+const askCounterMismatch = '游戏求助计数与个人求助列表尚未对齐，请刷新求助';
+function askKey(state, records) {
+  const base = 'guildAidAsk:' + state.worldId + ':' + state.playerId + ':' + state.day + ':' + state.askUsed;
+  if (!Object.hasOwn(records, base)) return base;
+  // 游戏撤销求助后会回退计数。复用前核对本人列表，保存为独立的新尝试。
+  if (!state.ownRead || state.ownRequests.filter(row => row.ready || row.endTime > state.now).length > state.askUsed) return null;
+  let key = base;
+  for (let attempt = 2; Object.hasOwn(records, key); attempt++) {
+    if (!records[key].confirmed) return null;
+    key = base + ':' + attempt;
+  }
+  return key;
+}
 const giftKey = (state, id) => 'guildAidGift:' + state.worldId + ':' + state.playerId + ':' + id;
 const claimKey = (state, ids) => 'guildAidClaim:' + state.worldId + ':' + state.playerId + ':' +
   createHash('sha256').update([...ids].sort().join(',')).digest('hex').slice(0, 32);
@@ -308,11 +329,13 @@ export async function publishMutualAsk(context, options, state, allowed, {
 } = {}) {
   const {client, config, player, ledger} = context;
   if (!allowed() || !sendDay(client, ledger, state.day)) return {done:true, reason:'发起求助前状态已变化'};
-  const key = askKey(state);
-  if (ledger.hasKey(key) || hasPending(ledger, state, 'guildAidAsk')) {
+  const records = ledger.keyRecords();
+  if (pendingRecords(records, state).some(([,record]) => record.details.kind === 'guildAidAsk')) {
     return {done:true, pending:true, reason:'上次发起求助结果待确认，不重复发布'};
   }
-  // 发起上限由游戏计数判断；本地记录负责占用计数点和防重。
+  const key = askKey(state, records);
+  if (!key) return {done:true, pending:true, reason:askCounterMismatch};
+  // 游戏计数决定可用次数，本地记录占用本次尝试并负责防重。
   const ticket = ledger.reserve({guildAidAsks:1}, {}, {}, {uniqueKey:key, details:{
     kind:'guildAidAsk', ...identity(player), day:state.day, itemId:options.askItemId, nextCount:state.askUsed + 1, beforeIds:state.ownRequests.map(row => row.id),
     ...(context.runKey && {runKey:context.runKey}),
@@ -358,7 +381,8 @@ async function giftMutualMaterial(context, options, state, chosen, allowed) {
   const key = giftKey(state, chosen.id);
   const details = {kind:'guildAidGift', ...identity(state), day:state.day, reqId:chosen.id, memberId:chosen.memberId, itemId:chosen.itemId,
     ...(context.runKey && {runKey:context.runKey})};
-  const ticket = ledger.reserve({guildAidGifts:1}, {guildAidGifts:options.target}, {}, {uniqueKey:key, details});
+  const limits = options.giftShareLimit > 0 ? {} : {guildAidGifts:options.target};
+  const ticket = ledger.reserve({guildAidGifts:1}, limits, {}, {uniqueKey:key, details});
   let giftReturned = false;
   try {
     const reply = await client.request('GuildAidHelpRequest', {reqId:[automationWireId(chosen.id)], type:0}, 'GotRewardResponse', 8000, {
@@ -398,7 +422,7 @@ async function giftMutualMaterial(context, options, state, chosen, allowed) {
 }
 
 export function planSingleGuildMutual(context, options, state, progress, {openBatch = true} = {}) {
-  const {ledger, config, singleRun} = context;
+  const {ledger, config, singleRun, replyToAidFirst} = context;
   const usage = ledger.snapshot(), records = ledger.keyRecords(), pending = pendingRecords(records, state);
   const verified = verifiedRecords(pending, state);
   const unresolved = new Set(pending.filter(row => !verified.includes(row)).map(([, row]) => row.details.kind));
@@ -413,6 +437,12 @@ export function planSingleGuildMutual(context, options, state, progress, {openBa
   if (state.day !== usage.day) return stop('游戏和本地额度日期尚未对齐');
   if (!valid(used)) return stop('今日赠送记录异常');
   if (giftLeft <= 0 && claimLeft <= 0) return stop('已达到本次互赠设定数量');
+
+  const giftLimited = Object.hasOwn(records, guildAidGiftLimitKey(state));
+  const canGift = giftLeft > 0 && used < options.target && !giftLimited;
+  const giftPending = unresolved.has('guildAidGift');
+  const chosen = canGift && !giftPending ? state.candidates.find(row => !Object.hasOwn(records, giftKey(state, row.id))) : null;
+  if (replyToAidFirst && chosen) return choose('guildAidGift', '向' + chosen.name + '赠送' + chosen.material, chosen);
 
   if (claimLeft > 0) {
     const issue = claimBatchLimit(state.ownRequests, state.now, options.askItemId, claimLeft);
@@ -438,16 +468,13 @@ export function planSingleGuildMutual(context, options, state, progress, {openBa
       plan.askThrough = askThrough;
     }
     if (toPublish > 0 && totals.published < (askThrough ?? 0)) {
-      if (Object.hasOwn(records, askKey(state))) return stop('同一次求助计数已有提交记录，等待刷新', true);
+      if (!askKey(state, records)) return stop(askCounterMismatch, true);
       return choose('guildAidAsk', '发起' + displayMaterial(config, options.askItemId) + '求助');
     }
   }
 
-  const giftLimited = Object.hasOwn(records, guildAidGiftLimitKey(state));
-  const canGift = giftLeft > 0 && used < options.target && !giftLimited;
   if (canGift) {
-    if (unresolved.has('guildAidGift')) return stop('前次赠送结果待确认，保留次数，停止新增赠送', true);
-    const chosen = state.candidates.find(row => !Object.hasOwn(records, giftKey(state, row.id)));
+    if (giftPending) return stop('前次赠送结果待确认，保留次数，停止新增赠送', true);
     if (chosen) return choose('guildAidGift', '向' + chosen.name + '赠送' + chosen.material, chosen);
   }
   if (!canGift && claimLeft > 0 && !outstanding && known) {
@@ -456,11 +483,12 @@ export function planSingleGuildMutual(context, options, state, progress, {openBa
       return stop('本次一次性求助额度已发起，尚有 ' + claimLeft + ' 件未领取');
   }
   if (!canGift && claimLeft <= 0) return stop((giftLimited ? '游戏今日赠送已达上限' : '今日赠送额度已用完') + '，本次已赠送 ' + totals.sent + ' 件');
+  const giftWait = state.candidates.length ? '已处理当前可赠送的求助，等待列表刷新' : state.reason;
   const reason = claimLeft > 0 && outstanding ? '等待回赠，本次还需领取 ' + claimLeft + ' 件'
     : claimLeft > 0 && !known ? '等待同步游戏求助计数'
-    : canGift ? (state.candidates.length ? '已处理当前可赠送的求助，等待列表刷新' : state.reason)
+    : canGift ? giftWait
     : '本批求助已结束，下次检查补发';
-  return {...plan, waiting:true, reason};
+  return {...plan, waiting:true, reason:replyToAidFirst && canGift && giftWait !== reason ? reason + '；' + giftWait : reason};
 }
 
 export async function executeSingleGuildMutualStep(context, options, state, progress, {allowed, openBatch = true} = {}) {
@@ -556,6 +584,32 @@ async function missingMutualMaterial({client, config, player, ledger}, settings,
 
 const mixedKinds = ['guildAidClaim', 'guildAidGift', 'guildAidAsk'];
 
+function mixedGiftShares(options, state, records) {
+  const members = [state.playerId, ...options.memberIds].sort();
+  const self = members.indexOf(state.playerId);
+  const partners = [...members.slice(self + 1), ...members.slice(0, self)];
+  const count = partners.length;
+  const base = Math.floor(options.giftShareLimit / count);
+  const extra = options.giftShareLimit % count;
+  // 相同小组按角色排序，从各自下一位开始排。余数按游戏日轮换。
+  const rotation = Math.floor(Date.parse(state.day) / 86_400_000) % count;
+  const shares = new Map(partners.map((id, index) => [id, {
+    limit: base + Number((index - rotation + count) % count < extra),
+    sent: 0,
+    pending: 0,
+  }]));
+  for (const record of Object.values(records)) {
+    const details = record.details;
+    if (details?.kind !== 'guildAidGift' || details.day !== state.day ||
+        details.guildId !== state.guildId || !matching(record, state)) continue;
+    const share = shares.get(details.memberId);
+    if (!share) continue;
+    if (record.confirmed) share.sent++;
+    else share.pending++;
+  }
+  return shares;
+}
+
 async function planAutomaticMutual(context, preferences, manualRunning, stages = new Set(mixedKinds), excluded = new Set()) {
   const {client, config, player, ledger} = context;
   const settings = preferences?.guildMutual;
@@ -564,11 +618,16 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
   if (manualRunning()) return {notes:['单次互助运行中，常驻等待']};
 
   const exchange = settings.mutualMode === 'exchange';
-  let target = stages.has('guildAidGift') && settings.giftEnabled ? settings.target : 0;
+  const canGift = stages.has('guildAidGift') && settings.giftEnabled;
+  const memberIds = (settings.memberIds ?? []).filter(id => id !== exactAutomationId(player?.playerId));
+  const fairGifts = canGift && settings.mode === 'selected' && memberIds.length >= 2;
+  let target = canGift && !fairGifts ? settings.target : 0;
+  let giftShareLimit = fairGifts ? guildAidDailyLimit(config) : null;
+  if (fairGifts && giftShareLimit === null) notes.push('每日求助上限未确认，暂缓按盟友均分赠送');
   let askEnabled = stages.has('guildAidAsk') && settings.askEnabled && settings.askTarget > 0;
   const claimEnabled = stages.has('guildAidClaim') && settings.claimEnabled;
   let askItemId = '', legalMaterials, allowedItems = settings.allowedItems;
-  if (askEnabled || (exchange && target > 0)) {
+  if (askEnabled || (exchange && (target > 0 || giftShareLimit > 0))) {
     try {
       const choice = guildHelpMaterialChoice(config, player);
       legalMaterials = new Set(choice.materials.map(row => row.id));
@@ -583,13 +642,16 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
       }
     } catch (error) {
       askEnabled = false;
-      if (exchange) target = 0;
+      if (exchange) {
+        target = 0;
+        giftShareLimit = null;
+      }
       notes.push((exchange ? '刷贡献互助：' : '自动求助：') + error.message);
     }
   }
-  const options = {...mutualOptions({...settings, continuous:true, target, allowedItems,
-    askItemId, askEnabled:Boolean(askItemId)}), askEnabled, claimEnabled};
-  if (!options.target && !options.askEnabled && !options.claimEnabled) {
+  const options = {...mutualOptions({...settings, ...(fairGifts && {memberIds}), continuous:true, target, allowedItems,
+    askItemId, askEnabled:Boolean(askItemId)}), askEnabled, claimEnabled, giftShareLimit};
+  if (!options.target && !giftShareLimit && !options.askEnabled && !options.claimEnabled) {
     return {notes:notes.length ? notes : ['没有已启用且有剩余目标的自动互助动作']};
   }
 
@@ -602,6 +664,13 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
   const pending = pendingRecords(records, state);
   const verified = verifiedRecords(pending, state);
   const unresolved = new Set(pending.filter(entry => !verified.includes(entry)).map(([, record]) => record.details.kind));
+  const shares = giftShareLimit > 0 ? mixedGiftShares(options, state, records) : null;
+  if (shares) {
+    for (const [id, name] of Object.entries(state.shareMemberNames)) {
+      const {sent, pending:waiting, limit} = shares.get(id);
+      notes.push(`已赠 ${name} ${sent}/${limit}${waiting ? ' · 待确认 ' + waiting : ''}`);
+    }
+  }
   const plan = {notes, options, state, counts, verified};
   const select = (kind, label, costs = [], chosen) => ({...plan, action:{kind, label, costs}, chosen});
 
@@ -611,19 +680,34 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
     else if (state.ready.length) return select('guildAidClaim', '领取已收到的联盟互助材料');
     else notes.push('没有待领取的求助材料');
   }
-  if (options.target > 0) {
-    const chosen = state.candidates.find(row => !excluded.has(row.id)&&!Object.hasOwn(records, giftKey(state, row.id)));
+  if (options.target > 0 || shares) {
+    const available = state.candidates.filter(row => !excluded.has(row.id) && !Object.hasOwn(records, giftKey(state, row.id)));
+    let chosen = available[0];
+    if (shares) {
+      chosen = undefined;
+      let least = Infinity;
+      for (const row of available) {
+        const {sent, pending:waiting, limit} = shares.get(row.memberId);
+        const used = sent + waiting;
+        if (used >= limit || used >= least) continue;
+        chosen = row;
+        least = used;
+      }
+    }
     if (unresolved.has('guildAidGift')) notes.push('赠送结果待确认，保留额度');
     else if (Object.hasOwn(records, guildAidGiftLimitKey(state))) notes.push('游戏今日赠送已达上限');
     else if (!valid(used)) notes.push('今日赠送记录异常');
-    else if (used >= options.target) notes.push('已达到今日赠送目标');
+    else if (!shares && used >= options.target) notes.push('已达到今日赠送目标');
     else if (chosen) return select('guildAidGift', '向' + chosen.name + '赠送' + chosen.material, [{id:chosen.itemId, num:1}], chosen);
+    else if (shares && [...shares.values()].every(share => share.sent >= share.limit)) notes.push('已达到今日均分赠送目标');
+    else if (shares && available.length) notes.push('当前可赠盟友已用完均分份额，等待其他盟友求助');
     else notes.push(state.candidates.length ? '符合范围的求助已有处理记录' : state.reason);
   }
   if (options.askEnabled) {
     if (state.askReason || !valid(state.askUsed) || !valid(state.askLimit)) notes.push('求助次数待同步：' + (state.askReason || '游戏计数不可用'));
-    else if (unresolved.has('guildAidAsk') || Object.hasOwn(records, askKey(state))) notes.push('发起求助结果待确认');
+    else if (unresolved.has('guildAidAsk')) notes.push('发起求助结果待确认');
     else if (state.askUsed >= Math.min(options.askTarget, state.askLimit)) notes.push('已达到今日求助目标');
+    else if (!askKey(state, records)) notes.push(askCounterMismatch);
     else {
       const available = new Set([...legalMaterials].filter(id => !outstandingAsks(state, id)));
       if (exchange || settings.askItems?.length) {

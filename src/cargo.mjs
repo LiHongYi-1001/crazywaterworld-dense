@@ -6,6 +6,24 @@ import { createActionGuard, pendingBaseMaterialSpends, reconcileTrackedSpends } 
 import { reconcileBaseMaterialSpends } from './base-material-settlement.mjs';
 import { readInventoryReservations, readyStockFirst } from './inventory-reservations.mjs';
 import { productionSkipReason } from './production-eligibility.mjs';
+import { currentBaseMaterialSpends } from './order-material-check.mjs';
+import { shipSnapshot } from './spend-evidence.mjs';
+
+function watchCargoManifest(client, ship) {
+  const index=ship.index, expected=shipSnapshot({ship:[ship]},index);
+  let changed=!expected;
+  const review=data=>{
+    const fresh=shipSnapshot(data,index);
+    if(!expected||!fresh||fresh.status!==expected.status||fresh.manifest!==expected.manifest||
+        fresh.slots.some((slot,i)=>slot.filled!==expected.slots[i].filled))changed=true;
+  };
+  const observe=({name,body})=>{if(name==='CargoShipsResponse')review(normalize(body));};
+  const onSent=({name,body})=>{
+    if((name==='FillCargoShipRequest'&&body?.shipIndex===index) || (name==='DrawShipRewardRequest'&&body?.index===index))changed=true;
+  };
+  client.on?.('message',observe);client.on?.('request-sent',onSent);
+  return {current:()=>!changed,review,close(){client.off?.('message',observe);client.off?.('request-sent',onSent);}};
+}
 
 export async function serviceCargo(client, config, { enabled, log, testSpeedUp = false, getSettings, ledger, player, beforeAction, afterAction, beforeReward, dryRun = false }) {
   const guard = createActionGuard(client, getSettings, ledger, { enabled, player });
@@ -21,6 +39,7 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
     await reconcileTrackedSpends(client, player, ledger, { enabled, materialIds: shipMaterials, targets: slotTargets, probes: new Set(['CargoShips']) });
   }
   let available;
+  let previewHolds;
   let skippedCargo=new Map();
   let speedUsed = false;
   let plannedLoads = 0;
@@ -54,7 +73,11 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
         }
       }
     }
-    const pending = pendingBaseMaterialSpends(ledger, player).map(([, record]) => record.details);
+    if (dryRun && !previewHolds) previewHolds = await currentBaseMaterialSpends(client, player, ledger, {
+      materialIds:new Set(remainingShips.filter(loading).flatMap(ship=> (ship.orderItem??[]).filter(slot=>!slot.filled).map(slot=>slot.asset?.id))),
+    });
+    const records = previewHolds ?? pendingBaseMaterialSpends(ledger, player);
+    const pending = records.map(([, record]) => record.details);
     const heldMaterials = new Set(pending.flatMap(details => details.materials));
     const heldTargets = new Set(pending.flatMap(details => details.targets ?? []));
     if (available && loading(remainingShips[0]) && !limited) {
@@ -75,7 +98,7 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
         log(label+'暂缓装货',{skipped:true,reason:productionSkipReason(skippedCargo.get(index),id=>displayMaterial(config,id))});
         continue;
       }
-      const slots = [], labels = [], heldSlots = new Set();
+      const slots = [], labels = [], heldSlots = new Set(), picked = new Map();
       for (const [i, slot] of (state.orderItem ?? []).entries()) {
         const { id, num } = slot.asset ?? {};
         if (slot.filled || !(num > 0)) continue;
@@ -83,24 +106,33 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
           heldSlots.add(displayMaterial(config, id));
           continue;
         }
-        if ((available.get(id) ?? 0) < num) continue;
+        if ((available.get(id) ?? 0) - (picked.get(id) ?? 0) < num) continue;
         slots.push(i + 1);
         labels.push(displayMaterial(config, id) + ' ×' + num);
-        available.set(id, available.get(id) - num);
+        picked.set(id,(picked.get(id) ?? 0) + num);
       }
       if (heldSlots.size) log(label + '暂缓装货', {
         skipped: true, ...(dryRun ? {} : { status: 'pending' }), reason: '用料待确认：' + [...heldSlots].join('、'),
       });
+      const complete = state.orderItem?.length > 0 && slots.length === state.orderItem.filter(slot => !slot.filled).length;
+      if (pref?.cargo.lastLoadCompleteOnly && limit > 0 && used === limit - 1 && !complete) {
+        log(label + '等齐再装', {skipped:true,reason:'最后一次装货留给齐套船，当前货格尚未齐套'});
+        continue;
+      }
       if (slots.length && enabled()) {
         if(getSettings && getSettings()!==pref) throw Error('需求优先级或配置已变化，请重新读取贸易港');
+        for (const [id,num] of picked) available.set(id,available.get(id) - num);
         const action = { kind: 'cargoLoad', scope: 'base', setting: 'cargo.enabled', request: 'FillCargoShipRequest', body: { shipIndex: index, cargoIndex: slots },
+          ...(pref?.cargo.lastLoadCompleteOnly && limit > 0 ? {completeCargoLoad:complete} : {}),
           costs: slots.map(slot => ({ id: state.orderItem[slot - 1].asset.id, num: Number(state.orderItem[slot - 1].asset.num) })), counters: { cargoLoads: 1 }, label: label + '装货' };
         if (dryRun) { plannedLoads++; log(action.label + '：' + labels.join('、'), { planned: true, action: { ...action, label: action.label + '：' + labels.join('、') } }); continue; }
         let ticket, outcome;
+        const manifest=action.completeCargoLoad===true ? watchCargoManifest(client,state) : null;
         try {
           ticket = await prepare(action);
+          if (manifest && !ticket?.spendKey) manifest.review({ship:await ships()});
           const body = await client.request(action.request, action.body, 'FillCargoShipResponse', 15000,
-            { beforeSend: () => enabled() && (!getSettings || getSettings()===pref)
+            { beforeSend: () => (!manifest || manifest.current()) && enabled() && (!getSettings || getSettings()===pref)
               && priorityKey===JSON.stringify(getSettings?.()?.factory?.demandPriority) && (ticket?.beforeSend?.() ?? true) });
           if (!ticket?.spendKey) {
             state = (await ships()).find(s => s.index === index);
@@ -117,7 +149,7 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
           if (ticket?.spendKey) await settle(action, ticket, outcome, error);
           else if (ticket && (error.notSent || (error.prompt && error.request === action.request))) ledger?.cancel(ticket);
           if (client.connected === false) throw error;
-        }
+        } finally { manifest?.close(); }
         if (outcome.ok) {
           if (ticket?.spendKey && enabled()) state = (await ships()).find(s => s.index === index);
           log(label + (state?.status === 1 ? '已发船：' : '交货：') + labels.join('、'), { status: outcome.status, reason: outcome.reason });

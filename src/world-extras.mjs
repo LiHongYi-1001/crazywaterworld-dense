@@ -433,7 +433,11 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
   if (!allowed()) return;
   if (!manual && state.unavailable) return waitingForOpening(ctx, state.reason, state.opensAt);
   if (state.reason) return waiting(ctx, state.reason);
-  if (!manual && await reconcileMineCombat(client,player,ledger,state,report)) return;
+  if (!manual) {
+   const outcome = await reconcileMineCombat(client,player,ledger,state,report);
+   if (outcome === 'lost' && p.occupy && allowed()) wakeChipMineCheck(client, p);
+   if (outcome) return;
+  }
   if (!manual && settleMineReturns(state,ledger)) return waiting(ctx, '已重新核对返航记录，下次检查按当前矿区重新选点');
  }
  // 未决派遣保留舰队及汽油。其他舰队也不绕过不明派遣继续本模块。

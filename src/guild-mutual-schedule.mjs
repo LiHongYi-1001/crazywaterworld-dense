@@ -147,7 +147,8 @@ export async function readAutomaticGuildMutualPreview(context, settings, manualR
   if (selected.used && !pendingTrigger(state, selected.used).id)
     return idle('暂无指定盟友的同物品新求助');
   const singleRun = selected.running ? trackedRun(ledger, selected.key) : null;
-  const plan = planSingleGuildMutual({...context, singleRun}, options, state, {sent:0, received:0, published:0});
+  const plan = planSingleGuildMutual({...context, singleRun, replyToAidFirst:settings.guildMutual.singleTrigger === 'passive'},
+    options, state, {sent:0, received:0, published:0});
   const phase = selected.used ? '被动触发后按高频扫描配置运行' : selected.running ? '按挂机周期继续本日单一互助' : '到点会开启本日单一互助';
   return {actions:plan.action ? [plan.action] : [], notes:[phase, plan.reason].filter(Boolean),
     counts:{candidates:state.candidates.length, ready:state.ready.length}};
@@ -189,7 +190,7 @@ export async function serviceAutomaticGuildMutual(context, {
     if (!startPassive) return reportSingle(report, {reason:'当前没有可启动高频互助的账号会话'});
     const singleRun = startRun(context, passiveKey(actor, day, id), settings, options, ids);
     try {
-      startPassive(options, {...context, singleRun, runKey:singleRun.key, enabled:() => current() && singleRun.running(),
+      startPassive(options, {...context, singleRun, runKey:singleRun.key, replyToAidFirst:true, enabled:() => current() && singleRun.running(),
         deadline:ledger.keyRecord(singleRun.key).details.deadline});
     } catch (error) {
       singleRun.finish(error.message, 'stopped');

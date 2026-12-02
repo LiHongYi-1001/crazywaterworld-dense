@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import { once } from 'node:events';
-import { initializeAdmin, openAuthStore, REMEMBER_LOGIN_DAYS } from '../src/system-auth-store.mjs';
+import { ADMIN_SETUP_MINUTES, initializeAdmin, issueAdminSetupCode, openAuthStore, REMEMBER_LOGIN_DAYS } from '../src/system-auth-store.mjs';
 import { createSystemAuth } from '../src/system-auth.mjs';
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-system-auth-'));
@@ -30,7 +30,11 @@ async function test(name, action) { await action(); passed++; console.log('通�
 async function request(route, { method = 'GET', session, body, origin = base, csrf = true, target = base, extraHeaders = {} } = {}) {
   const headers = { ...extraHeaders };
   if (session) headers.cookie = session.cookie;
-  if (method !== 'GET') { headers.origin = origin; headers['content-type'] = 'application/json'; if (session && csrf) headers['x-system-csrf'] = session.csrf; }
+  if (method !== 'GET') {
+    if (origin !== null) headers.origin = origin;
+    headers['content-type'] = 'application/json';
+    if (session && csrf) headers['x-system-csrf'] = session.csrf;
+  }
   const res = await fetch(target + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' });
   const text = await res.text();let data;try { data = JSON.parse(text); } catch { data = text; }
   return { status: res.status, headers: res.headers, data };
@@ -80,23 +84,119 @@ try {
     assert.equal((await request('/api/system/users')).status, 401);
     assert.equal(fs.readFileSync(path.join(directory, 'accounts.json'), 'utf8'), originalAccounts);
   });
-  await test('本机页面首次设置：一次性校验、同源、禁止转发访问，已有管理员不可重新初始化', async () => {
-    assert.equal((await request('/api/auth/status')).data.canInitialize, true);
-    assert.equal((await request('/api/auth/bootstrap', { extraHeaders: { 'x-forwarded-for': '192.168.1.2' } })).status, 403);
-    const hostileHost = await new Promise((resolve, reject) => {
-      http.get(base + '/api/auth/bootstrap', { headers: { host: 'evil.invalid' } }, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject);
+  await test('网页首次设置校验地址和一次性设置码，并发请求只创建一位管理员', async () => {
+    const route = '/api/auth/bootstrap';
+    const submit = (setupCode, options = {}) => request(route, {
+      method:'POST', body:{ username:'admin', password, passwordConfirm:password, setupCode }, ...options,
     });
-    assert.equal(hostileHost, 403);
-    assert.equal((await request('/api/auth/bootstrap', { method: 'POST', body: { username: 'admin', password, passwordConfirm: password } })).status, 403);
-    const ticket = (await request('/api/auth/bootstrap')).data.token;
-    assert.equal((await request('/api/auth/bootstrap', { method: 'POST', origin: 'http://evil.invalid', extraHeaders: { 'x-system-bootstrap': ticket }, body: { username: 'admin', password, passwordConfirm: password } })).status, 403);
-    assert.equal((await request('/api/auth/bootstrap', { method: 'POST', extraHeaders: { 'x-system-bootstrap': ticket }, body: { username: 'admin', password, passwordConfirm: password } })).status, 201);
+    assert.equal((await request('/api/auth/status')).data.canInitialize, false);
+    const anonymous = await request(route);
+    assert.equal(anonymous.status, 405);
+    assert.equal(anonymous.data.token, undefined);
+    assert.equal((await submit()).status, 403);
+    const oldCode = issueAdminSetupCode(directory, base).code;
+    const { code } = issueAdminSetupCode(directory, base + '/');
+    const authFile = path.join(directory, 'system-auth.json');
+    assert.equal(fs.readFileSync(authFile, 'utf8').includes(code), false);
+    assert.equal((await request('/api/auth/status')).data.canInitialize, true);
+    assert.equal((await submit(oldCode)).status, 403);
+    const denied = await submit(code, { origin:'http://other.invalid', extraHeaders:{ 'x-forwarded-host': new URL(base).host } });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.has('set-cookie'), false);
+    const results = await Promise.all([submit(code), submit(code)]);
+    assert.deepEqual(results.map(result => result.status).sort((a, b) => a - b), [201, 409]);
     assert.equal((await request('/api/auth/status')).data.enabled, false);
-    assert.equal((await request('/api/auth/bootstrap')).status, 409);
-    assert.ok(!fs.readFileSync(path.join(directory, 'system-auth.json'), 'utf8').includes(password));
+    assert.equal((await submit(code)).status, 409);
+    assert.throws(() => issueAdminSetupCode(directory, base), { status:409 });
+    assert.equal(openAuthStore(directory).read().setupGrant, undefined);
+    assert.ok(!fs.readFileSync(authFile, 'utf8').includes(password));
     assert.equal((await request('/api/system/users', { method: 'POST', body: { username: 'intruder' } })).status, 401);
     admin = await login('admin');
     assert.equal((await request('/api/system/users', { session: admin })).data.users.length, 1);
+  });
+  await test('穿透或 HTTPS 反代只认登记地址，过期码、转发头和跨站请求不能建立管理会话', async () => {
+    const fixture = path.join(directory, 'proxied-setup');
+    let now = Date.now();
+    const clock = () => now, origin = 'https://console.example.test:8443';
+    const auth = createSystemAuth(fixture, { now:clock });
+    const server = http.createServer((req, res) => { void auth.intercept(req, res).then(done => { if (!done) res.end('ok'); }); });
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const target = 'http://127.0.0.1:' + server.address().port;
+    const post = (route, body, options = {}) => request(route, { method:'POST', target, origin, body, ...options });
+    const bootstrap = '/api/auth/bootstrap', body = { username:'proxy-admin', password, passwordConfirm:password };
+    try {
+      const stale = issueAdminSetupCode(fixture, origin, clock).code;
+      now += ADMIN_SETUP_MINUTES * 60_000;
+      assert.equal((await request('/api/auth/status', { target })).data.canInitialize, false);
+      assert.equal((await post(bootstrap, { ...body, setupCode:stale })).status, 403);
+      const { code } = issueAdminSetupCode(fixture, origin, clock);
+      assert.equal((await post(bootstrap, { ...body, setupCode:code }, { origin:target })).status, 403);
+      assert.equal((await post(bootstrap, { ...body, setupCode:code }, { extraHeaders:{ 'sec-fetch-site':'same-site' } })).status, 403);
+      assert.equal((await post(bootstrap, { ...body, setupCode:code, passwordConfirm:'different' })).status, 400);
+      assert.equal((await post(bootstrap, { ...body, setupCode:code })).status, 201);
+      const loginRoute = '/api/auth/login', loginBody = { username:body.username, password };
+      assert.equal((await post(loginRoute, loginBody, { origin:'https://other.invalid', extraHeaders:{ 'x-forwarded-proto':'https', 'x-forwarded-host':'other.invalid' } })).status, 403);
+      assert.equal((await post(loginRoute, loginBody, { origin, extraHeaders:{ 'sec-fetch-site':'cross-site' } })).status, 403);
+      const signed = await post(loginRoute, loginBody, { extraHeaders:{ 'sec-fetch-site':'same-origin' } });
+      assert.equal(signed.status, 200);
+      assert.match(signed.headers.get('set-cookie'), /HttpOnly; SameSite=Strict;.*; Secure$/);
+      const session = { cookie:signed.headers.get('set-cookie').split(';')[0], csrf:signed.data.csrf };
+      const settings = '/api/system/settings';
+      assert.equal((await post(settings, { enabled:true }, { session, csrf:false })).status, 403);
+      assert.equal((await post(settings, { enabled:true }, { session })).status, 200);
+      const logout = await post('/api/auth/logout', {}, { session });
+      assert.equal(logout.status, 200);
+      assert.match(logout.headers.get('set-cookie'), /Max-Age=0; Secure$/);
+    } finally { auth.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  });
+  await test('终端可直接创建管理员并登记外部地址，已发出的网页设置码失效', async () => {
+    const fixture = path.join(directory, 'terminal-setup'), origin = 'https://console.example.test';
+    assert.throws(() => issueAdminSetupCode(fixture, origin + '/login'), { status:400 });
+    issueAdminSetupCode(fixture, 'http://localhost:17323');
+    await initializeAdmin(fixture, 'terminal-admin', password, false, { publicOrigin:origin });
+    const data = openAuthStore(fixture).read();
+    assert.equal(data.enabled, false);
+    assert.equal(data.publicOrigin, origin);
+    assert.equal(data.setupGrant, undefined);
+    assert.deepEqual(data.users.map(u => [u.username, u.role]), [['terminal-admin', 'admin']]);
+  });
+  await test('系统登录兼容缺少 Origin 的同源页面，并拒绝相冲突的来源', async () => {
+    const route = '/api/auth/login', body = { username:'admin', password };
+    const fromLogin = { referer:base+'/login?next=%2Fsystem' };
+    const matched = await request(route, { method:'POST', origin:null, extraHeaders:fromLogin, body });
+    assert.equal(matched.status, 200, JSON.stringify(matched.data));
+    const session = { cookie:matched.headers.get('set-cookie').split(';')[0], csrf:matched.data.csrf };
+
+    for (const [origin, extraHeaders] of [
+      ['null', fromLogin],
+      ['http://other.invalid', fromLogin],
+      [base + '/login', fromLogin],
+      [base + ', http://other.invalid', fromLogin],
+      [null, {}],
+      [null, { referer:'http://other.invalid/login' }],
+      [null, { referer:base.replace(/^http:/,'https:')+'/login' }],
+      [null, { referer:base+'/login', 'sec-fetch-site':'cross-site' }],
+    ]) {
+      const denied = await request(route, { method:'POST', origin, extraHeaders, body });
+      assert.equal(denied.status, 403, JSON.stringify({ origin, extraHeaders }));
+      assert.equal(denied.headers.has('set-cookie'), false);
+    }
+    const write = { method:'POST', session, origin:null, extraHeaders:{ referer:base+'/' }, body:{} };
+    assert.equal((await request('/api/auth/logout', { ...write, csrf:false })).status, 403);
+    assert.equal((await request('/api/auth/logout', write)).status, 200);
+  });
+  await test('登录使用规范化后的主机和端口比较来源', async () => {
+    const signIn = headers => new Promise((resolve, reject) => {
+      const req = http.request(base+'/api/auth/login', {
+        method:'POST', headers:{ 'content-type':'application/json', ...headers },
+      }, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject);
+      req.end(JSON.stringify({ username:'admin', password }));
+    });
+    assert.equal(await signIn({ host:'Console.LAN:80', origin:'http://console.lan' }), 200);
+    assert.equal(await signIn({ host:'Console.LAN:80', origin:'http://console.lan:81' }), 403);
+    assert.equal(await signIn({ host:'127.0.0.1:17323', origin:'http://console.lan',
+      'x-forwarded-host':'console.lan' }), 403);
   });
   await test('登录保护关闭时仍校验已登录写操作，撤销会话不能按访客继续写', async () => {
     const route = '/api/accounts/active', body = { id: 'fixture', confirm: true };

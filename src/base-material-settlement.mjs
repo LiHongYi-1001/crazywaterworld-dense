@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { AutomationSkip, exactAutomationId, pendingBaseMaterialSpends } from './automation-policy.mjs';
+import { AutomationSkip, exactAutomationId } from './automation-policy.mjs';
+import { currentBaseMaterialSpends } from './order-material-check.mjs';
 import { createUsageLedger } from './automation-settings.mjs';
 import { normalize } from './worlds.mjs';
 
@@ -56,7 +57,8 @@ function confirmedBy(details, rows) {
 
 export async function reconcileBaseMaterialSpends(client, player, ledger, { enabled = () => true, timeout = 8000, materialIds } = {}) {
   const actor = role(player);
-  const pending = pendingBaseMaterialSpends(ledger, player).filter(([, record]) =>
+  const records = await currentBaseMaterialSpends(client, player, ledger, {enabled, materialIds, persist:true});
+  const pending = records.filter(([, record]) =>
     Object.hasOwn(titles, record.details.kind) && (!materialIds || record.details.materials.some(id => materialIds.has(id))));
   if (!pending.length) return;
   const current = () => enabled() && client.connected !== false && sameRole(actor, role(player));
@@ -155,7 +157,8 @@ export async function executeBaseMaterialSpend(client, protocol, step, { player,
   const costs = materialCosts(step, state, details, config);
   const stock = await readInventory(client, timeout);
   if (!current()) throw new AutomationSkip('操作已暂停或角色已变化');
-  const conflict = pendingBaseMaterialSpends(ledger, player).some(([, record]) => {
+  const records = await currentBaseMaterialSpends(client, player, ledger, {enabled:current, materialIds:new Set(costs.keys()), persist:true});
+  const conflict = records.some(([, record]) => {
     const prior = record.details;
     return prior.materials.some(id => costs.has(id)) ||
       (details.kind === 'farmPlant' && prior.kind === 'farmPlant' && prior.plots.some(p => details.plots.some(q => q.buildingId === p.buildingId))) ||

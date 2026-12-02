@@ -1,0 +1,23 @@
+[Unit]
+Description=疯狂水世界控制台
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=crazywaterworld
+Group=crazywaterworld
+WorkingDirectory=/opt/app/current
+Environment=CW_PORT=17323
+Environment=CW_DATA_DIR=/opt/app/data
+ExecStart=/opt/app/node24/bin/node /opt/app/current/src/app.mjs console
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=90s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

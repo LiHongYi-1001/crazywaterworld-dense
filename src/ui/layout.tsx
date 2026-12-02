@@ -11,26 +11,13 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from ".
 import { LOG_MENU } from "../log-categories.mjs"
 
 const tabs = [
-  ["overview", "总览", "icon_btn_bottom_home", LayoutDashboard], ["idle", "挂机", "icon_btn_offline", Timer],
-  ["settings", "配置", "", Settings2],
-  ["resources", "手动", "icon_activity_week_month", Gift], ["account", "账号", "icon_btn_moreFunc", ContactRound],
-  ["general", "通用", "", SlidersHorizontal],
+  ["overview", "总览", LayoutDashboard], ["idle", "挂机", Timer],
+  ["settings", "配置", Settings2],
+  ["resources", "手动", Gift], ["account", "账号", ContactRound],
+  ["general", "通用", SlidersHorizontal],
 ] as const
 
-type Sprite = { url: string; x: number; y: number; w: number; h: number; rotated: boolean }
-function GameIcon({ sprite, size, children }: { sprite: Sprite | null; size: number; children: React.ReactNode }) {
-  if (!sprite) return children;
-  const { url, x, y, w, h, rotated } = sprite;
-  const scale = size / Math.max(w, h);
-  return <span aria-hidden="true" style={{ position: "relative", display: "inline-block", flexShrink: 0,
-    width: w * scale, height: h * scale, overflow: "hidden" }}>
-    <span style={{ position: "absolute", top: 0, left: 0, width: rotated ? h : w, height: rotated ? w : h,
-      background: `url("${url}") ${-x}px ${-y}px no-repeat`, transformOrigin: "0 0",
-      transform: rotated ? `translateY(${h * scale}px) rotate(-90deg) scale(${scale})` : `scale(${scale})` }} />
-  </span>
-}
-
-export function chrome(icon: (name: string) => Sprite | null, mastIconUrl: string) {
+export function chrome(mastIconUrl: string) {
   return renderToStaticMarkup(<header>
     <div className="headline">
       <div className="mast-icon" role="img" aria-label="疯狂水世界"><img src={mastIconUrl} width={32} height={32} alt="" /></div>
@@ -44,8 +31,8 @@ export function chrome(icon: (name: string) => Sprite | null, mastIconUrl: strin
         <Button id="console-search-open" type="button" size="icon-sm" variant="outline" aria-label="站内搜索" aria-haspopup="dialog" aria-controls="console-search" title="站内搜索（Ctrl+K）"><Search className="size-3.5" aria-hidden="true" /></Button>
       </div>
     </div>
-    <nav id="tabs" aria-label="功能导航">{tabs.map(([key, title, name, Icon]) =>
-      <Button key={key} data-tab={key} aria-current={key === "overview" ? "page" : undefined} variant="ghost" className="h-8 gap-1 px-2"><GameIcon sprite={icon(name)} size={20}><Icon aria-hidden="true" /></GameIcon>{title}</Button>
+    <nav id="tabs" aria-label="功能导航">{tabs.map(([key, title, Icon]) =>
+      <Button key={key} data-tab={key} aria-current={key === "overview" ? "page" : undefined} variant="ghost" className="h-8 gap-1 px-2"><Icon aria-hidden="true" />{title}</Button>
     )}</nav>
   </header>)
 }

@@ -1,7 +1,7 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { AuthError, REMEMBER_LOGIN_DAYS, openAuthStore, passwordMatches, passwordRecord, publicUser, usernameOf, displayNameOf, audit, initializeAdmin } from './system-auth-store.mjs';
+import { AuthError, REMEMBER_LOGIN_DAYS, openAuthStore, passwordMatches, passwordRecord, publicUser, usernameOf, displayNameOf, audit, initializeAdmin, canonicalHttpOrigin, verifyAdminSetup } from './system-auth-store.mjs';
 import { atomicJson, cachedFileReader, readJson, withFileLock } from './json-store.mjs';
 import { loginPage } from './system-auth-pages.mjs';
 
@@ -10,6 +10,7 @@ const LIFETIME = 12 * 60 * 60 * 1000;
 const REMEMBER_LIFETIME = REMEMBER_LOGIN_DAYS * 24 * 60 * 60 * 1000;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const rememberCsrf = token => digest('cw-system-remember-csrf:' + token);
+
 const sessionCookies = req => (req.headers.cookie ?? '').split(';').map(v => v.trim()).filter(v => v.startsWith(COOKIE + '='));
 const readToken = req => {
   const values = sessionCookies(req);
@@ -43,7 +44,6 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
   const revocationWatches = new Set();
   let closed = false;
   const context = new AsyncLocalStorage();
-  const setupTokens = new Map();
   const rememberFile = path.join(directory, 'system-remember-sessions.json');
   function readRememberRecords() {
     const data = readJson(rememberFile, { version:1, sessions:{} });
@@ -68,13 +68,6 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
         && Number.isSafeInteger(record.expiresAt) ? record : null;
     } catch { return null; }
   }
-  function localSetup(req) {
-    const address = req.socket.remoteAddress;
-    let host; try { host = new URL('http://' + req.headers.host).hostname; } catch { return false; }
-    return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address)
-      && ['127.0.0.1', 'localhost', '[::1]'].includes(host)
-      && !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'].some(key => req.headers[key]);
-  }
   function sessionByKey(key, data = store.read()) {
     const transient = sessions.get(key);
     const remembered = transient ? null : rememberedSession(key);
@@ -91,9 +84,20 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
     if (who?.remembered) who.session = { ...who.session, csrf:rememberCsrf(token) };
     return who;
   }
-  function sameOrigin(req) {
-    const expected = (req.socket.encrypted ? 'https://' : 'http://') + req.headers.host;
-    if (req.headers.origin !== expected || req.headers['sec-fetch-site'] === 'cross-site') throw new AuthError('请求来源不匹配，请从本系统页面操作', 403);
+  function sameOrigin(req, publicOrigin) {
+    const { host, origin, referer } = req.headers;
+    const protocol = req.socket.encrypted ? 'https://' : 'http://';
+    const expected = host && canonicalHttpOrigin(protocol + host);
+    // Origin 存在时优先核对它。只有确实未发送 Origin，才使用 Referer。
+    const source = origin === undefined
+      ? canonicalHttpOrigin(referer, { allowPath:true })
+      : canonicalHttpOrigin(origin);
+    const fetchSite = req.headers['sec-fetch-site'];
+    // 代理可能终止 TLS 或改写 Host。只接受部署人员登记过的外部地址。
+    const registered = source === publicOrigin && (!fetchSite || fetchSite === 'same-origin');
+    if (!expected || !source || fetchSite === 'cross-site' || (source !== expected && !registered))
+      throw new AuthError('请求来源不匹配，请从本系统页面操作', 403);
+    return source;
   }
   function authorize(req, { admin = false, required = false, csrf = true } = {}) {
     const data = store.read(), who = identity(req, data);
@@ -101,13 +105,13 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
     if (!who && (data.enabled || required || admin || writing && sessionCookies(req).length)) throw new AuthError('请先登录系统', 401);
     if (admin && who.user.role !== 'admin') throw new AuthError('仅管理员可执行此操作', 403);
     if (csrf && writing && who) {
-      sameOrigin(req);
+      who.origin = sameOrigin(req, data.publicOrigin);
       if (req.headers['x-system-csrf'] !== who.session.csrf) throw new AuthError('登录校验已失效，请刷新页面后重试', 403);
     }
     return who;
   }
-  function cookie(req, res, token, lifetime = LIFETIME) {
-    res.setHeader('set-cookie', COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + lifetime / 1000 + (req.socket.encrypted ? '; Secure' : ''));
+  function cookie(res, token, lifetime, origin) {
+    res.setHeader('set-cookie', COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + lifetime / 1000 + (origin.startsWith('https://') ? '; Secure' : ''));
   }
   function reject(req, res, error) {
     if (res.headersSent || res.destroyed) { res.end(); return; }
@@ -138,7 +142,6 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
     }
     for (const [key, session] of sessions) if (session.expiresAt <= now()) sessions.delete(key);
     for (const [key, entry] of attempts) if (entry.until <= now()) attempts.delete(key);
-    for (const [key, entry] of setupTokens) if (entry.until <= now()) setupTokens.delete(key);
   }
   const timer = setInterval(sweep, 1000); timer.unref();
   function throttle(req, username) {
@@ -162,31 +165,26 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
       if (route === 'GET /api/auth/status') {
         const who = identity(req, data);
         json(res, { enabled: data.enabled, authenticated: !!who, initialized: data.users.length > 0,
-          canInitialize: !data.enabled && !data.users.length && localSetup(req),
+          canInitialize: !data.enabled && !data.users.length && data.setupGrant?.expiresAt > now(),
           ...(who ? { user: publicUser(who.user), csrf: who.session.csrf, expiresAt: who.session.expiresAt } : {}) }); return true;
       }
       if (url.pathname === '/api/auth/bootstrap' && ['GET', 'POST'].includes(req.method)) {
-        if (!localSetup(req)) throw new AuthError('首次管理员设置仅允许在本机直接访问', 403);
         if (data.enabled || data.users.length) throw new AuthError('管理员已创建，请登录系统管理', 409);
         if (req.method === 'GET') {
-          const token = randomBytes(32).toString('hex');
-          if (setupTokens.size >= 8) setupTokens.delete(setupTokens.keys().next().value);
-          setupTokens.set(digest(token), { address: req.socket.remoteAddress, until: now() + 600000 });
-          json(res, { token }); return true;
+          res.setHeader('allow', 'POST');
+          throw new AuthError('请在部署终端生成一次性设置码', 405);
         }
-        sameOrigin(req);
-        const token = req.headers['x-system-bootstrap'];
-        const key = typeof token === 'string' ? digest(token) : '', permit = setupTokens.get(key);
-        if (!permit || permit.until <= now() || permit.address !== req.socket.remoteAddress) throw new AuthError('首次设置校验失效，请刷新页面重试', 403);
-        setupTokens.delete(key);
+        const origin = sameOrigin(req, data.setupGrant?.origin);
         const body = await readBody(req);
+        const setup = { origin, code: body.setupCode, now };
+        verifyAdminSetup(data, setup);
         if (body.password !== body.passwordConfirm) throw new AuthError('两次密码不一致');
         throttle(req, '__initial_admin__');
-        await initializeAdmin(directory, body.username, body.password);
-        setupTokens.clear(); json(res, { ok: true }, 201); return true;
+        await initializeAdmin(directory, body.username, body.password, false, { setup });
+        json(res, { ok: true }, 201); return true;
       }
       if (route === 'POST /api/auth/login') {
-        sameOrigin(req);
+        const origin = sameOrigin(req, data.publicOrigin);
         const body = await readBody(req);
         if (body.remember !== undefined && typeof body.remember !== 'boolean') throw new AuthError('记住密码选项不合法');
         const username = typeof body.username === 'string' ? body.username.toLowerCase().slice(0, 80) : '';
@@ -213,12 +211,12 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
         if (!remember) sessions.set(key, { ...record, csrf });
         attempts.delete('user:' + username);
         store.update(d => { d.users.find(u => u.id === user.id).lastLoginAt = new Date(now()).toISOString(); audit(d, user.username, '登录'); });
-        cookie(req, res, token, lifetime); json(res, { user: publicUser(user), csrf, expiresAt }); sweep(); return true;
+        cookie(res, token, lifetime, origin); json(res, { user: publicUser(user), csrf, expiresAt }); sweep(); return true;
       }
       if (route === 'POST /api/auth/logout') {
         const who = authorize(req, { required: true });
         if (who.remembered) changeRememberRecords(records => { delete records[who.key]; });
-        sessions.delete(who.key); cookie(req, res, '', 0);
+        sessions.delete(who.key); cookie(res, '', 0, who.origin);
         store.update(d => audit(d, who.user.username, '退出登录')); sweep(); json(res, { ok: true }); return true;
       }
       if (route === 'POST /api/auth/password') {
@@ -227,7 +225,7 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
         const password = await passwordRecord(body.password);
         authorize(req, { required: true });
         store.update(d => { const u = d.users.find(u => u.id === who.user.id); u.password = password; u.authVersion++; audit(d, u.username, '修改本人密码'); });
-        invalidate(who.user.id); cookie(req, res, '', 0); json(res, { ok: true }); return true;
+        invalidate(who.user.id); cookie(res, '', 0, who.origin); json(res, { ok: true }); return true;
       }
       if (route === 'GET /system') { authorize(req); res.writeHead(303, { location: '/#tab-general', 'cache-control': 'no-store' }); res.end(); return true; }
       if (url.pathname === '/api/system' || url.pathname.startsWith('/api/system/')) {

@@ -75,6 +75,7 @@ import { surveyDailies, runDailies, runArenaClimbFollowup } from './dailies.mjs'
 import { surveyWorld, planWorld, runWorldRound, displayBuilding, reconcileNativeTargets } from './world.mjs';
 import { resourceFieldParallelism, resourceFieldUpgradeEnabled, runResourceFieldUpgrade } from './resource-fields.mjs';
 import { createActionGuard, nativePreferenceEnabled, needsCargoDemand, exactAutomationId, pendingBaseMaterialSpends, reconcileTrackedSpends, recoverEndedFarmSpeedUps } from './automation-policy.mjs';
+import { reviewEndedOrderHolds } from './order-material-check.mjs';
 import { surveyBaseAutomation, planBaseAutomation, runBaseAutomation, basePlanStatus, baseDemands } from './base-automation.mjs';
 import { hasExtraWork } from './automation-settings.mjs';
 import { treasureAutomationEnabled, treasureCheckWindow, runTreasureLoot } from './treasure-loot.mjs';
@@ -761,6 +762,10 @@ export async function runLoop(client, protocol, {
     }
     await schedule(() => fleetScans.duringMain(async () => {
       if (stop.aborted) return;
+      if (allowMutate && usageLedger) {
+        try { await reviewEndedOrderHolds(client,player,usageLedger,{persist:true,enabled:()=>!stop.aborted&&client.connected}); }
+        catch(error){phaseFailure('world','订单材料跨期核验',error);}
+      }
       await shopCheckpoint();
       await checkGuildMutual();
       if (allowMutate && usageLedger) {
@@ -1054,7 +1059,7 @@ export async function runLoop(client, protocol, {
       }
       if (isEnabled && getSettings()?.heroTickets?.enabled) {
         try {
-          await runHeroTicketRecruit(client, protocol, { player, getSettings, ledger:usageLedger,
+          await runHeroTicketRecruit(client, protocol, { config, player, getSettings, ledger:usageLedger,
             enabled:() => !stop.aborted && client.connected && getSettings()?.heroTickets?.enabled === true,
             report(entry) {
               summary.tasks.results.push(entry);
@@ -1072,9 +1077,13 @@ export async function runLoop(client, protocol, {
           logReward({...entry,taskKey:'heroRecruitRewards'}, '英雄招募');
         } });
       }
-      if (isEnabled && getSettings()?.antiqueTickets?.enabled) {
+      const drawAntiqueTickets = async () => {
+        if (!isEnabled || !getSettings()?.antiqueTickets?.enabled) return;
         try { await runAntiqueTicketRecruit(client, config, { player, getSettings, ledger: usageLedger, enabled: () => !stop.aborted && client.connected && getSettings()?.antiqueTickets?.enabled === true, report: entry => logReward({...entry,taskKey:'antiqueTickets.enabled'}, '藏品') }); } catch(error) { phaseFailure('tasks', '藏品券招募', error); }
-      }
+      };
+      // 目标档优先计入本轮正常免费招募，固定批次沿用原执行次序。
+      const targetAntique = (getSettings()?.antiqueTickets?.targetTimes ?? 0) > 0;
+      if (!targetAntique) await drawAntiqueTickets();
       if (isEnabled && groupEnabled('藏品')) {
         try {
           await observed(['freeAntiqueRecruit','antiqueRecruitRewards'],()=>serviceAntiqueRecruit(client, config, { player, enabled, scheduler: rewards, report(entry) {
@@ -1087,6 +1096,7 @@ export async function runLoop(client, protocol, {
           } }));
         } catch (error) { phaseFailure('tasks', '藏品招募检查', error); }
       }
+      if (targetAntique) await drawAntiqueTickets();
       for (const key of antiqueWait.keys()) if (!isEnabled(key)) antiqueWait.delete(key);
       if (isEnabled && enabled('fishEnhance')) {
         try {

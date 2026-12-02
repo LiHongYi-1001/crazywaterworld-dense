@@ -53,6 +53,7 @@ export const operationLabels = {
   '/api/equipment/forge/recover': '解除旧锻造记录',
   '/api/guild': '查看联盟', '/api/guild/welfare': '领取联盟福利礼包',
   '/api/guild/aid/claim': '领取我的求助物资', '/api/logs/clear': '清空运行日志',
+  '/api/guild/aid/cancel-all': '撤销全部求助',
   '/api/guild/aid/ask': '手动发起联盟求助', '/api/guild/aid/gift': '赠送求助材料', '/api/guild/mutual/history': '保存与读取互助设定历史',
   '/api/guild/mutual': '查看单次互助状态', '/api/guild/mutual/options': '读取互助盟友与材料',
   '/api/loop/control': '保存挂机控制', '/api/pirates/advance': '读取海盗首杀推进状态', '/api/pirates/advance/options': '读取手动首杀舰队和油费',

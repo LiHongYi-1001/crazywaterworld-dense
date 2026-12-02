@@ -16,7 +16,13 @@ const configScheduleDestinations = {
   '日常': ['rewards', '每日任务与福利'], '挑战': ['daily-challenges', '试炼扫荡'],
 };
 const ticketRecruitOptions = [[1,'单抽'], [10,'十连'], [50,'五十连']];
-const ticketRecruitHelp = '每轮执行一组。保留量之外的券或当日剩余额度不够一组时等待。';
+const ticketRecruitHelp = '固定批次每轮执行一组，余券或每日额度不足整组时等待。按奖励档时，此设置为每轮最大批量，按剩余缺口选批次。';
+function recruitTargetOptions(group,catalog) {
+  const rows=(configEditor.data?.catalog?.[catalog]??[]).map(row=>[Number(row.value),row.label]);
+  const current=configGet(group+'.targetTimes');
+  if(current>0&&!rows.some(([value])=>value===current))rows.unshift([current,'已设 '+current+' 次 · 档位待确认']);
+  return [[0,'固定批次'],...rows];
+}
 function configScheduleTaskGroup(task) {
   if (task.key === 'antiqueAdRecruit') return '藏品';
   return ['freeRecruit', 'ticketRecruit'].includes(task.key) ? '招募' : task.group;
@@ -734,6 +740,7 @@ const militaryAuthorizationLabels = {
 };
 const guildMutualMixed = draft => draft.guildMutual.automationMode === 'mixed';
 const guildMutualCustom = draft => guildMutualMixed(draft) && draft.guildMutual.mutualMode === 'custom';
+const guildMutualUsesShares = draft => draft.guildMutual.mode === 'selected' && draft.guildMutual.memberIds?.length >= 2;
 const loginSettingsSections = [
   ['挂机与重连', ['loop.everySeconds', 'loop.unavailableCheckMinutes', 'reconnect.enabled', 'reconnect.reclaimAfterKick', 'reconnect.intervalSeconds', 'reconnect.jitterSeconds']],
   ['指定时段', ['reconnect.windowEnabled', 'reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds']],
@@ -777,7 +784,7 @@ const configFieldChildren = {
   'homeland.decorate': ['homeland.buyDecorations'],
   'homeland.tech': ['homeland.targetTech'],
   'homeland.upgrade': ['homeland.targetLevel'],
-  'forge.decompose': ['forge.decomposeQualities'],
+  'forge.decompose': ['forge.decomposeQualities','forge.keepMinStar','forge.keepMinA'],
   'forge.universal': ['forge.universalReserve'],
   'museum.materialFactor': ['museum.factorMaterials', 'museum.stockThreshold', 'museum.matchedFactor'],
   'treasure.checkWindowEnabled': ['treasure.checkWindows'],
@@ -798,7 +805,7 @@ const configFieldChildren = {
   'cityWar.dispatchSpeedUp': ['cityWar.dispatchTargetSeconds'],
   'cityWar.returnSpeedUp': ['cityWar.returnTargetSeconds'],
   'antique.activate': ['antique.activateQualities'],
-  'antique.star': ['antique.starQualities', 'antique.targetStar', 'antique.universal'],
+  'antique.star': ['antique.starQualities', 'antique.targetStar', 'antique.universal', 'antique.smallGapFirst'],
   'antique.master': ['antique.targetMasterLevel'],
   'antique.suit': ['antique.suitQualities', 'antique.goldReserve', 'antique.dailyGoldLimit'],
 };
@@ -865,7 +872,9 @@ const configGroups = [
     configField('appoint.farmEffects','种田活动效果顺序','dispatchOrder',{wide:true,foldOrder:true}),
     configField('appoint.weekOrderEffects','周订单效果顺序','dispatchOrder',{wide:true,foldOrder:true}),
     configField('appoint.assign','切换后按预设一键委任','switch',{help:'额外授权调整英雄归属；关闭时只改变优先顺序。原顺序与归属先保存，恢复时逐步回读。'}),
-    configField('appoint.restore','活动结束、关闭或停止挂机时恢复','switch',{help:'只恢复本工具最后确认的委任；检测到人工差异或未知分配时让位并保留原快照，不强行覆盖。断线期间不能恢复，重连后核对。'}),configField('appoint.dailyLimit','每日活动预设切换上限','number',{help:'0 禁止应用新预设；恢复原快照不占用此额度。'}),
+    configField('appoint.restore','活动结束、关闭或停止挂机时恢复','switch',{help:'只恢复本工具最后确认的委任；检测到人工差异或未知分配时让位并保留原快照，不强行覆盖。断线期间不能恢复，重连后核对。'}),
+    configField('appoint.restoreOnGoal','目标达成后提前归还岗位','switch',{when:d=>d.appoint.restore,help:'周订单全部达标，或本场军备竞赛达到对应主题目标积分时，按原快照归还岗位。还有其他活动时，按活动优先顺序接续。'}),
+    configField('appoint.dailyLimit','每日活动预设切换上限','number',{help:'0 禁止应用新预设；恢复原快照不占用此额度。'}),
   ]},
   {id:'expedition',title:'远征',category:'daily',fields:[
     configField('expedition.enabled','远征常驻总开关','switch',{help:'续接当前目标副本，每轮最多一步；不覆盖其他进行中的远征，不购买资源。'}),
@@ -885,18 +894,26 @@ const configGroups = [
   ]},
   {id:'chip-mine',title:'硅矿采集',category:'world',fields:[
     configField('chipMine.enabled','硅矿自动任务总开关','switch',{help:'默认只向选中矿区空位派遣。矿战和角色ID追踪另有独立授权；未知派遣保留舰队与预算。'}),
-    configField('chipMine.fleetIds','允许参与舰队','multi',{catalog:'expeditionFleets'}),configField('chipMine.gridIds','矿区编号优先顺序','names',{help:'采用指定矿区的舰队按此列表选矿，每行一个数字编号。按矿级自动选矿的舰队使用服务器已出现的对应品质矿区。'}),
+    configField('chipMine.fleetIds','允许参与舰队','multi',{catalog:'expeditionFleets'}),
     configField('chipMine.fleetMineQuality','逐队选矿范围','fleetChoices',{fleets:'chipMine.fleetIds',wide:true,multiple:true,
       options:[['inherit','按指定矿区'],['3','初等矿'],['4','中等矿'],['5','高等矿']],
       help:'默认按指定矿区。可以同时勾选多个矿级，清空则暂停该队选矿。仍按最低矿区品质和派遣预算筛选。'}),
+    configField('chipMine.gridIds','指定矿区优先顺序','multi',{catalog:'chipMineAreas',ordered:true,wide:true,empty:'选择矿区',
+      when:d=>d.chipMine.fleetIds.some(id=>(d.chipMine.fleetMineQuality[id] ?? 'inherit') === 'inherit'),
+      help:'展开后按矿级和地图位置选矿。上移或下移调整优先顺序，使用「按指定矿区」的舰队按此顺序检查。'}),
     configField('chipMine.fleetModes','逐队采矿策略','fleetChoices',{fleets:'chipMine.fleetIds',wide:true,
-      options:[['inherit','沿用全局'],['empty','只采空位'],['occupy','抢占名单'],['chase','追踪名单']],
-      help:'每支舰队可限制目标类型。抢占和追踪仍需要对应总开关，并遵守矿区、时段、战力、名单和预算。'}),
+      options:[['inherit','沿用全局'],['empty','只采空位'],['occupy','抢占矿位'],['chase','追踪名单']],
+      help:'每支舰队按对应的抢占或追踪开关、矿区、战力、保护名单及预算行动。'}),
     configField('chipMine.fleetReturnModes','逐队撤回策略','fleetChoices',{fleets:'chipMine.fleetIds',wide:true,
       options:[['inherit','沿用全局'],['never','持续采集'],['afterReward','首次产奖后撤回'],['onTarget','发现追踪目标时撤回']],
       help:'撤回需先开启下方撤回开关，并且本舰已产奖。发现目标时才撤回的舰队会保留后续用油、次数和目标，返港后重新核对。'}),
-    configField('chipMine.occupy','允许抢占指定角色的矿位','switch',{help:'默认关闭。按游戏中的完整玩家名称核对，发现同名、身份待确认或属于本盟时跳过。'}),configField('chipMine.attackPlayerNames','允许抢占的玩家名称','names',{help:'每行填写一个游戏内的完整名称。填写名称后按名称名单核对。名称名单为空时沿用原来保存的 ID 名单。'}),configField('chipMine.chase','按玩家名称追踪指定目标','switch',{help:'默认关闭，在所选矿区范围和时段内优先追踪；目标不在可唯一关联快照中时等待，不扩展到其他人。进攻瞬间矿位可能换人；战报对手不匹配则暂停。'}),configField('chipMine.chasePlayerNames','追踪玩家名称优先顺序','names',{help:'每行一个完整名称，按填写顺序追踪。同名或无法核实身份时等待，空名单沿用原来保存的 ID。'}),configField('chipMine.protectedPlayerNames','禁止攻击的玩家名称','names',{help:'每行一个完整名称。该名称的同名玩家均受保护，已有 ID 保护名单也会生效。'}),configField('chipMine.protectedGuildIndices','额外保护阵营编号','names',{help:'本盟始终保护；此处为1至999阵营编号，每行一个。'}),configField('chipMine.attackMinQuality','矿战最低品质','choice',{numeric:true,options:[[4,'紫色'],[5,'橙色']],help:'不对蓝色初等矿主动抢占。'}),configField('chipMine.minPowerPercent','矿战最低战力比例','number',{unit:'%'}),configField('chipMine.dailyAttackLimit','每日矿战尝试上限','number',{help:'0 禁止。还需满足服务器全矿区共用的抢占次数，以及本地派遣和汽油预算。'}),configField('chipMine.perTargetFailureLimit','每日同一对手失败上限','number',{help:'0 禁止进攻；只凭本人和对手身份均匹配的详细战报认定失败。'}),configField('chipMine.perFleetFailureLimit','每日每舰失败上限','number'),configField('chipMine.chaseCheckEverySeconds','追踪时自动检查间隔','number',{unit:'秒'}),configField('chipMine.chaseWindowEnabled','限制追踪执行时段','switch'),configField('chipMine.chaseStartMinute','追踪开始分钟（北京时间）','number'),configField('chipMine.chaseEndMinute','追踪结束分钟（北京时间）','number'),
-    configField('chipMine.attackPlayerIds','指定抢占角色','players',{worldPlayers:true,when:d=>d.chipMine.occupy,help:'当已填写抢占昵称时，原昵称规则继续生效。留空昵称可使用此处的角色 ID 名单。'}),
+    configField('chipMine.occupy','允许抢占矿位','switch',{help:'默认关闭。优先采空位，抢占名单留空时按战力从低到高选敌。确认战败后当日跳过该玩家。'}),
+    configField('chipMine.attackPlayerNames','抢占玩家名称（可选）','names',{help:'每行填写一个游戏内的完整名称。填写名称时按名称匹配，名称留空时使用下方已选角色。'}),
+    configField('chipMine.chase','按玩家名称追踪指定目标','switch',{help:'默认关闭，在所选矿区范围和时段内优先追踪；目标不在可唯一关联快照中时等待，不扩展到其他人。进攻瞬间矿位可能换人；战报对手不匹配则暂停。'}),configField('chipMine.chasePlayerNames','追踪玩家名称优先顺序','names',{help:'每行一个完整名称，按填写顺序追踪。同名或无法核实身份时等待，空名单沿用原来保存的 ID。'}),configField('chipMine.protectedPlayerNames','禁止攻击的玩家名称','names',{help:'每行一个完整名称。该名称的同名玩家均受保护，已有 ID 保护名单也会生效。'}),configField('chipMine.protectedGuildIndices','额外保护阵营编号','names',{help:'本盟始终保护；此处为1至999阵营编号，每行一个。'}),configField('chipMine.attackMinQuality','矿战最低品质','choice',{numeric:true,options:[[4,'紫色'],[5,'橙色']],help:'不对蓝色初等矿主动抢占。'}),configField('chipMine.minPowerPercent','矿战最低战力比例','number',{unit:'%'}),configField('chipMine.dailyAttackLimit','每日矿战尝试上限','number',{help:'0 禁止。还需满足服务器全矿区共用的抢占次数，以及本地派遣和汽油预算。'}),
+    configField('chipMine.perTargetFailureLimit','每日同一对手失败上限','number',{help:'0 禁止矿战。抢占战败后当日跳过原对手。追踪按此上限累计失败。'}),
+    configField('chipMine.perFleetFailureLimit','每日每舰失败上限','number',{help:'达到上限的舰队当日停止矿战，由仍符合条件的舰队接续。'}),
+    configField('chipMine.chaseCheckEverySeconds','追踪时自动检查间隔','number',{unit:'秒'}),configField('chipMine.chaseWindowEnabled','限制追踪执行时段','switch'),configField('chipMine.chaseStartMinute','追踪开始分钟（北京时间）','number'),configField('chipMine.chaseEndMinute','追踪结束分钟（北京时间）','number'),
+    configField('chipMine.attackPlayerIds','指定抢占角色（可选）','players',{worldPlayers:true,when:d=>d.chipMine.occupy,help:'当抢占玩家名称留空时使用此名单。两处都留空会按战力自动选敌。'}),
     configField('chipMine.chasePlayerIds','指定追踪角色','players',{worldPlayers:true,when:d=>d.chipMine.chase,help:'当已填写追踪昵称时，原昵称规则继续生效。留空昵称可按选中 ID 的顺序追踪。'}),
     configField('chipMine.protectedPlayerIds','指定保护角色','players',{worldPlayers:true}),
     configField('chipMine.checkEverySeconds','采矿自动检查间隔','number',{unit:'秒',help:'15至3600，默认600；预览按钮仍实时读取，不改变其他世界任务频率。'}),
@@ -950,6 +967,7 @@ const configGroups = [
   {id:'guild-fort',title:'联盟工事捐料',category:'daily',fields:[
     configField('guildFort.enabled','自动向本盟在建工事捐料','switch',{help:'只捐库存，不开自选包、不购买材料，不创建、拆除或完成工事。'}),
     configField('guildFort.cityRefs','允许捐料城市','multi',{catalog:'cityTargets'}),configField('guildFort.materials','允许捐献材料','multi',{catalog:'materials',help:'必须明确选择；每笔重新核对缺口。'}),
+    configField('guildFort.preferCompletable','优先凑齐一座','switch',{help:'库存扣除保留量后，优先捐给本轮额度内能补齐全部材料、剩余缺口较小的工事。其余按城市原顺序分配。'}),
     configField('guildFort.keepStock','每种材料保留量','number'),configField('guildFort.perRoundLimit','每轮最多捐料','number',{unit:'件'}),configField('guildFort.dailyLimit','每日捐料总上限','number',{unit:'件',help:'0 禁止，游戏记录的已捐材料和未决量都计入。'}),
   ]},
   {id:'mainline-auto',title:'主线推关',category:'daily',fields:[
@@ -1026,18 +1044,18 @@ const configGroups = [
     configField('guildMutualOnce.batchSize','每批发起条数','number',{unit:'条',when:d=>d.guildMutualOnce.publishMode==='batch',help:'上一批已领完或已失效，经核对后才继续发下一批。'}),
     configField('guildMutualOnce.scanSeconds','高频扫描间隔','number',{unit:'秒',help:'手动发起或被动触发后的等待检查间隔。'}),
     configField('guildMutualOnce.timeoutMinutes','高频扫描超时','number',{unit:'分钟',help:'从本次任务启动计时，超时停止扫描并保留已完成和待确认记录。'}),
-    configField('guildMutual.enabled','挂机时持续检查互助','switch',{help:'单次互助运行时，常驻任务等待。两种模式共用每日额度。'}),
+    configField('guildMutual.enabled','挂机时持续检查互助','switch',{help:'单次互助运行时，常驻任务等待。每日求助次数以游戏计数为准。'}),
     configField('guildMutual.automationMode','常驻互助模式','choice',{options:[['single','单一互助'],['mixed','混合互助']],help:'单一与一位指定盟友互赠，沿用上方单次的盟友、物品和数量。混合用于多位盟友按挂机周期互助。'}),
     configField('guildMutual.singleTrigger','单一触发方式','choice',{options:[['active','定时主动'],['passive','被动响应']],when:d=>!guildMutualMixed(d),help:'被动在挂机轮次检测指定盟友的同物品新求助，触发后按上方高频设置运行。'}),
     configField('guildMutual.singleStartMinute','主动发起时间','time',{when:d=>!guildMutualMixed(d)&&d.guildMutual.singleTrigger==='active',help:'按北京时间在设定分钟启动当日互赠。暂停、离线或排队错过后等待次日。'}),
     configField('guildMutual.mutualMode','混合选材策略','choice',{options:[['custom','自定义'],['exchange','刷贡献互助']],when:guildMutualMixed,help:'刷贡献互助按赛季使用橡胶圈、珍珠胸针或灭火器，仍遵守禁止赠送、盟友范围和库存保留。'}),
     configField('guildMutual.giftEnabled','自动赠送','switch',{when:guildMutualMixed,help:'按盟友、物品和库存条件响应求助。'}),
-    configField('guildMutual.target','每日赠送上限','number',{when:guildMutualMixed,unit:'次',help:'0 不赠送。今日已赠和仍占用额度的赠送都计入上限。'}),
+    configField('guildMutual.target','每日赠送上限','number',{when:d=>guildMutualMixed(d)&&!guildMutualUsesShares(d),unit:'次',help:'0 不赠送。今日已赠和仍占用额度的赠送都计入上限。'}),
     configField('guildMutual.allowedItems','允许赠送物品','multi',{catalog:'guildAidMaterials',empty:'未选择，不限可互助物品',when:guildMutualCustom}),
     configField('guildMutual.blockedItems','禁止赠送物品','multi',{when:guildMutualMixed,catalog:'guildAidMaterials',empty:'未选择，无额外禁用物品'}),
     configField('guildMutual.keepStock','赠送后每种库存保留量','number',{when:guildMutualMixed,unit:'件'}),
     configField('guildMutual.mode','赠送对象','choice',{when:guildMutualMixed,options:[['all','本盟成员'],['selected','指定盟友']]}),
-    configField('guildMutual.memberIds','指定盟友','players',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected'}),
+    configField('guildMutual.memberIds','指定盟友','players',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected',help:'选两位及以上时，按游戏每日求助上限均分赠送份额。上限为 20 次时，选两位各 10 次。优先补足赠送进度较少的盟友。'}),
     configField('guildMutual.blockedMemberIds','禁止赠送对象','players',{when:guildMutualMixed,help:'禁止名单优先于指定名单，按完整角色 ID 匹配。'}),
     configField('guildMutual.nameIncludes','昵称包含任一关键词','names',{when:guildMutualMixed,help:'留空不限，关键词匹配忽略大小写。'}),
     configField('guildMutual.nameExcludes','昵称排除关键词','names',{when:guildMutualMixed}),
@@ -1214,7 +1232,7 @@ const configGroups = [
     configField('farm.crops', '种植优先级与备货水位', 'crops', { wide: true, when: d => d.farm.customPlant, help: '从上向下补足所需作物，计入田间预计产量。水位 0 表示不备货。' }),
     configField('farm.speedUp', '加速方式', 'choice', {
       options:[['off','关闭'], ...farmSpeedOptions],
-      help:'需求加速只催熟仍有需求的作物。自动加速可催熟仍在生长的作物。两种方式都遵守加速器保留量和待确认防重。',
+      help:'需求加速按种植或需求优先级补缺，同一优先级先选离成熟最近的地块。库存、成熟待收和本轮催熟的收成足够时停止。自动加速可催熟仍在生长的作物。两种方式都遵守加速器保留量和待确认防重。',
       getChoiceValue:() => configGet('farm.speedUpAll') ? 'all' : configGet('farm.speedUp') ? 'demand' : 'off',
       setChoiceValue:mode => {
         configEditor.draft.farm.speedUpAll = mode === 'all';
@@ -1248,6 +1266,7 @@ const configGroups = [
   ] },
   { id: 'cargo', title: '贸易港口', category: 'base', fields: [
     configField('cargo.enabled', '自动贸易'), configField('cargo.dailyLoadLimit', '每日装货上限', 'number', { unit: '次', help: '本工具每批装货请求计 1 次，收货不计；0 表示不限。北京时间每日零点重置。' }),
+    configField('cargo.lastLoadCompleteOnly', '最后一次装货只装齐套船', 'switch', { help: '设置每日上限后生效。只剩一次时，等一艘船剩余的货格全部可装再提交。' }),
   ] },
   { id: 'events', title: '随机事件', category: 'base', fields: [
     configField('events.otherOption','其他随机事件默认选项','choice',{options:[[1,'第一个选项'],[2,'第二个选项']],numeric:true,help:'海上资源补给仍选建造居民房，居民离开仍选让他离开；其他已知事件按此选项处理，不把选项名称推断为收益高低。'}),
@@ -1256,7 +1275,7 @@ const configGroups = [
   { id: 'pet', title: '海兽自动培育', category: 'base', fields: [
     configField('pet.enabled', '总开关'), configField('pet.claim', '自动领取'), configField('pet.breed', '自动培育'),
     configField('pet.species', '培育种类', 'multi', { catalog: 'petSpecies', empty: '请选择要培育的海兽', when: d => d.pet.breed }),
-    configField('pet.release','自动放生','switch',{help:'确认领取后只处理所选品质的闲置未养成海兽。值守、主线、舰队、跨服积分赛、远征、极限试炼和擂台赛使用的海兽会跳过。游戏客户端本地锁定名单不可读。'}),
+    configField('pet.release','自动放生','switch',{help:'确认领取后只处理所选品质的闲置未养成海兽。已保存阵容引用的海兽、战备室培养目标，以及值守、主线、舰队、积分赛、远征、极限试炼和擂台赛正在使用的海兽均会保留。游戏客户端本地锁定名单不可读。'}),
     configField('pet.releaseQualities','处理品质','multi',{catalog:'petQualities',empty:'未选择，不处理',when:d=>d.pet.release}),
     configField('pet.quality', '培育品质上限', 'choice', { options: [['BLUE', '蓝色'], ['PURPLE', '紫色'], ['ORANGE', '橙色'], ['RED', '红色']], when: d => d.pet.breed, help: '在所选品质及以下，从材料足够的低品质开始尝试。' }),
     configField('pet.universal', '允许消耗万能基因', 'switch', { help: '仅在普通基因不足时，用对应的已有自选基因补足。', when: d => d.pet.breed }),
@@ -1269,6 +1288,10 @@ const configGroups = [
     configField('forge.claimOnly','只领取成品','switch',{help:'启用后领取选定装备厂的已完成批次。续产和自动分解暂停，原来的配方和分解配置会保留。'}),
     configField('forge.decompose','自动分解','switch',{help:'确认领取后扫描全部库存，只处理所选品质的闲置未养成对象。游戏客户端本地锁定名单不可读。'}),
     configField('forge.decomposeQualities','处理品质','multi',{catalog:'equipQualities',empty:'未选择，不处理',when:d=>d.forge.decompose}),
+    configField('forge.keepMinStar','保留星级','choice',{numeric:true,options:[[0,'不按星级保留'],...[1,2,3,4,5].map(n=>[n,n+' 星及以上'])],when:d=>d.forge.decompose,
+      help:'达到所选星级即保留。星级和词条满足任一条件都保留，适用于新领取和库存中的装备。'}),
+    configField('forge.keepMinA','保留词条','choice',{numeric:true,options:[[0,'任意评级'],[1,'至少 1 条 A 及以上'],[2,'至少 2 条 A 及以上'],[3,'至少 3 条 A 及以上']],when:d=>d.forge.decompose,
+      help:'默认保留所有带评级词条的装备。选择条数后，A 和 S 都计数。符合处理品质且两项保留条件均未达到的闲置未养成装备可分解。有待选洗炼结果的装备始终保留。'}),
     configField('forge.recipeIds', '配方优先顺序', 'multi', { catalog: 'forgeRecipes', empty: '请选择锻造配方', help: '按勾选先后依次尝试，使用首个满足赛季、材料和预算的配方。产出装备和星级遵守游戏随机规则。' }),
     configField('forge.universal', '允许万能材料补足', 'switch', { help: '仅补实际不足的对应品质材料，不用来绕过普通材料保留量。' }),
     configField('forge.materialReserve', '普通材料保留量', 'number', { unit: '每种', help: '一次锻造后，每种消耗的普通材料不得低于此值。' }),
@@ -1449,7 +1472,9 @@ const configGroups = [
     configField('schedule.freeRecruit','英雄免费招募'),
     configField('schedule.heroAdRecruit','英雄广告招募','switch',{help:'按今日剩余广告次数执行，遵守全局广告等待授权。'}),
     configField('heroTickets.enabled','使用已有英雄招募券自动招募','switch'),
+    configField('heroTickets.targetTimes','耗券目标','choice',{numeric:true,options:()=>recruitTargetOptions('heroTickets','heroRecruitTiers'),help:'已完成的招募均计入本赛季进度，达到所选档后停止常规耗券。军备招募按军备积分目标执行。'}),
     configField('heroTickets.batchSize','每轮招募方式','choice',{numeric:true,options:ticketRecruitOptions,help:ticketRecruitHelp}),
+    configField('heroTickets.allowSingleTail','允许单抽补尾','switch',{when:d=>d.heroTickets.targetTimes>0&&d.heroTickets.batchSize>1,help:'按目标、余券和日限选批次。可用量不够十连时允许单抽，每次回读后再算。'}),
     configField('heroTickets.keepTickets','保留英雄招募券','number',{unit:'张'}),
     configField('heroTickets.dailyLimit','每日最多消耗','number',{unit:'张',help:'常规耗券招募与军备英雄培养共用额度，包含待确认的预留。0 禁止这两种耗券。'}),
     configField('schedule.ticketRecruit','用招募券补足每日招募','switch',{help:'常规耗券招募关闭时，才按每日任务缺口补足。'}),
@@ -1459,7 +1484,9 @@ const configGroups = [
     configField('schedule.freeAntiqueRecruit','藏品免费招募'),
     configField('schedule.antiqueAdRecruit','藏品广告招募','switch',{help:'按今日剩余广告次数执行，遵守全局广告等待授权。'}),
     configField('antiqueTickets.enabled','使用已有藏品券自动招募','switch'),
+    configField('antiqueTickets.targetTimes','耗券目标','choice',{numeric:true,options:()=>recruitTargetOptions('antiqueTickets','antiqueRecruitTiers'),help:'选择本赛季累计奖励档。已完成的免费、广告和耗券招募均以游戏进度为准，达标即停。'}),
     configField('antiqueTickets.batchSize','每轮招募方式','choice',{numeric:true,options:ticketRecruitOptions,help:ticketRecruitHelp}),
+    configField('antiqueTickets.allowSingleTail','允许单抽补尾','switch',{when:d=>d.antiqueTickets.targetTimes>0&&d.antiqueTickets.batchSize>1,help:'按目标、余券和日限选批次。可用量不够十连时允许单抽，每次回读后再算。'}),
     configField('antiqueTickets.keepTickets','保留藏品券','number',{unit:'张'}),
     configField('antiqueTickets.dailyLimit','每日最多消耗','number',{unit:'张',help:'0 禁止耗券；包含已发但结果未确认的预留。'}),
     configField('schedule.antiqueRecruitRewards','领取藏品累计招募奖励'),
@@ -1472,6 +1499,7 @@ const configGroups = [
     configField('antique.starQualities', '升星品质', 'multi', { catalog: 'antiqueQualities', empty: '未选择，不升星' }),
     configField('antique.targetStar', '升星目标星级', 'number', { unit: '星', help: '0 表示升到当前配置最高星级。' }),
     configField('antique.universal', '允许万能碎片补足升星', 'switch', { help: '只在普通碎片不足时使用；不会用于激活。' }),
+    configField('antique.smallGapFirst', '万能碎片优先补小缺口', 'switch', { when:d=>d.antique.universal, help:'使用同一种万能碎片升星时，先处理所需万能碎片较少的藏品，缺口相同按图鉴顺序。' }),
     configField('antique.master', '自动提升藏品大师等级', 'switch', { help: '消耗藏品大师徽章，并满足下一等级要求的总星级。' }),
     configField('antique.targetMasterLevel', '大师目标等级', 'number', { unit: '级', help: '0 表示升到当前配置最高等级。' }),
     configField('antique.suit', '自动激活/升级套装', 'switch', { help: '普通套装需集齐本套装藏品；红色套装至少激活 2 件。升级消耗金币和对应颜色藏品经验。' }),
@@ -1506,6 +1534,8 @@ const configGroups = [
     configField('dailies.vipRewardScope','VIP 免费礼包范围','choice',{parent:'schedule.vipDailyGift',options:[['current','当前档'],['all','全部已解锁档']],help:'只领取游戏尚未标记为已领取的免费档位。旧账号默认沿用当前档。'}),
     configField('schedule.freeGold','免费点金'),
     configField('schedule.comicDrama','漫剧奖励'),
+    configField('schedule.mail','邮件附件'),
+    configField('dailies.mailAttachmentsOnly','仅领取附件，保留无附件通知未读','switch',{parent:'schedule.mail',help:'逐封核对邮件编号。有待确认的旧邮件时，其他邮件仍可领取。关闭时也处理普通未读邮件。'}),
     configField('schedule.afk','闯关挂机收益','switch',{help:'按领取间隔或收益存满时间领取，已达到等级的奖励同时核对。'}),
     configField('afk.claimIntervalHours','挂机收益领取间隔','number',{unit:'小时',help:'0 表示存满再领。设置小时数后，收益提前存满则按游戏时间先领取。'}),
     configField('schedule.afkUpgrade','自动升级挂机等级','switch',{help:'默认关闭。按主线解锁的挂机等级和现有定位芯片选择 1、5 或 10 级档位。'}),
@@ -2434,20 +2464,8 @@ function configRenderField(spec) {
     control.onchange = () => setValue(spec.numeric ? Number(control.value) : control.value);
     box.append(control);
   } else if (spec.kind === 'aidMaterial') {
-    control = el('select', 'config-select'); control.id = id;
-    const catalog = configEditor.data.catalog[spec.catalog] ?? [];
-    const chosen = configGet(spec.key), groups = new Map();
-    control.add(new Option(catalog.length ? '选择一种互助物品' : '互助物品未同步', ''));
-    for (const {value, label, group} of catalog) {
-      if (!groups.has(group)) {
-        const options = el('optgroup'); options.label = group;
-        groups.set(group, options); control.append(options);
-      }
-      groups.get(group).append(new Option(label, value));
-    }
-    if (chosen && !catalog.some(item => item.value === chosen)) control.add(new Option(chosen + '（当前不可选）', chosen));
-    control.value = chosen;
-    control.onchange = () => configSet(spec.key, control.value);
+    const empty = configEditor.data.catalog[spec.catalog]?.length ? '选择一种互助物品' : '互助物品未同步';
+    control = configMultiselect({ ...spec, single:true, empty }, id);
     box.append(control);
   } else if (spec.kind === 'expeditionLineups') {
     control = el('div','config-fleet-choices'); control.id = id;
@@ -2699,7 +2717,7 @@ function configRenderUsage() {
   const entries = building ? notes.flatMap(note=>String(note??'').split('；')) : notes;
   const mineReason = usePreview ? preview.chipMine?.reason : '';
   const mineNotes = usePreview && preview.chipMine ? preview.notes ?? [] : [];
-  const reasons=[...new Set([mineReason,...mineNotes,...entries.filter(n=>/不足|已达|已用完|未开启|未开放|未同步|待确认|待核实|不能|不允许|不在|尚未|禁用|禁止|关闭|暂停|缺少|缺料|等待|失败|受限/.test(n)
+  const reasons=[...new Set([...(usePreview ? preview.blockers??[] : []),mineReason,...mineNotes,...entries.filter(n=>/不足|已达|已用完|未开启|未开放|未同步|待确认|待核实|不能|不允许|不在|尚未|禁用|禁止|关闭|暂停|缺少|缺料|等待|失败|受限|已按需求优先级预留/.test(n)
     || building && /需要人口|人口超过|已有施工任务|缺.*×/.test(n) || military && /舰队预留给/.test(n))].filter(Boolean))];
   const more = reasons.length > 3 ? (building?'；另有 '+(reasons.length-3)+' 项':'；其余见下方条件') : '';
   const previewCount=arena?' · 本次可排 '+(preview.moduleActions?.length??0)+' 项（仅预览）':usePreview?'；本次'+(preview.viewOnly?'只读查看':preview.actions.length+'项待执行（仅预览）'):'';
@@ -2877,9 +2895,13 @@ function focusConfigSearch(input) {
   if (!window.matchMedia?.('(any-pointer: coarse)').matches) input.focus({ preventScroll:true });
 }
 
-function configPlayerPowerLabel(power) {
-  const count = Number.isSafeInteger(power) && power >= 0 ? power
+function configPlayerPower(power) {
+  return Number.isSafeInteger(power) && power >= 0 ? BigInt(power)
     : typeof power === 'string' && /^\d{1,20}$/.test(power) ? BigInt(power) : null;
+}
+
+function configPlayerPowerLabel(power) {
+  const count = configPlayerPower(power);
   return count === null ? '战力待同步' : '战力 ' + count.toLocaleString('zh-CN');
 }
 
@@ -2924,6 +2946,12 @@ function configPlayerPicker(spec, id) {
     const checkingAllies = !world && (configEditor.playerRequest || configEditor.playerError);
     const matches = (checkingAllies ? [] : currentList()?.members ?? [])
       .filter(member => [member.name,member.id,...(member.aliases??[])].join(' ').toLocaleLowerCase().includes(query));
+    if (!world) matches.sort((a, b) => {
+      const left = configPlayerPower(a.power) ?? -1n;
+      const right = configPlayerPower(b.power) ?? -1n;
+      if (left === right) return 0;
+      return left > right ? -1 : 1;
+    });
     for (const member of matches) {
       const option = el('label', 'config-option'); const check = el('input'); check.type = spec.single ? 'radio' : 'checkbox';
       if (spec.single) check.name = id;
@@ -3038,29 +3066,42 @@ function configMultiselect(spec, id) {
   const search = el('input', 'config-input'); search.type = 'search'; search.placeholder = '搜索' + spec.label; search.setAttribute('aria-label', '搜索' + spec.label);
   const list = el('div', 'config-option-list'); const foot = el('div', 'config-select-foot');
   const count = el('span'); let limit = 120;
+  const selectedValues = () => spec.single ? [configGet(spec.key)].filter(Boolean) : configGet(spec.key);
+  const chooseSingle = value => {
+    if (configGet(spec.key) !== value) configSet(spec.key, value);
+    paintSummary();
+    root.open = false;
+    summary.focus();
+  };
   const orderBox = spec.ordered ? el('div') : null;
   const more = configButton('显示更多选项', () => { limit += 120; paintList(); });
   const heroPicker = spec.catalog === 'heroes';
   const petPicker = spec.catalog === 'ownedPetLevels';
   const rosterPicker = heroPicker || petPicker;
+  const minePicker = spec.catalog === 'chipMineAreas';
+  const livePicker = rosterPicker || minePicker;
   const account = current;
-  let ownedHeroes = null, rosterStatus = '';
+  let liveOptions = null, optionsStatus = '', optionsRequest;
   const status = el('p', 'config-help');
   status.hidden = true;
   status.setAttribute('role', 'status');
   const all = () => {
     const catalog = configEditor.data.catalog[spec.catalog] ?? [];
-    const options = [...(rosterPicker ? ownedHeroes ?? [] : catalog)];
-    for (const value of configGet(spec.key)) {
+    const options = [...(livePicker ? liveOptions ?? [] : catalog)];
+    for (const value of selectedValues()) {
       if (options.some(item => item.value === value)) continue;
-      const label = catalog.find(item => item.value === value)?.label ?? value;
-      const suffix = rosterPicker ? (ownedHeroes ? '（未拥有）' : '') : '（当前配置中未找到）';
+      const label = catalog.find(item => item.value === value)?.label ?? (minePicker ? '原矿区 ' + value : value);
+      const suffix = minePicker ? '（位置待同步）' : rosterPicker ? (liveOptions ? '（未拥有）' : '') : spec.single ? '（当前不可选）' : '（当前配置中未找到）';
       options.unshift({ value, label: label + suffix });
     }
     return options;
   };
   function paintSummary() {
-    const values = configGet(spec.key), options = all();
+    const values = selectedValues(), options = all();
+    if (minePicker && !liveOptions && values.length) {
+      summary.textContent = '已选 ' + values.length + ' 个矿区';
+      return;
+    }
     const names = values.map(value => options.find(item => item.value === value)?.label || value);
     summary.textContent = names.length ? names.slice(0, 2).join('、') + (names.length > 2 ? ' 等 ' + names.length + ' 项' : '') : spec.empty || '请选择';
   }
@@ -3075,43 +3116,53 @@ function configMultiselect(spec, id) {
     const oldScroll = list.scrollTop; clear(list);
     const query = search.value.trim().toLocaleLowerCase();
     const matches = all().filter(item => [item.label, item.value, item.group].join(' ').toLocaleLowerCase().includes(query));
-    const selected = new Set(configGet(spec.key));
+    const selected = new Set(selectedValues());
     let group;
     for (const item of matches.slice(0, limit)) {
       if (item.group && item.group !== group) list.append(el('p', 'config-option-category', item.group));
       group = item.group;
-      const label = el('label', 'config-option'); const input = el('input'); input.type = 'checkbox'; input.checked = selected.has(item.value);
-      input.onchange = () => {
-        const values = configGet(spec.key);
-        configSet(spec.key, input.checked ? [...values, item.value] : values.filter(value => value !== item.value));
-        paintOrder();
-        paintSummary(); count.textContent = '已选 ' + configGet(spec.key).length + ' 项 · 匹配 ' + matches.length + ' 项';
-      };
+      const label = el('label', 'config-option'); const input = el('input'); input.checked = selected.has(item.value);
+      if (spec.single) {
+        input.type = 'radio'; input.name = id; input.value = item.value;
+        input.onclick = () => chooseSingle(item.value);
+      } else {
+        input.type = 'checkbox';
+        input.onchange = () => {
+        const values = selectedValues();
+          configSet(spec.key, input.checked ? [...values, item.value] : values.filter(value => value !== item.value));
+          paintOrder();
+          paintSummary(); count.textContent = '已选 ' + selectedValues().length + ' 项 · 匹配 ' + matches.length + ' 项';
+        };
+      }
       label.append(input, el('span', '', item.label)); list.append(label);
     }
-    if (!matches.length && !rosterStatus) list.append(el('p', 'config-help',
+    if (!matches.length && !optionsStatus) list.append(el('p', 'config-help',
       rosterPicker && !query ? '当前角色暂无' + (heroPicker ? '英雄' : '海兽') : '没有匹配项，试试其他名称。'));
     count.textContent = '已选 ' + selected.size + ' 项 · 匹配 ' + matches.length + ' 项';
     more.hidden = matches.length <= limit; list.scrollTop = oldScroll;
   }
-  async function refreshHeroes() {
-    const kind = heroPicker ? '英雄' : '海兽';
-    rosterStatus = '正在读取已拥有' + kind + '…';
+  async function refreshOptions() {
+    if (optionsRequest) return;
+    optionsRequest = true;
+    const kind = heroPicker ? '英雄' : petPicker ? '海兽' : '矿区';
+    optionsStatus = '正在读取' + (rosterPicker ? '已拥有' : '') + kind + '…';
     status.hidden = false;
-    status.textContent = rosterStatus;
+    status.textContent = optionsStatus;
     paintList();
     try {
-      const options = heroPicker ? await configOwnedHeroes(account) : (await call('/api/world/pet-level-roster')).pets;
+      const data = heroPicker ? { options:await configOwnedHeroes(account) }
+        : petPicker ? { options:(await call('/api/world/pet-level-roster')).pets }
+          : await call('/api/world/chip-mine?view=choices', {}, {quiet:true});
       if (!root.isConnected || account !== current) return;
-      ownedHeroes = options;
-      rosterStatus = '';
+      liveOptions = data.options;
+      optionsStatus = data.reason || '';
     } catch {
       if (!root.isConnected || account !== current) return;
-      ownedHeroes = null;
-      rosterStatus = kind + '名单未同步，连接账号后重新打开。';
-    }
-    status.textContent = rosterStatus;
-    status.hidden = !rosterStatus;
+      liveOptions = null;
+      optionsStatus = kind + '名单未同步，连接账号后重新打开。';
+    } finally { optionsRequest = false; }
+    status.textContent = optionsStatus;
+    status.hidden = !optionsStatus;
     paintOrder();
     paintSummary();
     paintList();
@@ -3119,16 +3170,20 @@ function configMultiselect(spec, id) {
   search.oninput = () => { limit = 120; paintList(); };
   root.ontoggle = () => {
     if (root.open) {
-      if (rosterPicker) void refreshHeroes();
+      if (spec.single) search.value = '';
+      if (livePicker) void refreshOptions();
       else paintList();
       focusConfigSearch(search);
     }
   };
   root.onkeydown = event => { if (event.key === 'Escape') { root.open = false; summary.focus(); event.stopPropagation(); } };
-  foot.append(count, configButton('清空选择', () => { configSet(spec.key, []); paintSummary(); paintOrder(); paintList(); }));
+  foot.append(count, configButton('清空选择', () => {
+    if (spec.single) chooseSingle('');
+    else { configSet(spec.key, []); paintSummary(); paintOrder(); paintList(); }
+  }));
   if (orderBox) { panel.append(orderBox); paintOrder(); }
   panel.append(search);
-  if (heroPicker) panel.append(status);
+  if (heroPicker || minePicker) panel.append(status);
   panel.append(list, more, foot); root.append(panel); paintSummary(); return root;
 }
 
@@ -4063,6 +4118,11 @@ async function configPreview() {
     }else{
       const controls=runtime.controls.filter(c=>selected.controlKeys.includes(c.key));
       data={groupRows:controls,fields:selected.fields,scopeLabel:selected.title,checkedAt:new Date().toISOString(),usage:configEditor.data.usage,viewOnly:true,actions:[],notes:[]};
+      if(selected.id==='hero-recruit'||selected.id==='antique-recruit'){
+        const category=selected.id==='hero-recruit'?'heroTickets':'antiqueTickets';
+        const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category})});
+        data={...data,...plan,moduleActions:plan.actions,moduleNotes:plan.notes,viewOnly:false};
+      }
       if (selected.id==='daily-weekly') {
         const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'weekRotation'})});
         const open=plan.weekRotation.filter(row=>row.status==='进行中').length;
@@ -4082,6 +4142,7 @@ async function configPreview() {
           data.notes = [...new Set([...(plan.factoryPetFeedBlockers ?? []), ...(plan.factorySpeedBlockers ?? []), ...data.notes])];
         }
         if (selected.id === 'gather') data.moduleNotes = plan.gatherNotes;
+          if (selected.id === 'cargo') data.moduleNotes = data.notes = plan.cargoNotes ?? [];
         if (['building','factory','farm'].includes(selected.id)) {
           if (selected.id === 'farm') data.notes = plan.farmSpeedBlockers ?? [];
           data.moduleNotes = [...data.notes, ...(plan.notes ?? []).filter(note => note.startsWith('已禁止自动领取，产物留在建筑内'))];
@@ -4208,7 +4269,7 @@ async function configPreview() {
       const league = data.league, show = value => value == null ? '待同步' : typeof value === 'number' ? fmt(value) : value;
       const order = league.order;
       if (order?.order) {
-        root.append(el('p','config-help',(order.aboveCap?'超线争平队序 ':'推荐队序 ')+order.order.join(' → ')+' · 预计 '+order.wins+'/'+order.order.length+' 路占优'+
+        root.append(el('p','config-help',(order.aboveCap?'超线争平队序 ':order.fixedOrder?'当前出战队序 ':'推荐队序 ')+order.order.join(' → ')+' · 预计 '+order.wins+'/'+order.order.length+' 路占优'+
           (order.name?' · '+order.name:'')+' · 已比较 '+order.compared+'/'+order.total+' 位对手'),
           table(['对局','我方','对手'], order.order.map((index, slot)=>[
             '第 '+(slot+1)+' 路', '第 '+index+' 队 · '+show(order.own[index-1]), show(order.rival[slot]),

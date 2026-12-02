@@ -390,7 +390,7 @@ function paintMapFleets(fleets) {
   const name=f.name.replace('远征舰队 ','舰队').replace(' 队',''),button=el('button','inline-link',name);
   button.type='button';button.setAttribute('aria-label','定位'+name);button.onclick=()=>locateOwnFleet(f);
   const number=value=>Number.isSafeInteger(value)?String(value):'未同步';
-  const journey=el('div','world-map-fleet-journey');journey.append(el('span','',f.journey?f.journey.from+' → '+f.journey.to:'—'));
+  const journey=el('div','world-map-fleet-journey');journey.append(el('span','',f.journey?f.journey.from+' → '+f.journey.to:f.location||'—'));
   if(f.journey||f.arriveAt||f.state.includes('维修')){
    const price=component('ui-speed-up-icon');
    price.title='手动加速';

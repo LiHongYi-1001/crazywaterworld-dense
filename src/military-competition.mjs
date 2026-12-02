@@ -1,6 +1,6 @@
 import { clock, dayOf, natural, positive, read, table } from './activity-actions.mjs';
 import { AutomationSkip, archivedFactorySpeedUpBlockReason, createActionGuard, exactAutomationId, factorySpeedUpBlockReason, farmSpeedUpBlockReason, needsCargoDemand, pendingBaseMaterialSpends } from './automation-policy.mjs';
-import { rankWindow, militaryScoreTiers } from './seasonal-activities.mjs';
+import { rankWindow, militaryScoreProgress } from './seasonal-activities.mjs';
 import { surveyWorld, planWorld, runWorldRound } from './world.mjs';
 import { baseDemands, planBaseAutomation, runBaseAutomation, surveyBaseAutomation } from './base-automation.mjs';
 import { readEquipmentForge, planEquipmentForge, readForgePlanRecords, runEquipmentForge } from './equipment-forge.mjs';
@@ -58,12 +58,9 @@ async function readMilitaryState(client, protocol, config, player, settings) {
     return { ...state, reason:'本场主题或结算时间待同步' };
   const kind = themes[raw.subjectId];
   const name = table(config, 'CrossRankSubjectCfg').find(row => row.subjectId === raw.subjectId)?.name;
-  const actor = exactAutomationId(player.playerId);
-  const own = actor && Array.isArray(raw.rankList) ? raw.rankList.filter(row => exactAutomationId(row.playerId) === actor) : [];
-  const tiers = militaryScoreTiers(config, raw.subjectId, raw.roomLevel).map(row => row.needScore);
+  const progress = militaryScoreProgress(config, raw, player, settings.military?.[kind + 'Score']);
   Object.assign(state, { kind, subject:raw.subjectId, name, endTime:raw.settleTime, roomLevel:raw.roomLevel,
-    score:own.length === 1 && natural(own[0].score) ? own[0].score : null, tiers,
-    target:kind ? settings.military?.[kind + 'Score'] || tiers.at(-1) || null : null });
+    ...progress, target:kind ? progress.target : null });
   if (state.day !== dayOf(clock(client)) || clock(client) >= state.endTime) state.reason = '本场竞赛已结算，等待下一场';
   else if (!kind || !name) state.reason = '当前军备主题待同步';
   else if (!militaryScoringEnabled(settings)) state.reason = '军备竞赛自动计分未开启';

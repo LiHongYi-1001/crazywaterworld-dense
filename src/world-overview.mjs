@@ -177,12 +177,26 @@ export async function readWorldOverview(client,config,player,settings,ledger,{ma
   const ship=(treasure?.treasure??[]).find(t=>String(t.uid)===String(raw?.treasureLootUid));
   const city=cityCfg.find(c=>c.id===(raw?.state===2?raw.targetCityId:raw?.cityId));
   const targetCity=raw?.state===2?raw.targetCityId:raw?.cityId;
+  const mining = raw?.chipWar?.rewardTs > 0;
   // 城战排队/战斗回包可只给cityId而省略格子；行军阶段仍核对实际目标格。
-  const cityWar=!homeIdle&&!heldTask&&(kind==='cityDispatch'||(!raw?.treasureLootUid&&targetCity>0&&declarations.some(d=>d.cityId===targetCity)&&([3,5].includes(raw?.state)||raw?.state===2&&grid===map?.cityInfo?.[targetCity]?.gridIdx)));
+  const cityWar=!homeIdle&&!heldTask&&!mining&&!raw?.treasureLootUid&&(kind==='cityDispatch'||(targetCity>0&&declarations.some(d=>d.cityId===targetCity)&&([3,5].includes(raw?.state)||raw?.state===2&&grid===map?.cityInfo?.[targetCity]?.gridIdx)));
+  if (!homeIdle && [1,3,5].includes(raw?.state)) {
+   const hasGrid = Number.isSafeInteger(grid) && grid > 0;
+   const atCity = city && (!hasGrid || map?.cityInfo?.[city.id]?.gridIdx === grid) ? city.name : null;
+   const mineName = hasGrid && mineGrids.get(grid) === 1 ? mineNames.get(mines.find(m => m.gridId === grid).color) : null;
+   if (raw.treasureLootUid > 0) f.location = ship ? treasureName(ship) : '货轮位置待同步';
+   else if (mining) f.location = mineName || (hasGrid ? '硅矿 · 格子 ' + grid : '硅矿位置待同步');
+   else if (atCity) f.location = atCity;
+   else if (hasGrid) {
+    const places = new Set(points.filter(p => p.grid === grid && !['fleets','traffic','fields'].includes(p.layer)).map(p => p.name));
+    if (mineName) places.add(mineName);
+    f.location = places.size === 1 ? [...places][0] : '格子 ' + grid;
+   } else f.location = '位置待同步';
+  }
   f.task=homeIdle?'空闲':raw?.state===4?'维修':raw?.treasureLootUid?'万吨/货轮':heldTask|| (cityWar?'城战':({'radar':'情报','pirates':'海盗目标','boss':'世界Boss'})[target?.layer]||(raw?.chipWar?.rewardTs?'芯片争夺':raw?.state===1?'驻守':raw?.state===2&&raw?.targetCityId>0?'城市行军':'未同步'));
-  f.target=homeIdle?'—':ship?treasureName(ship):target?.name||city?.name||(grid>0?'目标格 '+grid:'未同步');
+  f.target=homeIdle?'—':f.location||(ship?treasureName(ship):target?.name||city?.name||(grid>0?'目标格 '+grid:'未同步'));
   if(cityWar)f.state='城战 · '+f.state;
-  if(target)f.detail+=' · 目标 '+target.name;
+  if(f.location||target)f.detail+=' · 目标 '+(f.location||target.name);
   const point=points.find(p=>p.key==='fleet-'+f.id);if(point){point.detail+=' · 当前任务 '+f.task+' · 当前目标 '+f.target;point.fleetInfo={state:f.state,dispatchNote:f.dispatchNote,durability:f.durability,maxDura:f.maxDura,task:f.task,journey:f.journey};}
  }
  const seen=new Set((own?.fleets??[]).map(f=>exactAutomationId(f.owner?.playerId||player.playerId)+':'+f.buildingId));

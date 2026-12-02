@@ -108,8 +108,8 @@ export const ACTIONS = {
     request: 'QuickGotReadEmailRequest',
     response: null,
     mutate: true,
-    desc: '分页检查邮件并回读确认附件领取',
-    body: () => ({ all: true }),
+    desc: '分页检查邮箱，按邮件编号领取并回读确认',
+    body: () => ({}),
   },
   // index 是 repeated int32，传单个数字会被编码成空数组，所以这里统一收成数组，
   // 命令行写 "1" 或 "1,2,3,4" 都行。
@@ -286,7 +286,7 @@ export async function runAction(client, protocol, id, params = {}, { allowMutate
   if (!protocol[action.request]) throw new Error(`protocol has no type ${action.request}`);
 
   if (id === 'emailQuickGet') {
-    const result = await claimMail(client, { timeout });
+    const result = await claimMail(client, { timeout, source:'手动' });
     if (result.ok === false || (result.skipped && result.status !== 'empty')) throw new Error(result.error ?? result.reason);
     return { id, sent: result.sent ? action.request : null, response: null, body: result };
   }

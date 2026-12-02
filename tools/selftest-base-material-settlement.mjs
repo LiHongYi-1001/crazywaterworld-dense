@@ -105,12 +105,24 @@ function fixture() {
     return serviceCargo(client, config, { player, ledger: book, enabled, getSettings: () => settings, dryRun,
       beforeAction: guard.before, afterAction: guard.after, log: (text, info) => notes.push({ text, ...info }) });
   }
-  return { player, settings, client, state, stock, writes, reads, notes, farm, museum, cargo, sow, dispatch,
+  return { player, settings, client, state, stock, writes, reads, notes, farm, museum, cargo, sow, dispatch, ledger,
     pending: () => pendingBaseMaterialSpends(ledger(), player) };
 }
 
 let passed = 0;
 const test = async (name, fn) => { await fn(); passed++; console.log('通过：' + name); };
+await test('博物馆独立于两种订单挂机核验旧期预留，取得新期证据后正常派遣',async()=>{
+  const f=fixture(),book=f.ledger(),end=now()-60,start=end-86400;
+  f.settings.heroRaidAuto.enabled=false;f.settings.weekMerchant.enabled=false;
+  const scope='hero-raid-auto:'+f.player.worldId+':'+f.player.playerId+':1001:'+start,key=scope+':unanswered';
+  book.reserve({},{},{},{uniqueKey:key,details:{...f.player,scope,kind:'activityOrderSpend',materials:['木板'],
+    expected:{kind:'order',raidId:1001,start,end,target:1,costs:[{id:'木板',num:5}]}}});
+  await f.museum();assert.equal(f.writes.length,0);
+  f.client.heroRaids=[{raidId:1001,startTime:end+1,finishTime:now()+3600}];
+  await f.museum();
+  assert.deepEqual(f.writes.map(row=>row.name),['MuseumStartExploreRequest']);
+  const old=book.keyRecord(key);assert.equal(old.confirmed,false);assert.equal(old.details.orderHoldReleased,true);
+});
 await test('播种等 OkResponse 并按地块和随后库存确认，补货后余额持平也能结算', async () => {
   const f = fixture();
   assert.equal((await f.farm())[0].status, 'confirmed');

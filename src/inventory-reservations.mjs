@@ -163,7 +163,7 @@ export async function readInventoryReservations(client, config, settings, player
   if (survey.orderCheckError) throw Error(survey.orderCheckError);
   if(!higher.length)return {survey,reservations:createInventoryReservations(survey,settings,{config,usage:ledger?.snapshot()})};
   const readSettings={...settings,factory:{...settings.factory,demandFirst:true,demandPriority:higher}};
-  const extra=await surveyBaseAutomation(client,protocol,config,player,readSettings,survey,{ledger,demandsOnly:source==='refugee'});
+  const extra=await surveyBaseAutomation(client,protocol,config,player,readSettings,survey,{ledger,demandsOnly:source==='refugee'||source==='heroRaid'});
   if (!extra.demandKnown) throw Error('高优需求尚未完整同步，请稍后重新核对预留');
   const extraDemand=baseDemands(extra,config,readSettings);
   const reservations=createInventoryReservations(survey,settings,{config,extraDemand,usage:ledger?.snapshot()});

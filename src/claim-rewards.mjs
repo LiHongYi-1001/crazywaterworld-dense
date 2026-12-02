@@ -118,7 +118,9 @@ export async function claimRewards(client, protocol, config, onResult, enabled =
   if (['dailyRewards', 'chests', 'gift'].some(ready)) await group('日常与赠礼', () => claimDailies(client, protocol, { config, enabled, scheduler, settings,
     onStep: (entry) => report(entry.note || entry.title, entry.ok, entry.error) }));
   if (ready('mail')) await group('邮件', async () => {
-    const entry = await claimMail(client, { enabled: () => enabled('mail'),source });
+    const attachmentsOnly = getSettings()?.dailies?.mailAttachmentsOnly;
+    const entry = await claimMail(client, { attachmentsOnly,source,
+      enabled: () => enabled('mail') && getSettings()?.dailies?.mailAttachmentsOnly === attachmentsOnly });
     if (entry.status === 'empty') {
       scheduler?.observe?.('mail', entry.reason);
       if (scheduler) scheduler.defer('mail', scheduler.now() + 180);

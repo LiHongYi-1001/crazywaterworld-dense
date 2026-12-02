@@ -185,6 +185,7 @@ export function iconCoverage() {
     probe('道具', rows('ItemCfg').map((row) => row.id), itemIcon),
     probe('资源', rows('ResourceCfg').map((row) => row.id), resourceIcon),
     probe('装备', rows('EquipCfg').map((row) => row.id), equipIcon),
+    probe('徽章', rows('HeroBadgeCfg').map((row) => row.icon), iconEntry),
     probe('英雄头像', rows('HeroCfg').map((row) => row.id), heroIcon),
     probe('建筑', rows('BuildingCfg').map((row) => row.buildingType), buildingIcon),
     probe('工人', rows('WorkerBaseCfg').map((row) => row.id), workerIcon),

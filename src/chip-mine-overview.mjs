@@ -3,6 +3,7 @@ import { exactAutomationId } from './automation-policy.mjs';
 import { mineOpeningReason, readOwnMineSlots } from './world-extras.mjs';
 import { worldGuildNames } from './world-guild-names.mjs';
 import { mineSlotReservations, sailingToMine, validateMineSlots } from './chip-mine-slots.mjs';
+import { loadMapAsset } from './world.mjs';
 
 const exactPower = value => value === 0 || value === '0' ? '0' : exactAutomationId(value);
 const validPair = (used, max) => natural(used) && natural(max);
@@ -11,6 +12,34 @@ const knownQuantity = value => natural(value) ? value : null;
 function rewardStatus(value, time) {
   if (!validPair(value?.myRewardTimes, value?.maxRewardTimes) || !positive(value?.rewardResetTime) || value.rewardResetTime <= time) return null;
   return { used:value.myRewardTimes, max:value.maxRewardTimes, resetAt:value.rewardResetTime };
+}
+
+export async function readChipMineChoices(client, config, player, { mapLoader = loadMapAsset } = {}) {
+  const reason = mineOpeningReason(config, player, clock(client));
+  if (reason) return { options:[], reason };
+  const scenario = player.scenarioId || 1;
+  const [data, map] = await Promise.all([
+    read(client, 'ChipMineList'), mapLoader(scenario, config?.resources).catch(() => null),
+  ]);
+  if (!Array.isArray(data?.chipMines)) throw Error('矿区列表未同步');
+  const kinds = new Map(table(config, 'ChipMineCfg').map(row => [row.qualityIndex,row.name]));
+  const cities = new Map(table(config, scenario + '_CityCfg').map(row => [row.id,row.name]));
+  const counts = new Map(), labels = new Map();
+  for (const mine of data.chipMines) counts.set(mine?.gridId, (counts.get(mine?.gridId) ?? 0) + 1);
+  const choices = [];
+  for (const mine of data.chipMines) {
+    const grid = mine?.gridId, name = kinds.get(mine?.color);
+    if (!positive(grid) || counts.get(grid) !== 1 || typeof name !== 'string' || !name.trim()) continue;
+    const mapped = positive(map?.width) && positive(map.height) && grid < map.width * map.height;
+    const region = mapped ? cities.get(map.cityAt?.(grid)) : null;
+    const coordinate = mapped ? `坐标 ${grid % map.width + 1}, ${Math.floor(grid / map.width) + 1}` : '';
+    const label = name + ' · ' + (region || coordinate || '位置待同步');
+    labels.set(label, (labels.get(label) ?? 0) + 1);
+    choices.push({grid,quality:mine.color,label,coordinate});
+  }
+  const options = choices.sort((a,b) => a.quality-b.quality || a.grid-b.grid)
+    .map(({grid,label,coordinate}) => ({value:String(grid),label:labels.get(label) > 1 ? label + ' · ' + (coordinate || '矿区 ' + grid) : label}));
+  return { options, reason:options.length ? '' : data.chipMines.length ? '矿区位置待同步' : '当前没有已开放的硅矿' };
 }
 
 export async function readChipMineOverview(client, config, player, current = () => true, ledger) {

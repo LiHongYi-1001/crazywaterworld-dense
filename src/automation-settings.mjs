@@ -11,6 +11,7 @@ import { sqliteMerchantJournal } from './business-ledger-store.mjs';
 import { isSQLiteUsageMarker, openSQLiteUsageStorage, sqliteLedgerPath, verifyLegacyUsageAuthority } from './usage-ledger-sqlite.mjs';
 import { sqliteWriterRegistered, writeSQLiteSync } from './sqlite-writers.mjs';
 import { activityAutomationDefaults } from './activity-automation.mjs';
+import { checkOrderSpendConflict } from './order-material-spends.mjs';
 import { DEFAULT_APPOINTMENT_PRIORITIES, normalizeAppointmentPriorities } from './appointment-priorities.mjs';
 import { expeditionFormations, validateLineupSettings } from './saved-lineups.mjs';
 import { normalizeCityWarAssignment } from './city-war-assignment.mjs';
@@ -18,7 +19,7 @@ import { expeditionBuffName, expeditionRaidName, guildAidMaterialOptions, RESOUR
 import { DEFAULT_UNAVAILABLE_CHECK_MINUTES } from './reward-schedule.mjs';
 import { MILITARY_TOPICS, militaryOptionKey, militaryTopicFields } from './military-settings.mjs';
 import { scheduledShops } from './shop-types.mjs';
-import { ticketRecruitSizes } from './ticket-recruitment.mjs';
+import { recruitRewardTiers, ticketRecruitSizes } from './ticket-recruitment.mjs';
 
 // 设置与登录凭据分开保存。导出只包含设置，不包含账号、凭据或用量账本。
 export const dataDirectory = () => process.env.CW_DATA_DIR ? path.resolve(process.env.CW_DATA_DIR) : path.resolve(import.meta.dirname, '../data');
@@ -28,7 +29,7 @@ export const SETTINGS_FORMAT = 'crazywaterword-automation';
 const RELATED_SETTINGS_FORMAT = 'crazywaterworld-automation';
 export const DEMAND_SOURCES = [
   ['cargo', '贸易港口 / 货船'], ['guildRecruit', '联盟募兵'], ['museum', '博物馆探宝'],
-  ['guildShip', '联盟商船'], ['heroRaid', '红卡订单'], ['resident', '居民订单'],
+  ['guildShip', '联盟商船'], ['heroRaid', '超凡英雄订单'], ['resident', '居民订单'],
   ['merchant', '不差钱商人'], ['building', '建筑建造 / 升级'], ['refugee', '救援难民'],
   ['petAdvance', '海兽进阶'], ['petFeed', '海兽喂养'], ['factory', '工厂补料'],
 ];
@@ -61,7 +62,7 @@ export const DEFAULT_SETTINGS = {
   farm: { enabled: false, harvest: true, autoPlant: true, customPlant: false, crops: [], speedUp: false, speedUpAll: false },
   gather: { enabled: true, fishing: false, fishBook: false, floaters: false, antiqueFloaters: false, continueWhenFull: false, diving: false, keyOpen: false, keyOpenPerRound: 1, salvage: false, upgradeFishing: false, upgradeDiving: false, upgradeSalvage: false, targetLevel: 2, fishingGoldReserve: 10000 },
   resident: { enabled: true, skipCrops: false, skipCropIngredients: false, skipProduction: false, blockedMaterials: [], minExp: 0, minGold: 0, dailyCap: 0, rewards: true, reroll: false },
-  cargo: { enabled: false, dailyLoadLimit: 0 },
+  cargo: { enabled: false, dailyLoadLimit: 0, lastLoadCompleteOnly: false },
   events: { enabled: false, otherOption: 1 },
   // pet.advance 保留旧配置读入兼容，自动进阶由 petRoom 控制。
   pet: { release: false, releaseQualities: [], enabled: false, claim: true, breed: false, species: [], quality: 'BLUE', universal: false, dailyLimit: 0, feed: false, advance: false },
@@ -74,7 +75,7 @@ export const DEFAULT_SETTINGS = {
   gold: { enabled: false, times: 3 },
   ads: { noPrivilege: false, waitSeconds: 15 },
   heroes: { enabled: true, level: true, star: true, skill: true, heroIds: [], universal: true, keepExp: 0, targetLevel: 0, targetStar: 0, levelOrder:'current' },
-  dailies: { enabled: true, claimTasks: true, claimDailyChest: true, claimWeeklyChest: true, claimGift: true, vipRewardScope: 'current', arenaMode: 'daily', arenaTarget: 'weakest', arenaMaxPowerPercent: 0, arenaKeepTickets: 0, arenaDailyLimit: -1, arenaSweepLower:false,arenaSweepLimit:0,arenaFastClimb:false },
+  dailies: { enabled: true, mailAttachmentsOnly: false, claimTasks: true, claimDailyChest: true, claimWeeklyChest: true, claimGift: true, vipRewardScope: 'current', arenaMode: 'daily', arenaTarget: 'weakest', arenaMaxPowerPercent: 0, arenaKeepTickets: 0, arenaDailyLimit: -1, arenaSweepLower:false,arenaSweepLimit:0,arenaFastClimb:false },
   tasks: { main: true, branch: true, achievements: true },
   // 旧版试炼费用字段用于配置兼容，执行时依据次数与账号钻石规则。
   trials: { paid: false, ads: false, raidIds: ['1','2','3'], paidPerRaidLimit: 1, dailyDiamondBudget: 450, maxSingleCost: 50 },
@@ -97,14 +98,14 @@ export const DEFAULT_SETTINGS = {
     returnSpeedUp: false, returnTargetSeconds: 60, fleetSpeedLimits: {},
     repairBelowPercent: 80, petrolReserve: 0, maxRepairCost: 15000, dailyPetrolLimit: 20000,
     dailyDispatchLimit: 10, reserveDuringWar: true, checkEverySeconds: 15 },
-  forge: { decompose: false, decomposeQualities: [], enabled: false, claimOnly:false, buildingIds: [], recipeIds: [], universal: false, materialReserve: 0,
+  forge: { decompose: false, decomposeQualities: [], keepMinStar: 0, keepMinA: 0, enabled: false, claimOnly:false, buildingIds: [], recipeIds: [], universal: false, materialReserve: 0,
     universalReserve: 0, goldReserve: 0, dailyLimit: 5, dailyGoldLimit: 100000, checkEverySeconds: 30 },
-  antique: { enabled: false, activate: false, activateQualities: [], star: false, starQualities: [], targetStar: 0, universal: false,
+  antique: { enabled: false, activate: false, activateQualities: [], star: false, starQualities: [], targetStar: 0, universal: false, smallGapFirst: false,
     master: false, targetMasterLevel: 0, suit: false, suitQualities: [], goldReserve: 0, dailyGoldLimit: 20000,
     maxActions: 20, checkEverySeconds: 60 },
   guildShip: { enabled: false, autoCrew: true, autoSeekLeader: false, produceMissing: false, checkEverySeconds:60, mode: 'red-first', redShipWaitMinutes: 30,
     reserveRedSeat:false,redReserveBeforeMinutes:180,redArrivalBufferSeconds:30,minJelly: 0, rewardIncludes: [], blockedMaterials: [], perTypeJelly: false, minRedJelly: 60, minOrangeJelly: 45, minPurpleJelly: 15 },
-  appoint:{"enabled":false,"assign":false,"restore":true,"priority":["pet","forge","farm","weekOrder"],"petEffects":["宠物培育速度","生产时间","锻造时间","训练产量","种田时间","贸易时间","建造速度"],"forgeEffects":["锻造时间","生产时间","宠物培育速度","训练产量","种田时间","贸易时间","建造速度"],"farmEffects":["种田时间","生产时间","宠物培育速度","锻造时间","训练产量","贸易时间","建造速度"],"weekOrderEffects":["生产时间","建造速度","贸易时间","训练产量","锻造时间","种田时间","宠物培育速度"],"dailyLimit":0},
+  appoint:{"enabled":false,"assign":false,"restore":true,"restoreOnGoal":false,"priority":["pet","forge","farm","weekOrder"],"petEffects":["宠物培育速度","生产时间","锻造时间","训练产量","种田时间","贸易时间","建造速度"],"forgeEffects":["锻造时间","生产时间","宠物培育速度","训练产量","种田时间","贸易时间","建造速度"],"farmEffects":["种田时间","生产时间","宠物培育速度","锻造时间","训练产量","贸易时间","建造速度"],"weekOrderEffects":["生产时间","建造速度","贸易时间","训练产量","锻造时间","种田时间","宠物培育速度"],"dailyLimit":0},
   catcher:{enabled:false,autoPlay:false,playTargetStage:1,playStars:3,sweep:false,sweepBeforeComplete:false,stage:0,keepHooks:0,dailyLimit:0},
   blindBox:{enabled:false,autoStart:false,claimReward:true,keepCards:0,dailyStarts:0,dailyActions:0},
   ultra:{enabled:false,normalSwap:false,hardBalance:false,initializeEmpty:false,challenge:false,claimReward:true,formationOrder:'keep',restoreFormation:true,levels:['0','1','2'],dailyLimit:0,oncePerDay:false},
@@ -119,7 +120,7 @@ export const DEFAULT_SETTINGS = {
     speedTargetSeconds:0,returnSpeedUp:false,returnTargetSeconds:0,speedDailyLimit:0,dailyDiamondBudget:0,fleetIds:[],mode:'achievement',targetParticipations:5,deployBeforeMinutes:5,lastHpPercent:5,minDurabilityPercent:80,petrolReserve:0,dailyPetrolLimit:0,dailyDispatchLimit:0,claimRewards:true},
   heroExtra:{enabled:false,useHeroList:false,badge:false,badgeTarget:0,keepBadgeExp:0,keepBadgeGold:0,badgeDailyGoldLimit:0,heroIds:[],skillAdvance:false,skillTarget:0,exclusiveLevel:false,exclusiveLevelTarget:0,exclusiveStar:false,exclusiveStarTarget:0,equipment:false,equipmentTarget:0,keepMaterials:0,keepFragments:0,dailyLimit:0},
   guildRecruit:{enabled:false,cityRefs:[],selectionMode:'cycle',keepStock:0,dailyLimit:0,blockedMaterials:[]},
-  guildFort:{enabled:false,cityRefs:[],materials:[],keepStock:0,perRoundLimit:1,dailyLimit:0},
+  guildFort:{enabled:false,cityRefs:[],materials:[],keepStock:0,perRoundLimit:1,dailyLimit:0,preferCompletable:false},
   guildTech:{enabled:false,targets:[],keepPoints:0,keepTitlePoints:0},
   mainlineAuto: { enabled: false, maxFailures: 3, oncePerDay:false },
   lineups: { presets: [], mainlinePresetId: '', trialPresets: [] },
@@ -137,8 +138,8 @@ export const DEFAULT_SETTINGS = {
   merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false },
   guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', ...guildMutualOptions, ...guildMutualLaunch },
   guildMutualOnce: guildMutualOnceOptions,
-  antiqueTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1 },
-  heroTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1 },
+  antiqueTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1, targetTimes:0, allowSingleTail:false },
+  heroTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1, targetTimes:0, allowSingleTail:false },
   reconnect: { enabled: false, intervalMinutes: 15, maxAttempts: 5, reclaimAfterKick: false,
     intervalSeconds: 0, jitterSeconds: -1, windowEnabled: false, startMinute: 120, endMinute: 420, windowIntervalSeconds: 60 },
   snowball: { enabled: false, autoStart: false, multiplier: 1, useIce: true, useFire: true, keepStamina: 0,
@@ -164,11 +165,11 @@ export function mineRoleName(value) {
 }
 
 const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWindowEnabled', 'treasure.checkWindows', 'treasure.chasePreviewNames', 'treasure.chasePreviewWindows', 'dailies.arenaDailyLimit', 'treasure.rewardMatchMode', 'treasure.rewardMinHits', 'loop.unavailableCheckMinutes', 'dailies.arenaMode', 'dailies.arenaTarget', 'dailies.arenaMaxPowerPercent', 'dailies.arenaKeepTickets', 'gather.enabled', 'gather.keyOpenPerRound', 'heroExtra.useHeroList', 'cityWar.defenceEnabled', 'cityWar.fleetRoles', 'treasure.onlyTenThousand', 'merchant.shareFirstReport', 'merchant.shareOnArrival', 'chipMine.fleetModes', 'chipMine.fleetReturnModes', 'chipMine.fleetMineQuality', 'pirateHunt.autoAdvance',
-  'schedule.heroShowRewards', 'forge.claimOnly', 'dailies.vipRewardScope', 'farm.speedUpAll', 'guildRecruit.selectionMode',
-  'factory.blockedCollectionTypes', 'leagueBattle.allowAboveCapTie',
+  'schedule.heroShowRewards', 'forge.claimOnly', 'forge.keepMinStar', 'forge.keepMinA', 'dailies.vipRewardScope', 'farm.speedUpAll', 'guildRecruit.selectionMode',
+  'factory.blockedCollectionTypes', 'leagueBattle.allowAboveCapTie', 'guildFort.preferCompletable', 'dailies.mailAttachmentsOnly',
   'pirateSweep.allocateByType', 'pirateSweep.quota1', 'pirateSweep.quota2', 'pirateSweep.quota3',
   'pirateHunt.advanceOrder', 'pirateHunt.typeFailureLimit',
-  'expedition.presetIds',
+  'expedition.presetIds', 'appoint.restoreOnGoal',
   ...['pirateHunt','mainlineAuto','trialAuto','heroRaidAuto','ultra','expedition'].map(group => group + '.oncePerDay'),
   'merchant.guardLastPointer', 'merchant.speedUpIntelPorts', 'merchant.eveningVoyage', 'merchant.closeAndOvernight',
   ...Object.keys(DEFAULT_SETTINGS.discountShop).map(key=>'discountShop.'+key),
@@ -177,6 +178,7 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   ...Object.keys(DEFAULT_SETTINGS.homeland).map(key => 'homeland.' + key),
   'museum.maxDispatches', 'museum.factorMode', 'museum.fullRecommendedFactor', 'museum.partialRecommendedFactor', 'museum.noRecommendedFallback', 'museum.noRecommendedFactor','museum.guideTargetOnly','museum.guideMinMinutes',
    'museum.targetFragments','museum.unlockCases','dailies.arenaSweepLower','dailies.arenaSweepLimit','dailies.arenaFastClimb','schedule.arenaTopBonus','heroTickets.batchSize','antiqueTickets.batchSize',
+   'heroTickets.targetTimes','heroTickets.allowSingleTail','antiqueTickets.targetTimes','antiqueTickets.allowSingleTail',
    'schedule.afkUpgrade', ...Object.keys(DEFAULT_SETTINGS.afk).map(key => 'afk.' + key), 'petRoom.levelMode', 'petRoom.levelUids',
    ...['useSelectedTypes','shipTypes','fallbackEnabled','fallbackShipTypes','fallbackWindows'].map(key=>'treasure.'+key),
   'cityWar.repairSpeedUp', 'cityWar.repairSpeedUpWaitSeconds', 'cityWar.dispatchSpeedUp', 'cityWar.dispatchTargetSeconds', 'cityWar.dispatchSpeedUpWaitSeconds',
@@ -190,7 +192,7 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   'cityWar.defenceTakeover', 'cityWar.defenceTargetMode', 'cityWar.defenceTargetPriority', 'cityWar.defenceCityRefs', 'pet.dailyLimit', 'museum.collectRevenue', 'resources.autoUpgradeFields',
   'resources.fieldUpgradeLoop', 'resources.fieldUpgradeStartMinute', 'resources.fieldUpgradeEndMinute', 'resources.fieldUpgradeFleetIds', 'resources.fieldReleaseRatio', 'resources.fieldOccupyRatio',
   'resources.fieldRefillAfterLoss', 'factory.refillRules', 'factory.refillSpeedUp',
-  'resident.skipCropIngredients',
+  'resident.skipCropIngredients', 'cargo.lastLoadCompleteOnly', 'antique.smallGapFirst',
   'guildShip.produceMissing', 'guildShip.checkEverySeconds', 'reconnect.intervalSeconds', 'reconnect.jitterSeconds', 'reconnect.windowEnabled', 'reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds']);
 const constraints = {
   'afk.claimIntervalHours':int(720), 'afk.keepChips':int(), 'afk.maxLevelsPerRound':int(100,1),
@@ -264,6 +266,7 @@ const constraints = {
   'guildShip.minRedJelly': int(), 'guildShip.minOrangeJelly': int(), 'guildShip.minPurpleJelly': int(),
   'antiqueTickets.keepTickets': int(), 'antiqueTickets.dailyLimit': int(1000),
   'heroTickets.keepTickets': int(), 'heroTickets.dailyLimit': int(1000),
+  'heroTickets.targetTimes': int(), 'antiqueTickets.targetTimes': int(),
   'heroTickets.batchSize': { kind:'choice',values:ticketRecruitSizes },
   'antiqueTickets.batchSize': { kind:'choice',values:ticketRecruitSizes },
   'reconnect.intervalMinutes': int(1440, 1), 'reconnect.maxAttempts': int(100, 1),
@@ -284,6 +287,7 @@ const constraints = {
   'resident.blockedMaterials': strings(), 'resident.minExp': int(), 'resident.minGold': int(), 'resident.dailyCap': int(),
   'pet.releaseQualities': { ...strings(4), values: ['BLUE','PURPLE','ORANGE','RED'] }, 'pet.dailyLimit': int(1000),
   'forge.decomposeQualities': { ...strings(4), values: ['BLUE','PURPLE','ORANGE','RED'] },
+  'forge.keepMinStar': int(5), 'forge.keepMinA': int(3),
   'cargo.dailyLoadLimit': int(), 'pet.species': strings(), 'pet.quality': { kind: 'choice', values: ['BLUE', 'PURPLE', 'ORANGE', 'RED'] },
   'museum.factor': int(3, 1), 'museum.factorMaterials': strings(), 'museum.stockThreshold': int(), 'museum.matchedFactor': int(3, 1),
   'museum.maxDispatches': int(100), 'museum.factorMode': { kind:'choice', values:['materials','recommended'] },
@@ -611,12 +615,11 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
     else output.chipMine[key] = names;
   }
   if(output.chipMine.protectedGuildIndices.some(v=>! /^[1-9]\d{0,2}$/.test(v)))errors['chipMine.protectedGuildIndices']='请输入1至999的阵营编号';
-  if(output.chipMine.occupy&&!output.chipMine.attackPlayerNames.length&&!output.chipMine.attackPlayerIds.length)errors['chipMine.attackPlayerNames']='请填写允许抢占的玩家名称';
   if(output.chipMine.chase&&!output.chipMine.chasePlayerNames.length&&!output.chipMine.chasePlayerIds.length)errors['chipMine.chasePlayerNames']='请填写追踪的玩家名称';
   if(output.chipMine.gridIds.some(v=>! /^[1-9]\d{0,8}$/.test(v)))errors['chipMine.gridIds']='请输入有效矿区编号';
   if (output.chipMine.enabled && !output.chipMine.gridIds.length && output.chipMine.fleetIds.some(id =>
     (output.chipMine.fleetMineQuality[id] ?? 'inherit') === 'inherit'))
-    errors['chipMine.gridIds']='按指定矿区执行的舰队需要填写矿区编号';
+    errors['chipMine.gridIds']='按指定矿区执行的舰队需要至少选择一个矿区';
   if (output.heroExtra.enabled && !(output.heroExtra.useHeroList ? output.heroes.heroIds : output.heroExtra.heroIds).length) {
     errors[output.heroExtra.useHeroList ? 'heroes.heroIds' : 'heroExtra.heroIds'] = '请选择专项养成使用的英雄名单';
   }
@@ -754,7 +757,9 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
   const collectionTypes = new Set([...factoryTypes, '农田']);
   for (const row of rows('BuildingUpgradeCfg')) if (row.product?.length) collectionTypes.add(row.buildingType);
   const materials = unique([...rows('ItemCfg').map(r => option(r.id, r.show_name || r.showName || r.name || r.id)), ...rows('ResourceCfg').map(r => option(r.id, r.show_name || r.id))]);
+  const recruitTiers = kind => recruitRewardTiers(config,kind,guildAidSeason).map(row => option(row.times,'第 '+row.id+' 档 · '+row.times+' 次'));
   return {
+    heroRecruitTiers:recruitTiers('hero'), antiqueRecruitTiers:recruitTiers('antique'),
     buildings, factories: buildings.filter(r => factoryTypes.has(r.value)), refillFactories,
     collectionBuildings: buildings.filter(r => collectionTypes.has(r.value)),
     materials, treasureRewards: treasureRewardOptions(config, materials),
@@ -1133,6 +1138,7 @@ export function importAutomationSettings(document, options) {
 }
 
 export function beijingDay(now = Date.now()) { return new Date(now + 8 * 3600_000).toISOString().slice(0, 10); }
+export const leagueFightVerificationMs = 5 * 60_000;
 export function leagueFightLimitText(used, limit) { return `跨服积分赛今日挑战次数已用完（${used}/${limit}）`; }
 
 // 只读查询共享未变化的磁盘快照，所有写入仍在锁内重新读盘。
@@ -1338,6 +1344,7 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
     });
   };
   return {
+    accountId: key,
     merchantJournal(event, { recent } = {}) {
       if (recent !== undefined && (!Number.isSafeInteger(recent) || recent < 1)) throw Error('海商王历史期数无效');
       const target = file + '.merchant.json', database = sqliteMerchantJournal(target);
@@ -1529,7 +1536,22 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       audit?.('expired', { id:expectedId, uniqueKey, reservation:pending, details:record.details });
       return true;
     }),
-    reserve: mutate('reserve', ({ save, entry, audit }, counters, limits = {}, minimums = {}, { uniqueKey = null, details = null, replaceCompletedId = null } = {}) => {
+    archiveLeagueFight: mutate('archiveLeagueFight', ({ save, entry, audit }, uniqueKey, expectedId, reason) => {
+      const record = entry.keys[uniqueKey], pending = entry.pending[expectedId], details = record?.details;
+      const at = now();
+      if (record?.id !== expectedId || record.confirmed || record.expired || details?.kind !== 'fight'
+          || typeof details.scope !== 'string' || !details.scope.startsWith('league:') || !uniqueKey.startsWith(details.scope + ':fight:')
+          || pending?.uniqueKey !== uniqueKey || pending.counters.leagueFights !== 1
+          || !Number.isSafeInteger(pending.at) || pending.at <= 0 || at < pending.at + leagueFightVerificationMs) return false;
+      record.expired = true;
+      record.details = { ...details, outcome:'unknown', recordedAt:pending.at, verificationTimedOutAt:at, verificationFailure:reason };
+      // 原尝试仍计入原日上限，原键保留用于防重。
+      delete entry.pending[expectedId];
+      save();
+      audit?.('expired', { id:expectedId, uniqueKey, reservation:pending, details:record.details });
+      return true;
+    }),
+    reserve: mutate('reserve', ({ save, entry, audit, selectKeys }, counters, limits = {}, minimums = {}, { uniqueKey = null, details = null, replaceCompletedId = null } = {}) => {
       if (uniqueKey !== null) {
         if (typeof uniqueKey !== 'string' || !/^[A-Za-z0-9:_-]{1,160}$/.test(uniqueKey) || ['__proto__', 'constructor', 'prototype'].includes(uniqueKey)) throw new Error('派遣记录标识不合法');
       }
@@ -1541,6 +1563,20 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
             Object.hasOwn(entry.pending, previous.id)) throw new Error('前次派遣记录已变化，请重新核对');
       } else if (hasPrevious) throw new Error('该目标已有派遣记录，已阻止重复发送');
       if (details !== null && (!uniqueKey || !plain(details))) throw new Error('任务记录内容不合法');
+      checkOrderSpendConflict(details,selection=>usageKeyRecords(entry,selectKeys,selection));
+      if (details?.welfareSlot) {
+        const slot=details.welfareSlot;
+        if (typeof slot!=='string' || !/^welfare-slot:\d+:\d+:[a-f0-9]{32}:$/.test(slot) || !uniqueKey.startsWith(slot))
+          throw Error('福利领取记录的档位无效');
+        if (Object.values(entry.pending).some(item=>item.uniqueKey?.startsWith(slot))) throw Error('对应福利前次领取结果待核实');
+        const tiers=details.expected?.eligible;
+        if(Array.isArray(tiers)){
+          const records=usageKeyRecords(entry,selectKeys,{prefixes:[slot]});
+          if(Object.values(records).some(row=>row.details?.expected?.eligible?.some(old=>
+            tiers.some(t=>old.id===t.id&&(old.free&&t.free||old.paid&&t.paid)))))
+            throw Error('该组福利含有已记账档位，等待领取状态更新');
+        }
+      }
       if (details?.kind === 'homeland') {
         const scope = details.scope;
         if (typeof scope !== 'string' || !/^homeland:\d+:\d+:$/.test(scope) || !uniqueKey?.startsWith(scope))

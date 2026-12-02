@@ -110,12 +110,28 @@ try {
     assert.equal(calls.filter(name=>name==='ShopInfoRequest').length,5);
   });
 
-  await test('积分赛只读预测两路占优，手动换位使用当前快照', async () => {
+  await test('关闭换位的预测、拟执行和实际挑战使用同一对手及队序', async () => {
     const f = leagueFixture(), opts = { keepPoints:0, minPowerPercent:120 };
+    const high = f.state.rivals[0];
+    f.state.rivals.push({...high,playerId:'9007199254741133',score:high.score-1,nickname:'低分可全胜'});
+    f.state.rivalPowers.set('9007199254741133',[100,100]);
     const result = await readLeagueBattles(f.client,f.config,player,opts,[],{preview:true});
-    assert.deepEqual(result.overview.order.order,[2,1]);
-    assert.equal(result.overview.order.wins,2);
+    assert.equal(result.actions[0].playerId,high.playerId);
+    assert.equal(result.overview.order.name,high.nickname);
+    assert.equal(result.overview.order.fixedOrder,true);
+    assert.deepEqual(result.overview.order.order,[1,2]);
+    assert.equal(result.overview.order.wins,1);
+    assert.deepEqual(f.state.formationReads,[high.playerId]);
     assert.deepEqual(f.state.writes,[]);
+    const settings=defaultSettings();
+    Object.assign(settings.leagueBattle,opts,{enabled:true,dailyLimit:1});
+    f.state.expectedFightOrder=['强队','弱队'];
+    await serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+    assert.deepEqual(f.state.writes,['LeagueFightRequest']);
+    assert(Object.values(f.usage.keyRecords()).some(r=>r.confirmed&&r.details?.target===high.playerId));
+  });
+  await test('手动积分赛换位使用当前快照',async()=>{
+    const f=leagueFixture();
     const state = await readLeagueTeamOrder(f.client,f.config,player,f.usage);
     await assert.rejects(moveLeagueTeam(f.client,f.config,player,f.usage,{token:'旧令牌',from:1,to:2},()=>true),/已变化/);
     const next = await moveLeagueTeam(f.client,f.config,player,f.usage,{token:state.token,from:1,to:2},()=>true);
@@ -207,6 +223,117 @@ try {
       assert(f.state.formationReads.length<=5,scenario);
       assert(observations.some(row=>row.skipped),scenario);
     }
+  });
+  await test('换敌前须完成分队核对；已核实能打的对手优先挑战',async()=>{
+    const f=leagueFixture(), settings=defaultSettings(), opts=settings.leagueBattle;
+    Object.assign(opts,{enabled:true,autoOrder:true,dailyLimit:2,freeRefresh:true,refreshDailyLimit:1});
+    const first=f.state.rivals[0], second='9007199254741133';
+    f.state.rivals.push({...first,playerId:second,nickname:'第二位对手'});
+    f.state.rivalPowers.set(first.playerId,[250,300]);f.state.rivalPowers.set(second,null);
+    const preview=()=>readLeagueBattles(f.client,f.config,player,opts,[],{preview:true,ledger:f.usage});
+    const run=()=>serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+    let plan=await preview();assert.deepEqual(plan.actions,[]);assert.equal(plan.orderPending,true);assert.match(plan.notes.join('；'),/1\/2 人/);
+    await run();assert.deepEqual(f.state.writes,[]);
+    f.state.rivalPowers.set(first.playerId,null);f.state.rivalPowers.set(second,[100,180]);
+    plan=await preview();assert.equal(plan.actions[0].playerId,second);
+    await run();assert.deepEqual(f.state.writes,['LeagueFormationSequenceRequest','LeagueFightRequest','LeagueFormationSequenceRequest']);
+    assert(!f.usage.snapshot().counters.leagueFreeRefresh);
+  });
+  await test('总战力及刷新计数未变，发出换敌前仍复核最新分队',async()=>{
+    for(const late of [null,[100,180]]){
+      const f=leagueFixture(), settings=defaultSettings();
+      Object.assign(settings.leagueBattle,{enabled:true,autoOrder:true,dailyLimit:1,freeRefresh:true,refreshDailyLimit:1});
+      const id=f.state.rivals[0].playerId,request=f.client.request;
+      f.state.rivalPowers.set(id,[250,300]);let lookups=0;
+      f.client.request=(name,...args)=>{
+        if(name==='LeagueOtherFormationRequest'&&++lookups===2)f.state.rivalPowers.set(id,late);
+        return request(name,...args);
+      };
+      await serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+      assert.equal(lookups,2);assert.deepEqual(f.state.writes,[]);assert(!f.usage.snapshot().counters.leagueFreeRefresh);
+    }
+  });
+  await test('六名候选时普通检查分轮查到队尾，挑战前优先复核同一人',async()=>{
+    const f=leagueFixture(), settings=defaultSettings();
+    Object.assign(settings.leagueBattle,{enabled:true,autoOrder:true,dailyLimit:1});
+    const sample=f.state.rivals[0];
+    f.state.rivals=Array.from({length:6},(_,i)=>({...sample,playerId:String(9007199254741200n+BigInt(i))}));
+    const tail=f.state.rivals.at(-1).playerId;
+    for(const row of f.state.rivals)f.state.rivalPowers.set(row.playerId,[250,300]);
+    f.state.rivalPowers.set(tail,[100,100]);f.state.expectedFightOrder=['强队','弱队'];
+    const run=()=>serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+    const preview=()=>readLeagueBattles(f.client,f.config,player,settings.leagueBattle,[],{preview:true,ledger:f.usage});
+    for(let i=0;i<2;i++)assert.deepEqual((await preview()).actions,[],'重复预览保持挂机初始扫描位置');
+    assert.deepEqual(f.state.formationReads.splice(0),Array(2).fill(f.state.rivals.slice(0,5).map(row=>row.playerId)).flat());
+    await run();assert.equal(f.state.formationReads.length,5);assert.deepEqual(f.state.writes,[]);
+    for(let i=0;i<2;i++)assert.equal((await preview()).actions[0].playerId,tail,'预览可反映上轮挂机进度');
+    const before=f.state.formationReads.length;
+    await run();assert.deepEqual(f.state.formationReads.slice(before),[tail,tail]);
+    assert.deepEqual(f.state.writes,['LeagueFightRequest']);
+  });
+  await test('线内用满五次后能续查超线对手，发包前重新排除线内胜者',async()=>{
+    for(const newWinner of [false,true]){
+      const f=leagueFixture(), settings=defaultSettings(), sample=f.state.rivals[0];
+      Object.assign(settings.leagueBattle,{enabled:true,autoOrder:true,dailyLimit:1,allowAboveCapTie:true});
+      const inside=Array.from({length:5},(_,i)=>({...sample,playerId:String(9007199254742200n+BigInt(i))}));
+      const above={...sample,playerId:'9007199254742300',power:1500,nickname:'超线可打'};
+      f.state.rivals=[...inside,above];for(const row of inside)f.state.rivalPowers.set(row.playerId,[300,300]);
+      f.state.rivalPowers.set(above.playerId,[100,100]);f.state.expectedFightOrder=['强队','弱队'];
+      const run=()=>serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+      const preview=()=>readLeagueBattles(f.client,f.config,player,settings.leagueBattle,[],{preview:true,ledger:f.usage});
+      assert.deepEqual((await preview()).actions,[]);
+      await run();assert.deepEqual(f.state.writes,[]);assert(!f.state.formationReads.includes(above.playerId));
+      const ready=await preview();assert.equal(ready.actions[0].playerId,above.playerId);assert(ready.actions[0].aboveCap);
+      const before=f.state.formationReads.length;
+      const request=f.client.request;
+      f.client.request=(name,body,...args)=>{
+        if(newWinner && name==='LeagueOtherFormationRequest' && exactAutomationId(body.playerId)===above.playerId)
+          f.state.rivalPowers.set(inside[0].playerId,[100,100]);
+        return request(name,body,...args);
+      };
+      await run();
+      const reads=f.state.formationReads.slice(before), firstPass=f.state.rivals.map(row=>row.playerId);
+      assert.deepEqual(reads,newWinner?[...firstPass,inside[0].playerId]:[...firstPass,...firstPass]);
+      assert.deepEqual(f.state.writes,newWinner?[]:['LeagueFightRequest']);
+      if(!newWinner)assert(Object.values(f.usage.keyRecords()).some(r=>r.confirmed&&r.details?.target===above.playerId));
+    }
+  });
+  await test('六名对手全部不可打须在换敌前独立核全，第二遍队尾超时暂缓',async()=>{
+    for(const timeout of [true,false]){
+      const f=leagueFixture(), settings=defaultSettings();
+      Object.assign(settings.leagueBattle,{enabled:true,autoOrder:true,dailyLimit:1,freeRefresh:true,refreshDailyLimit:1});
+      const sample=f.state.rivals[0], request=f.client.request;
+      f.state.rivals=Array.from({length:6},(_,i)=>({...sample,playerId:String(9007199254741300n+BigInt(i))}));
+      const ids=f.state.rivals.map(row=>row.playerId),tail=ids.at(-1);let tailReads=0;
+      for(const id of ids)f.state.rivalPowers.set(id,[250,300]);
+      f.client.request=(name,body,...args)=>{
+        if(name==='LeagueOtherFormationRequest'&&exactAutomationId(body.playerId)===tail&&++tailReads===2&&timeout)f.state.rivalPowers.set(tail,null);
+        return request(name,body,...args);
+      };
+      await serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+      assert.deepEqual(f.state.formationReads,[...ids,...ids]);
+      assert.deepEqual(f.state.writes,timeout?[]:['LeagueRefreshRivalRequest']);
+    }
+  });
+  await test('前排持续超时跨过六秒读窗，仍会轮到并复核队尾对手',async()=>{
+    const f=leagueFixture(),settings=defaultSettings(),request=f.client.request;
+    Object.assign(settings.leagueBattle,{enabled:true,autoOrder:true,dailyLimit:1,freeRefresh:true,refreshDailyLimit:1});
+    const sample=f.state.rivals[0];
+    f.state.rivals=Array.from({length:6},(_,i)=>({...sample,playerId:String(9007199254741400n+BigInt(i))}));
+    const ids=f.state.rivals.map(row=>row.playerId),tail=ids.at(-1);
+    for(const id of ids)f.state.rivalPowers.set(id,null);
+    f.state.rivalPowers.set(tail,[100,100]);f.state.expectedFightOrder=['强队','弱队'];
+    const originalNow=Date.now;let wall=originalNow();Date.now=()=>wall;
+    try{
+      f.client.request=(name,body,...args)=>{
+        if(name==='LeagueOtherFormationRequest'&&exactAutomationId(body.playerId)!==tail)wall+=2400;
+        return request(name,body,...args);
+      };
+      const run=()=>serviceLeagueBattles(f.client,f.config,{player,getSettings:()=>settings,ledger:f.usage,enabled:()=>true,report:()=>{}});
+      await run();assert.deepEqual(f.state.writes,[]);
+      await run();assert.deepEqual(f.state.formationReads,[...ids,tail]);
+      assert.deepEqual(f.state.writes,['LeagueFightRequest']);assert(!f.usage.snapshot().counters.leagueFreeRefresh);
+    }finally{Date.now=originalNow;}
   });
 
   await test('断线保留积分赛恢复记录，重连只恢复临时队序，人工修改优先', async () => {

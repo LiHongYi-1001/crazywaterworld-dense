@@ -6,9 +6,9 @@ import { createAccountOwnership, exactRoleIdentity, GUEST_OWNER } from './accoun
 import {restoreHeroBadgeGoldReservations} from './hero-badge-growth.mjs';
 import { readGuildShipPreview, guildShipPreviewRevision, guildShipFreeStock, redShipSupplyEnabled } from './guild-ship.mjs';
 import {readWeekMerchant} from './week-merchant-auto.mjs';
+import {currentBaseMaterialSpends} from './order-material-check.mjs';
 import {readHeroRaidAuto} from './hero-raid-auto.mjs';
 import {readWelfareExtras} from './welfare-extras.mjs';
-import {readWelfareProgression} from './welfare-progression.mjs';
 import {rememberGrowthPacks} from './growth-free-packs.mjs';
 import { readMerchantCargo, readMerchantHistory, readMerchantPreview } from './merchant-activity.mjs';
 import { merchantActivityWindow, watchGuildShipActivity } from './activity-directory.mjs';
@@ -16,12 +16,14 @@ import {readCatcherPlan} from './catcher-auto.mjs';
 import {readBlindBoxPlan} from './blind-box.mjs';
 import {readUltraPlan} from './ultra-auto.mjs';
 import {readSnapPlan,snapBoardView,serviceSnap} from './snap-auto.mjs';
-import {appointmentActivityPlan} from './appointment-activity.mjs';
+import {activityAppointmentOptions,appointmentActivityPlan} from './appointment-activity.mjs';
+import {runHeroTicketRecruit} from './hero-ticket-recruit.mjs';
+import {runAntiqueTicketRecruit} from './antique-ticket-recruit.mjs';
 import {expeditionAdvanceBlocker,readExpedition} from './expedition-auto.mjs';
 import { expeditionWorkbenchDraft, expeditionWorkbenchStatus, readExpeditionWorkbench, startExpeditionWorkbench } from './expedition-workbench.mjs';
 import {readChipMine,readLimitedBoss,serviceWorldExtra,wakeChipMineCheck} from './world-extras.mjs';
 import { capMinePreview } from './chip-mine-combat.mjs';
-import { readChipMineOverview } from './chip-mine-overview.mjs';
+import { readChipMineChoices, readChipMineOverview } from './chip-mine-overview.mjs';
 import {readHeroExtraGrowth} from './hero-extra-growth.mjs';
 import { changeHeroGear, readHeroDetails, readOwnedHeroOptions, upgradeHeroDetail } from './hero-details.mjs';
 import { gearOperation, gearRole, readGearWarehouse, readPetRerolls, runGearAutomation } from './gear-warehouse.mjs';
@@ -29,7 +31,7 @@ import { createGameChat } from './chat.mjs';
 import {readPetRoomTargets} from './pet-room-targets.mjs';
 import { executeHomeland, readHomeland } from './homeland.mjs';
 import {readTrialTargetRecords,readTrialTargets} from './trial-targets.mjs';
-import {pendingLeagueRefresh, readLeagueBattles, readPendingLeagueFights} from './league-battles.mjs';
+import {readLeagueBattles, readPendingLeagueFights} from './league-battles.mjs';
 import { moveLeagueTeam, readLeagueTeamOrder, recoverLeagueOrder } from './league-order.mjs';
 import {readGuildRecruit,readGuildFort} from './guild-contributions.mjs';
 import { createReconnectController, pendingKickRecovery } from './reconnect.mjs';
@@ -44,7 +46,7 @@ import { readNativeModuleWork, readNativeWork, setNativeModuleWork, setNativeWor
 import { readMonthCards } from './month-card.mjs';
 import { updateSelectedPlayerLabels } from './player-label-history.mjs';
 import { factoryDayPlan } from './production-day.mjs';
-import {createInventoryReservations,readInventoryReservations} from './inventory-reservations.mjs';
+import {createInventoryReservations} from './inventory-reservations.mjs';
 import { ACTIVITY_DIRECTORY_CONTROLS } from './activity-automation.mjs';
 import {APPOINTMENT_PRIORITIES} from './appointment-priorities.mjs';
 import {watchProductionTimings} from './production-timing.mjs';
@@ -97,12 +99,12 @@ import { createDailyResourceStats } from './daily-resource-stats.mjs';
 import { resolveLogFeature } from './log-features.mjs';
 import { readTrialSweeps, readTrialSweepPreview, executeTrialSweep, readTrialSweepRecords } from './trial-sweeps.mjs';
 import { readHeroEquipment, equipHeroEmptySlots, enhanceHeroEquipment } from './hero-equipment.mjs';
-import { readGuild, readGuildMembers, claimGuildWelfare } from './guild.mjs';
+import { readGuild, readGuildMembers, claimGuildWelfare, cancelMyGuildAid } from './guild.mjs';
 import { readWorldPlayerChoices } from './world-map-participants.mjs';
 import { guildShipSnapshot, boardGuildShipCabin } from './guild-ship.mjs';
 import { snowballView, planSnowballStep, describeSnowballAction, applySnowballAction, startSnowballSession, claimSnowballRewards, runSnowballSolve } from './snowball.mjs';
 import { createGuildMutualTask, guildAidSeason, configuredSingleGuildMutual, readMutualOptions,
-  guildMutualTotals, readGuildAidCounter, manualGuildAidClaim } from './guild-mutual.mjs';
+  guildMutualTotals, readGuildAidCounter, manualGuildAidClaim, hasPending } from './guild-mutual.mjs';
 import { guildMutualAutomaticStatus, readAutomaticGuildMutualPreview, singleMutualSettingsChanged, stopActiveGuildMutual } from './guild-mutual-schedule.mjs';
 import { manualGuildAid } from './guild-aid-manual.mjs';
 import { readGuildMutualHistory, saveGuildMutualHistory, readGuildMutualResult, saveGuildMutualResult } from './guild-mutual-history.mjs';
@@ -121,7 +123,7 @@ import { museumDropPreview } from './museum-planning.mjs';
 import { fishView, newbieView } from './collections.mjs';
 import { normalize } from './worlds.mjs';
 import { pirateTracker } from './pirates.mjs';
-import { activityView, runWeekOrder } from './activities.mjs';
+import { activityView, manualWeekAvailability, runWeekOrder } from './activities.mjs';
 import { displayMaterial, getConfig, resourceVersionView } from './config.mjs';
 import { planHeroes, runHeroPlan, formatHeroPlan } from './heroes.mjs';
 import { appointments } from './appointments.mjs';
@@ -172,13 +174,17 @@ import { captureState, inspectCaptureRecovery, recoverCapture } from './capture.
 import { createPhoneLogin } from './phone-login.mjs';
 import { createAlipayLogin } from './alipay-login.mjs';
 import { createDouyinLogin } from './douyin-login.mjs';
+import { findLinuxBrowser } from './linux-browser.mjs';
+import { readDouyinGameCache } from './douyin-game-login.mjs';
 import { createWechatLogin } from './wechat-login.mjs';
-import { iconIndex, iconEntry, atlasFile, itemIcon, resourceIcon, materialIcon, heroIcon, heroCard, buildingIcon, residentOrderIcon } from './art.mjs';
+import { iconIndex, iconEntry, iconCoverage, atlasFile, itemIcon, resourceIcon, materialIcon, heroIcon, heroCard, buildingIcon, residentOrderIcon } from './art.mjs';
 import { findCacheDir, syncArt } from '../tools/sync-art.mjs';
+import { createConsoleBuildStatus } from './console-build-status.mjs';
 
 const LOG_LIMIT = 400;
 const STREAM_BUFFER_LIMIT = 1024 * 1024;
 const RUN_VERSION = new Date().toISOString();
+const readConsoleBuildStatus = createConsoleBuildStatus({ page:PAGE, startedAt:RUN_VERSION });
 const overviewQueries = ENTRY_QUERIES.filter(({ name }) => [
   'AllResourceRequest', 'AllItemRequest', 'AllHeroRequest', 'MainTaskInfoRequest', 'DailyTaskInfoRequest',
   'AchievementInfoRequest', 'EmailBoxRequest', 'AfkInfoRequest', 'OnWaterRequest', 'MyResFieldsRequest', 'MonthCardRequest',
@@ -327,7 +333,58 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       artJob = null;
     }
   }
-  function resourcesView(artResult) {
+  let loginPrerequisites;
+  function readLoginPrerequisites(refresh) {
+    if (loginPrerequisites && !refresh) return loginPrerequisites;
+    const browser = Boolean(findAppBrowser());
+    let douyinCache = false;
+    try { douyinCache = Boolean(readDouyinGameCache()); } catch { /* 登录前置提示以本机可读缓存为准。 */ }
+    loginPrerequisites = { browser, douyinCache };
+    return loginPrerequisites;
+  }
+
+  function resourceReadiness(resources, protocol, art, refresh) {
+    const protocolReady = !protocol.error;
+    const maps = resources.managed?.scenarios ?? [];
+    const configReady = resources.source !== 'unavailable';
+    let images = { label:'图片映射', status:'warning', detail:'尚无素材索引，请先同步本机图片。' };
+    if (art.icons > 0) {
+      let coverage = [];
+      try {
+        coverage = iconCoverage().filter(row => ['英雄头像', '装备', '徽章'].includes(row.label) && row.total > 0);
+      } catch { /* 配置尚未就绪时仍可显示独立的素材索引状态。 */ }
+      images = coverage.length ? {
+        label:'图片映射', status:coverage.some(row => row.missing) || art.missing > 0 ? 'warning' : 'ready',
+        detail:coverage.map(row => row.label + ' ' + row.hit + '/' + row.total).join(' · ')
+          + (art.missing > 0 ? ' · 尚有素材待补，可先选择「从 CDN 补图」。'
+            : coverage.some(row => row.missing) ? ' · 部分条目尚未匹配图标。' : ''),
+      } : { label:'图片映射', status:'unknown', detail:'已有素材索引，等待相应配置表以核对图片映射。' };
+    }
+    const { browser, douyinCache } = readLoginPrerequisites(refresh);
+    const linux = process.platform === 'linux';
+    const browserHint = linux ? '请在部署机安装 Chromium、Chrome 或 Edge，并以运行用户执行浏览器自检。'
+      : '请在运行控制台的电脑安装可识别的 Edge 或 Chrome。';
+    const protocolHint = '请先准备可读取的游戏协议。';
+    const douyinHint = linux ? '请从 Windows 导出并同步 work/douyin-cache 中的抖音游戏资源。'
+      : '请用电脑版抖音打开一次《疯狂水世界》，让本机下载游戏缓存。';
+    return [
+      { label:'游戏协议', status:protocolReady ? 'ready' : 'warning',
+        detail:protocolReady ? '已加载 ' + protocol.types + ' 个协议类型。' : protocolHint },
+      { label:'配置与地图', status:configReady && maps.length ? 'ready' : 'warning',
+        detail:configReady && maps.length ? '配置可读 · 成套地图场景 ' + maps.join('、') + '。'
+          : (configReady ? '配置可读 · 尚无成套地图。' : '找不到可读取的配置。') + '请检查「手动同步配置与地图」。' },
+      images,
+      { label:'微信与益世界 APP', status:protocolReady ? 'ready' : 'warning',
+        detail:protocolReady ? '本机协议可用，平台验证以登录时的提示为准。' : protocolHint },
+      { label:'支付宝扫码', status:browser && protocolReady ? 'ready' : 'warning',
+        detail:!browser ? browserHint : protocolReady ? '已找到浏览器和游戏协议。' : protocolHint },
+      { label:'抖音扫码', status:browser && douyinCache && protocolReady ? 'ready' : 'warning',
+        detail:!browser ? browserHint + (douyinCache ? '' : douyinHint)
+          : !douyinCache ? douyinHint : protocolReady ? '已找到浏览器和抖音游戏资源。' : protocolHint },
+    ];
+  }
+
+  async function resourcesView(artResult, refresh = false) {
     const background = resourceUpdates.view();
     let protocol;
     try {
@@ -337,8 +394,11 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         pendingConnections:[...sessions.values()].filter(session => session.client?.connected &&
           session.client.protocol !== latestProtocol.protocol && ownership.ownerOf(session.id) === currentOwner()).length };
     } catch (error) { protocol = { error:error.message }; }
-    return { ...resourceVersionView(), backgroundEnabled: background.active, background, protocol,
-      art:{ ...artStatus(), ...artResult, busy:!!artJob } };
+    const resources = resourceVersionView();
+    const art = { ...artStatus(), ...artResult, busy:!!artJob };
+    const checks = resourceReadiness(resources, protocol, art, refresh);
+    return { ...resources, backgroundEnabled: background.active, background, protocol, art,
+      readiness:{ runtime:await readConsoleBuildStatus(), checks } };
   }
   // 只缓存已授权的凭证和服务器返回的角色选项，不保存密码或验证码。
   const pendingPhoneLogins = new Map();
@@ -1382,7 +1442,10 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       }
       if (name === 'SCAllActivity') {
         // 限时英雄副本没有独立查询接口，进度只随本推送下发，这里缓存给挑战页使用。
-        if (Array.isArray(body.raid)) instance.heroRaids = body.raid;
+        if (Array.isArray(body.raid)) {
+          instance.heroRaids = body.raid;
+          instance.heroRaidsSyncedAt = Math.floor((Date.now()+(instance.serverClockOffsetMs||0))/1000);
+        }
       }
       if (name === 'SCHeroRaidOpen' && body?.raid && Number.isSafeInteger(body.raid.raidId)) {
         const list = [...(instance.heroRaids ?? [])];
@@ -2389,7 +2452,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         const cityWarDraft = assignment ? saveCityWarAssignmentDraft(draft, session.preferences, assignment) : null;
         const settings = cityWarDraft ? applyCityWarAssignment(cityWarDraft.settings, cityWarDraft.assignment) : draft;
         const category = payload.category ?? 'base';
-        if (!['base', 'world', 'heroes', 'daily', 'trialSweeps', 'runtime', 'cityWar', 'forge', 'antique', 'activity', 'radar', 'pirateHunt', 'fleetDispatch','worldBoss','pirateSweep','heroExtra','petRoom','trialAuto','leagueBattle','guildRecruit','guildFort','guildTech','chipMine','limitedBoss','pirateRoutine','merchant','guildMutual','guildShip','weekMerchant','heroRaidAuto','welfareExtras','passStage','expedition','appoint','snap','ultra','blindBox','catcher','resourceFieldUpgrade','weekRotation','military','discountShop','shopSweep','homeland'].includes(category)) throw new Error('不支持的预览分类');
+        if (!['base', 'world', 'heroes', 'daily', 'trialSweeps', 'runtime', 'cityWar', 'forge', 'antique', 'heroTickets','antiqueTickets','activity', 'radar', 'pirateHunt', 'fleetDispatch','worldBoss','pirateSweep','heroExtra','petRoom','trialAuto','leagueBattle','guildRecruit','guildFort','guildTech','chipMine','limitedBoss','pirateRoutine','merchant','guildMutual','guildShip','weekMerchant','heroRaidAuto','welfareExtras','passStage','expedition','appoint','snap','ultra','blindBox','catcher','resourceFieldUpgrade','weekRotation','military','discountShop','shopSweep','homeland'].includes(category)) throw new Error('不支持的预览分类');
 
         if (category === 'runtime') {
           json({ checkedAt: new Date().toISOString(), usage: usageFor(session).snapshot(), actions: [], counts: {}, viewOnly: true, scopeLabel: '运行安排（仅查看，不执行）',
@@ -2403,12 +2466,23 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           const usage = usageFor(session).snapshot();
           const output = (plan, counts, scopeLabel) => ({ checkedAt: new Date().toISOString(), usage, pendingUsage:usageFor(session).pendingCounters(), counts, scopeLabel,
             actions: plan.actions.map(step => ({ label: step.label, kind: step.kind,detail:step.detail, costs: (step.costs ?? []).map(item => ({ name: displayMaterial(config, item.id), num: item.num })) })),
+            ...(plan.blockers ? {blockers:plan.blockers} : {}),
             notes: [...new Set(plan.notes ?? [])],
           });
           if (category === 'guildTech') {
             const view = await readGuildTech(client,config,session.player,{ledger:usageFor(session),reconcile:false});
             const plan = planGuildTech(view,settings.guildTech);
             return output(plan,{candidates:plan.actions.length},'联盟科技');
+          }
+          if (category === 'heroTickets' || category === 'antiqueTickets') {
+            let entry;
+            const context={config, player:session.player,getSettings:()=>settings,ledger:usageFor(session),
+              dryRun:true,enabled:()=>true,report:result=>{entry=result;}};
+            const hero=category==='heroTickets';
+            if(hero)await runHeroTicketRecruit(client,protocolFor(client),context);
+            else await runAntiqueTicketRecruit(client,config,context);
+            const actions=entry?.action?[entry.action]:[],notes=[entry?.progress,entry?.reason].filter(Boolean);
+            return {...output({actions,notes,blockers:entry?.reason?[entry.reason]:[]},{},hero?'英雄招募':'藏品招募'),progress:entry?.progress};
           }
           if (category === 'homeland') {
             const player = session.player, generation = session.generation;
@@ -2492,42 +2566,39 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             const notes = [];
             const used = usage.counters.leagueFights ?? 0, confirmed = ledger.confirmedCounters().leagueFights ?? 0;
             const progress = '本工具今日已确认挑战 ' + confirmed + '/' + leagueBattle.dailyLimit + ' 次';
-            const now = Math.floor(rewardClock(client) / 1000);
             if (!leagueBattle.enabled) notes.push('跨服积分赛自动挑战未开启');
             if (!leagueBattle.dailyLimit || used >= leagueBattle.dailyLimit) notes.push(leagueFightLimitText(used, leagueBattle.dailyLimit));
-            const waiting = pending.filter(row => row.evidence || !row.historical && row.settle > now);
+            const waiting = pending.some(row => row.evidence || row.blocksNewActions);
+            const pendingCount = pending.filter(row => row.evidence || !row.verificationExpired).length;
             const fightNotes = pending.map(row => row.evidence ? row.text + '，等待挂机结算原记录' : row.text);
-            if (waiting.length) {
-              notes.push(...fightNotes, '今日待核实记录阻止新增挑战和刷新');
+            if (waiting) {
+              notes.push(...fightNotes);
+              if (pending.some(row => row.blocksNewActions)) notes.push('核实期间暂停新增挑战和刷新');
               let league;
               try { ({ overview: league } = await readLeagueBattles(client, config, session.player, leagueBattle, [], { preview:true, omitRivals:true })); }
               catch (error) { notes.push('积分赛概况待同步 · ' + error.message); }
-              return { ...output({ actions: [], notes }, { pending: pending.length }, '跨服积分赛'), progress, league };
+              return { ...output({ actions: [], notes }, { pending:pendingCount }, '跨服积分赛'), progress, league };
             }
-            const excludedTargets = pending.filter(row => !row.evidence && row.historical && row.settle > now).map(row => row.details.target);
+            const excludedTargets = pending.filter(row => row.excludeOpponent).map(row => row.details.target);
             const state = await readLeagueBattles(client, config, session.player, leagueBattle, excludedTargets, { preview:true, ledger });
-            const refresh = pendingLeagueRefresh(session.player, state, ledger, now);
-            if (refresh) notes.push(refresh.verified ? '前次免费刷新已回读确认，等待挂机结算'
-              : '前次免费刷新待核实，缺少同日刷新次数增加的证据');
             const actions = notes.length ? [] : state.actions;
+            if (notes.length && state.overview) delete state.overview.order;
             return { ...output({ actions, notes: [...notes, ...state.notes, ...fightNotes] },
-              { candidates: state.actions.length, pending: pending.length + (refresh ? 1 : 0) }, '跨服积分赛'), progress, league:state.overview };
+              { candidates: actions.filter(action => action.kind === 'leagueFight').length, pending: pendingCount + (state.pendingRefresh ? 1 : 0) }, '跨服积分赛'), progress, league:state.overview };
           }
           if(['weekMerchant','heroRaidAuto','welfareExtras'].includes(category)){
-            const state=category==='weekMerchant'?await readWeekMerchant(client,config,settings)
-              :category==='heroRaidAuto'?dailyPreview(await readHeroRaidAuto(client,config,session.player,settings,usageFor(session).keyRecords()),'heroRaidAuto','heroRaid','raidId')
+            const state=category==='weekMerchant'?await readWeekMerchant(client,config,settings,{player:session.player,ledger:usageFor(session)})
+              :category==='heroRaidAuto'?await readHeroRaidAuto(client,config,session.player,settings,undefined,usageFor(session),{
+                advanceRounds:session.loop.advanceRounds,manualRunning:id=>session.heroRaids.get(id)?.view().running??false})
               :await readWelfareExtras(client,config,session.player,settings,{ledger:usageFor(session),churnOnly:payload.welfareScope==='churn'});
             return output(state,{candidates:state.actions.length},({weekMerchant:'不差钱商人',heroRaidAuto:'限时英雄活动',welfareExtras:payload.welfareScope==='churn'?'回归／成长助力':'补充福利'})[category]);
           }
           if(category==='passStage'){
-            const state=await readWelfareProgression(client,config,session.player,{welfareExtras:{passStage:true}});
-            const p=settings.welfareExtras,used=usage.counters.welfareExtraActions??0,remaining=Math.max(0,p.dailyLimit-used);
-            const blocked=[];
-            if(!p.passStage)blocked.push('闯关达标自动领取未开启');
-            if(!p.enabled)blocked.push('补充福利总开关未开启');
-            if(!p.dailyLimit)blocked.push('补充福利每日操作上限为0，自动领取已暂停');
-            else if(!remaining)blocked.push('补充福利今日额度已用完（'+used+'/'+p.dailyLimit+'）');
-            return output({actions:blocked.length?[]:state.actions.slice(0,remaining),notes:[...state.notes,...blocked]},
+            const {enabled,dailyLimit,passStage}=settings.welfareExtras;
+            const state=await readWelfareExtras(client,config,session.player,{...settings,welfareExtras:{enabled,dailyLimit,passStage:true}},
+              {ledger:usageFor(session),includeGrowth:false});
+            if(!passStage){state.actions=[];state.notes.push('闯关达标自动领取未开启');}
+            return output(state,
               {candidates:state.actions.length},'商城 · 闯关达标');
           }
           if (category === 'guildShip') {
@@ -2582,7 +2653,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
                 chipMine: { reason: state.reason, reward: state.reward, fightTimes: state.fightTimes,
                 maxFightTimes: state.maxFightTimes } } : {}) };
           }
-          if(category==='appoint'){const state=await appointmentActivityPlan(client,config,session.player,settings.appoint);return {...output(state,{priorities:state.current.priors.length},'活动委任'),viewOnly:true,notes:[...state.notes,'仅预览优先级；原快照、外部修改检测及逐步恢复在实际执行时核对。']};}
+          if(category==='appoint'){const state=await appointmentActivityPlan(client,config,session.player,activityAppointmentOptions(settings),usageFor(session));return {...output(state,{priorities:state.current.priors.length},'活动委任'),viewOnly:true};}
           if(category==='catcher'){const state=await readCatcherPlan(client,config,settings.catcher);return {...output(state,{candidates:state.actions.length},'海底捞月'),physicsStatus:catcherPlayStatus(usageFor(session),session.player),viewOnly:true,notes:[...state.notes,'执行时还会核对当日次数及未决账本。']};}
           if(category==='blindBox'){const state=await readBlindBoxPlan(client,config,settings.blindBox);return {...output(state,{candidates:state.actions.length},'双节盲盒'),viewOnly:true,notes:[...state.notes,'执行时还会核对当日次数及未决账本。']};}
           if(category==='ultra'){
@@ -2608,17 +2679,20 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             const state = await readHeroExtraGrowth(client,config,session.player,settings,usageFor(session));
             return { ...output(state,{candidates:state.actions.length+state.later.length,pending:state.pending.length},'英雄专项养成'), heroGrowthLater:state.later };
           }
+          if(category==='guildFort'){
+            const state=await readGuildFort(client,config,session.player,settings.guildFort,{ledger:usageFor(session)});
+            return output(state,{candidates:state.actions.length,pending:state.pending.length},'联盟工事捐料');
+          }
           const additions={
             petRoom:['海兽战备室',()=>readPetRoomTargets(client,config,session.player,settings.petRoom),'petRoomActions',settings.petRoom.dailyLimit],
             trialAuto:['试炼推关',async()=>dailyPreview(await readTrialTargets(client,config,session.player,settings.trialAuto,readTrialTargetRecords(usageFor(session),session.player),settings),'trialAuto','trial','raidId'),'trialAutoChallenges',settings.trialAuto.dailyLimit],
             guildRecruit:['联盟自助募兵',()=>readGuildRecruit(client,config,session.player,settings.guildRecruit),'guildRecruitOrders',settings.guildRecruit.dailyLimit],
-            guildFort:['联盟工事捐料',()=>readGuildFort(client,config,session.player,settings.guildFort),'guildFortMaterials',settings.guildFort.dailyLimit],
           };
           if(additions[category]){
             const[label,load,counter,limit]=additions[category],state=await load(),notes=[...(state.notes??[])],used=usage.counters?.[counter]??0;
             if(!settings[category].enabled)notes.unshift('本模块未启用；预览不会开启或执行');
             if(!limit||used>=limit)notes.push('今日额度不足：'+used+'/'+limit);
-            const pending=Object.values(usageFor(session).keyRecords()).filter(r=>!r.confirmed&&r.details?.scope?.startsWith(({'petRoom':'pet-room:','trialAuto':'trial-auto:','guildRecruit':'guild-recruit:','guildFort':'guild-fort:'})[category]));
+            const pending=Object.values(usageFor(session).keyRecords()).filter(r=>!r.confirmed&&r.details?.scope?.startsWith(({'petRoom':'pet-room:','trialAuto':'trial-auto:','guildRecruit':'guild-recruit:'})[category]));
             if(pending.length)notes.push('有'+pending.length+'笔结果待核实，执行器会先核实，不提交新动作');
             return output({actions:limit&&used<limit&&!pending.length?(state.actions??[]):[],notes},{candidates:state.actions?.length??0,pending:pending.length},label);
           }
@@ -2808,7 +2882,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
               else if (used>=dailyLimit) notes.push('补充福利今日额度已用完');
               else {
                 try {
-                  const welfare=await readWelfareExtras(client,config,session.player,{...settings,welfareExtras:{enabled,dailyLimit,monthCard,seasonCard}});
+                  const welfare=await readWelfareExtras(client,config,session.player,{...settings,welfareExtras:{enabled,dailyLimit,monthCard,seasonCard}},
+                    {ledger:usageFor(session),includeGrowth:false});
                   actions.push(...welfare.actions.slice(0,dailyLimit-used));
                   notes.push(...welfare.notes);
                 } catch(error) { notes.push('补充福利读取失败 · '+error.message); }
@@ -2859,7 +2934,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             enabled: kind => flags[worldTaskKey(kind)] === true, allowSpeedUp: flags.speedUp, allowReroll: settings.resident.reroll, minOrderExp: settings.resident.minExp });
           const extraPlan = planBaseAutomation(extra, config, settings, usage, { ledger });
           const nativePlan = await previewNativeAutomation(client, config, session.player, settings, flags, survey, usage, ledger);
-          const pendingSpends = pendingBaseMaterialSpends(ledger, session.player);
+          const pendingSpends = await currentBaseMaterialSpends(client, session.player, ledger);
           const farmSpeedBlockers = new Set(worldPlan.farmSpeedArchiveBlockers);
           const factorySpeedBlockers = new Set();
           const petFeedBlockers = new Map();
@@ -2909,6 +2984,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
               .map(row => ({ ...row, icon: materialIcon(row.id) })),
             factoryShortages: factoryShortageView(worldPlan, included, ledger, session.player),
             gatherNotes: [...new Set([...(extraPlan.moduleNotes.gather ?? []), ...nativePlan.gatherNotes])],
+            cargoNotes:nativePlan.cargoNotes,
             farmSpeedBlockers: [...farmSpeedBlockers],
             factorySpeedBlockers: [...factorySpeedBlockers],
             factoryPetFeedBlockers: [...new Set(petFeedBlockers.values())],
@@ -3030,7 +3106,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       // ---- 通用 ----
       if (route === 'GET /api/resources') {
         auth.authorize(req, { admin: true });
-        json(resourcesView());
+        json(await resourcesView(undefined, parsed.searchParams.get('check') === '1'));
         return;
       }
       if (route === 'POST /api/resources/sync' || route === 'POST /api/resources/auto-update' || route === 'POST /api/resources/art-sync') {
@@ -3043,13 +3119,13 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         if (route === 'POST /api/resources/art-sync') {
           if (typeof payload.fetchMissing !== 'boolean') throw new Error('请选择本地同步或从 CDN 补图');
           const result = await syncResourceArt(payload.fetchMissing);
-          json({ result, resources:resourcesView(result) });
+          json({ result, resources:await resourcesView(result) });
         } else if (route === 'POST /api/resources/auto-update') {
           resourceUpdates.setEnabled(payload.enabled);
-          json(resourcesView());
+          json(await resourcesView());
         } else {
           const result = await resourceUpdates.check();
-          json({ result, resources: resourcesView() });
+          json({ result, resources: await resourcesView() });
         }
         return;
       }
@@ -3460,12 +3536,42 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         return;
       }
 
+      if (route === 'POST /api/accounts/alipay-login/devices') {
+        const payload = jsonBody();
+        if (payload?.confirm !== true) throw Error('请确认退出所选网页登录设备');
+        const { id, deviceIds } = payload;
+        if (!Array.isArray(deviceIds) || !deviceIds.length
+          || deviceIds.some(deviceId => typeof deviceId !== 'string' || !deviceId || deviceId.length > 128)
+          || new Set(deviceIds).size !== deviceIds.length) throw Error('请选择要退出的旧设备');
+        const flow = requireScanFlow(scanChannels.alipay, id);
+        const state = flow.login.status(id);
+        if (state.phase !== 'devices') throw new AuthError('该扫码会话已离开设备管理，请查看当前登录进度', 409);
+        const options = new Set((state.devices ?? []).map(device => device.id));
+        if (deviceIds.some(deviceId => !options.has(deviceId))) throw Error('设备列表已变化，请重新选择');
+        const check = auth.requestCheck();
+        await flow.login.removeDevices(id, deviceIds, { check() { check(); flow.permit.check(); } });
+        json(scanRoleView(flow, id));
+        return;
+      }
+      if (route === 'POST /api/accounts/douyin-login/verification') {
+        const payload = jsonBody();
+        needConfirm(payload);
+        const flow = requireScanFlow(scanChannels.douyin, payload.id);
+        const check = auth.requestCheck();
+        json(await flow.login.verifyInline(payload.id, { key:payload.key, input:payload.input }, () => {
+          check();
+          flow.permit.check();
+        }));
+        return;
+      }
       const scanRoute = /^(POST|GET) \/api\/accounts\/(alipay|douyin|wechat)-login\/(start|status|cancel|roles|save)$/.exec(route);
       const scanSource = scanRoute?.[2], scanChannel = scanChannels[scanSource];
       const scanAction = scanRoute?.[3];
       if (req.method === 'POST' && scanAction === 'start') {
         const payload = jsonBody();
         needConfirm(payload);
+        if (scanSource === 'douyin' && payload.showBrowser !== undefined && typeof payload.showBrowser !== 'boolean')
+          throw Error('扫码窗口选项无效');
         const permit = auth.captureSession();
         const owner = permit.owner;
         let flow = scanChannel.sessions.get(permit.key);
@@ -3482,7 +3588,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         }
         if (flow.saving) throw Error('正在保存扫码角色，请稍候');
         if (flow.login.status().phase !== 'captured') clearScanRoles(flow);
-        const starting = Promise.resolve(flow.login.start());
+        const starting = Promise.resolve(scanSource === 'douyin'
+          ? flow.login.start({ showBrowser:payload.showBrowser === true })
+          : flow.login.start());
         const state = flow.login.status();
         if (flow.pending && flow.pending.id !== state.id) clearScanRoles(flow);
         // 先返回会话编号，浏览器启动期间也可取消。
@@ -4393,15 +4501,15 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           const player = session.player;
           const active = () => enabled() && session.player === player;
           const check = () => { if (!active()) throw Error('账号连接已变化，请刷新活动进度'); };
-          const view = await activityView(client, client.festivals, config);
+          const orderSnapshot={};
+          const view = await activityView(client, client.festivals, config, orderSnapshot);
           check();
           let buildings;
           if(view.order?.ready&&session.preferences){
             try{
-              const allocation=await readInventoryReservations(client,config,session.preferences,player,usageFor(session),'merchant');
-              buildings=allocation.survey.buildings;
-              const reserved=view.order.materials.filter(row=>allocation.reservations.available('merchant',row.id)<row.required);
-              if(reserved.length){view.order.ready=false;view.order.reservationReason='高优需求已预留：'+reserved.map(row=>row.name).join('、');}
+              const availability=await manualWeekAvailability(client,config,session.preferences,usageFor(session),player,view.order,orderSnapshot);
+              buildings=availability.buildings;
+              if(availability.reason){view.order.ready=false;view.order.reservationReason=availability.reason;}
             }catch(error){view.order.ready=false;view.order.reservationReason=error.message;}
           }
           check();
@@ -4572,6 +4680,15 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         const current = () => stageFormationReady(session) && session.client === client && session.player === player &&
           session.generation === generation && client.connectionEpoch === epoch && identity(player) === key;
         if (!current()) throw new Error('请连接当前账号后读取硅矿概览');
+        if (parsed.searchParams.get('view') === 'choices') {
+          json(await readJob(session, async () => {
+            if (!current()) throw Error('账号或区服已变化，请重新读取矿区');
+            const choices = await readChipMineChoices(client, loadConfigSafe(), player);
+            if (!current()) throw Error('账号或区服已变化，请重新读取矿区');
+            return choices;
+          }));
+          return;
+        }
         let pending = session.chipMineOverviewRead;
         if (!pending || pending.client !== client || pending.player !== player || pending.generation !== generation ||
             pending.key !== key || pending.epoch !== epoch) {
@@ -5165,6 +5282,25 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         else { const payload = jsonBody(); needConfirm(payload); json({ entries: saveGuildMutualHistory(account.id, payload) }); }
         return;
       }
+      if (route === 'POST /api/guild/aid/cancel-all') {
+        const { account, session } = scoped_(parsed), payload = jsonBody(); needConfirm(payload);
+        if (guildMutualTaskBusy(session)) throw Error('请先停止本次互助，再撤销求助');
+        json(await progressionJob(session, account, route, operationLabels[parsed.pathname], async (client, enabled) => {
+          const available = () => enabled() && !guildMutualTaskBusy(session);
+          if (!available()) throw Error('请先停止本次互助，再撤销求助');
+          const player = session.player, ledger = usageFor(session);
+          const actor = {worldId:exactAutomationId(player.worldId),playerId:exactAutomationId(player.playerId),
+            day:ledger.snapshot().day};
+          if (hasPending(ledger, actor, 'guildAidAsk') || hasPending(ledger, actor, 'guildAidClaim'))
+            throw Error('有求助或领取结果待确认，请核对后再撤销');
+          try {
+            const result = await cancelMyGuildAid(client, loadConfigSafe(), {player, requestIds:payload.requestIds, enabled:available});
+            emit(session, result.ok ? 'info' : 'warn', result.label);
+            return result;
+          } finally { session.mutualCounter = null; }
+        }, { connectedOnly:true }));
+        return;
+      }
       if (route === 'POST /api/guild/aid/ask' || route === 'POST /api/guild/aid/gift') {
         const { account, session } = scoped_(parsed), payload = jsonBody(); needConfirm(payload);
         const action = route.endsWith('/ask') ? 'ask' : 'gift';
@@ -5417,7 +5553,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           emit(session, 'info', '开始一键领取');
           const results = await claimRewards(instance, protocolFor(instance), loadConfigSafe(), ({ label, ok, error, skipped, status, reason }) =>
             emit(session, ok || skipped ? 'info' : status === 'unknown' ? 'warn' : 'error', `领取 · ${label}` + (reason || error ? ' · ' + (reason || error) : '')),
-            () => !session.paused && instance.connected && session.client === instance, undefined, undefined, session.player, { settings:session.preferences,source:'手动' });
+            () => !session.paused && instance.connected && session.client === instance, undefined, undefined, session.player,
+            {settings:session.preferences,getSettings:()=>session.preferences??settingsView(session).settings,source:'手动'});
           try { await claimReportRewards(instance,loadConfigSafe(),{enabled:()=>!session.paused&&instance.connected,ledger:usageFor(session),report:entry=>{results.push(entry);emit(session,entry.ok||entry.skipped?'info':'error','战报 · '+(entry.reason||entry.error||entry.label));}}); }
           catch(error){results.push({label:'战报奖励',ok:false,error:error.message});}
           const failed = results.filter((entry) => !entry.ok&&!entry.skipped).length;
@@ -5548,9 +5685,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           materialLedger: usageFor(session),
           materialEnabled: () => generation === session.generation && !session.paused && session.client === instance,
           settings, getSettings: () => session.preferences, getUsage: () => usageFor(session).snapshot(),
-          beforeStep: step => {
+          beforeStep: (step, { waterSnapshot, itemSnapshot } = {}) => {
             if (!allowAccelerators && (step.costs ?? []).some(cost => cost.id === '加速器' && cost.num > 0)) throw new AutomationSkip('本轮未允许花加速器');
-            return guard.before(step);
+            return guard.before(step, { waterSnapshot, itemSnapshot });
           }, afterStep: guard.after, cancelStep: guard.cancel,
           cargoEnabled: () => protectCargo || session.loop.tasks.cargo,
           enabled: kind => generation === session.generation && !session.paused &&
@@ -6593,7 +6730,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   };
 }
 
-export function findAppBrowser(env = process.env) {
+export function findAppBrowser(env = process.env, platform = process.platform) {
+  if (platform === 'linux') return findLinuxBrowser(env);
   const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter(Boolean);
   for (const app of [['Microsoft','Edge','Application','msedge.exe'], ['Google','Chrome','Application','chrome.exe']]) {
     for (const root of roots) { const file = path.join(root, ...app); if (fs.existsSync(file)) return file; }

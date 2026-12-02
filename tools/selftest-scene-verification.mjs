@@ -12,6 +12,7 @@ import { bindSceneVerification, sceneVerification, startSceneLedgers } from '../
 import { writeSQLite, registerSQLiteWriter } from '../src/sqlite-writers.mjs';
 import { verificationKinds, readUnresolvedVerification, historyCutoff, trimVerification } from '../src/verification-db.mjs';
 import { initialiseUsageHistoryIndex, trimUsageHistory, trimVerificationHistory } from '../src/verification-history.mjs';
+import { rebuildVerificationHistory } from '../src/verification-history-migration.mjs';
 import { claimMail } from '../src/mail.mjs';
 import { settleFleetSnapshot } from '../src/fleet-settlement.mjs';
 
@@ -46,7 +47,7 @@ try {
   assert.throws(()=>usageSQLiteTransaction(oldWriter,true,()=>{}),/专用线程/);
   assert.throws(()=>connectUsageSQLite(corePath),/专用线程/);
   assert.throws(()=>registerSQLiteWriter(corePath,'challenge'),/路由冲突/);
-  assert.equal(await writeSQLite(corePath,'usage-trim',{now:clock,through:0}),0);
+  assert.equal(await writeSQLite(corePath,'usage-trim',{now:clock}),0);
   assert.equal(await writeSQLite(corePath,'verification-trim',{now:clock,through:0}),0);
   await assert.rejects(writeSQLite(corePath,'verification-prepare',{
     ...owner,kind:'declareWar',scope:'lock-probe',at:clock,facts:{request:'TestRequest'},
@@ -123,11 +124,12 @@ try {
   const history=()=>ledgers.history(account,{limit:100});
   assert(!history().some(row=>row.operationId===reward.id||row.operationId===spend.id));
   assert(history().some(row=>row.operationId===late.id&&row.phase==='prepared'));
-  assert(history().some(row=>row.operationId===hold.id&&row.phase==='reserved'));
-  assert(history().some(row=>row.uniqueKey===cityKey&&row.phase==='confirmed'));
+  assert(!history().some(row=>row.operationId===hold.id||row.uniqueKey===cityKey));
+  assert(live.consumptionReport({after:historyCutoff(clock)}).events.some(row=>row.uniqueKey===cityKey&&row.phase==='confirmed'));
   assert(!live.consumptionEvents().some(row=>row.operationId===spend.id));
   assert.equal(live.consumptionEvents({scope:'diamond'}).find(row=>row.operationId===speed.id&&row.phase==='confirmed')?.business.actualCost.count,9);
-  assert(ledgers.history(account,{scope:'diamond',limit:20}).some(row=>row.operationId===speed.id));
+  assert(!ledgers.history(account,{scope:'diamond',limit:20}).some(row=>row.operationId===speed.id));
+  assert.equal(read(ledgers.file('history'),db=>db.prepare("SELECT COUNT(*) n FROM history_event WHERE source='usage'").get().n),0);
   assert.equal(read(rewardFile,db=>db.prepare('SELECT COUNT(*) n FROM verification_operation WHERE id=?').get(reward.id).n),0);
   await assert.rejects(writeSQLite(rewardFile,'verification-prepare',{...oldReward,at:clock}),{code:'VERIFICATION_DUPLICATE'});
   // An old pending operation and an effective guard must not turn cleanup into a write.
@@ -150,7 +152,7 @@ try {
   checkFleet({...fleet,state:2,startCityId:28,targetCityId:13,moveStartTs:now+5},now+10);
   checkFleet({...fleet,state:1,cityId:13,targetCityId:0,curGridIdx:0},now+15);
   await ledgers.sync();
-  const journeys=history().filter(row=>row.uniqueKey===cityKey);
+  const journeys=live.consumptionEvents({after:historyCutoff(clock)}).filter(row=>row.uniqueKey===cityKey);
   assert.deepEqual([journeys.find(row=>row.phase==='outbound')?.business.fromCityId,
     journeys.find(row=>row.phase==='returning')?.business.cityId],[13,13]);
   assert.equal(journeys.find(row=>row.phase==='returning')?.business.fromCityId,28);
@@ -173,7 +175,7 @@ try {
   assert.equal((await claimMail(client)).status,'unknown');
   await ledgers.close();ledgers=open();
   const newClient={connected:true};setup(newClient);
-  assert.equal(sceneVerification(newClient,'mail','mailbox').pending().length,1);
+  assert.equal(sceneVerification(newClient,'mail','mail:9007199254740973').pending().length,1);
   assert.equal((await claimMail(newClient)).status,'waiting');
   received=true;
   assert.equal((await claimMail(newClient)).status,'confirmed');
@@ -181,7 +183,52 @@ try {
   await ledgers.sync();
   assert.deepEqual(warnings,[]);
   assert(history().some(row=>row.business?.action==='邮件附件'&&row.business.evidence==='邮箱列表回读'));
+  assert.throws(()=>rebuildVerificationHistory(directory), /已有写入线程/);
+  const historyFile = ledgers.file('history');
+  const pirateKey = 'old-pirate-win';
+  const pirate = usage.reserve({},{},{},{uniqueKey:pirateKey,details:{kind:'pirateFirst',outcome:'won',battleAt:Math.floor(old/1000)}});
+  usage.confirm(pirate);
+  const legacy = read(corePath,db=>db.prepare('SELECT seq,operation,payload FROM ledger_event WHERE operation IN (?,?) ORDER BY seq').all(pirate.id,speed.id));
+  assert.equal(await writeSQLite(corePath,'usage-trim',{now:clock}),1);
   await ledgers.close();ledgers=null;
+  const protect = () => read(corePath,db=>['ledger_key','ledger_pending','ledger_counter'].map(table=>db.prepare(`SELECT * FROM ${table} ORDER BY seq`).all()));
+  const protectedBefore = protect();
+  const priorVerification = read(historyFile,db=>db.prepare("SELECT * FROM history_event WHERE source<>'usage' ORDER BY source,seq").all());
+  const seed = connectUsageSQLite(historyFile);
+  try {
+    const addOp = seed.prepare("INSERT INTO history_operation VALUES ('usage',?,?,?, ?,NULL)");
+    const addEvent = seed.prepare("INSERT INTO history_event VALUES ('usage',?,?,?)");
+    addOp.run(pirate.id,account,'fleet',old);
+    addOp.run(speed.id,account,'diamond',clock);
+    for (const e of legacy) addEvent.run(e.operation,e.seq,e.payload);
+    addOp.run('unexplained',account,'fleet',old);
+    addEvent.run('unexplained',100000000,JSON.stringify({operationId:'unexplained',phase:'reserved',kind:'baseSpend',observedAt:old}));
+  } finally { seed.close(); }
+  const compact = rebuildVerificationHistory(directory);
+  assert.equal(compact.expiredPirateOperations,1);
+  assert.equal(compact.duplicateUsageEvents,2);
+  assert.equal(compact.legacyUsageEvents,1);
+  assert(fs.existsSync(path.join(compact.backup,path.basename(historyFile))));
+  assert.deepEqual(protect(),protectedBefore);
+  assert.deepEqual(read(historyFile,db=>db.prepare("SELECT * FROM history_event WHERE source<>'usage' ORDER BY source,seq").all()),priorVerification);
+  // 48 小时边界由结清时刻计算，并验证清理掉序号尾部后不会复用。
+  const edgeClock = historyCutoff(clock);
+  const edge = createUsageLedger('test-boundary',{file:coreFile,now:()=>edgeClock});
+  const edgeTicket = edge.reserve({},{},{},{uniqueKey:'boundary-confirmed'});
+  edge.confirm(edgeTicket);
+  assert.equal(edge.consumptionEvents({after:edgeClock-1}).some(row=>row.operationId===edgeTicket.id),true);
+  assert.equal(edge.consumptionEvents({after:edgeClock}).some(row=>row.operationId===edgeTicket.id),false);
+  const source = connectUsageSQLite(corePath);
+  try {
+    const lastSeq = source.prepare('SELECT MAX(seq) seq FROM ledger_event').get().seq;
+    trimUsageHistory(source,{now:clock-1});
+    assert(edge.consumptionEvents().some(row=>row.operationId===edgeTicket.id));
+    trimUsageHistory(source,{now:clock});
+    assert(!edge.consumptionEvents().some(row=>row.operationId===edgeTicket.id));
+    assert(edge.hasKey('boundary-confirmed'));
+    const next = edge.reserve({},{},{},{uniqueKey:'boundary-next'});
+    assert(source.prepare('SELECT seq FROM ledger_event WHERE operation=?').get(next.id).seq > lastSeq);
+  } finally { source.close(); }
   assert.throws(()=>rollbackUsageLedgerSQLite(coreFile),/仍有异步核验待确认或防重凭据有效/);
   console.log('12 类核验分流、专用写线程、读快照、跨日续接、角色隔离、48 小时留存、邮件丢包与舰队航程专项通过');
 } finally {

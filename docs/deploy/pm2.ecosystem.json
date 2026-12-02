@@ -1,0 +1,24 @@
+{
+  "apps": [
+    {
+      "name": "crazywaterworld",
+      "cwd": "/opt/app/current",
+      "script": "src/app.mjs",
+      "args": ["console"],
+      "interpreter": "/opt/app/node24/bin/node",
+      "instances": 1,
+      "exec_mode": "fork",
+      "autorestart": true,
+      "watch": false,
+      "restart_delay": 5000,
+      "min_uptime": "30s",
+      "max_restarts": 5,
+      "kill_timeout": 90000,
+      "time": true,
+      "env": {
+        "CW_PORT": "17323",
+        "CW_DATA_DIR": "/opt/app/data"
+      }
+    }
+  ]
+}

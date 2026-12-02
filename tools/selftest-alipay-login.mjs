@@ -19,9 +19,10 @@ const qrResponse = {
   url: () => 'https://webgwmobiler.alipay.com/gameauth/com.alipay.gameauth.common.facade.service.GameCenterPcAuthFacade/getLoginToken',
   json: async () => ({success:true, data:{qrCode:{token:'fixture-scan-token',url:'fixture-not-a-real-code'}}}),
 };
+const scannerProtocol = { LoginRequest: { encode: (value, writer) => writer.string(JSON.stringify(value)), decode: reader => JSON.parse(reader.string()) } };
 
 async function testScanner() {
-  const protocol = { LoginRequest: { encode: (value, writer) => writer.string(JSON.stringify(value)), decode: reader => JSON.parse(reader.string()) } };
+  const protocol = scannerProtocol;
   const context = new EventEmitter(), browser = new EventEmitter();
   let page, closed = 0, origin = 'https://www.wanyiwan.top/game/fkssj', time = Date.now();
   context.newPage = async () => {
@@ -78,7 +79,127 @@ async function testScanner() {
   console.log('通过：扫码控制器限制游戏页和网关，读取后关闭浏览器，过期清除登录结果');
 }
 
+async function testDevicePrompt(mode) {
+  const context = new EventEmitter(), browser = new EventEmitter(), page = new EventEmitter();
+  const rowClicks = [];
+  let ordinaryConfirms = 0, removalConfirms = 0, ambiguous = false;
+  function oldDevice(label, login) {
+    const checkbox = { checked:false };
+    const fields = { name:label, time:login, remain:'剩余时间：2 天' };
+    return {
+      checkbox, getClientRects:() => [{}],
+      querySelector(selector) {
+        if (selector === 'input[type="checkbox"]') return checkbox;
+        const field = /^\[class\^="([a-z]+)-"\]$/.exec(selector)?.[1];
+        return field ? { textContent:fields[field] } : null;
+      },
+      async click() {
+        checkbox.checked = !checkbox.checked;
+        rowClicks.push(label);
+      },
+    };
+  }
+  const rows = [oldDevice('演练旧浏览器一', '登录：2026-11-30 09:00'), oldDevice('演练旧浏览器二', '登录：2026-11-30 16:00')];
+  const limit = { waitFor:async () => { if (mode === 'normal') throw Error('没有设备上限提示'); }, isVisible:async () => mode !== 'normal' };
+  const modal = {
+    locator: () => ({ elementHandles:async () => rows.slice() }),
+    async evaluate(read, args) {
+      return read({ isConnected:true, getClientRects:() => [{}], querySelectorAll:() => rows }, args);
+    },
+    getByRole(role, { name, exact }) {
+      assert.equal(role, 'button');
+      assert.equal(name, '确认移除并登录');
+      assert.equal(exact, true);
+      return { elementHandle:async () => ({
+        isVisible:async () => true,
+        isEnabled:async () => rows.some(row => row.checkbox.checked),
+        async click() {
+          removalConfirms++;
+          if (ambiguous) throw Error('提交结果未知');
+        },
+      }) };
+    },
+  };
+  page.getByText = text => { assert.equal(text, '登录设备数量已达上限'); return limit; };
+  page.getByRole = (role, { name }) => {
+    assert.equal(role, 'button');
+    assert.equal(name, '确认登录');
+    return {
+      waitFor:async () => { if (mode !== 'normal') throw Error('没有普通登录确认'); },
+      click:async () => { ordinaryConfirms++; },
+    };
+  };
+  page.locator = selector => {
+    if (selector === 'canvas') return { first:() => ({ waitFor:async () => {} }) };
+    assert.equal(selector, '[class^="modalWrap-"], [class*=" modalWrap-"]');
+    return { filter:({has}) => { assert.equal(has, limit); return modal; } };
+  };
+  page.url = () => 'https://www.wanyiwan.top/game/fkssj';
+  const frameContext = () => ({ page:() => page });
+  page.goto = async () => context.emit('response', { ...qrResponse, frame:frameContext });
+  page.waitForFunction = async () => ({ jsonValue:async () => qr, dispose:async () => {} });
+  context.newPage = async () => page;
+  context.close = browser.close = async () => {};
+  browser.newContext = async () => context;
+  const login = createAlipayLogin({ protocol:scannerProtocol, launch:async () => browser });
+  try {
+    const { id } = await login.start();
+    context.emit('response', {
+      url: () => qrResponse.url().replace('getLoginToken', 'loginForPc'),
+      json: async () => ({ success:true, data:{ token:'fixture-confirmed', userId:'fixture-user' } }),
+      frame: frameContext,
+    });
+    await delay(0);
+    if (mode === 'normal') {
+      assert.equal(login.status(id).phase, 'authorizing');
+      assert.equal(ordinaryConfirms, 1);
+      assert.equal(removalConfirms, 0);
+      assert.deepEqual(rowClicks, []);
+      return;
+    }
+    const waiting = login.status(id);
+    assert.equal(waiting.phase, 'devices');
+    assert.deepEqual(waiting.devices.map(row=>Object.keys(row).sort()), [['detail','id','label'], ['detail','id','label']]);
+    assert.equal(new Set(waiting.devices.map(device=>device.id)).size, 2);
+    assert.equal(waiting.qrImage, null);
+    assert.equal(removalConfirms, 0);
+    assert.deepEqual(rowClicks, []);
+    const [first, second] = waiting.devices.map(device=>device.id);
+    for (const ids of [[], [first,first], ['unrelated']]) await assert.rejects(login.removeDevices(id, ids));
+    rows.reverse();
+    await assert.rejects(login.removeDevices(id, [first]), /已失效/);
+    rows.reverse();
+    assert.deepEqual(rowClicks, []);
+    await assert.rejects(login.removeDevices(id, [first], { check() {
+      if (rows.some(row=>row.checkbox.checked)) throw Error('会话已撤销');
+    } }), /会话已撤销/);
+    assert.equal(removalConfirms, 0);
+    assert.equal(login.status(id).phase, 'devices');
+    ambiguous = mode === 'uncertain';
+    const result = await login.removeDevices(id, [second]);
+    assert.deepEqual(rows.map(row=>row.checkbox.checked), [false,true]);
+    assert.equal(removalConfirms, 1);
+    await assert.rejects(login.removeDevices(id, [second]), /已失效/);
+    assert.equal(removalConfirms, 1);
+    if (ambiguous) {
+      assert.equal(result.phase, 'error');
+      assert.match(result.error, /未能确认移除设备并登录的结果/);
+      return;
+    }
+    assert.equal(result.id, id);
+    assert.equal(result.phase, 'authorizing');
+    const socket = new EventEmitter();
+    socket.url = () => DEFAULT_GATEWAY;
+    page.emit('websocket', socket);
+    socket.emit('framesent', { payload:Buffer.from(createCodec(scannerProtocol).encode('LoginRequest', 1, credentials.login)) });
+    assert.equal(login.status(id).phase, 'captured');
+    assert.deepEqual(login.takeCredential(id).login, credentials.login);
+  } finally { await login.close(); }
+}
+
 await testScanner();
+for (const mode of ['normal','full','uncertain']) await testDevicePrompt(mode);
+console.log('通过：常规扫码自动确认，满额时只接受同一会话明确勾选的设备，选择陈旧或授权撤销时不提交，结果不明时不重发');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-alipay-login-'));
 process.env.CW_DATA_DIR = directory;
 const password = 'Local-fixture-only-2026';
@@ -120,6 +241,21 @@ function scanFixture(currentCredential) {
     state, status: () => ({...state, qrImage:state.phase === 'waiting' ? qr : null}),
     async start() { state.phase = 'waiting'; return this.status(); },
     async cancel() { state.phase = 'cancelled'; },
+    async verifyInline(id, { input }, check) {
+      assert.equal(id,state.id);
+      check();
+      this.verificationInput = input;
+      return state.phase === 'verifying' ? { active:true,frame:'data:image/jpeg;base64,YQ==' } : { active:false };
+    },
+    async removeDevices(id, deviceIds, { check }) {
+      assert.equal(id, state.id);
+      assert.equal(state.phase, 'devices');
+      check();
+      this.removedDevices = [...deviceIds];
+      state.devices = undefined;
+      state.phase = 'authorizing';
+      return this.status();
+    },
     takeCredential() { assert.equal(state.phase, 'captured'); return structuredClone(currentCredential); },
     async close() { state.phase = 'cancelled'; },
   };
@@ -188,7 +324,33 @@ try {
   assert.equal(gameConnections, 0);
   console.log('通过：另一用户和同用户的第二会话均不能读取、取消或保存原扫码会话');
 
-  controllers[0].state.phase = 'captured';
+  const alipayFixture = controllers[0];
+  const devices = [
+    { id:'fixture-old-edge', label:'Edge · 示例电脑', detail:'登录：测试时间' },
+    { id:'fixture-old-chrome', label:'Chrome · 示例电脑', detail:'登录：另一测试时间' },
+  ];
+  alipayFixture.state.phase = 'devices';
+  alipayFixture.state.devices = devices;
+  assert.deepEqual((await request(alpha, prefix+'status?id='+id)).data.devices,devices);
+  assert.equal((await request(alphaSecond, prefix+'status?id='+id)).status,403);
+  const validSelection = { id, deviceIds:[devices[1].id], confirm:true };
+  for (const actor of [beta,alphaSecond]) assert.equal((await request(actor, prefix+'devices',validSelection)).status,403);
+  assert.equal((await request(null, prefix+'devices',validSelection)).status,401);
+  assert.equal((await request(alpha, prefix+'devices',{ ...validSelection,confirm:false })).status,400);
+  for (const deviceIds of [[],['old'],[devices[0].id,devices[0].id]])
+    assert.equal((await request(alpha, prefix+'devices',{ ...validSelection,deviceIds })).status,400);
+  assert.equal(alipayFixture.removedDevices,undefined);
+  const resumed = await request(alpha, prefix+'devices',validSelection);
+  assert.equal(resumed.status,200,resumed.data.error);
+  assert.equal(resumed.data.id,id);
+  assert.equal(resumed.data.phase,'authorizing');
+  assert.deepEqual(alipayFixture.removedDevices,validSelection.deviceIds);
+  assert.equal((await request(alpha, prefix+'devices',validSelection)).status,409);
+  assert.equal(gameConnections,0);
+  assert.deepEqual(loadStore().accounts,[]);
+  console.log('通过：仅原扫码会话可确认退出所选设备，继续原会话且重复提交不再退出设备');
+
+  alipayFixture.state.phase = 'captured';
   const first = await request(alpha, prefix+'status?id='+id);
   assert.equal(first.status, 200);
   let ready;
@@ -267,6 +429,17 @@ try {
   assert.equal((await request(beta, douyin+'cancel', {id:douyinId})).status, 403);
   assert.equal((await request(beta, douyin+'roles', {id:douyinId,confirm:true})).status, 403);
   assert.equal((await request(beta, douyin+'save', {id:douyinId,role:'forged',confirm:true})).status, 403);
+  const verification = { id:douyinId,input:[{ type:'down',x:10,y:20 }],confirm:true };
+  assert.equal((await request(null, douyin+'verification',verification)).status,401);
+  assert.equal((await request(beta, douyin+'verification',verification)).status,403);
+  assert.equal((await request(alphaSecond, douyin+'verification',verification)).status,403);
+  assert.equal(controllers.at(-1).verificationInput,undefined);
+  controllers.at(-1).state.phase = 'verifying';
+  const frame = await request(alpha, douyin+'verification',verification);
+  assert.equal(frame.status,200);
+  assert.equal(frame.headers.get('cache-control'),'no-store');
+  assert.equal(frame.data.active,true);
+  assert.deepEqual(controllers.at(-1).verificationInput,verification.input);
   controllers.at(-1).state.phase = 'captured';
   let douyinReady;
   for (let tries = 0; tries < 12; tries++) {

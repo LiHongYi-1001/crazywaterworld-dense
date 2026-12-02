@@ -5,6 +5,8 @@ import { formationSignature } from './saved-lineups.mjs';
 
 const orders = { 2:[[1,2],[2,1]], 3:[[1,2,3],[1,3,2],[2,1,3],[3,2,1],[2,3,1],[3,1,2]] };
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+// 仅保存挂机的续查位置与是否需要补查超线对手，分队战力和胜负结论每次重新读取。
+const scanCursors = new WeakMap();
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const actor = player => [player.worldId, player.playerId].map(exactAutomationId);
 const orderKey = player => 'league-order:' + actor(player).join(':');
@@ -38,7 +40,7 @@ function powerOrder(own, rival, keepOrder) {
 }
 
 export async function compareLeagueOrders(client, config, player, info, candidates, {
-  aboveCap = [], requiredWins = Infinity, allowFallbackMoves = true,
+  aboveCap = [], requiredWins = Infinity, allowMoves = true, verifyRefresh = false, preferredId, advanceCursor = false,
 } = {}) {
   let lineup;
   try { lineup = leagueOrderState(config,player,info); }
@@ -57,26 +59,55 @@ export async function compareLeagueOrders(client, config, player, info, candidat
       return values.every(positive) ? values.reduce((sum, n) => sum+n,0) : null;
     });
     if (!own.every(positive)) return { reason:'本方分队战力待同步', pending:true };
-    const scan = async (eligible, keepOrder = false) => {
-      let best = null, compared = 0;
-      for (const [id, row] of eligible) {
-        if (attempts >= 5 || Date.now() >= end) break;
+    const cursors = { ...scanCursors.get(client) };
+    if (advanceCursor) scanCursors.set(client,cursors);
+    const recheckFallback = aboveCap.length > 0 && (cursors.retryFallback ||
+      aboveCap.some(row => exactAutomationId(row.playerId) === preferredId));
+    delete cursors.retryFallback;
+    const scan = async (eligible, group) => {
+      const start = Math.max(0,eligible.findIndex(([id]) => id === cursors[group]));
+      const ordered = eligible.slice(start).concat(eligible.slice(0,start));
+      // 初选可能推进了游标，发包前优先复核原目标。
+      const pinned = ordered.findIndex(([id]) => id === preferredId);
+      if(pinned > 0)ordered.unshift(...ordered.splice(pinned,1));
+      let best = null, compared = 0, attempted = 0;
+      for (const [id, row] of ordered) {
+        // 换敌或补查超线时，须重新排除当轮全部线内对手；整个检查共用同一读窗。
+        const needsAll = (verifyRefresh || recheckFallback) && group === 'inside' && (!best || best.wins < requiredWins);
+        const count = recheckFallback && group === 'outside' ? attempted : attempts;
+        if ((!needsAll && count >= 5) || Date.now() >= end) break;
         attempts++;
+        attempted++;
         const response = await read('LeagueOtherFormation',{ playerId:automationWireId(id) }).catch(()=>null);
         const rival = response?.formation?.map(team => team.power);
         if (rival?.length !== own.length || !rival.every(positive)) continue;
         compared++;
-        const proposal = { ...powerOrder(own,rival,keepOrder), id, name:row.nickname, own, rival, token:lineup.token, signatures:lineup.signatures };
+        const proposal = { ...powerOrder(own,rival,!allowMoves), id, name:row.nickname, own, rival, token:lineup.token, signatures:lineup.signatures };
         if (!best || proposal.wins > best.wins || proposal.wins === best.wins && proposal.moves < best.moves) best = proposal;
+        if (id === preferredId && proposal.wins >= requiredWins) break;
         if (best.wins === own.length && !best.moves) break;
       }
+      if (attempted && attempted < ordered.length && (!best || best.wins < requiredWins))
+        cursors[group] = ordered[attempted][0];
+      else if (cursors[group] && best?.wins >= requiredWins && attempted < ordered.length)
+        cursors[group] = best.id;
+      else if (attempted) delete cursors[group];
       return { best, compared, total:eligible.length };
     };
-    const result = await scan(unique(candidates));
+    const result = await scan(unique(candidates),'inside');
+    if (aboveCap.length && (!result.best || result.best.wins < requiredWins) && (attempts >= 5 || Date.now() >= end))
+      cursors.retryFallback = true;
+    if (result.compared < result.total && (!result.best || result.best.wins < requiredWins))
+      return { ...result, reason:'总战力筛选线内分队战力尚未全部核对', pending:true };
+    if ((verifyRefresh || recheckFallback) && Date.now() > end && result.best?.wins < requiredWins)
+      return { ...result, reason:'积分赛名单核对已超出本轮时限', pending:true };
     if (aboveCap.length && (!result.best || result.best.wins < requiredWins)) {
-      if (result.compared !== result.total)
-        return { ...result, reason:'总战力筛选线内分队战力尚未全部核对，暂缓超线争平', pending:true };
-      result.fallback = await scan(unique(aboveCap), !allowFallbackMoves);
+      result.fallback = await scan(unique(aboveCap),'outside');
+      if (result.fallback.best?.wins >= requiredWins) delete cursors.retryFallback;
+      else if (result.fallback.compared < result.fallback.total) {
+        cursors.retryFallback = true;
+        return { ...result, reason:'超线候选分队战力尚未全部核对', pending:true };
+      }
     }
     if (!result.best && (!result.fallback?.best) && (result.total || result.fallback?.total))
       return { ...result, reason:'对手分队战力待同步', pending:true };

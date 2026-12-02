@@ -79,13 +79,14 @@ async function confirmProgress(readState, stageId, deadlineMs) {
   return false;
 }
 
-export async function reconcileHeroRaidChallenge(client,raidId,state,source='手动') {
-  const journal = sceneVerification(client,'heroRaid',raidId+':'+(state.startTime??0),source);
+export async function reconcileHeroRaidChallenge(client,raidId,state,source='手动',{persist=true,notes}={}) {
+  const journal = sceneVerification(client,'heroRaid',raidId+':'+(state.startTime??0),source,{readOnly:!persist});
   const saved = journal?.pending()[0];
   if (saved) {
     if (!(state.passedStage>=saved.stageId)) throw Object.assign(Error('该关上次结果待确认，未重复挑战'),
       {code:'VERIFICATION_PENDING',notSent:true});
-    await journal.transition(saved,'confirmed',{source:'活动副本进度回读',result:'已通关'});
+    if (persist) await journal.transition(saved,'confirmed',{source:'活动副本进度回读',result:'已通关'});
+    else notes?.push('活动 '+raidId+' 前次挑战已取得通关进度，等待挂机核销');
   }
   const usage = journal && source==='手动' ? boundUsageLedger(client) : null;
   if (usage) {
@@ -93,7 +94,7 @@ export async function reconcileHeroRaidChallenge(client,raidId,state,source='手
     for (const [key, row] of Object.entries(usage.keyRecords({prefixes:[scope+':'],details:{'expected.kind':'battle'},unconfirmedOnly:true}))) {
       if (!(state.passedStage>=row.details.expected.stageId))
         throw Object.assign(Error('挂机副本上次战果待确认，未重复挑战'),{notSent:true,code:'VERIFICATION_PENDING'});
-      usage.resolveKey(key,true);
+      if (persist) usage.resolveKey(key,true,undefined,{expectedRecordId:row.id});
     }
   }
   return journal;

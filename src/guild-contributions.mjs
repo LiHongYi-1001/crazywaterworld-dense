@@ -64,28 +64,145 @@ export async function serviceGuildRecruit(client,config,{player,getSettings,ledg
  try{const reply=await client.request('FinishGuildOrderRequest',{cityId:action.cityId},'FinishGuildOrderResponse',8000,{beforeSend:()=>{if(!allowed())throw Object.assign(new Error('募兵已取消'),{notSent:true});return true;}});const after=await readGuildRecruit(client,config,player,options);if(!hasReward(reply)||after.used<state.used+1)throw new Error('募兵奖励或实际次数未确认');ledger.confirm(ticket);report({label:action.label,ok:true,status:'confirmed'});}
  catch(error){const reject=error.notSent||(error.prompt&&error.request==='FinishGuildOrderRequest');if(reject)ledger.cancel(ticket);report({label:action.label,ok:false,status:reject?'rejected':'unknown',error:error.message});}
 }
-export async function readGuildFort(client,config,player,options){
- const state=await readContributionCities(client,config,player,options.cityRefs),actions=[],notes=[];
+function fortRequirements(fort, config) {
+ const costs=table(config,'WorldFortCfg').find(row=>row.fortId===fort.type)?.donateCost;
+ if(!Array.isArray(costs)||!costs.length||!Array.isArray(fort.process))return null;
+ const progress=new Map(),ids=new Set(),missing=[];
+ for(const row of fort.process){
+  if(!row?.itemId||!natural(row.num)||progress.has(row.itemId))return null;
+  progress.set(row.itemId,row.num);
+ }
+ for(const cost of costs){
+  if(!Array.isArray(cost))return null;
+  const [id,total]=cost;
+  if(!id||!positive(total)||ids.has(id))return null;
+  ids.add(id);
+  const before=progress.get(id)??0;
+  if(before<total)missing.push({id,before,num:total-before});
+ }
+ return missing;
+}
+
+export async function readGuildFort(client,config,player,options,{ledger,remaining=options.perRoundLimit}={}){
+ const day=dayOf(clock(client)),state=await readContributionCities(client,config,player,options.cityRefs);
+ const scope='guild-fort:'+state.worldId+':'+exactAutomationId(player.playerId)+':'+state.guildId;
+ const pending=ledger?Object.entries(ledger.keyRecords({prefixes:[scope+':'],details:{scope},unconfirmedOnly:true})):[];
+ const actions=[],notes=[],view={...state,scope,pending,actions,notes};
+ if(!options.enabled){notes.push('联盟工事捐料未开启');return view;}
+ if(pending.length){notes.push('前次捐料结果待核实，不重复消耗');return view;}
+ if(!options.dailyLimit){notes.push('工事每日捐料上限为0');return view;}
+ if(new Set(state.cities.map(c=>c.cityId)).size!==state.cities.length)throw Error('本盟工事城市列表重复，等待同步');
+
+ const forts=[],allowedItems=new Set(options.materials);
+ let used=ledger?.snapshot({includeFactoryTasks:false}).counters.guildFortMaterials??0;
  for(const city of state.cities){
-  const detail=await read(client,'CityFortInfo',{cityId:city.cityId}),fort=detail.fort,cfg=table(config,'WorldFortCfg').find(r=>r.fortId===fort?.type);
-  if(!fort||fort.cityId!==city.cityId||fort.state!==0||!Array.isArray(fort.process)||!cfg?.donateCost?.length||!natural(detail.dailyDonateNum))continue;
-  for(const[id,total]of cfg.donateCost){if(!options.materials.includes(id)||!positive(total))continue;const rows=fort.process.filter(r=>r.itemId===id);if(rows.length>1||rows.some(r=>!natural(r.num)))continue;const before=rows[0]?.num??0,stock=await itemBalance(client,id),count=Math.min(total-before,stock-options.keepStock,options.perRoundLimit,options.dailyLimit-detail.dailyDonateNum);
-   if(positive(count))actions.push({kind:'guildFort',cityId:city.cityId,type:fort.type,itemId:id,count,before,stock,used:detail.dailyDonateNum,label:'向本盟工事 '+city.cityId+' 捐献 '+id+' ×'+count,costs:[{id,num:count}]});
+  const detail=await read(client,'CityFortInfo',{cityId:city.cityId}),fort=detail.fort;
+  if(!natural(detail.dailyDonateNum))throw Error('今日工事捐料数量未同步');
+  used=Math.max(used,detail.dailyDonateNum);
+  if(!fort||fort.cityId!==city.cityId||fort.state!==0)continue;
+  const need=fortRequirements(fort,config);
+  if(need?.some(row=>allowedItems.has(row.id)))forts.push({cityId:city.cityId,type:fort.type,used:detail.dailyDonateNum,need,total:need.reduce((sum,row)=>sum+row.num,0)});
+ }
+ let budget=Math.min(remaining,options.perRoundLimit,options.dailyLimit-used);
+ if(!positive(budget)){notes.push('今日工事捐料额度已用完（'+used+'/'+options.dailyLimit+'）');return view;}
+ if(!forts.length){notes.push('没有允许城市和材料范围内的在建缺料工事');return view;}
+
+ view.materialsNeeded=new Set(forts.flatMap(fort=>fort.need.filter(row=>allowedItems.has(row.id)).map(row=>row.id)));
+ const {items}=await read(client,'AllItem'),stock=new Map();
+ if(!Array.isArray(items))throw Error('工事捐料库存未同步');
+ for(const item of items){
+  if(!allowedItems.has(item?.itemId))continue;
+  const count=(stock.get(item.itemId)??0)+item.num;
+  if(!natural(item.num)||!natural(count))throw Error('工事捐料库存未完整同步');
+  stock.set(item.itemId,count);
+ }
+ if(day!==dayOf(clock(client)))throw Error('工事捐料核对期间已跨日');
+ const available=id=>(stock.get(id)??0)-options.keepStock;
+ while(forts.length&&budget>0){
+  let index=0;
+  if(options.preferCompletable){
+   let least=Infinity;
+   for(const [i,fort] of forts.entries()){
+    if(fort.total<least&&fort.total<=budget&&fort.need.every(r=>allowedItems.has(r.id)&&available(r.id)>=r.num)){
+     least=fort.total;index=i;
+    }
+   }
+  }
+  const [fort]=forts.splice(index,1);
+  for(const {id,num,before} of fort.need){
+   if(!allowedItems.has(id))continue;
+   const count=Math.min(num,available(id),budget);
+   if(!positive(count))continue;
+   actions.push({kind:'guildFort',cityId:fort.cityId,type:fort.type,itemId:id,count,before,stock:stock.get(id),used:fort.used,
+    label:'向本盟工事 '+fort.cityId+' 捐献 '+id+' ×'+count,costs:[{id,num:count}]});
+   stock.set(id,stock.get(id)-count);budget-=count;
+   if(!budget)break;
   }
  }
- if(!actions.length)notes.push('没有白名单内的本盟在建缺料工事，或库存/每日额度不足');return{...state,actions,notes};
+ if(!actions.length)notes.push('工事所需材料库存不足或已达到保留量');
+ return view;
 }
+
 export async function serviceGuildFort(client,config,{player,getSettings,ledger,enabled,report}){
- const settings=getSettings(),options=settings.guildFort;if(!options?.enabled||!ledger)return;const actor=exactAutomationId(player.guildId),day=dayOf(clock(client));
- const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().guildFort===options&&options.enabled&&exactAutomationId(player.guildId)===actor&&dayOf(clock(client))===day;
- const state=await readGuildFort(client,config,player,options),scope='guild-fort:'+state.worldId+':'+exactAutomationId(player.playerId)+':'+actor,ctx={report,label:'联盟工事捐料'};
- for(const[key,record]of Object.entries(ledger.keyRecords())){if(record.confirmed||record.details?.scope!==scope)continue;const e=record.details.expected,detail=await read(client,'CityFortInfo',{cityId:e.cityId}),progress=detail.fort?.process?.find(r=>r.itemId===e.itemId)?.num;
-  if(record.details.day===day&&detail.fort?.type===e.type&&detail.dailyDonateNum>=e.used+e.count&&natural(progress)&&progress>=e.before+e.count){ledger.resolveKey(key,true);report({label:ctx.label,ok:true,reason:'已核实前次工事捐献'});}else waiting(ctx,'前次捐料结果待核实，不重复消耗');return;}
- if(!state.actions.length)return waiting(ctx,state.notes.join('；'));const action=state.actions[0];
- const fresh=await readGuildFort(client,config,player,options);if(!allowed()||!fresh.actions.some(a=>hash(a)===hash(action)))return;
- const key=scope+':'+day+':'+hash(action);if(ledger.hasKey(key))return;let ticket;
- try{ticket=ledger.reserve({guildFortMaterials:action.count},{guildFortMaterials:options.dailyLimit},{guildFortMaterials:action.used},{uniqueKey:key,details:{scope,day,expected:action}});}catch(error){return waiting(ctx,error.message);}
- try{const reply=await client.request('DonateFortRequest',{cityId:action.cityId,item:{itemId:action.itemId,num:action.count},selectPackNum:0},'DonateFortResponse',8000,{beforeSend:()=>{if(!allowed())throw Object.assign(new Error('工事捐料已取消'),{notSent:true});return true;}});const detail=await read(client,'CityFortInfo',{cityId:action.cityId}),progress=detail.fort?.process?.find(r=>r.itemId===action.itemId)?.num;
-  if(!Array.isArray(reply.process)||detail.fort?.type!==action.type||detail.dailyDonateNum<action.used+action.count||!natural(progress)||progress<action.before+action.count||await itemBalance(client,action.itemId)>action.stock-action.count)throw new Error('工事进度、日捐量或库存扣减未确认');ledger.confirm(ticket);report({label:action.label,ok:true,status:'confirmed'});}
- catch(error){const reject=error.notSent||(error.prompt&&error.request==='DonateFortRequest');if(reject)ledger.cancel(ticket);report({label:action.label,ok:false,status:reject?'rejected':'unknown',error:error.message});}
+ const settings=getSettings(),options=settings.guildFort;
+ if(!options?.enabled||!ledger||!enabled())return;
+ const guildId=exactAutomationId(player.guildId),playerId=exactAutomationId(player.playerId),worldId=exactAutomationId(player.worldId);
+ if(!guildId||!playerId||!worldId)return;
+ const epoch=client.connectionEpoch,day=dayOf(clock(client)),ctx={report,label:'联盟工事捐料'};
+ const allowed=()=>enabled()&&client.connected&&client.connectionEpoch===epoch&&getSettings()===settings&&settings.guildFort===options&&options.enabled
+   &&exactAutomationId(player.guildId)===guildId&&exactAutomationId(player.worldId)===worldId&&exactAutomationId(player.playerId)===playerId&&dayOf(clock(client))===day;
+ const state=await readGuildFort(client,config,player,options,{ledger});
+ if(!allowed())return;
+ if(state.pending.length){
+  const [key,record]=state.pending[0],e=record.details.expected,detail=await read(client,'CityFortInfo',{cityId:e.cityId});
+  const progress=detail.fort?.process?.find(row=>row.itemId===e.itemId)?.num;
+  if(!allowed())return;
+  if(record.details.day===day&&detail.fort?.cityId===e.cityId&&detail.fort.type===e.type&&detail.dailyDonateNum>=e.used+e.count
+    &&natural(progress)&&progress>=e.before+e.count&&await itemBalance(client,e.itemId)<=e.stock-e.count&&allowed()){
+   if(ledger.resolveKey(key,true,undefined,{expectedRecordId:record.id}))report({label:ctx.label,ok:true,reason:'已核实前次工事捐献'});
+  }else waiting(ctx,'前次捐料结果待核实，不重复消耗');
+  return;
+ }
+ if(!state.actions.length)return waiting(ctx,state.notes.join('；'));
+ const selectedCities=new Set(options.cityRefs.filter(ref=>Number(ref.split(':')[0])===(player.scenarioId||1)).map(ref=>Number(ref.split(':')[1])));
+ const ownedCities=new Set(state.cities.map(city=>city.cityId)),guildIndex=Number(BigInt(guildId)%1000n);
+ const relevantCity=id=>!positive(id)||selectedCities.has(id);
+ let remaining=options.perRoundLimit;
+ for(const expected of state.actions){
+  let changed=false;
+  const onMessage=({name,body})=>{
+   if(name==='SCUpdateItem'&&(!Array.isArray(body?.items)||body.items.some(row=>!row?.itemId||state.materialsNeeded.has(row.itemId))))changed=true;
+   if(name==='SCity'&&(!Array.isArray(body?.cities)||body.cities.some(city=>!positive(city?.id)||
+      selectedCities.has(city.id)&&(!natural(city.guildIdx)||(city.guildIdx===guildIndex)!==ownedCities.has(city.id)))))changed=true;
+   if((name==='SCFortProcess'||name==='SCFortRemoved')&&relevantCity(body?.cityId))changed=true;
+   if(name==='SCBuildFort'&&relevantCity(body?.fort?.cityId))changed=true;
+   if(name==='SCFortBuilding'&&(!Array.isArray(body?.buildings)||body.buildings.some(row=>relevantCity(row?.cityId))))changed=true;
+   if((name==='SCGuildChanged'&&exactAutomationId(body?.guildId)!==guildId)||name==='SCJoinGuild'||name==='SCLeaveGuild')changed=true;
+  };
+  client.on?.('message',onMessage);
+  try{
+   const fresh=await readGuildFort(client,config,player,options,{ledger,remaining}),action=fresh.actions[0];
+   if(!allowed()||changed||!action||action.cityId!==expected.cityId||action.type!==expected.type||action.itemId!==expected.itemId||action.count!==expected.count)
+    return waiting(ctx,'工事、捐料顺序或可用材料已变化，等待重新计算');
+   const key=state.scope+':'+day+':'+hash(action);if(ledger.hasKey(key))return waiting(ctx,'本次捐料已有记录，等待工事进度更新');
+   let ticket;
+   try{ticket=ledger.reserve({guildFortMaterials:action.count},{guildFortMaterials:options.dailyLimit},{guildFortMaterials:action.used},
+    {uniqueKey:key,details:{scope:state.scope,day,expected:action}});}
+   catch(error){return waiting(ctx,error.message);}
+   try{
+    const reply=await client.request('DonateFortRequest',{cityId:action.cityId,item:{itemId:action.itemId,num:action.count},selectPackNum:0},'DonateFortResponse',8000,{
+     beforeSend:()=>{if(!allowed()||changed)throw Object.assign(Error('工事库存、归属或额度已变化，未发送捐料'),{notSent:true});return true;}
+    });
+    const detail=await read(client,'CityFortInfo',{cityId:action.cityId}),progress=detail.fort?.process?.find(row=>row.itemId===action.itemId)?.num;
+    if(!allowed()||!Array.isArray(reply.process)||detail.fort?.cityId!==action.cityId||detail.fort.type!==action.type||detail.dailyDonateNum<action.used+action.count
+      ||!natural(progress)||progress<action.before+action.count||await itemBalance(client,action.itemId)>action.stock-action.count)throw Error('工事进度、日捐量或库存扣减未确认');
+    if(!allowed())throw Error('角色或设置变化，保留捐料记录待核实');
+    ledger.confirm(ticket);remaining-=action.count;report({label:action.label,ok:true,status:'confirmed'});
+   }catch(error){
+    const rejected=error.notSent||(error.prompt&&error.request==='DonateFortRequest');
+    if(rejected)ledger.cancel(ticket);
+    report({label:action.label,ok:false,status:rejected?'rejected':'unknown',error:error.message});return;
+   }
+  }finally{client.off?.('message',onMessage);}
+ }
 }

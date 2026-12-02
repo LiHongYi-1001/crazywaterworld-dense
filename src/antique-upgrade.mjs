@@ -137,6 +137,30 @@ export function planAntiqueUpgrade(snapshot, config, settings, { usage = { count
   const pending = (kind, field, value) => Object.entries(keys).some(([key, record]) => key.startsWith('antique:' + kind + ':') &&
     !record.confirmed && !record.expired && record.details?.[field] === value);
   const pendingKind = kind => Object.entries(keys).some(([key, record]) => key.startsWith('antique:' + kind + ':') && !record.confirmed && !record.expired);
+  const starLevels = new Map(rows(config, 'AntiqueStarCfg').map(row => [row.star, row]));
+  if (p.star && p.universal && p.smallGapFirst) {
+    // 只交换共用同一种万能碎片的升星位置；激活与其他品质仍按原顺序。
+    const pools = new Map();
+    for (const [index, base] of bases.entries()) {
+      const id = base.antiqueId, next = owned.get(id)?.star + 1;
+      const need = colorNeed(base, starLevels.get(next)), pool = base.universalItemId;
+      if (!pool || !integer(need, 1) || !p.starQualities.includes(base.color) ||
+          (p.targetStar > 0 && next > p.targetStar) || pending('antiqueStar', 'antiqueId', id)) continue;
+      const group = pools.get(pool) ?? [];
+      group.push({base, index, gap:Math.max(0, need - (balances.get(id + '碎片') ?? 0))});
+      pools.set(pool,group);
+    }
+    for (const group of pools.values()) {
+      const ranked = [...group].sort((a,b) => a.gap - b.gap || a.index - b.index);
+      group.forEach(({index}, i) => { bases[index] = ranked[i].base; });
+    }
+    for (const [key, record] of Object.entries(keys)) {
+      if (record.confirmed || !key.startsWith('antique:antiqueStar:' + snapshot.worldId + ':')) continue;
+      for (const cost of record.details?.costs ?? []) {
+        if (pools.has(cost.id)) balances.set(cost.id,Math.max(0,(balances.get(cost.id) ?? 0) - cost.num));
+      }
+    }
+  }
   let count = 0;
   for (const base of bases) {
     if (count >= maxActions) break;
@@ -160,7 +184,7 @@ export function planAntiqueUpgrade(snapshot, config, settings, { usage = { count
     if (!p.star || !p.starQualities.includes(base.color) || pending('antiqueStar', 'antiqueId', id)) continue;
     const star = data.star, target = star + 1;
     if (!integer(star, 0) || target > starCap || (p.targetStar > 0 && target > p.targetStar)) continue;
-    const cfg = rows(config, 'AntiqueStarCfg').find(row => row.star === target);
+    const cfg = starLevels.get(target);
     const need = colorNeed(base, cfg);
     if (!integer(need, 1)) continue;
     const specific = balances.get(fragId) ?? 0;
@@ -171,7 +195,7 @@ export function planAntiqueUpgrade(snapshot, config, settings, { usage = { count
     const costs = [];
     if (useSpecific) costs.push({ id: fragId, num: useSpecific });
     if (useUniversal) costs.push({ id: universalItem, num: useUniversal });
-    plan.actions.push({ kind: 'antiqueStar', request: 'AntiqueStarUpRequest', body: { id, universal: p.universal === true },
+    plan.actions.push({ kind: 'antiqueStar', request: 'AntiqueStarUpRequest', body: { id, universal: p.universal === true && (!p.smallGapFirst || useUniversal > 0) },
       antiqueId: id, targetStar: target, uniqueKey: 'antique:antiqueStar:' + snapshot.worldId + ':' + idKey(id) + ':' + target,
       costs, label: '藏品' + antiqueName(config, id) + '升到 ' + target + ' 星' });
     if (useSpecific) balances.set(fragId, specific - useSpecific);
@@ -266,6 +290,24 @@ function detailsOf(step, now) {
     targetLevel: step.targetLevel, costs: step.costs, sentAt: now };
 }
 
+// 同一万能碎片池内的专属库存、星级或所属藏品变化都会改变缺口排序。
+function matchesPoolSnapshot(raw,expected,ids,inventory) {
+  if (!Array.isArray(raw)) return false;
+  const values=new Map();
+  for(const row of raw){
+    const id=inventory?row?.itemId:row?.id;
+    if(typeof id!=='string'||!id)return false;
+    if(!ids.has(id))continue;
+    const n=inventory?quantity(row.num):row.star;
+    if(!integer(n)||(!inventory&&values.has(id)))return false;
+    values.set(id,(values.get(id)??0)+n);
+  }
+  for(const id of ids){
+    if((values.get(id)??(inventory?0:null))!==(expected.get(id)??(inventory?0:null)))return false;
+  }
+  return true;
+}
+
 function reconcile(snapshot, ledger, onStep) {
   for (const [key, record] of Object.entries(ledger.keyRecords())) {
     if (!key.startsWith('antique:') || !record.details) continue;
@@ -290,26 +332,68 @@ export async function runAntiqueUpgrade(client, protocol, config, player, { getS
   active.add(client);
   const results = [];
   const report = entry => { results.push(entry); onStep?.(entry); };
+  let onFragmentChange;
   try {
     const read = () => readAntiqueUpgrade(client, protocol, config, player);
     const snapshot = await read();
     const settings = getSettings();
     reconcile(snapshot, ledger, report);
     const plan = planAntiqueUpgrade(snapshot, config, settings, { usage: ledger.snapshot(), keys: ledger.keyRecords() });
+    const pools = new Map(), visitedStars = new Set();
+    let fragmentVersion=0, watchedPool;
+    if (settings?.antique?.star && settings.antique.universal && settings.antique.smallGapFirst) {
+      for (const base of rows(config,'AntiqueBaseCfg')) {
+        if (!base.universalItemId || !settings.antique.starQualities.includes(base.color)) continue;
+        pools.set(base.antiqueId,base.universalItemId);
+      }
+      onFragmentChange=({name,body})=>{
+        if(!watchedPool)return;
+        const {ids,fragments}=watchedPool;
+        if(name==='SCAntiqueUpdate'&&(!body?.antique?.id||ids.has(body.antique.id))
+          ||name==='SCUpdateItem'&&(!Array.isArray(body?.items)||body.items.some(row=>!row?.itemId||fragments.has(row.itemId))))fragmentVersion++;
+        if(name==='AllItemResponse'){
+          watchedPool.itemRows=body?.items??null;
+          if(watchedPool.stock&&!matchesPoolSnapshot(watchedPool.itemRows,watchedPool.stock,fragments,true))fragmentVersion++;
+        }
+        if(name==='AllAntiqueResponse'){
+          watchedPool.starRows=body?.antiques??null;
+          if(watchedPool.stars&&!matchesPoolSnapshot(watchedPool.starRows,watchedPool.stars,ids,false))fragmentVersion++;
+        }
+      };
+      client.on?.('message',onFragmentChange);
+    }
     for (const proposed of plan.actions) {
       if (!enabled() || !antiqueEnabled(getSettings()) || !client.connected) break;
       const current = getSettings();
       if (current !== settings) break;
+      const pool=proposed.kind==='antiqueStar'&&pools.get(proposed.antiqueId);
+      watchedPool=null;
+      if(pool){
+        const ids=new Set([...pools].filter(([,shared])=>shared===pool).map(([id])=>id));
+        watchedPool={ids,fragments:new Set([pool,...[...ids].map(id=>id+'碎片')])};
+      }
+      const version=fragmentVersion;
       const fresh = await read();
       if (fresh.reason) { plan.notes.push(fresh.reason); break; }
       const reviewed = planAntiqueUpgrade(fresh, config, settings, { usage: ledger.snapshot(), keys: ledger.keyRecords() });
       const step = reviewed.actions.find(row => row.uniqueKey === proposed.uniqueKey && row.kind === proposed.kind);
       if (!step || !enabled() || settings !== getSettings() || !client.connected) continue;
+      if (pool) {
+        watchedPool.stock=fresh.items;
+        watchedPool.stars=new Map(fresh.antiques.map(row=>[row.id,row.star]));
+        if(watchedPool.itemRows!==undefined&&!matchesPoolSnapshot(watchedPool.itemRows,fresh.items,watchedPool.fragments,true)
+          ||watchedPool.starRows!==undefined&&!matchesPoolSnapshot(watchedPool.starRows,watchedPool.stars,watchedPool.ids,false)){
+          plan.notes.push('藏品或碎片在核对期间已变化，等待重新规划');break;
+        }
+        const first=reviewed.actions.find(row=>row.kind==='antiqueStar' && pools.get(row.antiqueId)===pool && !visitedStars.has(row.antiqueId));
+        if(first?.uniqueKey!==step.uniqueKey){plan.notes.push('万能碎片的分配顺序已变化，等待重新规划');break;}
+        visitedStars.add(step.antiqueId);
+      }
       if (ledger.hasKey(step.uniqueKey)) continue;
       const failure = rejected.get(client)?.get(step.uniqueKey);
       if (failure && failure.until > Date.now() && failure.signature === JSON.stringify(step.body)) continue;
       if (beforeAction) await beforeAction(step);
-      const beforeSend = () => enabled() && settings === getSettings() && client.connected;
+      const beforeSend = () => enabled() && settings === getSettings() && client.connected && (!pool || version===fragmentVersion);
       if (!beforeSend()) break;
       let goldTicket;
       if (step.goldCost > 0) {
@@ -366,8 +450,12 @@ export async function runAntiqueUpgrade(client, protocol, config, player, { getS
         }
       }
       report(entry);
+      if (entry.skipped && pool && version !== fragmentVersion) break;
       if (entry.status === 'unknown') break;
     }
     return { ...plan, results };
-  } finally { active.delete(client); }
+  } finally {
+    if(onFragmentChange)client.off?.('message',onFragmentChange);
+    active.delete(client);
+  }
 }

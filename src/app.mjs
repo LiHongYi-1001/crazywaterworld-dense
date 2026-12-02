@@ -26,6 +26,7 @@ import { createPhoneLogin } from './phone-login.mjs';
 import { worldName } from './world-name.mjs';
 import { privateDataPath, projectDataDirectory } from './data-directory.mjs';
 import { loadAutomationSettings } from './automation-settings.mjs';
+import { bindCliMail } from './scene-verification.mjs';
 
 const READ_ONLY_PROBES = [
   'AllResourceRequest',
@@ -272,9 +273,14 @@ const KEY_FIELDS = (ok) => {
   };
 };
 
+function cliMailbox(client,account,player){
+  return bindCliMail(client,{directory:projectDataDirectory(),account:account.id,player:()=>player,
+    mailAttachmentsOnly:()=>loadAutomationSettings(account.id).settings.dailies.mailAttachmentsOnly});
+}
+
 // 领取类动作：先判定后执行，最后重新采集对比。即发即弃的请求在断开前留出排空时间。
 async function loot({ allowMutate, dryRun = false }) {
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
@@ -284,6 +290,7 @@ async function loot({ allowMutate, dryRun = false }) {
   const loginRole = describeRole(response.playerInfo);
   console.log(`login ok: ${loginRole?.nickname} world=${loginRole?.worldName ?? loginRole?.worldId}`);
   const config = loadConfigSafe();
+  const closeMailbox=allowMutate&&!dryRun ? cliMailbox(client,account,response.playerInfo) : null;
   try {
     const before = (await collectState(client, protocol)).ok;
     const now = Date.now() / 1000;
@@ -324,6 +331,7 @@ async function loot({ allowMutate, dryRun = false }) {
     }
   } finally {
     client.stop();
+    await closeMailbox?.();
   }
 }
 
@@ -332,19 +340,21 @@ async function loot({ allowMutate, dryRun = false }) {
 async function act({ id, params, allowMutate }) {
   assertAllowed(id, { allowMutate });
   buildBody(ACTIONS[id], params);
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
   client.on('fatal', (info) => console.log(`fatal: ${JSON.stringify(info)}`));
 
-  await client.connect(login);
+  const response=await client.connect(login);
+  const closeMailbox=id==='emailQuickGet' ? cliMailbox(client,account,response.playerInfo) : null;
   try {
     const result = await runAction(client, protocol, id, params, { allowMutate });
     console.log(`${result.sent}${result.response ? ` -> ${result.response}` : ' (无响应，回包走推送或 OkResponse)'}`);
     if (result.body) console.log(JSON.stringify(normalize(result.body), null, 2));
   } finally {
     client.stop();
+    await closeMailbox?.();
   }
 }
 
@@ -621,8 +631,10 @@ async function loopCli({ allowMutate, rounds, everySeconds, allowSpeedUp, allowR
     console.log('\n收到 Ctrl-C：本轮结束后退出');
   };
   process.on('SIGINT', onSigint);
+  let closeMailbox;
   try {
     const response = await client.connect(login);
+    if(allowMutate)closeMailbox=cliMailbox(client,account,response.playerInfo);
     const config = loadConfigSafe();
     const player = response.playerInfo;
     console.log(`login ok: ${describeRole(player)?.nickname} lv${describeRole(player)?.level}，${rounds > 0 ? `共 ${rounds} 轮` : '一直跑（Ctrl-C 停）'}，间隔 ${everySeconds}s`);
@@ -645,6 +657,7 @@ async function loopCli({ allowMutate, rounds, everySeconds, allowSpeedUp, allowR
   } finally {
     process.off('SIGINT', onSigint);
     client.stop();
+    await closeMailbox?.();
   }
 }
 

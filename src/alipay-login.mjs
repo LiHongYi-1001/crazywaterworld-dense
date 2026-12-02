@@ -2,21 +2,28 @@ import { randomUUID } from 'node:crypto';
 import { createCodec } from './codec.mjs';
 import { inspectGameFrame } from './frame-header.mjs';
 import { DEFAULT_GATEWAY } from './client.mjs';
+import { LinuxBrowserError, launchLinuxBrowser } from './linux-browser.mjs';
 
 const GAME_URL = 'https://www.wanyiwan.top/game/fkssj';
 const GAME_ORIGIN = new URL(GAME_URL).origin;
 const GATEWAY = new URL(DEFAULT_GATEWAY);
 const AUTH_PATH = '/gameauth/com.alipay.gameauth.common.facade.service.GameCenterPcAuthFacade/';
-const ACTIVE_PHASES = new Set(['starting', 'waiting', 'authorizing']);
+const ACTIVE_PHASES = new Set(['starting', 'waiting', 'authorizing', 'devices']);
 const START_TIMEOUT_MS = 45_000;
 const QR_TIMEOUT_MS = 5 * 60_000;
 const GAME_TIMEOUT_MS = 2 * 60_000;
 const CAPTURED_TIMEOUT_MS = 10 * 60_000;
+// 登录设备弹窗中的列表和名称是平台页面显示的字段，页面不需要暴露设备会话编号。
+const DEVICE_MODAL = '[class^="modalWrap-"], [class*=" modalWrap-"]';
+const DEVICE_ROWS = '[class^="list-"] > [class^="item-"]';
+const DEVICE_EXPIRED = '登录设备列表已失效，请重新扫码。';
 
 async function launchBrowser(findBrowser) {
   const executablePath = findBrowser?.();
-  if (!executablePath) throw new Error('请先安装 Microsoft Edge 或 Google Chrome，再生成支付宝登录二维码。');
+  const linux = process.platform === 'linux';
+  if (!linux && !executablePath) throw new Error('请先安装 Microsoft Edge 或 Google Chrome，再生成支付宝登录二维码。');
   const { chromium } = await import('playwright-core');
+  if (linux) return launchLinuxBrowser(chromium, executablePath);
   return chromium.launch({ executablePath, headless: true, timeout: 30_000 });
 }
 
@@ -46,6 +53,24 @@ function isGamePage(page) {
   catch { return false; }
 }
 
+function readDeviceRows({ modal, rows }) {
+  return modal.evaluate((root, { selector, handles }) => {
+    const items = [...root.querySelectorAll(selector)];
+    if (!root.isConnected || !root.getClientRects().length || items.length !== handles.length
+      || items.some((item, index) => item !== handles[index])) return null;
+    const result = [];
+    const text = (node, prefix) => node.querySelector(`[class^="${prefix}-"]`)?.textContent?.trim().slice(0, 100) ?? '';
+    for (const item of items) {
+      const checkbox = item.querySelector('input[type="checkbox"]');
+      const label = text(item, 'name');
+      if (!label || !checkbox || !item.getClientRects().length) return null;
+      const login = text(item, 'time');
+      result.push({ label, login, detail: [login, text(item, 'remain')].filter(Boolean).join(' · '), checked: checkbox.checked });
+    }
+    return result;
+  }, { selector: DEVICE_ROWS, handles: rows }, { timeout: 5000 });
+}
+
 // 浏览器仅保留在本次扫码期间，登录凭证由调用方明确保存后再清理。
 export function createAlipayLogin({
   protocol,
@@ -71,6 +96,9 @@ export function createAlipayLogin({
       qrImage: session?.qrImage ?? null,
       expiresAt: session?.expiresAt ?? null,
       error: session?.error ?? null,
+      ...(session?.phase === 'devices' && {
+        devices: session.devicePrompt.devices.map(({ id, label, detail }) => ({ id, label, detail })),
+      }),
     };
   }
 
@@ -102,6 +130,7 @@ export function createAlipayLogin({
     session.phase = phase;
     session.error = error;
     session.qrImage = null;
+    session.devicePrompt = null;
     if (phase !== 'captured') session.credential = null;
     session.ready();
     void dispose(session);
@@ -119,7 +148,8 @@ export function createAlipayLogin({
 
   function expireIfNeeded(session) {
     if (session && [...ACTIVE_PHASES, 'captured'].includes(session.phase) && session.expiresAt <= now()) {
-      const message = session.phase === 'captured' ? '登录结果已过期，请重新扫码。'
+      const message = session.phase === 'devices' ? DEVICE_EXPIRED
+        : session.phase === 'captured' ? '登录结果已过期，请重新扫码。'
         : session.phase === 'authorizing' ? '游戏登录超时，请重新扫码。' : '二维码已过期，请重新生成后扫码。';
       finish(session, session.phase === 'authorizing' ? 'error' : 'expired', message);
     }
@@ -174,10 +204,11 @@ export function createAlipayLogin({
   async function continueDevicePrompt(session, page) {
     const limit = page.getByText('登录设备数量已达上限', { exact: true });
     const confirm = page.getByRole('button', { name: '确认登录', exact: true });
+    let handlingDevices = false;
     try {
       // 官网有已登录设备时可能先显示管理弹窗，也可能直接进入游戏。
       // 两个等待独立于登录帧监听，浏览器关闭会取消尚未出现的弹窗等待。
-      const kind = await Promise.race([
+      const kind = await Promise.any([
         limit.waitFor({ state: 'visible', timeout: GAME_TIMEOUT_MS }).then(() => 'limit'),
         confirm.waitFor({ state: 'visible', timeout: GAME_TIMEOUT_MS }).then(() => 'confirm'),
       ]);
@@ -185,11 +216,33 @@ export function createAlipayLogin({
       const full = kind === 'limit' || await limit.isVisible();
       if (!live(session) || session.phase !== 'authorizing') return;
       if (full) {
-        finish(session, 'error', '支付宝游戏中心的登录设备数量已达上限，请前往官方网页管理登录设备后重新扫码。');
+        handlingDevices = true;
+        const modal = page.locator(DEVICE_MODAL).filter({ has: limit });
+        const rows = await modal.locator(DEVICE_ROWS).elementHandles();
+        if (!live(session) || session.phase !== 'authorizing') return;
+        if (!rows.length) {
+          finish(session, 'error', '未能读取支付宝登录设备，请在游戏中心管理设备后重新扫码。');
+          return;
+        }
+        const prompt = { page, modal, rows };
+        const entries = await readDeviceRows(prompt);
+        if (!live(session) || session.phase !== 'authorizing') return;
+        if (!entries?.length) {
+          finish(session, 'error', '未能读取支付宝登录设备，请在游戏中心管理设备后重新扫码。');
+          return;
+        }
+        prompt.devices = entries.map(({ label, login, detail }) => ({ id: randomUUID(), label, login, detail }));
+        session.devicePrompt = prompt;
+        session.phase = 'devices';
+        deadline(session, now() + GAME_TIMEOUT_MS, 'expired', DEVICE_EXPIRED);
+        session.ready();
         return;
       }
       await confirm.click({ timeout: 5000 });
     } catch {
+      if (handlingDevices && live(session) && session.phase === 'authorizing') {
+        finish(session, 'error', '未能读取支付宝登录设备，请在游戏中心管理设备后重新扫码。');
+      }
       // 无设备弹窗时由游戏登录结果或授权超时结束本次会话。
     }
   }
@@ -202,14 +255,17 @@ export function createAlipayLogin({
     if (!isGamePage(page)) return;
     const action = url.pathname.slice(AUTH_PATH.length);
     if (!['getLoginToken', 'loginForPc'].includes(action)) return;
+    if (session.phase === 'devices' || session.removeSubmitted) return;
     let result;
     try {
       result = await response.json();
     } catch {
-      if (live(session)) finish(session, 'error', '支付宝登录服务响应异常，请重新生成二维码。');
+      if (live(session) && session.phase !== 'devices' && !session.removeSubmitted) {
+        finish(session, 'error', '支付宝登录服务响应异常，请重新生成二维码。');
+      }
       return;
     }
-    if (!live(session)) return;
+    if (!live(session) || session.phase === 'devices' || session.removeSubmitted) return;
     if (result?.errorCode === 'TOKEN_INVALID' || result?.errorCode === 'QR_CODE_INVALID') {
       finish(session, 'expired', '二维码已过期，请重新生成后扫码。');
       return;
@@ -268,12 +324,12 @@ export function createAlipayLogin({
       } finally {
         await imageHandle.dispose();
       }
-      if (!live(session) || session.phase === 'authorizing' || session.qrVersion !== version) return;
+      if (!live(session) || session.phase === 'authorizing' || session.phase === 'devices' || session.qrVersion !== version) return;
       session.qrImage = image;
       session.phase = 'waiting';
       session.ready();
     } catch {
-      if (live(session) && session.phase !== 'authorizing' && session.qrVersion === version) {
+      if (live(session) && session.phase !== 'authorizing' && session.phase !== 'devices' && session.qrVersion === version) {
         finish(session, 'error', '未能读取登录页二维码，请检查网络后重新生成。');
       }
     }
@@ -316,7 +372,8 @@ export function createAlipayLogin({
       await session.readyPromise;
     } catch (error) {
       if (live(session)) {
-        const message = '无法打开支付宝扫码登录页面，请检查是否已安装 Edge 或 Chrome 以及网络连接。';
+        const message = error instanceof LinuxBrowserError ? error.message
+          : '无法打开支付宝扫码登录页面，请检查浏览器及网络连接。';
         finish(session, 'error', message);
       }
     }
@@ -356,6 +413,65 @@ export function createAlipayLogin({
     return snapshot(session);
   }
 
+  async function removeDevices(id, deviceIds, { check = () => {} } = {}) {
+    if (typeof id !== 'string' || !id) throw new Error(DEVICE_EXPIRED);
+    const session = selected(id);
+    if (!live(session) || session.phase !== 'devices') throw new Error(DEVICE_EXPIRED);
+    const prompt = session.devicePrompt;
+    if (!Array.isArray(deviceIds) || !deviceIds.length || deviceIds.some(value => typeof value !== 'string')) {
+      throw new Error('请先勾选要移除的登录设备。');
+    }
+    const requested = new Set(deviceIds);
+    if (requested.size !== deviceIds.length || deviceIds.some(value => !prompt.devices.some(device => device.id === value))) {
+      throw new Error(DEVICE_EXPIRED);
+    }
+    if (session.selectingDevices) throw new Error('正在提交设备移除，请稍候。');
+    const checkPrompt = () => {
+      check();
+      expireIfNeeded(session);
+      if (!live(session) || session.phase !== 'devices' || session.devicePrompt !== prompt || !isGamePage(prompt.page)) {
+        throw new Error(DEVICE_EXPIRED);
+      }
+    };
+    const readChecked = async () => {
+      checkPrompt();
+      const entries = await readDeviceRows(prompt);
+      checkPrompt();
+      if (!entries || entries.some((entry, index) => entry.label !== prompt.devices[index].label
+        || entry.login !== prompt.devices[index].login)) throw new Error(DEVICE_EXPIRED);
+      return entries;
+    };
+    const checked = prompt.devices.map(device => requested.has(device.id));
+    session.selectingDevices = true;
+    try {
+      const before = await readChecked();
+      for (let index = 0; index < checked.length; index++) {
+        if (before[index].checked === checked[index]) continue;
+        checkPrompt();
+        await prompt.rows[index].click({ timeout: 5000 });
+      }
+      const confirm = await prompt.modal.getByRole('button', { name: '确认移除并登录', exact: true }).elementHandle({ timeout: 5000 });
+      if (!confirm || !await confirm.isVisible() || !await confirm.isEnabled()) throw new Error(DEVICE_EXPIRED);
+      const applied = await readChecked();
+      if (applied.some((entry, index) => entry.checked !== checked[index])) {
+        throw new Error('未能核对所选设备，请重新确认。');
+      }
+      checkPrompt();
+      session.removeSubmitted = true;
+      session.devicePrompt = null;
+      session.phase = 'authorizing';
+      const uncertain = '未能确认移除设备并登录的结果，请在支付宝游戏中心核对后再扫码。';
+      deadline(session, now() + GAME_TIMEOUT_MS, 'error', uncertain);
+      try { await confirm.click({ timeout: 5000 }); }
+      catch {
+        if (live(session)) finish(session, 'error', uncertain);
+      }
+      return snapshot(session);
+    } finally {
+      session.selectingDevices = false;
+    }
+  }
+
   async function close() {
     closed = true;
     if (current) {
@@ -368,6 +484,7 @@ export function createAlipayLogin({
   return {
     start,
     status(id) { return snapshot(selected(id)); },
+    removeDevices,
     cancel,
     close,
     takeCredential(id) {

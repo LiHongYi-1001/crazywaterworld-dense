@@ -1,50 +1,62 @@
 import { clock, dayOf, itemBalance, natural, moduleOpen } from './activity-actions.mjs';
-import { ticketRecruitWays } from './ticket-recruitment.mjs';
+import { planTicketBatch, recruitRewardTiers, sendTargetBatch, ticketRecruitWays } from './ticket-recruitment.mjs';
+import { seasonOf } from './reward-calendar.mjs';
+import {exactAutomationId} from './automation-policy.mjs';
 
 // 只用已有券，未决数量保存在账号账本。
-export async function runAntiqueTicketRecruit(client, config, { player, getSettings, ledger, enabled, report }) {
+export async function runAntiqueTicketRecruit(client, config, { player, getSettings, ledger, enabled, report, dryRun=false }) {
   const settings = getSettings(), pref = settings?.antiqueTickets;
   const label = '藏品券招募';
-  const wait = reason => report({ label, taskKey:'antiqueTickets.enabled', skipped:true, reason });
-  if (!pref?.enabled || !enabled()) return;
+  const wait = (reason,progress) => report({ label, taskKey:'antiqueTickets.enabled', skipped:true, reason,progress });
+  if (!pref?.enabled || !enabled()) return dryRun ? wait('常规藏品券招募未开启') : undefined;
   if (!ledger) return wait('账号执行记录不可用');
   if (!moduleOpen(config, player, '藏品') || !config.tables?.ItemCfg?.data?.some(r=>r.id==='藏品券')) return wait('藏品券配置未确认');
-  const { batchSize=1, keepTickets, dailyLimit } = pref;
-  const way = ticketRecruitWays[batchSize];
-  if (!way) return wait('藏品招募批量设置无效');
+  const { batchSize=1, keepTickets, dailyLimit, targetTimes=0, allowSingleTail=false } = pref;
+  const world=exactAutomationId(player?.worldId), role=exactAutomationId(player?.playerId),epoch=client.connectionEpoch;
   const today = dayOf(clock(client));
   const allowed = () => {
     const current = getSettings()?.antiqueTickets;
     return enabled() && client.connected !== false && getSettings() === settings && dayOf(clock(client)) === today && current?.enabled
-      && current.keepTickets === keepTickets && current.dailyLimit === dailyLimit && (current.batchSize ?? 1) === batchSize;
+      && client.connectionEpoch===epoch && exactAutomationId(player?.worldId)===world && exactAutomationId(player?.playerId)===role
+      && current.keepTickets === keepTickets && current.dailyLimit === dailyLimit && (current.batchSize ?? 1) === batchSize
+      && (current.targetTimes??0)===targetTimes && (current.allowSingleTail??false)===allowSingleTail;
   };
   const read = async () => {
     const r = await client.request('RecruitInfoRequest', {}, 'RecruitInfoResponse');
     if (!natural(r?.antique?.recruitTimes)) throw Error('藏品搜集次数未确认');
-    return { times:r.antique.recruitTimes, tickets:await itemBalance(client,'藏品券') };
+    return { times:r.antique.recruitTimes, task:r.antique.task, tickets:await itemBalance(client,'藏品券') };
   };
   const before = await read();
   for (const [key,r] of Object.entries(ledger.keyRecords({ kinds:['antiqueTicketRecruit'], unconfirmedOnly:true }))) {
     if (r.confirmed || r.details?.kind !== 'antiqueTicketRecruit') continue;
+    if (dryRun || !allowed() || r.details.world && (world!==r.details.world || role!==r.details.role))
+      return wait('前次藏品券招募结果待确认，不重复消耗');
     const b=r.details.before, quantity=r.details.batchSize??1;
     if (before.times >= b.times+quantity && before.tickets <= b.tickets-quantity) { ledger.resolveKey(key,true); return wait('已核对前次耗券结果，下轮继续'); }
     return wait('前次藏品券招募结果待确认，不重复消耗');
   }
   if (!natural(keepTickets) || !natural(dailyLimit)) throw Error('藏品券限额无效');
-  if (!dailyLimit) return wait('每日耗券上限为0');
-  if ((ledger.snapshot().counters.antiqueTickets??0)+batchSize > dailyLimit) return wait('今日藏品券剩余额度不足 '+batchSize+' 张');
-  if (before.tickets-batchSize < keepTickets) return wait('预留后不足 '+batchSize+' 张藏品券');
+  const remaining=dailyLimit-(ledger.snapshot({includeFactoryTasks:false}).counters.antiqueTickets??0);
+  const tiers=targetTimes ? recruitRewardTiers(config,'antique',seasonOf(player)) : [];
+  const {quantity,reason,progress}=planTicketBatch(pref,before.task,tiers,remaining,before.tickets);
+  if (!quantity) return wait(reason,progress);
   const key='antique-ticket:'+today+':'+before.times;
   if (ledger.hasKey(key)) return wait('本次搜集已记录，等待服务器更新');
   if (!allowed()) return;
-  const ticket=ledger.reserve({antiqueTickets:batchSize},{antiqueTickets:dailyLimit},{},{uniqueKey:key,details:{kind:'antiqueTicketRecruit',before,today,batchSize}});
+  const actionLabel=label+(quantity===1?' · 单抽':' · '+quantity+' 连');
+  if(dryRun)return report({label,taskKey:'antiqueTickets.enabled',planned:true,progress,
+    action:{kind:'antiqueTicketRecruit',label:actionLabel,costs:[{id:'藏品券',num:quantity}]}});
+  const ticket=ledger.reserve({antiqueTickets:quantity},{antiqueTickets:dailyLimit},{},{uniqueKey:key,details:{kind:'antiqueTicketRecruit',
+    before:{times:before.times,tickets:before.tickets},today,batchSize:quantity,...(world&&role?{world,role}:{})}});
   try {
     if (!allowed()) { ledger.cancel(ticket); return; }
-    const reply=await client.request('AntiqueRecruitRequest',{type:1,way},'AntiqueRecruitResponse',15000,{beforeSend:allowed});
+    const send=(current=()=>true)=>client.request('AntiqueRecruitRequest',{type:1,way:ticketRecruitWays[quantity]},'AntiqueRecruitResponse',15000,
+      {beforeSend:()=>allowed()&&current()});
+    const reply=await (targetTimes?sendTargetBatch(client,'antique',before,read,send):send());
     const after=await read();
-    if (!(reply?.recruitData?.recruitTimes >= before.times+batchSize && after.times >= before.times+batchSize && after.tickets <= before.tickets-batchSize)) throw Error('耗券或搜集次数尚未确认');
+    if (!allowed() || !(reply?.recruitData?.recruitTimes >= before.times+quantity && after.times >= before.times+quantity && after.tickets <= before.tickets-quantity)) throw Error('耗券或搜集次数尚未确认');
     ledger.confirm(ticket);
-    report({label:batchSize===1 ? label : label+' · '+batchSize+' 连',taskKey:'antiqueTickets.enabled',ok:true,status:'confirmed'});
+    report({label:quantity===1 ? label : actionLabel,taskKey:'antiqueTickets.enabled',ok:true,status:'confirmed'});
   } catch(error) {
     if (error.notSent || error.prompt && error.request==='AntiqueRecruitRequest') ledger.cancel(ticket);
     report({label,taskKey:'antiqueTickets.enabled',ok:false,status:error.notSent?'cancelled':error.prompt?'rejected':'unknown',error:error.message});

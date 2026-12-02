@@ -11,7 +11,8 @@ import { readTreasureLoot, planTreasureLoot, runTreasureLoot } from '../src/trea
 import { runLoop } from '../src/loop.mjs';
 import { planMilitaryScoring, runMilitaryScoring } from '../src/military-competition.mjs';
 import { MILITARY_TOPICS, militaryOptionKey, militaryTopicFields } from '../src/military-settings.mjs';
-import { planWorld, surveyWorld } from '../src/world.mjs';
+import { planWorld, runWorld, surveyWorld } from '../src/world.mjs';
+import { watchBasePushes } from '../src/base-automation.mjs';
 import { worldActionAllowed } from '../src/automation-policy.mjs';
 import { watchFleetMaintenance } from '../src/fleet-maintenance.mjs';
 
@@ -118,6 +119,121 @@ await check('军备装备加速按主题授权，更正已确认批次的完工�
   assert.equal(f.state.materials.加速器, 0);
   assert.equal(usage.keyRecords()[key].details.finishTime, finishTime - 120);
   assert.equal(settings.forge.enabled, false);
+});
+
+await check('普通农田催熟选低费用地块，预计收成覆盖缺口就停止，执行前核对库存', async () => {
+  const { f, settings } = militaryForgeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  const plots = [590, 55, 170].map((remaining, i) => ({ buildingId:(i+1)+'农田', level:1,
+    farm:{productId:'小麦', plantTime:now-400, ripeTime:now+remaining} }));
+  let wheat = 0, accelerators = 20, merchantNeedsPotatoes = false;
+  const original = f.client.request;
+  f.client.request = async (name, body, response, ...args) => {
+    const reply = name === 'OnWaterRequest' ? {building:plots,workerOrder:[]}
+      : name === 'AllItemRequest' ? {items:[{itemId:'小麦',num:wheat},{itemId:'加速器',num:accelerators}]}
+      : name === 'WeekInfoRequest' ? {activityTime:merchantNeedsPotatoes?[{type:5,period:1,startTime:now-80,endTime:now+7200}]:[]}
+      : name === 'WeekOrderInfoRequest' ? {order:[{id:'土豆',num:1}],gotRwdId:[],isGotFinal:false}
+      : name === 'CargoShipsRequest' ? {ship:[]} : null;
+    if (!reply) return original(name, body, response, ...args);
+    return f.protocol[response].decode(f.protocol[response].encode(reply).finish());
+  };
+  f.config.tables.FarmlandPlantCfg = {data:[{id:'小麦',produceNum:5,material:['小麦种子',1]}]};
+  settings.loop.world = true;
+  Object.assign(settings.farm,{enabled:true,speedUp:true,customPlant:true,crops:[{id:'小麦',target:1}]});
+  const enabled = kind => kind === 'farm';
+  async function plan() {
+    const survey = await surveyWorld(f.client,f.protocol,{config:f.config,player:f.player});
+    const actions = planWorld(survey,{config:f.config,settings,enabled,
+      extraDemand:[{source:'heroRaid',requirements:[{id:'小麦',num:6}]}]}).actions;
+    return actions.filter(step=>step.request==='FarmSpeedUpRequest');
+  }
+  const costs = steps => steps.map(step=>[step.body.buildingId,step.body.param.useNum]);
+  const initial = await plan();
+  assert.deepEqual(costs(initial),[['2农田',1]]);
+  settings.farm.crops[0].target = 6;
+  assert.deepEqual(costs(await plan()),[['2农田',1],['3农田',3]]);
+  settings.farm.customPlant = false;
+  assert.deepEqual(costs(await plan()),[['2农田',1],['3农田',3]],'订单缺 6 件，需两份收成');
+  settings.farm.customPlant = true;
+  settings.resources.keepAccelerators = accelerators-1;
+  assert.deepEqual(costs(await plan()),[['2农田',1]],'不动用保留量');
+  settings.resources.keepAccelerators = 0;
+  settings.farm.crops[0].target = 1;
+  plots[0].farm.ripeTime = now-1;
+  assert.deepEqual(await plan(),[],'已成熟待收足够补缺');
+  plots[0].farm.ripeTime = now+590;
+  f.client.sendWatch = async (name,body,{beforeSend}) => {
+    assert.equal(name,'FarmSpeedUpRequest');assert(beforeSend());
+    f.client.writes.push(body);accelerators-=body.param.useNum;
+  };
+  const run = (beforeStep=async()=>null) => runWorld(f.client,f.protocol,{actions:initial},{config:f.config,settings,player:f.player,
+    enabled,allowMutate:true,beforeStep,afterStep:async()=>{}});
+  wheat=1;
+  const stopped=await run();
+  assert.match(stopped.results[0].error,/已补足缺口/);
+  assert.equal(f.client.writes.length,0);
+  wheat=0;
+  const lateStock=await run(async()=>{wheat=1;f.client.emit('message',{name:'SCUpdateItem',body:{}});return null;});
+  assert.equal(lateStock.results[0].ok,false);assert.equal(f.client.writes.length,0);
+  assert.equal(accelerators,20,'自定义水位在预算检查后补齐，也不花加速器');
+  wheat=0;
+  const offset=f.client.serverClockOffsetMs??0;
+  plots[0].farm.ripeTime=now+15;
+  const lateHarvest=await run(async()=>{f.client.serverClockOffsetMs=offset+20000;return null;});
+  assert.equal(lateHarvest.results[0].ok,false);assert.equal(accelerators,20,'等待发送时已有另一块成熟');
+  f.client.serverClockOffsetMs=offset;plots[0].farm.ripeTime=now+590;
+  const usage=ledger(),sendFarm=f.client.sendWatch;
+  let checkedReserved=false;
+  f.client.sendWatch=async(name,body,options)=>{
+    checkedReserved=Object.values(usage.keyRecords()).some(r=>!r.confirmed&&r.details.evidence?.request===name);
+    wheat=1;f.client.emit('message',{name:'SCUpdateItem',body:{items:[{itemId:'小麦',num:1}]}});
+    if(!options.beforeSend())throw Object.assign(Error('水位已变化，未发送'),{notSent:true,request:name});
+    return sendFarm(name,body,options);
+  };
+  const reserved=await runWorld(f.client,f.protocol,{actions:initial},{config:f.config,settings,player:f.player,
+    enabled,allowMutate:true,materialLedger:usage});
+  assert.equal(checkedReserved,true);assert.equal(reserved.results[0].ok,false);assert.equal(accelerators,20);
+  assert.deepEqual(usage.keyRecords(),{},'明确未发送的催熟撤回预占');
+  f.client.sendWatch=sendFarm;wheat=0;
+  const executed=await run(async()=>{
+    f.client.emit('message',{name:'SCUpdateResource',body:{list:[{res:3,amount:12345}]}});
+    f.client.emit('message',{name:'SCUpdateItem',body:{items:[{itemId:'木材',num:12}]}});
+    return null;
+  });assert.equal(executed.results[0]?.ok,true,executed.results[0]?.error);
+  assert.deepEqual(f.client.writes,[initial[0].body]);assert.equal(accelerators,19);
+
+  settings.farm.customPlant=false;
+  settings.factory.demandPriority=['merchant','heroRaid'];
+  f.config.tables.HeroRaidOrderCfg={data:[{raidId:1,orderId:1,orderList:[['小麦',6]],unlockDay:1}]};
+  watchBasePushes(f.client);
+  const raid={raidId:1,startTime:now-100,finishTime:now+7200,order:{orderId:1,gotOrderId:0}};
+  f.client.emit('message',{name:'SCHeroRaidOpen',body:{raid}});
+  const [orderStep]=await plan();
+  const runOrder = (beforeStep=async()=>null) => runWorld(f.client,f.protocol,{actions:[orderStep]},{config:f.config,
+    settings,player:f.player,enabled,allowMutate:true,beforeStep,afterStep:async()=>{}});
+  raid.order.gotOrderId=1;
+  const canceled=await runOrder();
+  assert.match(canceled.results[0]?.error,/订单、生产缺料或地块优先级已变化/);
+  assert.equal(f.client.writes.length,1,'订单结案时，库存仍为 0 也不得沿用旧计划');
+  raid.order.gotOrderId=0;
+  raid.finishTime=now-1;
+  assert.match((await runOrder()).results[0]?.error,/订单、生产缺料或地块优先级已变化/);
+  assert.equal(f.client.writes.length,1,'活动结束即释放原需求');
+  raid.finishTime=now+7200;
+  merchantNeedsPotatoes=true;
+  settings.resources.keepAccelerators=accelerators-1;
+  f.config.tables.FarmlandPlantCfg.data.push({id:'土豆',produceNum:5,material:['土豆种子',1]});
+  plots.push({buildingId:'4农田',level:1,farm:{productId:'土豆',plantTime:now-400,ripeTime:now+58}});
+  const higher=await runOrder();
+  assert.match(higher.results[0]?.error,/订单、生产缺料或地块优先级已变化/);
+  assert.equal(f.client.writes.length,1,'最后一个加速器让给刚出现的高优订单');
+  merchantNeedsPotatoes=false;
+  settings.resources.keepAccelerators=0;
+  const changed=await runOrder(async()=>{f.client.emit('message',{name:'SCWorkerOrder',body:{}});return null;});
+  assert.equal(changed.results[0]?.ok,false);assert.equal(f.client.writes.length,1,'发送前的订单推送使本次报价失效');
+  const live=await runOrder();
+  assert.equal(live.results[0]?.ok,true,live.results[0]?.error);
+  assert.equal(f.client.writes.length,2,'订单有效时仍可催熟');
 });
 
 await check('种田加速方式和消耗授权与日常独立，自动加速只跳过需求判断', async () => {

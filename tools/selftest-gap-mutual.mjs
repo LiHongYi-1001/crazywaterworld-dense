@@ -2,12 +2,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {guildMutualFixture} from './fixtures/guild-mutual.mjs';
 import {serviceGuildMutual,guildHelpMaterialChoice,readGuildMutualPreview,runGuildMutual,guildMutualTotals} from '../src/guild-mutual.mjs';
+import {manualGuildAid} from '../src/guild-aid-manual.mjs';
 import {defaultSettings,createUsageLedger,importAutomationSettings,exportAutomationSettings,settingsCatalog} from '../src/automation-settings.mjs';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-gap-mutual-'));let count=0;
 async function test(name,fn){await fn();console.log('通过：'+name);count++;}
-function setup(){const f=guildMutualFixture(),s=defaultSettings();s.guildMutual.enabled=true;const file=path.join(dir,Math.random()+'.json'),reopen=()=>createUsageLedger('qa',{file}),ledger=reopen(),reports=[];
+function setup(){const f=guildMutualFixture(),s=defaultSettings();s.guildMutual.enabled=true;const file=path.join(dir,Math.random()+'.json'),reopen=()=>createUsageLedger('qa',{file,now:()=>Date.now()+f.client.serverClockOffsetMs}),ledger=reopen(),reports=[];
  return {...f,s,ledger,reports,reopen,preview:()=>readGuildMutualPreview(f.client,f.config,f.player,s,ledger),
    run:(store=ledger)=>serviceGuildMutual({...f,ledger:store,enabled:()=>f.client.connected},{getSettings:()=>s,report:x=>reports.push(x)})};}
+function prepareFairGifts(f, requests, {target=0, askLimit=20}={}) {
+ const template=f.state.requests[0], owners=new Map(), initialWrites=f.state.writes.length;
+ Object.assign(f.s.guildMutual,{giftEnabled:true,target,mode:'selected',memberIds:[...new Set(requests.map(([member])=>member))]});
+ f.config.tables.GuildParamCfg.data[0].paramValue=askLimit;
+ f.state.requests=requests.flatMap(([memberId,amount,item='橡胶圈'])=>Array.from({length:amount},()=>{
+   const index=owners.size, reqId=String(BigInt(template.reqId)+BigInt(index));
+   owners.set(reqId,memberId);
+   return {...template,reqId,reqItemId:item,askTime:template.askTime+index,asker:{...template.asker,playerId:memberId}};
+ }));
+ f.state.stock.橡胶圈=owners.size;
+ return () => f.state.writes.slice(initialWrites).filter(row=>row.name==='GuildAidHelpRequest').map(row=>owners.get(row.id));
+}
 await test('旧配置导入不启动常驻，不覆盖现有设置',()=>{const s=defaultSettings();delete s.guildMutual;s.guildShip.minJelly=99;const imported=importAutomationSettings({format:'crazywaterword-automation',version:1,settings:s});assert.equal(imported.guildMutual.enabled,false);assert.equal(imported.guildShip.minJelly,99);assert.equal(exportAutomationSettings(imported).settings.guildMutual.askMode,'season');});
 await test('赛季只推荐唯一当前材料，未知/重复不猜，手选保持',()=>{const f=guildMutualFixture();assert.equal(guildHelpMaterialChoice(f.config,f.player).recommended,null);f.config.tables.GuildHelpCfg.data.push({id:'珍珠胸针',season:2});assert.equal(guildHelpMaterialChoice(f.config,f.player).recommended,'珍珠胸针');assert.throws(()=>guildHelpMaterialChoice(f.config,{...f.player,worldId:'0'}));});
 await test('混合模式同物品未回赠时等待，领取后按游戏余量补一条',async()=>{
@@ -138,5 +151,75 @@ await test('赠送无回执时跨账本重建保留次数，即使求助消失�
  assert.equal(ledger.snapshot().counters.guildAidGifts,1);
  assert.equal(ledger.confirmedCounters().guildAidGifts??0,0);
  assert.equal(f.state.writes.filter(r=>r.name==='GuildAidHelpRequest').length,1);
+});
+await test('指定两位盟友各赠10次，交替填补份额后不借用，求助仍按游戏日限',async()=>{
+ const f=setup(), outside='9007199254740999';
+ f.state.members.push({playerId:outside,nickname:'组外盟友'});
+ const request=f.state.requests[0];
+ request.asker={playerId:outside,nickname:'组外盟友'};
+ const manual=await manualGuildAid({...f,enabled:()=>true},'gift',{
+   requestId:request.reqId,memberId:outside,itemId:request.reqItemId,
+ });
+ assert.equal(manual.ok,true);
+ const giftedTo=prepareFairGifts(f,[[f.friend,11],[f.other,11]]);
+ Object.assign(f.s.guildMutual,{askEnabled:true,askTarget:20,askItems:['橡胶圈']});
+ f.state.askUsed=20;
+ assert.equal((await f.preview()).actions[0]?.kind,'guildAidGift');
+ assert.equal(f.state.writes.length,1);
+ for (let i=0;i<20;i++) await f.run();
+ assert.deepEqual(giftedTo(),Array.from({length:10},()=>[f.friend,f.other]).flat());
+ const complete=await f.preview();
+ assert.equal(complete.actions.length,0);
+ assert.equal(complete.notes.filter(note=>note.startsWith('已赠 ') && note.endsWith(' 10/10')).length,2);
+ await f.run(f.reopen());
+ assert.equal(f.state.writes.length,21);
+ assert.equal(f.state.requests.length,2);
+ assert.equal(f.state.askUsed,20);
+});
+await test('指定三位盟友的份额合计等于游戏求助上限，余数只分配一次',async()=>{
+ const third='9007199254740999';
+ for (const [askLimit,expected] of [[20,[6,7,7]],[5,[1,2,2]]]) {
+   const f=setup();
+   f.state.members.push({playerId:third,nickname:'第三位盟友'});
+   const members=[f.friend,f.other,third];
+   const giftedTo=prepareFairGifts(f,members.map(id=>[id,8]),{target:1,askLimit});
+   for (let i=0;i<=askLimit;i++) await f.run();
+   const recipients=giftedTo();
+   assert.deepEqual(members.map(id=>recipients.filter(member=>member===id).length).sort((a,b)=>a-b),expected);
+   assert.equal((await f.preview()).actions.length,0);
+ }
+});
+await test('今日手动赠送计入盟友份额，跨物品共用，跨日后恢复',async()=>{
+ const f=setup();
+ const giftedTo=prepareFairGifts(f,[[f.friend,1],[f.friend,1,'木材'],[f.other,1]],{target:1,askLimit:2});
+ f.client.serverClockOffsetMs=-86_400_000;
+ const manual=f.state.requests[0];
+ const result=await manualGuildAid({...f,enabled:()=>true},'gift',{
+   requestId:manual.reqId, memberId:f.friend, itemId:manual.reqItemId,
+ });
+ assert.equal(result.ok,true);
+ await f.run();
+ await f.run(f.reopen());
+ assert.deepEqual(giftedTo(),[f.friend,f.other]);
+ assert.equal((await f.preview()).actions.length,0);
+ f.client.serverClockOffsetMs=0;
+ await f.run(f.reopen());
+ assert.deepEqual(giftedTo(),[f.friend,f.other,f.friend]);
+ assert.equal(f.state.writes.at(-1).item,'木材');
+});
+await test('均分赠送待确认时保留原预占，重连后不重复赠送',async()=>{
+ const f=setup(), giftedTo=prepareFairGifts(f,[[f.friend,1],[f.other,1]]);
+ f.state.failure='giftUnknown';
+ await f.run();
+ assert.deepEqual(giftedTo(),[f.friend]);
+ const reopened=f.reopen();
+ f.state.failure='';
+ const waiting=await f.preview();
+ assert.equal(waiting.actions.length,0);
+ assert.ok(waiting.notes.some(note=>note.endsWith(' 0/10 · 待确认 1')));
+ await f.run(reopened);
+ assert.deepEqual(giftedTo(),[f.friend]);
+ assert.equal(guildMutualTotals(reopened,f.player).pending.gifts,1);
+ assert.equal(reopened.confirmedCounters().guildAidGifts??0,0);
 });
 console.log(count+'组常驻互助专项通过');

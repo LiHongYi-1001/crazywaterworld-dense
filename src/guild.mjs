@@ -1,5 +1,6 @@
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
+import { automationWireId, exactAutomationId } from './automation-policy.mjs';
 
 const task = 'guildWelfare';
 const title = '联盟福利礼包';
@@ -76,9 +77,12 @@ export async function readGuild(client, config, player, { includeOnline = false 
   }
   if (includeOnline) {
     try {
-      view.onlineCount = (await readGuildMembers(client, config, player, { status })).onlineCount;
+      const roster = await readGuildMembers(client, config, player, { status });
+      view.onlineCount = roster.onlineCount ?? null;
+      view.aidMembers = roster.members.map(({id,name,power})=>({id,name,power}));
     } catch {
       view.onlineCount = null;
+      view.aidMembers = null;
     }
   }
   return view;
@@ -162,6 +166,55 @@ export async function readMyGuildAid(client, config, player, guildId) {
   }
   for (const id of claims.pending) if (!rows.has(id)) claims.pending.delete(id);
   return [...rows.values()].map(row => row.item).filter(row => !claims.confirmed.has(row.id));
+}
+
+export async function cancelMyGuildAid(client, config, { player, requestIds, enabled }) {
+  if (!Array.isArray(requestIds) || !requestIds.length || requestIds.length > 100 ||
+      new Set(requestIds).size !== requestIds.length || requestIds.some(id => typeof id !== 'string' || exactAutomationId(id) !== id))
+    throw Error('求助编号无效，请刷新我的求助');
+  const worldId = idText(player.worldId), playerId = idText(player.playerId), guildId = idText(player.guildId);
+  const epoch = client.connectionEpoch;
+  const current = () => enabled() && client.connected !== false && client.connectionEpoch === epoch &&
+    worldId === idText(player.worldId) && playerId === idText(player.playerId) && guildId === idText(player.guildId);
+  if (!worldId || !playerId || !current()) throw Error('角色或连接已变化，请重新查看');
+  const status = await guildStatus(client, config, player);
+  if (status.state !== 'member' || status.id !== guildId) throw Error(status.reason || '联盟已变化，请重新查看');
+
+  const helped = new Set();
+  const onHelp = ({name, body}) => {
+    if (name === 'SCGuildAidHelp' && (body?.type ?? 0) === 0 && exactAutomationId(body?.aid?.helper?.playerId))
+      helped.add(idText(body.aid.reqId));
+  };
+  const now = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
+  const cancellable = row => row && !row.ready && row.endTime > now() && !helped.has(row.id);
+  let canceled = 0, skipped = 0, reason = '';
+  client.on?.('message', onHelp);
+  try {
+    let rows = await readMyGuildAid(client, config, player, guildId);
+    for (const id of requestIds) {
+      if (!current()) { reason = '角色、连接或互助状态已变化'; break; }
+      const original = rows.find(row => row.id === id);
+      if (!cancellable(original)) { skipped++; continue; }
+      try {
+        await client.sendWatch('CancelMyGuildAidRequest', { reqId:automationWireId(id), type:0 }, {
+          window:400, beforeSend:() => current() && cancellable(original),
+        });
+      } catch (error) {
+        if (error.notSent && current() && !cancellable(original)) { skipped++; continue; }
+        reason = error.notSent || error.prompt ? error.message : '撤销结果待确认，请刷新求助';
+        break;
+      }
+      if (!current()) { reason = '已提交的撤销待回读，请刷新求助'; break; }
+      try { rows = await readMyGuildAid(client, config, player, guildId); }
+      catch { reason = '撤销结果待确认，请刷新求助'; break; }
+      const remaining = rows.find(row => row.id === id);
+      if (!remaining && original.endTime > now() && !helped.has(id)) canceled++;
+      else if (!cancellable(remaining)) skipped++;
+      else { reason = '撤销结果待确认，请刷新求助'; break; }
+    }
+  } finally { client.off?.('message', onHelp); }
+  return { ok:!reason, canceled, skipped, remaining:requestIds.length-canceled-skipped,
+    label:'已撤销 ' + canceled + ' 条求助' + (skipped ? ' · 已获助、过期或已移除 ' + skipped + ' 条' : '') + (reason ? ' · ' + reason : '') };
 }
 
 function guildAidReceipt(reply, candidates) {

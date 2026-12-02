@@ -1,9 +1,11 @@
-import { createHash } from 'node:crypto';
-import { usageLimits, resourceReserve } from './automation-policy.mjs';
+import { usageLimits, resourceReserve, exactAutomationId } from './automation-policy.mjs';
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
-import { liveSeries, natural } from './activity-actions.mjs';
+import { liveSeries, natural, read } from './activity-actions.mjs';
 import { readInventoryReservations } from './inventory-reservations.mjs';
+import { orderSpendDetails } from './order-material-spends.mjs';
+import { merchantOrderScope, pendingWeekOrders, merchantOrderAdvanced, checkOrderMaterials, weekOrderKey, manualWeekKey } from './order-material-check.mjs';
+import { pendingRadarMaterials, radarStockVersion } from './radar-materials.mjs';
 
 const weekNames = { 1: '勇士战令', 2: '累计充值', 3: '英雄升星', 4: '幸运转盘', 5: '周订单', 6: '芯片活动', 7: '周翻牌' };
 const serverNow = client => (Date.now() + (client.serverClockOffsetMs || 0)) / 1000;
@@ -121,7 +123,7 @@ export async function readWeekOrder(client, week, config) {
   const needed = new Map();
   const current = active.find(row => row.type === 5);
   if (!current) return { needed, finished: false };
-  const order = normalize(await client.request('WeekOrderInfoRequest', {}, 'WeekOrderInfoResponse'));
+  const order = await read(client,'WeekOrderInfo');
   const prizes = config?.tables?.WeekOrderRwdCfg?.data?.filter(row => row.periodId === current.period && row.rwdId > 0);
   const rewardIds = new Set(prizes?.map(row => row.rwdId).filter(Number.isSafeInteger));
   const claimed = Array.isArray(order?.gotRwdId)
@@ -138,9 +140,8 @@ export async function readWeekOrder(client, week, config) {
     if (!item?.id || !Number.isSafeInteger(item.num) || item.num <= 0) throw materialError('周订单材料或数量不完整');
     needed.set(item.id, (needed.get(item.id) ?? 0) + item.num);
   }
-  const identity = [current.period, current.startTime, current.endTime, order.gotRwdId, [...needed]];
-  const orderKey = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-  return { needed, finished: false, orderKey, progress };
+  const orderKey = weekOrderKey(current,order.gotRwdId,needed);
+  return { needed, finished: false, orderKey, progress, event:current, state:order };
 }
 
 function lotteryProgress(config, period, info) {
@@ -152,7 +153,7 @@ function lotteryProgress(config, period, info) {
   return { times, claimed, required: next?.reqTimes, ready: Boolean(next && times >= next.reqTimes) };
 }
 
-export async function activityView(client, festivals = [], config = null) {
+export async function activityView(client, festivals = [], config = null, orderSnapshot) {
   const week = await weekly(client);
   const activities = week.map(row => ({ name: weekNames[row.type] ?? '周活动 ' + row.type, endTime: row.endTime }));
   for (const row of festivals) {
@@ -179,11 +180,12 @@ export async function activityView(client, festivals = [], config = null) {
   if (!week.some(row => row.type === 5)) return { activities, lottery, lotteryError, order: null };
   let orderProgress = null;
   try {
-    const { needed, finished, finalReady, orderKey, progress } = await readWeekOrder(client, week, config);
+    const { needed, finished, finalReady, orderKey, progress, event, state } = await readWeekOrder(client, week, config);
     orderProgress = progress;
     if (finished) return { activities, lottery, lotteryError, orderProgress, order: { materials: [], finished, finalReady } };
-    const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
+    const inventoryAt=Math.floor(serverNow(client)),bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
     if (!Array.isArray(bag?.items)) throw new Error('未能确认仓库库存');
+    if(orderSnapshot)Object.assign(orderSnapshot,{bag,event,state,got:state.gotRwdId,calendar:{activityTime:week},inventoryAt});
     const stock = new Map();
     for (const item of bag.items ?? []) stock.set(item.itemId, (stock.get(item.itemId) ?? 0) + item.num);
 
@@ -200,9 +202,27 @@ export async function activityView(client, festivals = [], config = null) {
   }
 }
 
+export async function manualWeekAvailability(client,config,settings,ledger,player,order,snapshot,persist=false){
+  if(!Array.isArray(snapshot.got)||!exactAutomationId(player.worldId)||!exactAutomationId(player.playerId))throw Error('周订单身份或进度未完整同步');
+  const pending=pendingWeekOrders(ledger,player,snapshot.event);
+  for(const [key,r] of pending){
+    if(r.details.expected.kind!=='submit'||!merchantOrderAdvanced(r.details.expected,snapshot.got))return {reason:'本期有前次订单结果待核实'};
+    if(persist)ledger.resolveKey(key,true,undefined,{expectedRecordId:r.id});
+  }
+  const {held}=await checkOrderMaterials(client,player,ledger,snapshot.bag,{...snapshot,persist,
+    settledKeys:new Set(pending.map(([key])=>key))});
+  const blocked=order.materials.filter(row=>held.has(row.id));
+  if(blocked.length)return {reason:'材料消耗待确认：'+blocked.map(row=>row.name).join('、')};
+  const allocation=await readInventoryReservations(client,config,settings,player,ledger,'merchant',{replies:{AllItemRequest:snapshot.bag}});
+  if(order.materials.length!==allocation.survey.weekOrder?.size||order.materials.some(row=>allocation.survey.weekOrder.get(row.id)!==row.required))return {reason:'订单已变化，请刷新'};
+  const reserved=order.materials.filter(row=>allocation.reservations.available('merchant',row.id)<row.required);
+  return {reason:reserved.length?'材料已按需求优先级预留：'+reserved.map(row=>row.name).join('、'):'',buildings:allocation.survey.buildings};
+}
+
 // 手动订单操作。点击时只接收页面看到的报价；发包前用服务器快照重算。
 export async function runWeekOrder(client,config,settings,ledger,enabled,action,payload,{player,getSettings}={}){
-  const view=(await activityView(client,client.festivals,config)).order;
+  const snapshot={}, version=radarStockVersion(client);
+  const view=(await activityView(client,client.festivals,config,snapshot)).order;
   if(!view?.orderKey || view.orderKey!==payload.orderKey)throw Error('订单已变化，请刷新');
   const buy=action==='buy',item=view.materials.find(row=>row.id===payload.itemId);
   let cost=0, rubyBefore;
@@ -216,20 +236,27 @@ export async function runWeekOrder(client,config,settings,ledger,enabled,action,
     if(!Number.isSafeInteger(rubyBefore)||rubyBefore-cost<resourceReserve(settings,'RUBY'))throw Error('钻石不足或低于保留量');
   }else if(action!=='submit'||!view.ready)throw Error('材料未齐，请先补齐');
   if(!buy&&player){
-    const allocation=await readInventoryReservations(client,config,settings,player,ledger,'merchant');
-    if(view.materials.length!==allocation.survey.weekOrder?.size||view.materials.some(row=>allocation.survey.weekOrder.get(row.id)!==row.required))throw Error('订单已变化，请刷新');
-    const held=view.materials.filter(row=>allocation.reservations.available('merchant',row.id)<row.required);
-    if(held.length)throw Error('材料已按需求优先级预留：'+held.map(row=>row.name).join('、'));
+    const {reason}=await manualWeekAvailability(client,config,settings,ledger,player,view,snapshot,true);
+    if(reason)throw Error(reason);
   }
   if(!enabled())throw Error('账号连接已变化');
   if(getSettings&&getSettings()!==settings)throw Error('需求优先级或设置已变化，请刷新');
-  const key='week-order:'+createHash('sha256').update(JSON.stringify([action,view.orderKey,buy?item.id:null])).digest('hex');
-  if(ledger.hasKey(key))throw Error('该操作已提交，请核对订单记录');
-  const ticket=ledger.reserve(buy?{diamonds:cost}:{},usageLimits(settings),{},{uniqueKey:key});
+  const legacyKey=manualWeekKey(action,view.orderKey,buy?item.id:null);
+  const scope=!buy&&player?merchantOrderScope(player,snapshot.event):null;
+  const key=scope?scope+':manual:'+view.orderKey:legacyKey;
+  if(ledger.hasKey(legacyKey)||(scope&&ledger.hasKey(key)))throw Error('该操作已提交，请核对订单记录');
+  const details=scope?{...orderSpendDetails(exactAutomationId(player.worldId),exactAutomationId(player.playerId),view.materials.map(r=>({id:r.id,num:r.required}))),
+    scope,endTime:snapshot.event.endTime,origin:'手动',label:'提交不差钱商人当前整单',request:'FinishWeekOrderRequest',expected:{kind:'submit',got:snapshot.got}}:null;
+  const ticket=ledger.reserve(buy?{diamonds:cost}:{},usageLimits(settings),{},{uniqueKey:key,details});
   const name=buy?'CommonBuyGoods':'FinishWeekOrder';
   try{
     const result=await client.request(name+'Request',buy?{goods:[{itemId:item.id,num:item.missing}]}:{},name+'Response',15000,
-      {beforeSend:()=>enabled()&&(!getSettings||getSettings()===settings)});
+      {beforeSend:()=>{
+        const held=scope&&pendingRadarMaterials(ledger,player,key);
+        if(!enabled()||getSettings&&getSettings()!==settings||scope&&(!open(snapshot.event,serverNow(client))||merchantOrderScope(player,snapshot.event)!==scope||version!==radarStockVersion(client)||view.materials.some(row=>held.has(row.id))))
+          throw Object.assign(Error('周订单、库存或设置已变化，请刷新'),{notSent:true});
+        return true;
+      }});
     if(buy){
       const bag=normalize(await client.request('AllItemRequest',{},'AllItemResponse'));
       const owned=bag.items?.filter(x=>x.itemId===item.id).reduce((n,x)=>n+x.num,0);
@@ -237,12 +264,13 @@ export async function runWeekOrder(client,config,settings,ledger,enabled,action,
       if(!(owned>=item.required)||resources.list?.find(r=>r.res===4)?.amount!==rubyBefore-cost)throw Error('库存或钻石变动待确认，请刷新核对');
     }else{
       const after=await client.request('WeekOrderInfoRequest',{},'WeekOrderInfoResponse');
-      if(!result.randomRwdId||!after.gotRwdId?.includes(result.randomRwdId))throw Error('提交结果未确认');
+      if(!result.randomRwdId||!after.gotRwdId?.includes(result.randomRwdId)||scope&&(!open(snapshot.event,serverNow(client))
+          ||merchantOrderScope(player,snapshot.event)!==scope||snapshot.got.includes(result.randomRwdId)||!merchantOrderAdvanced({got:snapshot.got},after.gotRwdId)))throw Error('提交结果未确认');
     }
     ledger.confirm(ticket);
     return {message:buy?'已购买 '+item.name+' ×'+item.missing+'，花费 '+cost+' 钻石':'整单已提交'};
   }catch(error){
-    if(error.prompt&&error.request===name+'Request')ledger.cancel(ticket);
+    if(error.notSent||error.prompt&&error.request===name+'Request')ledger.cancel(ticket);
     throw error;
   }
 }

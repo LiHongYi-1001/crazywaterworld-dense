@@ -33,6 +33,7 @@ import { resourceFieldFleetIdle } from './fleet-settlement.mjs';
 import { activityProductionEnabled } from './activity-automation.mjs';
 import { productionSkipReason } from './production-eligibility.mjs';
 import { makeCollectionRule } from './building-collection.mjs';
+import { radarStockVersion as materialVersion } from './radar-materials.mjs';
 
 const dependencySource = 'factoryDependency';
 const dependencyLabel = '下游工厂缺料';
@@ -457,6 +458,10 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
     worldOpenLevel: rowsOf(config, 'ModuleOpenCfg').find(r => r.moduleId === '世界')?.playerLevel,
     notes,
   };
+}
+
+function ripeCropCount(buildings, productId, now) {
+  return buildings.filter(({ farm }) => farm?.productId === productId && farm.ripeTime > 0 && farm.ripeTime <= now).length;
 }
 
 // 计划：收成品 → 竣工 → 建造 → 交单 → 排产 → 余料升级 → 加速。每步都只排「客户端确实会发的请求」。
@@ -1582,26 +1587,48 @@ export function planWorld(survey, {
       });
     }
     if (settings?.farm.enabled && (scopedSpeedUp || farmSpeedUpEnabled) && enabled('farm')) {
-      for (const b of survey.buildings) {
+      const byDemand = !scopedSpeedUp && !speedUpAllFarms;
+      const crops = new Map(rowsOf(config, 'FarmlandPlantCfg').map(crop => [crop.id, crop]));
+      const projected = new Map();
+      const cropPriority = ({farm}) => {
+        const need = detailedNeeds.get(farm.productId);
+        const index = settings.farm.customPlant ? settings.farm.crops.findIndex(crop => crop.id === farm.productId)
+          : priority.findIndex(source => need?.sources.includes(source));
+        return index < 0 ? need?.dependencyRank ?? Infinity : index;
+      };
+      const plots = byDemand ? survey.buildings.filter(b => b.farm?.ripeTime > serverNow)
+        .sort((a, b) => cropPriority(a) - cropPriority(b) || a.farm.ripeTime - b.farm.ripeTime) : survey.buildings;
+      for (const b of plots) {
         const farm = b.farm;
         const remaining = (farm?.ripeTime ?? 0) - serverNow;
         if (!(remaining > 0) || (left <= 0 && rubyLeft <= 0)) continue;
         const hasBatch = typeof farm.productId === 'string' && farm.productId.length > 0 &&
           Number.isSafeInteger(farm.plantTime) && farm.plantTime > 0 && Number.isSafeInteger(farm.ripeTime);
         if ((scopedSpeedUp || speedUpAllFarms) && (!hasBatch || survey.stockKnown === false)) continue;
+        let goal, crop, available;
         if (!speedUpAllFarms) {
-          const goal = settings.farm.customPlant ? settings.farm.crops.find(c => c.id === farm.productId)?.target ?? 0 : (detailedNeeds.get(farm.productId)?.unfilled ?? 0) + have(farm.productId);
-          if (goal <= have(farm.productId)) continue;
+          goal = settings.farm.customPlant ? settings.farm.crops.find(c => c.id === farm.productId)?.target ?? 0
+            : (detailedNeeds.get(farm.productId)?.unfilled ?? 0) + have(farm.productId);
+          available = have(farm.productId);
+          if (byDemand) {
+            crop = crops.get(farm.productId);
+            if (survey.stockKnown === false || !Number.isSafeInteger(crop?.produceNum) || crop.produceNum <= 0) continue;
+            if (!projected.has(crop.id)) projected.set(crop.id, available + ripeCropCount(survey.buildings, crop.id, serverNow) * crop.produceNum);
+            available = projected.get(crop.id);
+          }
+          if (goal <= available) continue;
         }
         const step = { kind:'farm', request:'FarmSpeedUpRequest', response:null, body:{ buildingId:b.buildingId } };
         const archived = farmSpeedArchiveKeys && archivedFarmSpeedUpBlockReason(step, farmSpeedArchiveKeys, survey.player, farm);
         if (archived) { farmSpeedArchiveBlockers.add(archived); continue; }
         const payment = paymentFor(remaining, 'common');
         if (!payment) continue;
+        if (byDemand && payment.param.useNum * 60 >= remaining) projected.set(crop.id, available + crop.produceNum);
         actions.push({ ...step, body:{ ...step.body, param:payment.param },
           ...(scopedSpeedUp ? { militarySpeedUp:true } : {}),
           ...(speedUpAllFarms ? { farmSpeedUpAll:true } : {}),
-          ...(hasBatch ? { verify:{ productId:farm.productId, plantTime:farm.plantTime, finishTime:farm.ripeTime } } : {}),
+          ...(byDemand ? { farmDemandTarget:goal, farmOrderDemand:!settings.farm.customPlant } : {}),
+          ...(hasBatch || byDemand ? { verify:{ productId:farm.productId, plantTime:farm.plantTime, finishTime:farm.ripeTime } } : {}),
           demandSources:speedUpAllFarms || settings.farm.customPlant ? [] : productionSourcesFor(farm.productId),
           costs:[payment.cost], label:`使用 ${scopedSpeedUp ? payment.amount : payment.cost.num + ' 个加速器'}催熟${name(farm.productId)}` });
       }
@@ -2195,12 +2222,16 @@ function filterCollectionStep(step, collectionRule, config) {
     label: '收取建筑产物：' + ids.map(buildingId => displayBuilding(config, { buildingId, type: typeOf(buildingId) })).join('、') };
 }
 
-async function readFactoryPriorityPlan(client, protocol, config, player, settings, ledger, enabled) {
-  const survey = await surveyWorld(client,protocol,{config,player,includeCargo:needsCargoDemand(settings)});
+async function readCurrentProductionPlan(client, protocol, config, player, settings, ledger, enabled, farmReplies) {
+  const survey = await surveyWorld(client,protocol,{config,player,includeCargo:needsCargoDemand(settings),
+    ...(farmReplies ? {view:'production', replies:farmReplies} : {})});
   const { surveyBaseAutomation, baseDemands } = await import('./base-automation.mjs');
-  const base = await surveyBaseAutomation(client,protocol,config,player,settings,survey,{ledger});
+  const base = await surveyBaseAutomation(client,protocol,config,player,settings,survey,{ledger,demandsOnly:!!farmReplies});
+  if (farmReplies && (survey.orderCheckError || !survey.productionInputsKnown || !base.demandKnown))
+    throw new AutomationSkip('农田生产需求尚未完整同步，等待重新检查');
   return planWorld(survey, {
     config, settings, usage:ledger?.snapshot(), enabled, allowSpeedUp:true, factoryDemandKnown:base.demandKnown,
+    ...(farmReplies ? {farmSpeedArchiveKeys:ledger?.keyRecords({kinds:['farmSpeedRebased']})} : {}),
     extraDemand:baseDemands(base,config,settings),
   });
 }
@@ -2305,7 +2336,7 @@ export async function runWorld(client, protocol, plan, {
       let ticket = null, prepared = false, dispatched = false;
       let actual = step;
       let nativeCheckStarted = false, nativeJournal, nativeTicket;
-      let slotAttempt, speedWater;
+      let slotAttempt, speedWater, speedItems, farmDemandVersion, farmStillNeeded, onFarmChange;
       const serverNow = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
       const activeGuard = step.manualCheck ? manualGuard : {
         before: beforeStep ?? guard.before, after: afterStep ?? guard.after, cancel: cancelStep ?? guard.cancel,
@@ -2356,7 +2387,7 @@ export async function runWorld(client, protocol, plan, {
         }
         if (step.verify?.priorityShift || step.refillProduct) {
           if (!currentSettings?.factory.produce || !settlement || !player) throw new AutomationSkip('工厂优先级或库存预留待核对');
-          const fresh = await readFactoryPriorityPlan(client,protocol,config,player,currentSettings,settlement,enabled);
+          const fresh = await readCurrentProductionPlan(client,protocol,config,player,currentSettings,settlement,enabled);
           const match = fresh.actions.some(candidate => candidate.request === step.request && candidate.body.buildingId === step.body.buildingId &&
             candidate.body.index === step.body.index && candidate.verify?.productId === step.verify.productId &&
             (step.verify.priorityShift
@@ -2454,8 +2485,25 @@ export async function runWorld(client, protocol, plan, {
             if (!fastProduction(freshTiming.factory(recipe,{building:factory.building}))) throw new AutomationSkip('秒级生产加成已变化，等待重新排产');
           }
         }
-        const farmSpeedUp = (step.militarySpeedUp || step.farmSpeedUpAll) && step.request === 'FarmSpeedUpRequest';
+        const farmSpeedUp = step.request === 'FarmSpeedUpRequest' && (step.militarySpeedUp || step.farmSpeedUpAll || step.farmDemandTarget != null);
         if (step.kind === 'speedUpProduce' && step.verify?.productId || farmSpeedUp) {
+          let customStockChanged = false;
+          const epoch = client.connectionEpoch;
+          if (step.farmOrderDemand) farmDemandVersion = materialVersion(client);
+          else if (step.farmDemandTarget != null) {
+            const cropId = step.verify.productId;
+            onFarmChange = ({name,body}) => {
+              if (name === 'SCUpdateItem') {
+                const items = body?.items;
+                if (!Array.isArray(items) || !items.length || items.some(row => !row?.itemId || row.itemId === cropId || row.itemId === SPEED_UP_ITEM)) customStockChanged = true;
+              } else if (name === 'SCUpdateWaterBuilding') {
+                const changes = body?.building;
+                if (!Array.isArray(changes) || !changes.length || changes.some(row => !row?.buildingId || row.buildingId === step.body.buildingId ||
+                  row.farm?.productId === cropId || speedWater?.building?.some(b => b.buildingId === row.buildingId && b.farm?.productId === cropId))) customStockChanged = true;
+              }
+            };
+            client.on?.('message',onFarmChange);
+          }
           speedWater = await readSpendState(client, 'OnWater');
           const { productId, plantTime, finishTime } = step.verify;
           const remaining = finishTime - serverNow();
@@ -2464,6 +2512,31 @@ export async function runWorld(client, protocol, plan, {
             const farm = matches.length === 1 && matches[0].level > 0 ? matches[0].farm : null;
             if (!farm || farm.productId !== productId || farm.plantTime !== plantTime || farm.ripeTime !== finishTime || remaining <= 0)
               throw new AutomationSkip('农田作物已变化或成熟，等待重新检查');
+            if (step.farmDemandTarget != null) {
+              if (step.farmOrderDemand === currentSettings?.farm.customPlant) throw new AutomationSkip('农田需求模式已变化，等待重新检查');
+              speedItems = await readSpendState(client, 'AllItem');
+              const crop = rowsOf(config, 'FarmlandPlantCfg').find(row => row.id === productId);
+              if (!Array.isArray(speedItems?.items) || !(crop?.produceNum > 0)) throw new AutomationSkip('作物库存或收成未同步');
+              const stock = speedItems.items.filter(item => (item?.itemId ?? item?.id) === productId);
+              if (stock.length > 1 || stock.some(item => !Number.isSafeInteger(item.num) || item.num < 0)) throw new AutomationSkip('作物库存未完整同步');
+              farmStillNeeded = () => {
+                const target = step.farmOrderDemand ? step.farmDemandTarget : currentSettings?.farm.crops.find(c => c.id === productId)?.target ?? 0;
+                const available = (stock[0]?.num ?? 0) + ripeCropCount(speedWater.building, productId, serverNow()) * crop.produceNum;
+                return client.connectionEpoch === epoch && !customStockChanged &&
+                  (farmDemandVersion == null || materialVersion(client) === farmDemandVersion) && available < target;
+              };
+              if (!farmStillNeeded()) throw new AutomationSkip('库存已变化或现有库存与成熟作物已补足缺口');
+              if (step.farmOrderDemand) {
+                const fresh = await readCurrentProductionPlan(client,protocol,config,player,currentSettings,settlement,enabled,
+                  {OnWaterRequest:speedWater,AllItemRequest:speedItems});
+                const candidate = fresh.actions.find(row => row.farmOrderDemand && row.body.buildingId === step.body.buildingId
+                  && row.verify.productId === productId && row.verify.finishTime === finishTime);
+                if (!candidate || materialVersion(client) !== farmDemandVersion || (getSettings?.() ?? settings) !== currentSettings)
+                  throw new AutomationSkip('订单、生产缺料或地块优先级已变化，等待重新检查');
+                if (candidate.body.param.useNum < Math.min(step.body.param.useNum, Math.ceil((finishTime - serverNow())/60)))
+                  throw new AutomationSkip('其他生产任务已占用加速额度，等待重新检查');
+              }
+            }
           } else {
             const factory = factoryProductionSnapshot(speedWater, step.body.buildingId);
             const job = factory?.queue.find(row => row.idx === step.body.index);
@@ -2487,7 +2560,7 @@ export async function runWorld(client, protocol, plan, {
         const collectionStep = filterCollectionStep(actual, collectionRule, config);
         if (!collectionStep) throw new AutomationSkip('所选建筑已设置禁止自动领取');
         actual = collectionStep;
-        ticket = await activeGuard.before(actual, { waterSnapshot:speedWater });
+        ticket = await activeGuard.before(actual, { waterSnapshot:speedWater, itemSnapshot:speedItems });
         prepared = true;
         if (step.militarySpeedUp && !ticket?.spendKey) throw new AutomationSkip('无法记录军备加速用量，暂缓消费');
         if (!enabled(step.kind) || ((!step.manualCheck || step.militarySpeedUp) && !worldActionAllowed(getSettings?.() ?? settings, actual, config, militarySpeedUp))) {
@@ -2512,7 +2585,8 @@ export async function runWorld(client, protocol, plan, {
           && reservationPriority === JSON.stringify((getSettings?.() ?? settings)?.factory?.demandPriority)
           && ((step.manualCheck && !step.militarySpeedUp) || worldActionAllowed(getSettings?.() ?? settings, actual, config, militarySpeedUp))
           && filterCollectionStep(actual, collectionRule, config) === actual
-          && priceStillValid()
+          && (step.farmDemandTarget == null || (getSettings?.() ?? settings) === currentSettings)
+          && priceStillValid() && (!farmStillNeeded || farmStillNeeded())
           && (!resident || !actual.orderKey || trackResidentOrders(client).get(step.body.index)?.key === actual.orderKey);
         if (step.request === 'FarmPlantRequest') {
           const result = await executeBaseMaterialSpend(client, protocol, actual, {
@@ -2568,6 +2642,7 @@ export async function runWorld(client, protocol, plan, {
           blocked.add(step.kind);
         }
       } finally {
+        if (onFarmChange) client.off?.('message',onFarmChange);
         // 回包丢失也可能已经交付。更新后的订单标识继续有效。
         if (dispatched && resident && actual.orderKey && trackResidentOrders(client).get(step.body.index)?.key === actual.orderKey) {
           trackResidentOrders(client).delete(step.body.index);

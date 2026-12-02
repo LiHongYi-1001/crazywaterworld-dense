@@ -642,6 +642,10 @@ header .warn { color:#8c401f } header .dim { color:#426963 }
 #log-empty { padding:16px 0 4px; font-size:12px; color:var(--muted) }
 dialog { width:min(520px,93vw); border:0; padding:0; border-radius:9px; color:var(--ink); background:transparent; max-height:90vh; overflow:auto }
 dialog::backdrop { background:#102d398c }
+.douyin-verification-dialog { width:min(900px,95vw); background:var(--card,#fff); padding:12px; box-sizing:border-box; }
+.douyin-verification-dialog .bar { justify-content:space-between; }
+.douyin-verification-dialog p { margin:6px 0; }
+.douyin-verification-dialog img:not([hidden]) { display:block; width:100%; height:auto; touch-action:none; user-select:none; }
 @media(max-width:800px){.who .item{min-width:28%}.bar label{max-width:100%} }
 @media(max-width:360px){.headline{grid-template-columns:auto minmax(0,1fr)}.headline .header-actions{grid-column:1/-1} }
 

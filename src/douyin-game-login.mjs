@@ -1,12 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { DEFAULT_GATEWAY } from './client.mjs';
+import { atomicJson } from './json-store.mjs';
 import { decodeUuid } from '../tools/sync-art.mjs';
 
 const GAME_ID = 'tt76340089e939a1bf02';
 const cdn = new URL('https://dhyaoj-cdn.khlgamen.com/HotUpdateRes/tt/');
 const versionName = /^\d{1,6}(?:\.\d{1,6}){2,3}$/;
+const workCache = path.resolve(import.meta.dirname, '../work/douyin-cache');
+const generationName = /^\d{1,6}(?:\.\d{1,6}){2,3}-[0-9a-f]{24}$/;
+const sdkFile = 'subpackages/minisdk/ttMiniSuperSDK.js';
+const gameFile = 'subpackages/main/game.js';
 const resourceHash = /^[0-9a-f]{5,32}$/i;
 const publisherHosts = new Set([
   'api.gzxianc.com', 'api.gzxiancheng.com', 'minigame.ewan.cn', 'minigame-channel.cwmob.cn',
@@ -28,28 +34,85 @@ function cachedFile(root, relative, limit) {
   return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
 }
 
-export function readDouyinGameCache(appData = process.env.APPDATA) {
-  const message = '请先用电脑版抖音打开一次《疯狂水世界》，准备好本机游戏资源后再扫码。';
-  if (!appData) throw new DouyinLoginError(message);
+function readCacheVersion(root) {
+  const files = fs.readdirSync(path.join(root, 'src')).filter(file => /^settings(?:\.[a-z0-9]+)?\.json$/i.test(file));
+  if (files.length !== 1) return null;
+  const settingsText = cachedFile(root, path.join('src', files[0]), 3_000_000);
+  const settings = JSON.parse(settingsText);
+  const bundle = settings.assets?.bundleVers?.resources;
+  if (settings.assets?.server !== cdn.href || !resourceHash.test(bundle ?? '')) return null;
+  const sdk = cachedFile(root, sdkFile, 3_000_000), game = cachedFile(root, gameFile, 40_000_000);
+  return sdk && game ? { bundle, sdk, game, settingsText } : null;
+}
+
+function desktopCache(appData) {
+  if (!appData) return null;
   const directory = path.join(appData, 'douyin', 'microGameCache', 'resource', 'packages', GAME_ID);
   let entries;
   try { entries = fs.readdirSync(directory, { withFileTypes:true }); }
-  catch { throw new DouyinLoginError(message); }
+  catch { return null; }
   const versions = entries.filter(entry => entry.isDirectory() && versionName.test(entry.name));
   versions.sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric:true }));
   for (const { name } of versions) {
     try {
       const root = fs.realpathSync(path.join(directory, name));
-      const files = fs.readdirSync(path.join(root, 'src')).filter(file => /^settings(?:\.[a-z0-9]+)?\.json$/i.test(file));
-      if (files.length !== 1) continue;
-      const settings = JSON.parse(cachedFile(root, path.join('src', files[0]), 3_000_000));
-      const bundle = settings.assets?.bundleVers?.resources;
-      if (settings.assets?.server !== cdn.href || !resourceHash.test(bundle ?? '')) continue;
-      return { bundle, sdk:cachedFile(root, 'subpackages/minisdk/ttMiniSuperSDK.js', 3_000_000),
-        game:cachedFile(root, 'subpackages/main/game.js', 40_000_000) };
-    } catch { /* Try the next complete version retained by the client. */ }
+      const assets = readCacheVersion(root);
+      if (assets) return { ...assets, version:name };
+    } catch { /* 尝试客户端保留的下一份完整版本。 */ }
   }
-  throw new DouyinLoginError('本机抖音游戏资源不完整，请在电脑抖音更新并打开游戏后重试。');
+  return null;
+}
+
+function cacheFingerprint({ settingsText, sdk, game }) {
+  const hash = createHash('sha256');
+  for (const value of [settingsText, sdk, game]) hash.update(String(value.length) + ':').update(value);
+  return hash.digest('hex').slice(0, 24);
+}
+
+function syncedCache(directory) {
+  try {
+    const root = fs.realpathSync(directory);
+    const { generation } = JSON.parse(cachedFile(root, 'active.json', 8192));
+    if (typeof generation !== 'string' || !generationName.test(generation)) return null;
+    const versionRoot = fs.realpathSync(path.join(root, generation));
+    if (path.dirname(versionRoot) !== root || path.basename(versionRoot) !== generation) return null;
+    const assets = readCacheVersion(versionRoot);
+    return assets && cacheFingerprint(assets) === generation.slice(-24) ? assets : null;
+  } catch { return null; }
+}
+
+export function readDouyinGameCache(appData = process.env.APPDATA, directory = workCache) {
+  const assets = desktopCache(appData) ?? syncedCache(directory);
+  if (!assets) throw new DouyinLoginError('请先用电脑版抖音打开一次《疯狂水世界》，再同步 work/douyin-cache 中的完整游戏资源。');
+  const { bundle, sdk, game } = assets;
+  return { bundle, sdk, game };
+}
+
+export function exportDouyinGameCache(appData = process.env.APPDATA, directory = workCache) {
+  const assets = desktopCache(appData);
+  if (!assets) throw new DouyinLoginError('请先用电脑版抖音打开一次《疯狂水世界》，等游戏资源下载完成。');
+  const { version, settingsText, sdk, game } = assets;
+  const files = [['src/settings.json', settingsText], [sdkFile, sdk], [gameFile, game]];
+  const fingerprint = cacheFingerprint(assets), generation = version + '-' + fingerprint;
+  fs.mkdirSync(directory, { recursive:true, mode:0o700 });
+  const root = fs.realpathSync(directory), target = path.join(root, generation);
+  if (!fs.existsSync(target)) {
+    const staging = fs.mkdtempSync(path.join(root, '.export-'));
+    try {
+      for (const [name, value] of files) {
+        const destination = path.join(staging, name);
+        fs.mkdirSync(path.dirname(destination), { recursive:true });
+        fs.writeFileSync(destination, value, { mode:0o600 });
+      }
+      try { fs.renameSync(staging, target); }
+      catch (error) { if (!fs.existsSync(target)) throw error; }
+    } finally { fs.rmSync(staging, { recursive:true, force:true }); }
+  }
+  const saved = fs.realpathSync(target) === target && readCacheVersion(target);
+  if (!saved || cacheFingerprint(saved) !== fingerprint)
+    throw new DouyinLoginError('已同步的抖音资源不完整，请检查 work/douyin-cache 中的对应版本目录。');
+  atomicJson(path.join(root, 'active.json'), { generation });
+  return { version, directory:root };
 }
 
 async function boundedText(response, limit) {

@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
+import { EventEmitter } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createDouyinLogin } from '../src/douyin-login.mjs';
-import { exchangeDouyinGameLogin, readDouyinGameCache } from '../src/douyin-game-login.mjs';
+import { exchangeDouyinGameLogin, exportDouyinGameCache, readDouyinGameCache } from '../src/douyin-game-login.mjs';
+import { findLinuxBrowser, launchLinuxBrowser } from '../src/linux-browser.mjs';
 import { DEFAULT_GATEWAY } from '../src/client.mjs';
 
 const qr = 'data:image/png;base64,AAECAw==';
@@ -16,13 +21,26 @@ async function waitFor(check) {
 }
 
 function loginFixture(options = {}) {
-  const state = { qr, verification:false, expired:false, cookies:[], exchanges:0, closes:0 };
-  const page = { url:() => 'https://www.douyin.com/', isClosed:() => false, goto:async () => {} };
+  const state = { qr, verification:false, expired:false, cookies:[], exchanges:0, closes:0, headless:[], inputs:[] };
+  const topFrame = {};
+  const page = Object.assign(new EventEmitter(), {
+    url:() => 'https://www.douyin.com/', isClosed:() => false, goto:async () => {}, mainFrame:() => topFrame,
+    screenshot:async () => Buffer.from('fixture-verification-frame'),
+    mouse:{
+      move:async (x,y) => { state.inputs.push(['move',x,y]); },
+      down:async () => { state.inputs.push(['down']); },
+      up:async () => { state.inputs.push(['up']); },
+    },
+    keyboard:{ insertText:async text => { state.inputs.push(['text',text]); } },
+  });
   const context = { cookies:async () => state.cookies, pages:() => [page], newPage:async () => page };
-  const login = createDouyinLogin({ pollEvery:5, prepare:() => ({}), readPage:async () => ({ ...state }),
-    launch:async () => ({ newContext:async () => context, close:async () => { state.closes++; } }),
+  const login = createDouyinLogin({ pollEvery:5, canShowBrowser:() => true, prepare:() => ({}), readPage:async () => ({ ...state }),
+    launch:async ({ headless }) => {
+      state.headless.push(headless);
+      return { newContext:async () => context, close:async () => { state.closes++; } };
+    },
     exchange:async () => { state.exchanges++; return mockCredential; }, ...options });
-  return { login, state };
+  return { login, state, page };
 }
 
 const fixture = loginFixture();
@@ -30,10 +48,12 @@ try {
   const { id } = fixture.login.start();
   await waitFor(() => fixture.login.status(id).phase === 'waiting');
   assert.equal(fixture.login.status(id).qrImage, qr);
+  assert.deepEqual(fixture.state.headless,[true]);
   fixture.state.qr = verifyingQr;
   fixture.state.verification = true;
   await waitFor(() => fixture.login.status(id).phase === 'verifying');
   assert.equal(fixture.login.status(id).qrImage, verifyingQr);
+  assert.equal(fixture.login.status(id).needsBrowserVerification,false);
   assert.equal(fixture.state.exchanges, 0);
   fixture.state.cookies = [{ name:'sessionid', domain:'.douyin.com', value:'mock-session', expires:-1 }];
   await waitFor(() => fixture.login.status(id).phase === 'captured');
@@ -46,6 +66,62 @@ try {
 } finally { await fixture.login.close(); }
 assert.equal(fixture.state.closes, 1);
 console.log('通过：抖音扫码支持二次验证，短期会话只返回二维码、状态和过期时间');
+
+const webVerification = loginFixture();
+try {
+  const { id } = webVerification.login.start();
+  await waitFor(() => webVerification.login.status(id).phase === 'waiting');
+  webVerification.state.verification = true;
+  webVerification.state.qr = null;
+  await waitFor(() => webVerification.login.status(id).needsBrowserVerification);
+  assert.deepEqual(webVerification.state.headless,[true]);
+  const reopened = webVerification.login.start({ showBrowser:true });
+  assert.notEqual(reopened.id,id);
+  await waitFor(() => webVerification.login.status(reopened.id).phase === 'verifying');
+  assert.deepEqual(webVerification.state.headless,[true,false]);
+  assert.equal(webVerification.login.status(reopened.id).needsBrowserVerification,false);
+  assert.match(webVerification.login.status(reopened.id).verification,/临时抖音官方窗口/);
+} finally { await webVerification.login.close(); }
+console.log('通过：普通扫码在后台运行，仅明确选择网页验证时打开新窗口');
+
+const noDisplay = loginFixture({ canShowBrowser:() => false });
+try {
+  const { id } = noDisplay.login.start();
+  await waitFor(() => noDisplay.login.status(id).phase === 'waiting');
+  noDisplay.state.verification = true;
+  noDisplay.state.qr = null;
+  await waitFor(() => noDisplay.login.status(id).phase === 'verifying');
+  assert.equal(noDisplay.login.status(id).needsBrowserVerification, false);
+  assert.equal(noDisplay.login.status(id).inlineVerification, true);
+  assert.match(noDisplay.login.status(id).verification, /控制台内/);
+  assert.throws(() => noDisplay.login.start({ showBrowser:true }), /私有图形会话/);
+  const check = () => {};
+  const opened = await noDisplay.login.verifyInline(id,{},check);
+  assert.match(opened.frame,/^data:image\/jpeg;base64,/);
+  assert.equal(opened.width,1280);
+  assert.deepEqual(noDisplay.state.headless,[true]);
+  await assert.rejects(noDisplay.login.verifyInline(id,{ key:opened.key,input:[{ type:'down',x:1280,y:0 }] },check),/格式无效/);
+  await assert.rejects(noDisplay.login.verifyInline(id,{ key:opened.key,input:[{ type:'key',key:'Control+L' }] },check),/格式无效/);
+  await noDisplay.login.verifyInline(id,{ key:'stale-frame',input:[{ type:'down',x:12,y:13 }] },check);
+  assert.deepEqual(noDisplay.state.inputs,[]);
+  await noDisplay.login.verifyInline(id,{ key:opened.key,input:[
+    { type:'down',x:12,y:13 },{ type:'move',x:30,y:13 },{ type:'up',x:31,y:13 },{ type:'text',text:'1' },
+  ] },check);
+  assert.deepEqual(noDisplay.state.inputs,[['move',12,13],['down'],['move',30,13],['move',31,13],['up'],['text','1']]);
+  noDisplay.page.emit('framenavigated',noDisplay.page.mainFrame());
+  assert.equal(noDisplay.login.status(id).inlineVerification,false);
+  await waitFor(() => noDisplay.login.status(id).inlineVerification);
+  const reopened = await noDisplay.login.verifyInline(id,{},check);
+  assert.notEqual(reopened.key,opened.key);
+  await noDisplay.login.verifyInline(id,{ key:opened.key,input:[{ type:'down',x:15,y:15 }] },check);
+  assert.equal(noDisplay.state.inputs.length,6);
+  noDisplay.state.cookies = [{ name:'sessionid', domain:'.douyin.com', value:'fixture-inline-session', expires:Math.floor(Date.now()/1000) + 60 }];
+  await waitFor(() => noDisplay.login.status(id).phase === 'captured');
+  assert.deepEqual(await noDisplay.login.verifyInline(id,{},check),{ active:false });
+  assert.deepEqual(noDisplay.login.takeCredential(id),mockCredential);
+  assert.deepEqual(noDisplay.state.headless, [true]);
+} finally { await noDisplay.login.close(); }
+console.log('通过：无图形会话时，控制台转发人工输入并在原扫码会话继续授权，旧画面无法控制新页面');
 
 const expiring = loginFixture();
 try {
@@ -61,9 +137,70 @@ try {
   expiring.login.cancel(next);
   assert.equal(expiring.login.status(next).phase, 'cancelled');
 } finally { await expiring.login.close(); }
-const noCache = createDouyinLogin({ prepare:() => readDouyinGameCache(''), launch:() => assert.fail('没有缓存时不得启动浏览器') });
-assert.match(noCache.start().error, /电脑版抖音打开一次/);
-await noCache.close();
+const tempRoot = fs.realpathSync(os.tmpdir());
+const fixtureRoot = fs.mkdtempSync(path.join(tempRoot, 'cw-linux-scan-'));
+try {
+  const missing = path.join(fixtureRoot, 'missing');
+  const noCache = createDouyinLogin({ prepare:() => readDouyinGameCache('', missing), launch:() => assert.fail('没有缓存时不得启动浏览器') });
+  assert.match(noCache.start().error, /电脑版抖音打开一次/);
+  await noCache.close();
+
+  const appData = path.join(fixtureRoot, 'AppData');
+  const source = path.join(appData, 'douyin/microGameCache/resource/packages/tt76340089e939a1bf02/1.2.3');
+  const portable = path.join(fixtureRoot, 'work/douyin-cache');
+  const sample = { bundle:'abcde', sdk:'// sdk fixture', game:'// game fixture' };
+  for (const [name, value] of [
+    ['src/settings.e5f.json', JSON.stringify({ assets:{ server:'https://dhyaoj-cdn.khlgamen.com/HotUpdateRes/tt/', bundleVers:{ resources:sample.bundle } } })],
+    ['subpackages/minisdk/ttMiniSuperSDK.js', sample.sdk], ['subpackages/main/game.js', sample.game],
+    ['Cookies', 'not an exported resource'],
+  ]) {
+    const file = path.join(source, name);
+    fs.mkdirSync(path.dirname(file), { recursive:true });
+    fs.writeFileSync(file, value);
+  }
+  assert.deepEqual(readDouyinGameCache(appData, missing), sample);
+  const exported = exportDouyinGameCache(appData, portable);
+  assert.equal(exported.version, '1.2.3');
+  assert.deepEqual(exportDouyinGameCache(appData, portable), exported);
+  assert.deepEqual(readDouyinGameCache('', portable), sample);
+  const { generation } = JSON.parse(fs.readFileSync(path.join(portable, 'active.json'), 'utf8'));
+  assert.deepEqual(fs.readdirSync(portable).sort(), [generation, 'active.json']);
+  assert.equal(fs.existsSync(path.join(portable, generation, 'Cookies')), false);
+  fs.writeFileSync(path.join(portable, generation, 'subpackages/main/game.js'), '// interrupted transfer');
+  assert.throws(() => readDouyinGameCache('', portable), /完整游戏资源/);
+  console.log('通过：Windows 缓存只导出三个资源文件，Linux 可读取，传输不完整拒绝使用');
+
+  const bin = path.join(fixtureRoot, 'bin');
+  fs.mkdirSync(path.join(bin, 'chromium'), { recursive:true });
+  const executable = path.join(bin, 'google-chrome-stable');
+  fs.writeFileSync(executable, '#!/bin/sh\n', { mode:0o755 });
+  assert.equal(findLinuxBrowser({ PATH:bin }), executable);
+  const systemBrowser = findLinuxBrowser({ PATH:missing }, () => null);
+  assert.equal(findLinuxBrowser({ PATH:missing }, () => executable), systemBrowser ?? executable);
+  assert.equal(findLinuxBrowser({ PATH:bin }, () => assert.fail('已有系统浏览器')), executable);
+  const launches = [];
+  const chromium = { async launch(options) {
+    launches.push(options);
+    return Object.assign(new EventEmitter(), { isConnected:() => true });
+  } };
+  await launchLinuxBrowser(chromium, executable, { env:{} });
+  assert.equal(launches[0].headless, true);
+  assert.equal(launches[0].chromiumSandbox, true);
+  await assert.rejects(launchLinuxBrowser(chromium, executable, { headless:false, env:{} }), /私有图形会话/);
+  const screen = { headless:false, env:{ DISPLAY:':91' } };
+  const window = await launchLinuxBrowser(chromium, executable, screen);
+  await assert.rejects(launchLinuxBrowser(chromium, executable, screen), /正在使用/);
+  await launchLinuxBrowser(chromium, executable, { env:{} });
+  window.emit('disconnected');
+  const wayland = await launchLinuxBrowser(chromium, executable, { headless:false, env:{ WAYLAND_DISPLAY:'wayland-1', XDG_RUNTIME_DIR:'/run/user/1000' } });
+  assert.deepEqual(launches.at(-1).args, ['--ozone-platform=wayland']);
+  wayland.emit('disconnected');
+  await assert.rejects(launchLinuxBrowser({ launch:async () => { throw Error('No usable sandbox'); } }, executable), /沙箱启动失败/);
+  console.log('通过：Linux 浏览器发现、沙箱启动选项和私有窗口互斥');
+} finally {
+  assert.equal(path.dirname(fs.realpathSync(fixtureRoot)), tempRoot);
+  fs.rmSync(fixtureRoot, { recursive:true, force:true });
+}
 console.log('通过：扫码过期或取消终止旧会话，缺少本机资源时给出提示');
 
 // A toy publisher SDK exercises the same browser bindings without running a

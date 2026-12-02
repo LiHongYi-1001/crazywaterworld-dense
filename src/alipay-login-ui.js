@@ -4,7 +4,7 @@ function loginRoleTitle(role) {
     role.power == null ? '' : '战力 ' + fmt(role.power), role.account].filter(Boolean).join(' · ');
 }
 
-function paintLoginRoles(root, roles, selected, disabled, onChange) {
+function paintLoginRoles(root, roles, selected, disabled, onChange, title = loginRoleTitle) {
   const available = new Set(roles.map(role => role.id));
   for (const id of selected) if (!available.has(id)) selected.delete(id);
   root.replaceChildren(...roles.map(role => {
@@ -18,7 +18,7 @@ function paintLoginRoles(root, roles, selected, disabled, onChange) {
       else selected.delete(role.id);
       onChange();
     };
-    label.append(input, el('span','',loginRoleTitle(role)));
+    label.append(input, el('span','',title(role)));
     return label;
   }));
   onChange();
@@ -26,6 +26,134 @@ function paintLoginRoles(root, roles, selected, disabled, onChange) {
 
 function loginRolePayload(roles) {
   return roles.length === 1 ? { role:roles[0].id } : { roles:roles.map(role => role.id) };
+}
+
+function createDouyinVerificationPanel(post, trigger) {
+  const dialog = el('dialog','douyin-verification-dialog');
+  const heading = el('strong','','抖音安全验证');
+  heading.id = 'douyin-inline-verification-title';
+  dialog.setAttribute('aria-labelledby',heading.id);
+  const close = trigger.cloneNode(false);
+  close.removeAttribute('id');
+  close.textContent = '返回扫码';
+  close.onclick = () => dialog.close();
+  const bar = el('div','bar');
+  bar.append(heading,close);
+  const notice = el('p','dim');
+  notice.setAttribute('role','status');
+  const image = el('img');
+  image.alt = '抖音官方验证页面';
+  image.tabIndex = 0;
+  image.draggable = false;
+  dialog.append(bar,notice,image);
+  document.body.append(dialog);
+  const allowedKeys = new Set(['Tab','Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown']);
+  let viewer;
+
+  function enqueue(event) {
+    if (!viewer?.key || image.hidden) return;
+    if (viewer.input.length >= 72) {
+      if (event.type !== 'up' && event.type !== 'release') return;
+      viewer.input.length = 0;
+    }
+    viewer.input.push(event);
+  }
+  function point(event,type) {
+    const bounds = image.getBoundingClientRect();
+    if (!bounds.width || !bounds.height || !viewer) return;
+    const coordinate = (p,start,length,size) => Math.max(0,Math.min(size-1,Math.floor((p-start)*size/length)));
+    enqueue({ type, x:coordinate(event.clientX,bounds.left,bounds.width,viewer.width),
+      y:coordinate(event.clientY,bounds.top,bounds.height,viewer.height) });
+  }
+  image.onpointerdown = event => {
+    if (!viewer?.key || viewer.pointer != null || event.button !== 0) return;
+    event.preventDefault();
+    image.focus();
+    image.setPointerCapture(event.pointerId);
+    viewer.pointer = event.pointerId;
+    point(event,'down');
+  };
+  image.onpointermove = event => { if (viewer?.pointer === event.pointerId) point(event,'move'); };
+  image.onpointerup = event => {
+    if (viewer?.pointer !== event.pointerId) return;
+    point(event,'up');
+    viewer.pointer = null;
+  };
+  image.onpointercancel = image.onlostpointercapture = event => {
+    if (viewer?.pointer !== event.pointerId) return;
+    viewer.pointer = null;
+    enqueue({ type:'release' });
+  };
+  image.addEventListener('wheel',event => {
+    if (!viewer?.key) return;
+    event.preventDefault();
+    enqueue({ type:'wheel', amount:Math.max(-512,Math.min(512,Math.round(event.deltaY))) });
+  },{ passive:false });
+  image.onkeydown = event => {
+    if (!viewer?.key || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (allowedKeys.has(event.key)) enqueue({ type:'key', key:event.key });
+    else if ([...event.key].length === 1 && !/[\x00-\x1f\x7f]/.test(event.key)) enqueue({ type:'text', text:event.key });
+    else return;
+    event.preventDefault();
+  };
+
+  async function refresh(active) {
+    if (viewer !== active || !dialog.open || !dialog.isConnected) return;
+    const input = active.input.splice(0,24);
+    try {
+      const result = await post('verification',{ id:active.id, key:active.key, input },{ quiet:true, signal:active.controller.signal });
+      if (viewer !== active || !dialog.open) return;
+      if (result.busy) active.input.unshift(...input);
+      if (!result.active) {
+        active.key = null;
+        active.input.length = 0;
+        active.pointer = null;
+        image.hidden = true;
+        image.removeAttribute('src');
+        notice.textContent = '正在等待抖音验证页面…';
+      } else if (result.frame && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(result.frame)) {
+        if (active.key !== result.key) {
+          active.input.length = 0;
+          active.pointer = null;
+        }
+        active.key = result.key;
+        active.width = result.width;
+        active.height = result.height;
+        if (image.getAttribute('src') !== result.frame) image.src = result.frame;
+        image.hidden = false;
+        notice.textContent = '点击或拖动抖音页面完成验证。';
+      }
+    } catch (error) {
+      if (viewer === active && !active.controller.signal.aborted) notice.textContent = error.message;
+    }
+    if (viewer === active && dialog.open) active.timer = setTimeout(() => refresh(active),active.input.length ? 30 : 220);
+  }
+
+  function dispose() {
+    const active = viewer;
+    viewer = null;
+    if (!active) return;
+    active.controller.abort();
+    clearTimeout(active.timer);
+    image.hidden = true;
+    image.removeAttribute('src');
+    if (active.key) void post('verification',{ id:active.id, key:active.key, input:[{ type:'release' }] },{ quiet:true }).catch(() => {});
+  }
+  dialog.addEventListener('close',() => { if (!dialog.open) dispose(); });
+  return {
+    open(id) {
+      if (dialog.open) return;
+      dispose();
+      viewer = { id, key:null, pointer:null, input:[], controller:new AbortController() };
+      notice.textContent = '正在加载抖音验证页面…';
+      image.hidden = true;
+      dialog.showModal();
+      void refresh(viewer);
+    },
+    update(state,busy) {
+      if (dialog.open && (busy || state.id !== viewer?.id || state.phase !== 'verifying' || state.qrImage)) dialog.close();
+    },
+  };
 }
 
 function createScanLoginUi(source, label) {
@@ -39,6 +167,7 @@ function createScanLoginUi(source, label) {
     scanned:'已扫码，请在手机上确认登录。',
     verifying:'请按提示完成官方验证。',
     authorizing:'扫码已确认，正在进入游戏…',
+    devices:'登录设备数量已达上限，请勾选确认不用的旧设备。',
     'reading-roles':'正在读取区服和角色…',
     captured:'核对区服和角色后保存。',
     expired:'扫码结果已过期，请刷新二维码。',
@@ -48,8 +177,26 @@ function createScanLoginUi(source, label) {
   let state = { phase:'idle' }, busy = false, generation = 0, timer, expiryTimer;
   let pollFailures = 0;
   const selectedRoles = new Set();
+  const selectedDevices = new Set();
   let roleListKey = '';
-  const post = (action, payload = {}) => call(root + '/' + action, { method:'POST', body:JSON.stringify({ ...payload, confirm:true }) });
+  const post = (action, payload = {}, { quiet = false, signal } = {}) => call(root + '/' + action, {
+    method:'POST', signal, body:JSON.stringify({ ...payload, confirm:true }),
+  },{ quiet });
+  const needsBrowserVerification = () => state.phase === 'verifying' && state.needsBrowserVerification === true;
+  let inlineTrigger, verificationPanel;
+  if (source === 'douyin') {
+    const serverTrigger = node('open-verification');
+    inlineTrigger = serverTrigger.cloneNode(false);
+    inlineTrigger.id = 'douyin-open-inline-verification';
+    inlineTrigger.removeAttribute('aria-describedby');
+    inlineTrigger.textContent = '在控制台验证';
+    serverTrigger.before(inlineTrigger);
+    serverTrigger.textContent = '打开服务器验证窗口';
+    verificationPanel = createDouyinVerificationPanel(post,inlineTrigger);
+    inlineTrigger.onclick = () => {
+      if (state.inlineVerification && !busy && state.expiresAt > Date.now()) verificationPanel.open(state.id);
+    };
+  }
 
   function paint() {
     const ready = state.phase === 'captured';
@@ -78,6 +225,24 @@ function createScanLoginUi(source, label) {
     paintLoginRoles(node('role'), roles, selectedRoles, busy, () => {
       node('save').disabled = !selectedRoles.size || busy || !!state.roleError || state.expiresAt <= Date.now();
     });
+    if (source === 'douyin') {
+      const inline = state.phase === 'verifying' && state.inlineVerification === true;
+      const server = needsBrowserVerification();
+      node('browser-verification').hidden = !inline && !server;
+      inlineTrigger.hidden = !inline;
+      node('open-verification').hidden = !server;
+      node('open-verification-help').hidden = !server;
+      inlineTrigger.disabled = node('open-verification').disabled = busy || state.expiresAt <= Date.now();
+      verificationPanel.update(state,busy);
+    }
+    if (source === 'alipay') {
+      const choosing = state.phase === 'devices';
+      const devices = choosing ? state.devices ?? [] : [];
+      node('devices').hidden = !choosing;
+      paintLoginRoles(node('device-list'), devices, selectedDevices, busy, () => {
+        node('remove-devices').disabled = !selectedDevices.size || busy || state.expiresAt <= Date.now();
+      }, device => [device.label, device.detail].filter(Boolean).join(' · '));
+    }
   }
 
   function clearSchedule() {
@@ -91,7 +256,7 @@ function createScanLoginUi(source, label) {
     const { id, phase, expiresAt } = state;
     if (!id) return;
     const polling = ['starting','waiting','scanned','verifying','authorizing','reading-roles'].includes(phase);
-    if (phase === 'captured' || retryStatus && polling && Number.isFinite(expiresAt)) {
+    if ((phase === 'captured' || phase === 'devices' || retryStatus && polling) && Number.isFinite(expiresAt)) {
       expiryTimer = setTimeout(() => {
         if (token !== generation) return;
         ++generation;
@@ -152,18 +317,44 @@ function createScanLoginUi(source, label) {
     finally { busy = false; paint(); schedule(token); }
   }
 
-  node('start').onclick = () => change(async () => {
-    await cancelCurrent();
-    pollFailures = 0;
-    state = { phase:'starting' };
-    paint();
-    return post('start');
-  });
+  function startScan(payload) {
+    return change(async () => {
+      await cancelCurrent();
+      pollFailures = 0;
+      state = { phase:'starting' };
+      paint();
+      return post('start', payload);
+    });
+  }
+
+  node('start').onclick = () => startScan();
   node('cancel').onclick = () => change(async () => {
     await cancelCurrent();
     return { phase:'cancelled' };
   });
   node('retry').onclick = () => change(() => post('roles', { id:state.id }));
+  if (source === 'douyin') {
+    node('open-verification').onclick = () => {
+      if (!needsBrowserVerification() || state.expiresAt <= Date.now()) return;
+      return startScan({ showBrowser:true });
+    };
+  }
+  if (source === 'alipay') {
+    node('remove-devices').onclick = () => {
+      if (busy || state.phase !== 'devices' || state.expiresAt <= Date.now() || !selectedDevices.size) return;
+      const { id } = state;
+      const deviceIds = [...selectedDevices];
+      return change(async () => {
+        try { return await post('devices', { id, deviceIds }); }
+        catch (error) {
+          let status;
+          try { status = await call(root + '/status?id=' + encodeURIComponent(id), undefined, { quiet:true }); }
+          catch { return { id, phase:'error', error:'无法确认设备处理结果，请刷新二维码核对。' }; }
+          return status.phase === 'devices' ? { ...status, error:error.message } : status;
+        }
+      });
+    };
+  }
   node('save').onclick = () => {
     if (busy || state.phase !== 'captured' || state.expiresAt <= Date.now()) return;
     const selectedState = state;

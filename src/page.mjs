@@ -9,7 +9,6 @@ import { dispatchLabels } from './fleet-availability.mjs';
 import { ACTIVITY_DIRECTORY_CONTROLS } from './activity-automation.mjs';
 import { isRoutineJournalRecord, LOG_CATEGORIES, LOG_GROUPS, LOG_SECTIONS } from './log-categories.mjs';
 import { operationLabels } from './operation-labels.mjs';
-import { iconEntry } from './art.mjs';
 import { scheduledShops } from './shop-types.mjs';
 import { chrome, journal, dialogs, templates, giftCodesPage, overviewPage, manualPage, inventoryPage, heroesPage, dailiesPage, homelandPage, guildPage, chatPage, seasonPage, snowballPage, snapPage, activityHubPage, accountPage, generalPage, idlePanel, stagePanel, settingsPage } from './ui/dist/console.mjs';
 const componentCss = readFileSync(new URL('./ui/dist/theme.css', import.meta.url), 'utf8');
@@ -158,7 +157,7 @@ export const PAGE = `<!doctype html>
 </style>
 </head>
 <body>
-${chrome(iconEntry, mastIconUrl)}
+${chrome(mastIconUrl)}
 <div class="deck"><main>
   <nav id="resource-tabs" class="resource-tabs segmented-tabs" aria-label="手动功能分类" hidden>
     <button type="button" data-resource-tab="stages">挑战</button><button type="button" data-resource-tab="activity-hub">活动</button><button type="button" data-resource-tab="manual">资源</button><button type="button" data-resource-tab="dailies">日常</button><button type="button" data-resource-tab="homeland">家园</button><button type="button" data-resource-tab="guild">联盟</button><button type="button" data-resource-tab="inventory">仓库</button><button type="button" data-resource-tab="heroes">英雄</button><button type="button" data-resource-tab="snowball" hidden>走江踏浪</button><button type="button" data-resource-tab="snap" hidden>水世界牌</button><button type="button" data-resource-tab="giftcodes">礼包</button><button type="button" data-resource-tab="season">赛季</button><button type="button" data-resource-tab="chat">聊天</button>
@@ -274,7 +273,7 @@ async function call(path, options, { quiet = false } = {}) {
   opts.signal = opts.signal ? AbortSignal.any([opts.signal, consoleIdentity.signal]) : consoleIdentity.signal;
   opts.signal.throwIfAborted();
   let url = path;
-  const globalResourceRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update', '/api/resources/art-sync'].includes(path);
+  const globalResourceRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update', '/api/resources/art-sync'].includes(path.split('?')[0]);
   if (current && !globalResourceRoute && url.indexOf('/api/') === 0 && url.indexOf('account=') < 0) {
     url += (url.indexOf('?') < 0 ? '?' : '&') + 'account=' + encodeURIComponent(current);
   }
@@ -920,6 +919,31 @@ function paintResourceArt(art) {
   target.resourceVersionSignature = signature;
   target.replaceChildren(...rows.map(([cls, text]) => el('p', cls, text)));
 }
+function resourceReadinessRows(readiness) {
+  if (!readiness) return [];
+  const rows = [];
+  const runtime = readiness.runtime;
+  if (runtime) {
+    const version = ['运行版本', runtime.version, runtime.fingerprint && '页面指纹 ' + runtime.fingerprint,
+      runtime.startedAt && '启动于 ' + when(runtime.startedAt)].filter(Boolean);
+    rows.push(['', version.join(' · ')]);
+    const uiStates = {
+      current: ['', '界面产物已核对'],
+      stale: ['bad', '界面产物需重建'],
+      restart: ['bad', '界面产物待重启生效'],
+      missing: ['bad', '界面产物缺失'],
+      unverified: ['dim', '界面产物待核对'],
+    };
+    const [uiClass, label] = uiStates[runtime.uiState] ?? uiStates.unverified;
+    rows.push([uiClass, [label, runtime.uiDetail].filter(Boolean).join(' · ')]);
+  }
+  const states = { ready:['', '就绪'], warning:['bad', '需处理'], unknown:['dim', '待核对'] };
+  for (const item of readiness.checks ?? []) {
+    const [cls, status] = states[item.status] ?? states.unknown;
+    rows.push([cls, [item.label, status, item.detail].filter(Boolean).join(' · ')]);
+  }
+  return rows;
+}
 function paintResourceVersion(data) {
   resourceVersion = data;
   paintResourceVersionControls();
@@ -945,20 +969,32 @@ function paintResourceVersion(data) {
   if (background.settingsError || (background.active && background.error)) {
     rows.push(['bad', background.settingsError || '上次检查失败：' + background.error]);
   }
-  const signature = JSON.stringify(rows);
+  const readiness = resourceReadinessRows(data.readiness);
+  const signature = JSON.stringify([rows, readiness]);
   if (target.resourceVersionSignature === signature) return;
   target.resourceVersionSignature = signature;
-  target.replaceChildren(...rows.map(([cls, text]) => el('p', cls, text)));
+  const content = rows.map(([cls, text]) => el('p', cls, text));
+  if (readiness.length) {
+    const section = el('section', 'mt-2');
+    section.setAttribute('aria-labelledby', 'resource-readiness-title');
+    const title = el('h3', 'font-semibold', '首启与升级检查');
+    title.id = 'resource-readiness-title';
+    section.append(title, ...readiness.map(([cls, text]) => el('p', cls, text)));
+    content.push(section);
+  }
+  target.replaceChildren(...content);
 }
 
 async function refreshResourceVersion(action = 'read', quietly = false) {
-  if ($('admin-resource-panel').hidden || resourceVersionBusy || (quietly && resourceVersionRequest)) return;
+  const check = action === 'check' || action === 'read' && !resourceVersion && !$('general-resource-content').hidden;
+  if ($('admin-resource-panel').hidden || resourceVersionBusy ||
+      (quietly && resourceVersionRequest && (!check || resourceVersionRequest.check))) return;
   const refresh = $('resource-version-refresh'), update = $('resource-version-sync');
   const automatic = $('resource-auto-update');
   const syncArt = action === 'art' || action === 'art-fetch';
   if (action === 'toggle' && (!resourceVersion || automatic.disabled)) return;
   if (syncArt && (!resourceVersion?.art || resourceVersion.art.busy)) return;
-  const request = {};
+  const request = { check };
   resourceVersionRequest = request;
   if (!quietly) {
     resourceVersionBusy = true;
@@ -992,7 +1028,7 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
       }));
       showFeedback('resource-version', resourceVersion.background.enabled ? '已开启资源自动更新' : '已关闭资源自动更新', 'success');
     } else {
-      const data = await call('/api/resources');
+      const data = await call(check ? '/api/resources?check=1' : '/api/resources');
       if (request !== resourceVersionRequest || $('admin-resource-panel').hidden) return;
       paintResourceVersion(data);
       if (!quietly) showFeedback('resource-version', '版本状态已刷新', 'success');
@@ -1008,7 +1044,7 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
     }
   }
 }
-$('resource-version-refresh').onclick = () => void refreshResourceVersion();
+$('resource-version-refresh').onclick = () => void refreshResourceVersion('check');
 $('resource-version-sync').onclick = () => void refreshResourceVersion('sync');
 $('resource-auto-update').onclick = () => void refreshResourceVersion('toggle');
 $('resource-art-sync').onclick = () => void refreshResourceVersion('art');
@@ -4646,7 +4682,13 @@ const menuControlTargets = ${JSON.stringify(Object.fromEntries(automationControl
 ${appointmentsScript}
 ${settingsScript}
 ${snapScript}
-for(const button of document.querySelectorAll('[data-panel-toggle]'))button.onclick=()=>{const panel=$(button.dataset.panelToggle),open=panel.hidden;panel.hidden=!open;button.setAttribute('aria-expanded',String(open));button.textContent=open?'收起':'展开';};
+for (const button of document.querySelectorAll('[data-panel-toggle]')) button.onclick = () => {
+  const panel = $(button.dataset.panelToggle), open = panel.hidden;
+  panel.hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+  button.textContent = open ? '收起' : '展开';
+  if (open && panel.id === 'general-resource-content') void refreshResourceVersion('check', true);
+};
 ${giftCodeScript}
 ${seasonTeamScript}
 ${expeditionWorkbenchScript}
@@ -4722,6 +4764,7 @@ function focusMenuTarget(target) {
     $('general-resource-content').hidden = false;
     const toggle = document.querySelector('[data-panel-toggle="general-resource-content"]');
     toggle.setAttribute('aria-expanded', 'true'); toggle.textContent = '收起';
+    void refreshResourceVersion('check', true);
   }
   target.scrollIntoView({ block: 'nearest' });
   const focus = target.matches('button, a, input, select') ? target : target.querySelector('h3, summary, a, button') || target;
@@ -4854,7 +4897,7 @@ function activateConsolePage(button, resource = selectedResource) {
       pollCapture();
     }
     if (button.dataset.tab === 'general') {
-      void refreshResourceVersion('read', true);
+      void refreshResourceVersion($('general-resource-content').hidden ? 'read' : 'check', true);
     }
     if (button.dataset.tab === 'idle' || target === 'stages' || target === 'guild') refreshLoop();
     if (button.dataset.tab === 'idle') void configLoad();

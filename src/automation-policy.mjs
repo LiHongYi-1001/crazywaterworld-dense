@@ -3,6 +3,8 @@ import { captureSpendEvidence, confirmsFarmSpeedUp, confirmsSpend, factoryDeferr
 import { normalize } from './worlds.mjs';
 import { activityTaskEnabled, activityProductionEnabled } from './activity-automation.mjs';
 import { guildShipActivityBlocker } from './activity-directory.mjs';
+import { materialSpendRecords } from './order-material-spends.mjs';
+import { reviewEndedOrderHolds } from './order-material-check.mjs';
 
 export class AutomationSkip extends Error {
   constructor(message) { super(message); this.code = 'AUTOMATION_SKIP'; }
@@ -241,22 +243,17 @@ export function actionCounters(step) {
 export function pendingBaseMaterialSpends(ledger, player) {
   const worldId = exactAutomationId(player?.worldId), playerId = exactAutomationId(player?.playerId);
   if (!ledger?.keyRecords || !worldId || !playerId) return [];
-  return Object.entries(ledger.keyRecords({ kinds:['farmPlant', 'museumStart', 'baseSpend'],
-    details:{ worldId, playerId }, unconfirmedOnly:true })).filter(([, record]) => {
-    const details = record.details;
-    return !record.confirmed && ['farmPlant', 'museumStart', 'baseSpend'].includes(details?.kind)
-      && details.worldId === worldId && details.playerId === playerId;
-  });
+  return materialSpendRecords(selection=>ledger.keyRecords(selection),worldId,playerId);
 }
 
 const resourceIds = { EXP: 1, GOLD: 3, RUBY: 4, ARENA_POINT: 5, LEAGUE_POINT: 6 };
 
-async function spendBalances(client, ids) {
+async function spendBalances(client, ids, itemSnapshot) {
   const itemIds = ids.filter(id => !Object.hasOwn(resourceIds, id));
   const currencyIds = ids.filter(id => Object.hasOwn(resourceIds, id));
   const balances = new Map();
   if (itemIds.length) {
-    const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse', 8000));
+    const bag = itemSnapshot ?? normalize(await client.request('AllItemRequest', {}, 'AllItemResponse', 8000));
     if (!Array.isArray(bag?.items)) throw new AutomationSkip('无法确认当前道具余额');
     const stock = new Map();
     for (const item of bag.items) {
@@ -582,7 +579,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
   const current = step => enabled() && client.connected !== false && sameActor() && actionEnabled(getSettings?.(), step, militarySpeedUp)
     && !(step.demandSources?.includes('guildShip') && guildShipActivityBlocker(client));
   return {
-    async before(step, { waterSnapshot, factoryBalances } = {}) {
+    async before(step, { waterSnapshot, factoryBalances, itemSnapshot } = {}) {
       if (step.request === 'RecruitStartRequest' && step.body?.way === 2 && hasPendingHeroTicketRecruit(ledger, player))
         throw new AutomationSkip('前次英雄耗券招募结果待核对');
       let settings = getSettings?.();
@@ -605,7 +602,11 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
       }
       const conflicts = () => pendingBaseMaterialSpends(ledger, player)
         .filter(([, record]) => overlaps(record.details, ids, targets));
-      if (conflicts().some(([, record]) => record.details.kind === 'baseSpend')) {
+      const initialConflicts = conflicts();
+      if (initialConflicts.length) await reviewEndedOrderHolds(client, player, ledger, {
+        pending:initialConflicts, materialIds:ids, persist:true, enabled:()=>current(step),
+      });
+      if (initialConflicts.some(([, record]) => record.details.kind === 'baseSpend')) {
         await reconcileTrackedSpends(client, player, ledger, { enabled: () => current(step), materialIds: ids, targets });
       }
       const assertNoConflict = () => {
@@ -636,7 +637,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
       if (costs.size) {
         const balances = factoryBalances
           ? new Map([...ids].map(id => [id, factoryBalances.get(id) ?? 0]))
-          : await spendBalances(client, [...ids]);
+          : await spendBalances(client, [...ids], itemSnapshot);
         settings = getSettings?.();
         for (const [id, cost] of costs) {
           const actual = balances.get(id);
@@ -667,7 +668,13 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
           ...(step.deferredFactoryKey ? { deferredFactoryKey: step.deferredFactoryKey } : {}) } : null;
         const minimums = step.request === 'FinishWorkerOrderRequest' && evidence
           ? { ...step.counterMinimums, residentOrders: evidence.before.count } : step.counterMinimums;
-        try { ticket = ledger.reserve(counters, settings ? usageLimits(settings) : {}, minimums, { uniqueKey, details }); }
+        const limits = settings ? usageLimits(settings) : {};
+        if (step.request === 'FillCargoShipRequest' && settings?.cargo.lastLoadCompleteOnly && limits.cargoLoads > 0) {
+          const complete = evidence ? evidence.before.slots.filter(slot => !slot.filled).length === step.body.cargoIndex.length : step.completeCargoLoad;
+          // 即使另一批刚刚预占额度，非齐套装货也不能在写事务中用掉最后一次。
+          if (!complete) limits.cargoLoads--;
+        }
+        try { ticket = ledger.reserve(counters, limits, minimums, { uniqueKey, details }); }
         catch (error) { throw new AutomationSkip(error.message); }
         if (uniqueKey) Object.assign(ticket, { spendKey: uniqueKey, beforeSend: () => current(step) && getSettings?.() === settings && !archivedSpeedReason()
           && (!feeding || evidence.verify.finishTime > (Date.now() + (client.serverClockOffsetMs || 0)) / 1000)

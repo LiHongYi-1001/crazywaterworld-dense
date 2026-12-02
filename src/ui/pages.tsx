@@ -412,6 +412,10 @@ export function accountPage() {
             <Button id="douyin-start" type="button">生成二维码</Button>
             <Button id="douyin-cancel" type="button" variant="outline" hidden>取消扫码</Button>
           </div>
+          <div id="douyin-browser-verification" className="bar login-action-row" hidden>
+            <Button id="douyin-open-verification" type="button" variant="outline" aria-describedby="douyin-open-verification-help">打开验证窗口</Button>
+            <span id="douyin-open-verification-help" className="dim">将在抖音网页重新生成二维码。</span>
+          </div>
           <div className="bar login-action-row login-role-actions" id="douyin-actions" hidden>
             <Button id="douyin-save" type="button" disabled>保存所选角色</Button>
             <Button id="douyin-retry" type="button" variant="outline" hidden>重新读取角色</Button>
@@ -420,6 +424,13 @@ export function accountPage() {
         <div id="login-alipay" className="login-scan-view" hidden>
           <p className="dim" id="alipay-hint" role="status">扫码后选择要保存的区服角色。</p>
           <img id="alipay-qr" className="alipay-qr" alt="支付宝扫码登录二维码" width="224" height="224" hidden />
+          <div id="alipay-devices" hidden>
+            <div id="alipay-device-list" className="config-option-list" role="group" aria-label="支付宝旧登录设备" />
+            <p className="dim">所选设备将退出电脑网页端，当前扫码会继续登录。</p>
+            <div className="bar login-action-row">
+              <Button id="alipay-remove-devices" type="button" disabled>确认移除并登录</Button>
+            </div>
+          </div>
           <div id="alipay-roles" hidden>
             <div id="alipay-role" className="config-option-list" role="group" aria-label="支付宝区服角色" />
           </div>

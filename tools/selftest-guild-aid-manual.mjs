@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createUsageLedger, defaultSettings, saveAutomationSettings } from '../src/automation-settings.mjs';
 import { manualGuildAid } from '../src/guild-aid-manual.mjs';
-import { claimMyGuildAid, readGuild } from '../src/guild.mjs';
-import { mutualOptions, readMutualAid } from '../src/guild-mutual.mjs';
+import { cancelMyGuildAid, claimMyGuildAid, readGuild } from '../src/guild.mjs';
+import { exactAutomationId } from '../src/automation-policy.mjs';
+import { configuredSingleGuildMutual, mutualOptions, readMutualAid, runGuildMutual } from '../src/guild-mutual.mjs';
 import { readGuildMutualHistory, saveGuildMutualHistory } from '../src/guild-mutual-history.mjs';
 import { guildMutualFixture } from './fixtures/guild-mutual.mjs';
 import { createTestArtifactDirectory } from './test-artifacts.mjs';
@@ -17,9 +18,101 @@ const context = (f, l = ledger()) => ({ ...f, ledger: l, enabled: () => f.client
 const gift = f => ({ requestId: f.state.requests[0].reqId, memberId: f.friend, itemId: '橡胶圈' });
 async function check(name, work) { try { await work();results.push({name,passed:true});console.log('通过：' + name); } catch(error) { results.push({name,passed:false,error:error.stack});console.error(name, error); } }
 
+function simulateCancel(f, {beforeSend = () => {}, remove = true, reclaimCount = false} = {}) {
+  const send = f.client.sendWatch;
+  f.client.sendWatch = async (name, body, options) => {
+    if (name !== 'CancelMyGuildAidRequest') return send(name,body,options);
+    const type = f.protocol[name], id = exactAutomationId(type.decode(type.encode(body).finish()).reqId);
+    beforeSend(id);
+    if (!options.beforeSend()) throw Object.assign(Error('发送前状态已变化'),{notSent:true});
+    assert.equal(body.type,0);
+    assert(f.state.own.some(row=>row.reqId===id&&!row.helper));
+    f.state.writes.push({name,id});
+    if (remove) {
+      f.state.own = f.state.own.filter(row=>row.reqId!==id);
+      if (reclaimCount) f.state.askUsed--;
+    }
+  };
+}
+
+await check('批量撤销只处理确认清单内的本人等待求助，保留已获助和新增项', async () => {
+  const f = guildMutualFixture(), ids = ['9007199254770020','9007199254770021','9007199254770022','9007199254770023'];
+  f.state.own = ids.map(reqId=>({reqId,reqItemId:'橡胶圈',endTime:2000000000}));
+  f.state.own[2].helper = {playerId:f.friend,nickname:'协助者'};
+  simulateCancel(f);
+  const result = await cancelMyGuildAid(f.client,f.config,{player:f.player,enabled:()=>true,
+    requestIds:[...ids.slice(0,3),f.state.requests[0].reqId]});
+  assert.deepEqual([result.ok,result.canceled,result.skipped,result.remaining],[true,2,2,0]);
+  assert.deepEqual(f.state.writes.map(row=>row.id),ids.slice(0,2));
+  assert.deepEqual(f.state.own.map(row=>row.reqId),ids.slice(2));
+  assert.equal(f.state.requests.length,20);
+});
+
+await check('撤销前刚获助的求助会保留，发送后回读无证据时停止剩余批次', async () => {
+  const f = guildMutualFixture(), ids = ['9007199254770020','9007199254770021','9007199254770022'];
+  f.state.own = ids.map(reqId=>({reqId,reqItemId:'橡胶圈',endTime:2000000000}));
+  simulateCancel(f,{remove:false,beforeSend:id=>{
+    if (id !== ids[0]) return;
+    const aid = f.state.own[0];
+    aid.helper = {playerId:f.friend,nickname:'协助者'};
+    f.client.emit('message',{name:'SCGuildAidHelp',body:{aid,type:0}});
+  }});
+  const result = await cancelMyGuildAid(f.client,f.config,{player:f.player,enabled:()=>true,requestIds:ids});
+  assert.deepEqual([result.ok,result.canceled,result.skipped,result.remaining],[false,0,1,2]);
+  assert.match(result.label,/待确认/);
+  assert.deepEqual(f.state.writes.map(row=>row.id),[ids[1]]);
+  assert(f.state.own[0].helper);
+});
+
+await check('撤销使游戏计数归零后单次互助继续发起，保留原尝试；列表和计数冲突时等待', async () => {
+  const f = guildMutualFixture(), ctx = context(f), input = {itemId:'橡胶圈'};
+  const ask = () => manualGuildAid(ctx,'ask',input);
+  assert((await ask()).ok);
+  assert((await ask()).ok);
+  const original = ctx.ledger.keyRecords();
+  assert.equal(Object.keys(original).length,2);
+  f.state.askUsed = 0;
+  assert.match((await ask()).label,/尚未对齐/);
+  assert.equal(f.state.writes.length,2);
+  f.state.askUsed = 2;
+  simulateCancel(f,{reclaimCount:true});
+  const canceled = await cancelMyGuildAid(f.client,f.config,{player:f.player,enabled:()=>true,
+    requestIds:f.state.own.map(row=>row.reqId)});
+  assert.equal(canceled.canceled,2);
+  assert.equal(f.state.askUsed,0);
+  const saved = {...defaultSettings().guildMutualOnce,memberId:f.friend,itemId:input.itemId,giftCount:0,claimCount:2};
+  const options = configuredSingleGuildMutual(f.config,f.player,saved);
+  let waits = 0;
+  const result = await runGuildMutual(ctx,options,{wait:async()=>{
+    assert(++waits <= 3, '新求助应在配套回赠后结束');
+    for (const row of f.state.own) row.helper = {playerId:f.friend,nickname:'验证盟友'};
+  }});
+  assert.deepEqual([result.published,result.received],[2,2]);
+  assert.equal(f.state.askUsed,2);
+  const records = ctx.ledger.keyRecords({kinds:['guildAidAsk']});
+  assert.equal(Object.keys(records).length,4);
+  for (const [key,record] of Object.entries(original)) assert.deepEqual(records[key],record);
+});
+
 await check('成员列表保留完整64位求助与盟友ID', async () => {
   const f = guildMutualFixture(), data = await readGuild(f.client, f.config, f.player);
   assert.equal(data.requests[0].id, f.state.requests[0].reqId);assert.equal(data.requests[0].memberId, f.friend);assert.equal(data.requests[0].itemId, '橡胶圈');assert.equal(f.state.writes.length, 0);
+});
+await check('求助筛选复用当前本盟名单，同名保持独立ID及精确战力', async () => {
+  const f = guildMutualFixture();
+  f.state.members[1].power = '9007199254740993';
+  f.state.members[2].power = '9007199254740994';
+  const blocked = {playerId:'9007199254741500',nickname:'黑名单玩家',power:99};
+  f.state.members.push(blocked);
+  f.state.black.push(blocked);
+  const view = await readGuild(f.client,f.config,f.player,{includeOnline:true});
+  assert.deepEqual(view.aidMembers,[
+    {id:f.friend,name:'同名盟友',power:'9007199254740993'},
+    {id:f.other,name:'同名盟友',power:'9007199254740994'},
+  ]);
+  assert.equal(view.requests.length,f.state.requests.length);
+  assert.equal(f.state.reads.filter(name=>name==='GuildMemberRequest').length,1);
+  assert.equal(f.state.writes.length,0);
 });
 await check('同一求助只计一份，已确认领取的旧快照不重新显示', async () => {
   const f = guildMutualFixture();
@@ -169,6 +262,14 @@ await check('HTTP保存不连接游戏；手动接口须确认，正常操作后
     const published=await post('/api/guild/aid/ask',{confirm:true,itemId:'橡胶圈'});assert.equal(published.status,200);assert.equal((await published.json()).ok,true);
     const data=await fetch(root+'/api/guild').then(r=>r.json());assert.equal(data.requests.length,19);assert.equal(data.myRequests.length,1);
     assert.equal(data.mutualAid.dailyUsed,1);assert.equal(session.loop.running,false);
+    simulateCancel(f);
+    const requestIds = data.myRequests.map(row=>row.id);
+    assert.equal((await post('/api/guild/aid/cancel-all',{requestIds})).status,400);
+    const canceled = await post('/api/guild/aid/cancel-all',{confirm:true,requestIds});
+    assert.equal(canceled.status,200);
+    assert.equal((await canceled.json()).canceled,1);
+    assert.equal(f.state.askUsed,1);
+    assert.deepEqual((await fetch(root+'/api/guild').then(r=>r.json())).myRequests,[]);
 
     const settings = defaultSettings();
     Object.assign(settings.guildMutual, { giftEnabled:true, target:8, askMode:'manual', askItems:['木材'], askTarget:9 });

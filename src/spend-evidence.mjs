@@ -76,7 +76,7 @@ const sameCosts = (items, costs) => {
   return amounts && amounts.size === costs.size && [...amounts].every(([id, num]) => costs.get(id) === num);
 };
 
-function shipSnapshot(data, index) {
+export function shipSnapshot(data, index) {
   const ship = ownTarget(data?.ship, row => row && (row.index ?? 0), index);
   if (!ship || !Array.isArray(ship.orderItem) || !ship.orderItem.every(slot => quantities([slot?.asset])
     && (slot.filled == null || typeof slot.filled === 'boolean'))) return null;

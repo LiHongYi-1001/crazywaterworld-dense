@@ -28,8 +28,6 @@ export async function manualGuildAid({ client, config, player, ledger, enabled, 
     if (state.askReason || !Number.isSafeInteger(state.askUsed) || !Number.isSafeInteger(state.askLimit)) throw Error('今日求助次数未确认，请刷新后重试');
     const limit = Math.min(20, state.askLimit, askTarget);
     if (state.askUsed >= limit) throw Error('今日求助次数已达上限');
-    const key = `guildAidAsk:${state.worldId}:${state.playerId}:${day}:${state.askUsed}`;
-    if (ledger.hasKey(key)) throw Error('本次求助已有提交记录，请刷新后核对');
     const result = await publishMutualAsk({client,config,player,ledger},options,state,allowed,{window:400,throwUnsent:true});
     return { ok:result.published===1, pending:result.pending, label:result.published===1
       ? `已发起1条求助，游戏今日 ${result.askUsed}/${state.askLimit} 次`
