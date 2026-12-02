@@ -83,7 +83,9 @@ import { createTreasureJournal } from './treasure-journal.mjs';
 import { createFleetScanSchedule } from './fleet-scan-schedule.mjs';
 import {watchTreasureTravel,matchesFollowDeparture} from './treasure-follow.mjs';
 import {watchFleetMaintenance,fleetMaintenanceEnabled,fleetMaintenanceInterval,runFleetMaintenance} from './fleet-maintenance.mjs';
-import { cityWarEnabled, cityWarReservedFleets, eligibleWarFleets, reserveCityWarFleets, runCityWar } from './city-war.mjs';
+import { cityWarDirectionEnabled, cityWarEnabled, cityWarReservedFleets, eligibleWarFleets, reserveCityWarFleets, runCityWar } from './city-war.mjs';
+import { CITY_WAR_CHECK_MS, CITY_WAR_READ_MS, CITY_WAR_RETRY_MS, cityWarDeadlineError } from './city-war-budget.mjs';
+import { subscribeCityWarFollow } from './city-war-follow.mjs';
 import { cityWarSpeedEnabled, watchCityWarSpeed, runCityWarSpeed } from './city-war-speed.mjs';
 import { fleetSpeedControlKey } from './fleet-speed.mjs';
 import { nextFleetSpeedDeadline } from './fleet-speed.mjs';
@@ -202,7 +204,8 @@ export async function runLoop(client, protocol, {
     deferAt: () => checkAt('城战接续', 0),
     canRead: () => scanUnlocked('世界') && !!exactAutomationId(player?.guildId) && protocol?.WarDeclarationRequest,
     async read() {
-      const war = await client.request('WarDeclarationRequest', {}, 'WarDeclarationResponse', 8000);
+      const war = await client.request('WarDeclarationRequest', {}, 'WarDeclarationResponse',
+        CITY_WAR_READ_MS, {deadline:Date.now() + CITY_WAR_READ_MS});
       return { times:[war?.startTime,war?.endTime],
         note:Array.isArray(war?.declarations) ? '已扫描宣战 ' + war.declarations.length + ' 条' : null };
     },
@@ -356,6 +359,12 @@ export async function runLoop(client, protocol, {
     const preferences=getSettings()?.treasure;
     if(stop.aborted||!client.connected||!treasureAutomationEnabled(getSettings())||!treasureWindow().open||!matchesFollowDeparture(fleet,preferences,exactAutomationId(player?.playerId),travel.current()))return;
     treasureScan.invalidate();
+  });
+  const unsubscribeCityFollow = subscribeCityWarFollow(client, ({playerId, guildId}) => {
+    const settings = getSettings(), war = settings?.cityWar;
+    if (stop.aborted || !client.connected || scanEpoch !== client.connectionEpoch || !cityWarEnabled(settings)
+      || !cityWarDirectionEnabled(war, 'follow') || exactAutomationId(war.followPlayerId) !== playerId || exactAutomationId(player?.guildId) !== guildId) return;
+    cityWarScan.invalidate(1000);
   });
   const unsubscribeMaintenance=watchFleetMaintenance(client).subscribe(()=>{
     if(stop.aborted||!client.connected||!fleetMaintenanceEnabled(getSettings(),serverSeconds()))return;
@@ -664,21 +673,26 @@ export async function runLoop(client, protocol, {
       }
       await cityWarScan.check(async () => {
         const preferences = getSettings().cityWar;
+        const deadline = Date.now() + CITY_WAR_CHECK_MS;
         cityWarPreference = preferences;
         try {
-          cityWarState = await runCityWar(client, protocol, config, player, { getSettings, ledger: usageLedger,canUseFleet:id=>!watchFleetMaintenance(client).held().includes(id)&&(getSettings().cityWar.reserveDuringWar||!dispatchReservationReason(client,getSettings(),'cityWar',id)),
+          cityWarState = await runCityWar(client, protocol, config, player, { getSettings, ledger: usageLedger,deadline,canUseFleet:id=>!watchFleetMaintenance(client).held().includes(id)&&(getSettings().cityWar.reserveDuringWar||!dispatchReservationReason(client,getSettings(),'cityWar',id)),
             enabled: () => !stop.aborted && client.connected && cityWarEnabled(getSettings()),
-            onStep(entry) { summary.world.planned++; summary.world.results.push(entry); stepLog('world')({ ...entry, category: '城战接续', ...(entry.step.defence ? { taskKey: 'cityWar.defenceEnabled' } : {}) }); },
+            onStep(entry) {
+              summary.world.planned++; summary.world.results.push(entry);
+              const taskKey = entry.step.follow ? 'cityWar.followEnabled' : entry.step.defence ? 'cityWar.defenceEnabled' : undefined;
+              stepLog('world')({ ...entry, category: '城战接续', ...(taskKey && { taskKey }) });
+            },
           });
-          const acceleration = await runCityWarSpeed(client, protocol, config, player, {
-            getSettings, ledger: usageLedger, enabled: () => !stop.aborted && client.connected,
+          const acceleration = cityWarState.timedOut || Date.now() >= deadline ? {} : await runCityWarSpeed(client, protocol, config, player, {
+            getSettings, ledger: usageLedger, deadline, enabled: () => !stop.aborted && client.connected,
             onStep(entry) {
               summary.world.planned++; summary.world.results.push(entry);
               stepLog('world')({ ...entry, title: entry.step.label, category: '城战接续',
                 taskKey: fleetSpeedControlKey('cityWar', entry.step) });
             },
           });
-          cityWarState.notes = [...(cityWarState.notes ?? []), ...acceleration.notes];
+          cityWarState.notes = [...(cityWarState.notes ?? []), ...(acceleration.notes ?? [])];
           for (const hold of acceleration.repairHolds ?? []) {
             const signature = [hold.start, hold.reason].join('|');
             if (cityRepairHolds.get(hold.buildingId) === signature) continue;
@@ -689,7 +703,7 @@ export async function runLoop(client, protocol, {
           cityFuelCeiling = cityWarState.remainingFuel;
           reserveCityWarFleets(client, preferences, cityWarState, cityWarState.reason ? eligibleWarFleets(preferences) : cityWarState.reservedFleetIds ?? []);
           const text = (cityWarState.notes ?? []).join('；');rewards?.observe('城战接续',text||'本次已核对，城战动作结果见日志');
-          if (getSettings().cityWar.defenceEnabled && !(cityWarState.results ?? []).some(entry => entry.step?.defence)) {
+          if (cityWarDirectionEnabled(getSettings().cityWar, 'defence') && !(cityWarState.results ?? []).some(entry => entry.step?.defence && !entry.step.follow)) {
             rewards?.observe('cityWar.defenceEnabled', cityWarState.reason || (!cityWarState.inWindow ? '当前不在服务器城战时段'
               : !cityWarState.defenceTargets?.length ? '没有敌盟已宣战且仍归我盟的防守目标' : text || '本次没有安排防守接续'), 'waiting');
           }
@@ -698,17 +712,22 @@ export async function runLoop(client, protocol, {
           const { startTime, endTime, reason } = cityWarState;
           const hasWindow = !reason && positive(startTime) && positive(endTime) && endTime > startTime;
           const now = serverSeconds();
+          const earlierAt = Math.min(cityWarState.nextCheckAt ?? Infinity, acceleration.nextCheckAt ?? Infinity,
+            Date.now() >= deadline ? Date.now() + CITY_WAR_RETRY_MS : Infinity);
           return { times:hasWindow ? [startTime,endTime] : [], quiet:hasWindow && now < startTime,
-            earlierAt:acceleration?.nextCheckAt, note:hasWindow ? '已核对城战时段与舰队' : null };
+            earlierAt, note:cityWarState.timedOut || acceleration.timedOut ? '城战复核超时，等待重查'
+              : hasWindow ? '已核对城战时段与舰队' : null };
         } catch (error) {
           phaseFailure('world', '城战接续检查', error);
           const reservedFleetIds = eligibleWarFleets(getSettings().cityWar);
           cityWarState = { reservedFleetIds, reason:error.message };
           reserveCityWarFleets(client, getSettings().cityWar, cityWarState, reservedFleetIds);
+          if (cityWarDeadlineError(error)) return { earlierAt:Date.now() + CITY_WAR_RETRY_MS, note:'城战复核超时，等待重查' };
         }
       });
       publishFleetDeadline('城战接续', cityWarScan);
-      if (getSettings()?.cityWar.defenceEnabled) publishFleetDeadline('cityWar.defenceEnabled', cityWarScan);
+      if (cityWarDirectionEnabled(getSettings()?.cityWar, 'defence')) publishFleetDeadline('cityWar.defenceEnabled', cityWarScan);
+      if (cityWarDirectionEnabled(getSettings()?.cityWar, 'follow')) publishFleetDeadline('cityWar.followEnabled', cityWarScan);
     }
 
     async function checkRadar(){
@@ -1489,7 +1508,7 @@ export async function runLoop(client, protocol, {
   }finally{fleetScans.dispose();client.off?.('fleetScanSettingsChanged', fleetSettingsChanged);client.off?.('pong', fleetClockChanged);
   if(allowMutate&&usageLedger&&getSettings()?.ultra?.restoreFormation&&client.connected)try{for(let i=0;i<50;i++){const result=await schedule(()=>serviceUltra(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>client.connected,forceRestore:true,report:entry=>onStep?.({...entry,category:'极限试炼阵容恢复'})}));if(result?.done||!result?.progress)break;}}catch(error){onStep?.({label:'极限试炼阵容恢复',category:'极限试炼',ok:false,error:error.message});}
   if(allowMutate&&usageLedger&&getSettings()?.appoint?.restore&&client.connected)try{for(let i=0;i<50;i++){const result=await schedule(()=>serviceActivityAppointments(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>client.connected,forceRestore:true,report:entry=>onStep?.({...entry,category:'活动委任恢复'})}));if(result?.done||!result?.progress)break;}}catch(error){onStep?.({label:'活动委任恢复',category:'活动委任',ok:false,error:error.message});}
-  cancelCatcherPhysics(client);endAdRound(client);unsubscribeFollow();unsubscribeMaintenance();unsubscribeCitySpeed();unsubscribeMerchant();unsubscribeMine();client.off?.('chipMineSettingsChanged', mineSettingsChanged);client.off?.('loopIntervalChanged', intervalChanged);client.off?.('guildMutualSettingsChanged', intervalChanged);client.off?.('message', shipPush);client.off?.('activitySettingsChanged', shipSettingsChanged);factorySchedule.dispose();activitySchedule.dispose();watchFleetMaintenance(client).hold([]);followWake=null;}
+  cancelCatcherPhysics(client);endAdRound(client);unsubscribeFollow();unsubscribeCityFollow();unsubscribeMaintenance();unsubscribeCitySpeed();unsubscribeMerchant();unsubscribeMine();client.off?.('chipMineSettingsChanged', mineSettingsChanged);client.off?.('loopIntervalChanged', intervalChanged);client.off?.('guildMutualSettingsChanged', intervalChanged);client.off?.('message', shipPush);client.off?.('activitySettingsChanged', shipSettingsChanged);factorySchedule.dispose();activitySchedule.dispose();watchFleetMaintenance(client).hold([]);followWake=null;}
 
   return { history, rejected };
 }

@@ -7,6 +7,7 @@ const targetFields = {
   defence: ['defenceEnabled', 'defenceTargetMode', 'defenceCityRefs'],
 };
 const directions = Object.keys(targetFields);
+const dispatchModes = [...directions, 'follow'];
 const scope = ({ worldId, playerId, guildId, scenarioId } = {}) => ({
   worldId: exactAutomationId(worldId), playerId: exactAutomationId(playerId), guildId: exactAutomationId(guildId),
   scenarioId: integer(scenarioId) ? scenarioId : 1,
@@ -74,8 +75,8 @@ export function applyCityWarAssignment(settings, assignment) {
       fleetPreferences.set(id, { ...base, enabled: direction === 'attack', defenceEnabled: direction === 'defence',
         [mode]: 'selected', [refs]: [ref], fleetRoles: { [id]: direction } });
     }
-    cityWar[enabled] = true;
-    if (!usesBase || base[mode] === 'selected') {
+    if (base.mode == null || base.mode === 'legacy') cityWar[enabled] = true;
+    if ((base.mode == null || base.mode === 'legacy') && (!usesBase || base[mode] === 'selected')) {
       cityWar[mode] = 'selected';
       cityWar[refs] = [...new Set([...(usesBase ? base[refs] : []), ...assignedRefs])];
     }
@@ -91,17 +92,68 @@ export function cityWarFleetPreferences(preferences, fleetId) {
   const temporary = projected?.fleetPreferences.get(fleetId);
   if (temporary) return temporary;
   const permanent = projected?.base.cityWar ?? preferences;
+  const mode = cityWarFleetMode(preferences, fleetId);
+  const ownMode = permanent?.fleetModes?.[fleetId];
+  if (mode !== 'legacy') {
+    const effective = { ...permanent, enabled:mode === 'attack', defenceEnabled:mode === 'defence',
+      fleetRoles:{ [fleetId]:mode } };
+    if (directions.includes(mode) && ownMode === mode) {
+      const [, targetMode, refs] = targetFields[mode];
+      const target = permanent.fleetTargets?.[fleetId]?.[mode];
+      effective[targetMode] = 'selected';
+      effective[refs] = target ? [target] : [];
+    }
+    return effective;
+  }
+  if (ownMode === 'inherit') return { ...permanent, fleetRoles:{} };
   const direction = permanent?.fleetRoles?.[fleetId];
   if (!directions.includes(direction)) return permanent;
   const target = permanent.fleetTargets?.[fleetId]?.[direction];
   if (!target) return permanent;
-  const [, mode, refs] = targetFields[direction];
-  return { ...permanent, [mode]: 'selected', [refs]: [target] };
+  const [, targetMode, refs] = targetFields[direction];
+  return { ...permanent, [targetMode]: 'selected', [refs]: [target] };
 }
 
 export function cityWarFleetAssignments(preferences) {
   return projectedCityWars.get(preferences)?.assignment.fleets;
 }
+
+export function cityWarFleetMode(preferences, ownFleetId) {
+  const order = cityWarFleetAssignments(preferences)?.[ownFleetId];
+  if (order) return order.direction;
+  const own = preferences?.fleetModes?.[ownFleetId];
+  return dispatchModes.includes(own) ? own : preferences?.mode ?? 'legacy';
+}
+
+export function cityWarFollowFleet(preferences, ownFleetId) {
+  if (!exactAutomationId(preferences?.followPlayerId) ||
+      cityWarFleetAssignments(preferences)?.[ownFleetId]) return null;
+  const dispatch = cityWarFleetMode(preferences, ownFleetId);
+  if (dispatch === 'follow') {
+    const selected = preferences.fleetModes?.[ownFleetId] === 'follow'
+      ? preferences.fleetFollow?.[ownFleetId] : preferences.followDefault;
+    return fleetId(selected) ? selected : ownFleetId;
+  }
+  if (dispatch !== 'legacy' || !preferences.followEnabled) return null;
+  const override = preferences.fleetFollow?.[ownFleetId];
+  const mode = preferences.fleetModes?.[ownFleetId] !== 'inherit' && override && override !== 'inherit'
+    ? override : preferences.followDefault ?? 'same';
+  const target = mode === 'same' ? ownFleetId : mode;
+  return fleetId(target) ? target : null;
+}
+
+export const usesCityWarModes = preferences => (preferences?.mode ?? 'legacy') !== 'legacy' ||
+  (preferences?.fleetIds ?? []).some(id => Boolean(preferences.fleetModes?.[id]));
+
+export const cityWarDirectionEnabled = (preferences, direction) => (preferences?.fleetIds ?? []).some(id => {
+  const following = cityWarFollowFleet(preferences, id);
+  if (direction === 'follow') return Boolean(following);
+  if (following) return false;
+  const fleet = cityWarFleetPreferences(preferences, id);
+  return direction === 'defence'
+    ? fleet.defenceEnabled && fleet.fleetRoles?.[id] !== 'attack'
+    : fleet.enabled && fleet.fleetRoles?.[id] !== 'defence';
+});
 
 export function cityWarScoringSettings(source, {diamonds}) {
   const projected = projectedCityWars.get(source.cityWar);
@@ -109,7 +161,7 @@ export function cityWarScoringSettings(source, {diamonds}) {
   const cityWar = settings.cityWar;
   settings.loop.world = true;
   settings.resources.allowDiamonds = diamonds;
-  cityWar.enabled ||= !cityWar.defenceEnabled;
+  if ((cityWar.mode ?? 'legacy') === 'legacy') cityWar.enabled ||= !cityWar.defenceEnabled;
   cityWar.dispatchSpeedUp = diamonds && settings.military.cityDispatchAllowDiamonds === true;
   cityWar.returnSpeedUp = diamonds && settings.military.cityReturnAllowDiamonds === true;
   cityWar.repairSpeedUp = diamonds && settings.military.cityRepairAllowDiamonds === true;
@@ -121,17 +173,19 @@ export function cityWarSettingsForWindow(settings, snapshot, now = snapshot?.now
   const projected = projectedCityWars.get(settings?.cityWar);
   if (!projected) return settings;
   const { assignment, base } = projected;
-  return snapshot?.startTime === assignment.startTime && now < assignment.endTime ? settings : base;
+  return cityWarAssignmentMatchesPlayer(assignment, snapshot) &&
+    snapshot.startTime === assignment.startTime && now < assignment.endTime ? settings : base;
 }
 
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
-// 保存整个表单时，只将用户实际修改的字段写入常驻配置。
-export function saveCityWarAssignmentDraft(input, permanent, assignment) {
+// 配置页读写常驻字段。仍使用临时投影的快捷开关按有效视图比较。
+export function saveCityWarAssignmentDraft(input, permanent, assignment, { projected = true } = {}) {
   const next = structuredClone(input), cityWar = next.cityWar;
-  const base = permanent.cityWar, view = applyCityWarAssignment(permanent, assignment).cityWar;
-  const remaining = new Map(Object.entries(assignment.fleets));
-  for (const direction of directions) {
+  const base = permanent.cityWar, view = projected ? applyCityWarAssignment(permanent, assignment).cityWar : base;
+  const cleared = !projected && base.fleetIds.length && !cityWar.fleetIds.length;
+  const remaining = new Map(cleared ? [] : Object.entries(assignment.fleets));
+  if (projected) for (const direction of directions) {
     const assigned = [...remaining].filter(([, order]) => order.direction === direction);
     if (!assigned.length) continue;
     const [, mode, refs] = targetFields[direction];
@@ -143,20 +197,24 @@ export function saveCityWarAssignmentDraft(input, permanent, assignment) {
     if (directionEdited) for (const [id] of assigned) remaining.delete(id);
     if (!same(input.cityWar[refs], view[refs])) cityWar[mode] = input.cityWar[mode];
   }
-  const added = cityWar.fleetIds.filter(id => !view.fleetIds.includes(id));
   const removed = new Set(view.fleetIds.filter(id => !cityWar.fleetIds.includes(id)));
   const explicitRoles = cityWar.fleetIds.filter(id => (cityWar.fleetRoles[id] ?? 'inherit') !== (view.fleetRoles[id] ?? 'inherit'));
-  const explicitTargets = cityWar.fleetIds.filter(id => directions.some(direction =>
-    cityWar.fleetTargets?.[id]?.[direction] !== base.fleetTargets?.[id]?.[direction]));
-  const roles = Object.fromEntries(Object.entries(base.fleetRoles).filter(([id]) => !removed.has(id)));
-  for (const id of explicitRoles) {
-    const role = cityWar.fleetRoles[id];
-    if (role && role !== 'inherit') roles[id] = role;
-    else delete roles[id];
+  const explicitModes = cityWar.fleetIds.filter(id => cityWar.fleetModes?.[id] !== base.fleetModes?.[id]);
+  const explicitFollowTargets = cityWar.fleetIds.filter(id => cityWar.fleetFollow?.[id] !== base.fleetFollow?.[id]);
+  if (projected) {
+    const added = cityWar.fleetIds.filter(id => !view.fleetIds.includes(id));
+    const explicitTargets = cityWar.fleetIds.filter(id => directions.some(direction =>
+      cityWar.fleetTargets?.[id]?.[direction] !== base.fleetTargets?.[id]?.[direction]));
+    const roles = Object.fromEntries(Object.entries(base.fleetRoles).filter(([id]) => !removed.has(id)));
+    for (const id of explicitRoles) {
+      const role = cityWar.fleetRoles[id];
+      if (role && role !== 'inherit') roles[id] = role;
+      else delete roles[id];
+    }
+    cityWar.fleetIds = [...new Set([...base.fleetIds.filter(id => !removed.has(id)), ...added, ...explicitRoles, ...explicitModes, ...explicitTargets, ...explicitFollowTargets])];
+    cityWar.fleetRoles = roles;
   }
-  cityWar.fleetIds = [...new Set([...base.fleetIds.filter(id => !removed.has(id)), ...added, ...explicitRoles, ...explicitTargets])];
-  cityWar.fleetRoles = roles;
-  for (const id of [...removed, ...explicitRoles]) remaining.delete(id);
+  for (const id of [...removed, ...explicitRoles, ...explicitModes, ...explicitFollowTargets]) remaining.delete(id);
   for (const [id, order] of remaining) {
     if (cityWar.fleetTargets?.[id]?.[order.direction] !== base.fleetTargets?.[id]?.[order.direction]) remaining.delete(id);
   }

@@ -40,7 +40,25 @@ function loginFixture(options = {}) {
       return { newContext:async () => context, close:async () => { state.closes++; } };
     },
     exchange:async () => { state.exchanges++; return mockCredential; }, ...options });
-  return { login, state, page };
+  return { login, state, page, context };
+}
+
+function fakeCdpSession() {
+  const cdp = new EventEmitter();
+  cdp.calls = [];
+  cdp.detached = false;
+  cdp.send = async (command, params) => { cdp.calls.push([command,params]); };
+  cdp.detach = async () => { cdp.detached = true; };
+  return cdp;
+}
+
+const frameMetadata = {
+  deviceWidth:1280, deviceHeight:900, pageScaleFactor:1, offsetTop:0,
+  scrollOffsetX:0, scrollOffsetY:0,
+};
+const frameData = marker => Buffer.from([0xff,0xd8,0xff,0xe0,marker,0xff,0xd9]).toString('base64');
+function emitFrame(cdp, sessionId, data, metadata = frameMetadata) {
+  cdp.emit('Page.screencastFrame',{ sessionId,data,metadata });
 }
 
 const fixture = loginFixture();
@@ -122,6 +140,243 @@ try {
   assert.deepEqual(noDisplay.state.headless, [true]);
 } finally { await noDisplay.login.close(); }
 console.log('通过：无图形会话时，控制台转发人工输入并在原扫码会话继续授权，旧画面无法控制新页面');
+
+let time = Date.now(), finishCapture, finishDown;
+const responsive = loginFixture({ now:() => time });
+try {
+  const { id } = responsive.login.start();
+  responsive.state.verification = true;
+  responsive.state.qr = null;
+  await waitFor(() => responsive.login.status(id).inlineVerification);
+  const check = () => {};
+  const jpeg = Buffer.from('fixture-verification-frame');
+  const opened = await responsive.login.verifyInline(id,{ frame:true },check);
+  assert.equal(opened.frameId,1);
+  const request = { key:opened.key, frameId:opened.frameId };
+  let captures = 0;
+  responsive.page.screenshot = async () => {
+    captures++;
+    return new Promise(resolve => { finishCapture = resolve; });
+  };
+  time += 181;
+  const pendingFrame = responsive.login.verifyInline(id,{ ...request, frame:true },check);
+  await waitFor(() => captures === 1);
+  assert.deepEqual(await responsive.login.verifyInline(id,{ ...request, frame:true },check),{active:true});
+  assert.deepEqual(await responsive.login.verifyInline(id,{ key:opened.key, frame:false,input:[
+    { type:'down',x:10,y:12 },{ type:'move',x:20,y:12 },{ type:'up',x:25,y:12 },
+  ] },check),{active:true});
+  assert.deepEqual(responsive.state.inputs,[['move',10,12],['down'],['move',20,12],['move',25,12],['up']]);
+  assert.equal(captures,1);
+  finishCapture(jpeg);
+  assert.deepEqual(await pendingFrame,{active:true});
+
+  responsive.page.screenshot = async () => Buffer.from('changed-frame');
+  time += 181;
+  const refreshed = await responsive.login.verifyInline(id,request,check);
+  assert.equal(refreshed.frameId,2);
+  assert.match(refreshed.frame,/^data:image\/jpeg;base64,/);
+  assert.deepEqual(await responsive.login.verifyInline(id,{ key:opened.key,frameId:2 },check),{active:true});
+
+  // A closing viewer can release its pointer while the last batch is active.
+  let downStarted = false;
+  responsive.page.mouse.down = async () => {
+    downStarted = true;
+    responsive.state.inputs.push(['down']);
+    await new Promise(resolve => { finishDown = resolve; });
+  };
+  const down = responsive.login.verifyInline(id,{ key:opened.key,frame:false,input:[{type:'down',x:32,y:15}] },check);
+  await waitFor(() => downStarted);
+  assert.deepEqual(await responsive.login.verifyInline(id,{ key:opened.key,frame:false,input:[{type:'move',x:33,y:15}] },check),
+    {active:true,busy:true});
+  assert.deepEqual(await responsive.login.verifyInline(id,{ key:opened.key,frame:false,input:[{type:'release'}] },check),{active:true});
+  finishDown();
+  await down;
+  assert.deepEqual(responsive.state.inputs.slice(-3),[['move',32,15],['down'],['up']]);
+  await assert.rejects(responsive.login.verifyInline(id,{ frame:'no' },check),/格式无效/);
+  await assert.rejects(responsive.login.verifyInline(id,{ frameId:0 },check),/格式无效/);
+
+  responsive.page.screenshot = async () => new Promise(resolve => { finishCapture = resolve; });
+  finishCapture = null;
+  time += 181;
+  const staleFrame = responsive.login.verifyInline(id,{ key:opened.key,frameId:2 },check);
+  await waitFor(() => finishCapture);
+  responsive.page.emit('framenavigated',responsive.page.mainFrame());
+  finishCapture(jpeg);
+  assert.deepEqual(await staleFrame,{active:false});
+  await waitFor(() => responsive.login.status(id).inlineVerification);
+  responsive.page.screenshot = async () => jpeg;
+  await responsive.login.verifyInline(id,{ key:opened.key,frame:false,input:[{type:'down',x:2,y:2}] },check);
+  assert.deepEqual(responsive.state.inputs.at(-1),['up']);
+  const reopened = await responsive.login.verifyInline(id,request,check);
+  assert.notEqual(reopened.key,opened.key);
+  assert.equal(reopened.frameId,1);
+  assert.match(reopened.frame,/^data:image\/jpeg;base64,/);
+} finally {
+  finishCapture?.(Buffer.from('fixture-verification-frame'));
+  finishDown?.();
+  await responsive.login.close();
+}
+console.log('通过：验证操作无需等待截图，相同画面去重，关闭释放指针，导航后丢弃旧帧');
+
+const streamed = loginFixture();
+try {
+  const { id } = streamed.login.start();
+  streamed.state.verification = true;
+  streamed.state.qr = null;
+  await waitFor(() => streamed.login.status(id).inlineVerification);
+  const sessions = [];
+  let screenshots = 0;
+  streamed.context.newCDPSession = async page => {
+    assert.equal(page,streamed.page);
+    const cdp = fakeCdpSession();
+    sessions.push(cdp);
+    return cdp;
+  };
+  streamed.page.screenshot = async () => { screenshots++; return Buffer.from('fixture-initial-screenshot'); };
+  const viewerId = 'feed000000000001';
+  const check = () => {};
+  const revoked = () => { throw Error('fixture authorization revoked'); };
+  await assert.rejects(streamed.login.verifyInline(id,{ viewerId },revoked),/fixture authorization revoked/);
+  assert.equal(sessions.length,0);
+
+  const opening = streamed.login.verifyInline(id,{ viewerId },check);
+  await waitFor(() => sessions[0]?.calls.some(([command])=>command==='Page.startScreencast'));
+  const cdp = sessions[0];
+  const [,options] = cdp.calls.find(([command])=>command==='Page.startScreencast');
+  assert.equal(options.format,'jpeg');
+  assert.equal(options.maxWidth,960);
+  assert.equal(options.maxHeight,675);
+  emitFrame(cdp,1,frameData(1));
+  emitFrame(cdp,2,frameData(2));
+  await opening;
+  const initialScreenshots = screenshots;
+  const pushed = await streamed.login.verifyInline(id,{ viewerId },check);
+  assert.equal(pushed.pushed,true);
+  assert.equal(pushed.frame,'data:image/jpeg;base64,' + frameData(2));
+  assert.deepEqual([pushed.width,pushed.height],[1280,900]);
+  await assert.rejects(streamed.login.verifyInline(id,{ viewerId },revoked),/fixture authorization revoked/);
+  const request = { viewerId,key:pushed.key,frameId:pushed.frameId };
+  assert.deepEqual(await streamed.login.verifyInline(id,request,check),{active:true,pushed:true});
+  emitFrame(cdp,3,frameData(2));
+  assert.deepEqual(await streamed.login.verifyInline(id,request,check),{active:true,pushed:true});
+  assert.deepEqual(await streamed.login.verifyInline(id,{...request,frame:false,input:[
+    {type:'down',x:1279,y:899},{type:'up',x:1279,y:899},
+  ]},check),{active:true});
+  assert.deepEqual(streamed.state.inputs,[['move',1279,899],['down'],['move',1279,899],['up']]);
+  assert.equal(screenshots,initialScreenshots);
+  await waitFor(() => cdp.calls.filter(([command])=>command==='Page.screencastFrameAck').length===3);
+  assert.deepEqual(cdp.calls.filter(([command])=>command==='Page.screencastFrameAck')
+    .map(([,params])=>params.sessionId),[1,2,3]);
+
+  streamed.page.emit('framenavigated',streamed.page.mainFrame());
+  emitFrame(cdp,5,frameData(5));
+  await waitFor(() => cdp.detached && streamed.login.status(id).inlineVerification);
+  assert(cdp.calls.some(([command])=>command==='Page.stopScreencast'));
+  const reopening=streamed.login.verifyInline(id,request,check);
+  await waitFor(() => sessions[1]?.calls.some(([command])=>command==='Page.startScreencast'));
+  emitFrame(sessions[1],1,frameData(6));
+  await reopening;
+  const next=await streamed.login.verifyInline(id,request,check);
+  assert.notEqual(next.key,pushed.key);
+  assert.equal(next.frame,'data:image/jpeg;base64,' + frameData(6));
+
+  // Close carries the viewer's own identifier even when its key is unknown.
+  assert.deepEqual(await streamed.login.verifyInline(id,{ viewerId,frame:false,viewClosed:true },check),{active:false});
+  await waitFor(() => sessions[1].detached);
+  assert(sessions[1].calls.some(([command])=>command==='Page.stopScreencast'));
+  assert.deepEqual(await streamed.login.verifyInline(id,{ viewerId },check),{active:false});
+  assert.equal(sessions.length,2);
+} finally { await streamed.login.close(); }
+console.log('通过：Chromium 推帧展示最新有效画面，原始坐标、授权隔离和换页关闭仍有效');
+
+const idleViewer = loginFixture();
+try {
+  const { id } = idleViewer.login.start();
+  idleViewer.state.verification = true;
+  idleViewer.state.qr = null;
+  await waitFor(() => idleViewer.login.status(id).inlineVerification);
+  const cdp = fakeCdpSession();
+  idleViewer.context.newCDPSession = async () => cdp;
+  const viewerId = 'feed000000000009';
+  const check = () => {};
+  const opening = idleViewer.login.verifyInline(id,{ viewerId },check);
+  await waitFor(() => cdp.calls.some(([command])=>command==='Page.startScreencast'));
+  emitFrame(cdp,1,frameData(1));
+  const { key } = await opening;
+  await sleep(3050);
+  await waitFor(() => cdp.detached);
+  assert.deepEqual(await idleViewer.login.verifyInline(id,{ viewerId,key,frame:false,input:[
+    {type:'down',x:17,y:45},{type:'up',x:29,y:45},
+  ]},check),{active:true});
+  assert.deepEqual(idleViewer.state.inputs,[['move',17,45],['down'],['move',29,45],['up']]);
+} finally { await idleViewer.login.close(); }
+console.log('通过：空闲时释放推帧，原窗口的手动输入仍可继续');
+
+const closingViewer = loginFixture();
+let finishAttach, finishOpeningScreenshot;
+try {
+  const { id } = closingViewer.login.start();
+  closingViewer.state.verification = true;
+  closingViewer.state.qr = null;
+  await waitFor(() => closingViewer.login.status(id).inlineVerification);
+  const cdp = fakeCdpSession();
+  closingViewer.context.newCDPSession = () => new Promise(resolve=>{ finishAttach=()=>resolve(cdp); });
+  closingViewer.page.screenshot = () => new Promise(resolve=>{
+    finishOpeningScreenshot=()=>resolve(Buffer.from('fixture-opening-screenshot'));
+  });
+  const viewerId = 'feed000000000002';
+  const check = () => {};
+  const opening = closingViewer.login.verifyInline(id,{ viewerId },check);
+  await waitFor(() => finishAttach && finishOpeningScreenshot);
+  assert.deepEqual(await closingViewer.login.verifyInline(id,{ viewerId,frame:false,viewClosed:true },check),{active:false});
+  finishAttach();
+  finishOpeningScreenshot();
+  assert.deepEqual(await opening,{active:false});
+  await waitFor(() => cdp.detached);
+  assert(!cdp.calls.some(([command])=>command==='Page.startScreencast'));
+} finally {
+  finishAttach?.();
+  finishOpeningScreenshot?.();
+  await closingViewer.login.close();
+}
+console.log('通过：首帧仍在等待时关闭验证窗，旧请求及迟到的 CDP 连接不能恢复采集');
+
+for (const unsupported of [true,false]) {
+  let castFallbackTime = Date.now();
+  const fallback = loginFixture({ now:()=>castFallbackTime });
+  try {
+    const { id } = fallback.login.start();
+    fallback.state.verification = true;
+    fallback.state.qr = null;
+    await waitFor(() => fallback.login.status(id).inlineVerification);
+    const cdp = fakeCdpSession();
+    if (unsupported) cdp.send = async command => {
+      cdp.calls.push([command]);
+      if (command==='Page.startScreencast') throw Error('fixture CDP command unavailable');
+    };
+    fallback.context.newCDPSession = async () => cdp;
+    const viewerId = 'feed000000000003';
+    const check = () => {};
+    const opened = await fallback.login.verifyInline(id,{ viewerId },check);
+    assert.match(opened.frame,/^data:image\/jpeg;base64,/);
+    assert.equal(opened.pushed,undefined);
+    if (!unsupported) {
+      await waitFor(() => cdp.calls.some(([command])=>command==='Page.startScreencast'));
+      // A scaled visual viewport cannot preserve the original pointer coordinates.
+      emitFrame(cdp,1,frameData(8),{...frameMetadata,pageScaleFactor:2});
+    }
+    await waitFor(() => cdp.detached);
+    castFallbackTime+=181;
+    const fallbackFrame = Buffer.from('fixture-fallback-changed-frame');
+    fallback.page.screenshot = async () => fallbackFrame;
+    const next = await fallback.login.verifyInline(id,{ viewerId,key:opened.key,frameId:opened.frameId },check);
+    assert.equal(next.frameId,opened.frameId+1);
+    assert.equal(next.frame,'data:image/jpeg;base64,'+fallbackFrame.toString('base64'));
+    assert.equal(next.pushed,undefined);
+    assert.equal(cdp.calls.filter(([command])=>command==='Page.startScreencast').length,1);
+  } finally { await fallback.login.close(); }
+}
+console.log('通过：Chromium 推帧不受支持或坐标不兼容时，继续使用原截图流程');
 
 const expiring = loginFixture();
 try {

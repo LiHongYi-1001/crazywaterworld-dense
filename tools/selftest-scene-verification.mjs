@@ -4,12 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { atomicJson } from '../src/json-store.mjs';
 import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite, rollbackUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { activateUsageLedgerShards, prepareUsageLedgerShards } from '../src/usage-ledger-shard-migration.mjs';
+import { resolveUsageShardFile, usageShardKey, usageShardManifest } from '../src/usage-ledger-shards.mjs';
 import { migrateBusinessLedgers } from '../src/business-ledger-migration.mjs';
 import { withLedgerLock, readLedgerJson, writeLedgerJson } from '../src/business-ledger-store.mjs';
 import { createUsageLedger } from '../src/automation-settings.mjs';
-import { connectUsageSQLite, sqliteLedgerPath, usageSQLiteTransaction } from '../src/usage-ledger-sqlite.mjs';
+import { closeSQLiteUsageStorage, connectUsageSQLite, sqliteLedgerPath, usageSQLiteTransaction } from '../src/usage-ledger-sqlite.mjs';
 import { bindSceneVerification, sceneVerification, startSceneLedgers } from '../src/scene-verification.mjs';
-import { writeSQLite, registerSQLiteWriter } from '../src/sqlite-writers.mjs';
+import { writeSQLite, registerSQLiteWriter, sqliteWriterRegistered } from '../src/sqlite-writers.mjs';
 import { verificationKinds, readUnresolvedVerification, historyCutoff, trimVerification } from '../src/verification-db.mjs';
 import { initialiseUsageHistoryIndex, trimUsageHistory, trimVerificationHistory } from '../src/verification-history.mjs';
 import { rebuildVerificationHistory } from '../src/verification-history-migration.mjs';
@@ -44,6 +46,8 @@ try {
   initialiseUsageHistoryIndex(oldWriter);
   oldWriter.exec('BEGIN IMMEDIATE');
   ledgers = open();
+  await ledgers.sync();
+  assert(!fs.existsSync(path.join(directory,'verification-history.sqlite')));
   assert.throws(()=>usageSQLiteTransaction(oldWriter,true,()=>{}),/专用线程/);
   assert.throws(()=>connectUsageSQLite(corePath),/专用线程/);
   assert.throws(()=>registerSQLiteWriter(corePath,'challenge'),/路由冲突/);
@@ -230,7 +234,99 @@ try {
     assert(source.prepare('SELECT seq FROM ledger_event WHERE operation=?').get(next.id).seq > lastSeq);
   } finally { source.close(); }
   assert.throws(()=>rollbackUsageLedgerSQLite(coreFile),/仍有异步核验待确认或防重凭据有效/);
+
+  // 共享库的旧投影与分库的新确认继续沿用同一笔流水，新增账号从自己的首个序号同步。
+  closeSQLiteUsageStorage(coreFile);
+  const split = prepareUsageLedgerShards(coreFile);
+  activateUsageLedgerShards(coreFile,split.migrationId);
+  ledgers = open();
+  const idleAccount = 'test-idle-maintenance';
+  const idleFile = resolveUsageShardFile(coreFile,idleAccount,{create:true});
+  const idlePath = sqliteLedgerPath(idleFile);
+  await ledgers.sync();
+  assert(!sqliteWriterRegistered(idlePath),'空用量分库的巡检应只读');
+  const idle = createUsageLedger(idleAccount,{file:idleFile,now:()=>clock-49*hour});
+  const held = idle.reserve({diamonds:1},{},{},{uniqueKey:'idle-pending'});
+  closeSQLiteUsageStorage(idleFile);
+  await ledgers.sync();
+  assert(!sqliteWriterRegistered(idlePath),'超龄未决预占应保留且不启动清理线程');
+
+  const expired = idle.reserve({diamonds:1},{},{},{uniqueKey:'idle-confirmed'});
+  idle.confirm(expired);
+  closeSQLiteUsageStorage(idleFile);
+  const legacyIndexPath = sqliteLedgerPath(resolveUsageShardFile(coreFile,'test-old-schema',{create:true}));
+  const legacyIndex = connectUsageSQLite(legacyIndexPath);
+  try { legacyIndex.exec('DROP INDEX ledger_event_observed'); }
+  finally { legacyIndex.close(); }
+  await ledgers.sync();
+  assert(sqliteWriterRegistered(idlePath),'有到期流水时应按需写入');
+  assert(sqliteWriterRegistered(legacyIndexPath),'无流水但缺索引的旧库应修复结构');
+  assert(read(legacyIndexPath,db=>db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ledger_event_observed'").get()));
+  assert(!idle.consumptionEvents().some(row=>row.operationId===expired.id));
+  assert(idle.consumptionEvents().some(row=>row.operationId===held.id));
+  assert(idle.hasKey('idle-confirmed'));
+  assert(idle.hasKey('idle-pending'));
+  const sharedHistoryCursor = read(historyFile,db=>db.prepare("SELECT seq FROM history_cursor WHERE source='verification-core'").get().seq);
+  assert(sharedHistoryCursor>1);
+  const coreClient = {};
+  bindSceneVerification(coreClient,{account,player:()=>role,ledgers});
+  const migrated = sceneVerification(coreClient,first.input.kind,first.input.scope);
+  assert.equal(migrated.pending()[0]?.id,first.ticket.id);
+  await migrated.transition(first.ticket,'confirmed',{source:'分库后回读'});
+  assert.equal(migrated.pending().length,0);
+  assert.equal(read(corePath,db=>readUnresolvedVerification(db,first.input)[0]?.id),first.ticket.id);
+
+  const newAccount = 'test-new-shard-account', freshClient = {};
+  bindSceneVerification(freshClient,{account:newAccount,player:()=>role,ledgers});
+  const countBefore = usageShardManifest(coreFile).accounts.length;
+  assert.equal(sceneVerification(freshClient,'declareWar','fresh','预览',{readOnly:true}),null);
+  assert.equal(usageShardManifest(coreFile).accounts.length,countBefore);
+  const fresh = sceneVerification(freshClient,'declareWar','fresh');
+  const freshTicket = await fresh.prepare({request:'TestNewShard'});
+  await ledgers.sync();
+  assert.deepEqual(warnings,[]);
+
+  const migratedHistory = history().filter(row=>row.operationId===first.ticket.id);
+  assert.deepEqual(migratedHistory.map(row=>row.phase),['confirmed','unknown','prepared']);
+  const migratedSource = `verification-core:${split.migrationId}:${usageShardKey(account)}`;
+  const freshSource = `verification-core:${split.migrationId}:${usageShardKey(newAccount)}`;
+  assert.deepEqual(read(historyFile,db=>db.prepare('SELECT source FROM history_operation WHERE operation=?').all(first.ticket.id))
+    .map(row=>row.source),[migratedSource]);
+  assert.equal(read(historyFile,db=>db.prepare('SELECT seq FROM history_cursor WHERE source=?').get(freshSource)?.seq),1);
+  assert.deepEqual(ledgers.history(newAccount,{limit:10}).map(row=>row.operationId),[freshTicket.id]);
+  assert(!ledgers.recentVerification(account,100).some(row=>row.operationId===freshTicket.id));
+  assert.deepEqual(ledgers.recentVerification(newAccount,100).map(row=>row.operationId),[freshTicket.id]);
+  await ledgers.close();
+  ledgers = open();
+  bindSceneVerification(freshClient,{account:newAccount,player:()=>role,ledgers});
+  assert.equal(sceneVerification(freshClient,'declareWar','fresh','预览',{readOnly:true}).pending()[0]?.id,freshTicket.id);
+  assert.throws(()=>rebuildVerificationHistory(directory),/已有写入线程/);
+  await ledgers.close();ledgers=null;
+
+  const legacySeed = connectUsageSQLite(historyFile);
+  try {
+    legacySeed.prepare("INSERT INTO history_operation VALUES ('usage',?,?,?, ?,NULL)").run(speed.id,account,'diamond',clock);
+    const event = legacySeed.prepare("INSERT INTO history_event VALUES ('usage',?,?,?)");
+    for (const row of legacy.filter(row=>row.operation===speed.id)) event.run(row.operation,row.seq,row.payload);
+  } finally { legacySeed.close(); }
+  const projected = () => read(historyFile,db=>({
+    rows:db.prepare("SELECT * FROM history_event WHERE source<>'usage' ORDER BY source,seq").all(),
+    cursors:db.prepare('SELECT * FROM history_cursor ORDER BY source').all(),
+  }));
+  const beforeRebuild = projected();
+  const leaf = resolveUsageShardFile(coreFile,newAccount);
+  fs.renameSync(leaf,leaf+'.missing-test');
+  try {
+    assert.throws(()=>rebuildVerificationHistory(directory),/用量分库缺失/);
+    assert.deepEqual(projected(),beforeRebuild);
+  } finally { fs.renameSync(leaf+'.missing-test',leaf); }
+  const rebuilt = rebuildVerificationHistory(directory);
+  assert.equal(rebuilt.duplicateUsageEvents,2);
+  assert.equal(rebuilt.legacyUsageEvents,1);
+  assert.deepEqual(projected(),beforeRebuild);
+  assert.equal(read(historyFile,db=>db.prepare('PRAGMA foreign_key_check').get()),undefined);
   console.log('12 类核验分流、专用写线程、读快照、跨日续接、角色隔离、48 小时留存、邮件丢包与舰队航程专项通过');
+  console.log('账号分库核验路由、旧流水续接、新账号游标、重启恢复及离线重建专项通过');
 } finally {
   reader?.close();
   oldWriter?.close();

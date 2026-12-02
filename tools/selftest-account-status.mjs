@@ -310,3 +310,64 @@ assert.equal(editor.baseline.resources.diamondThreshold,45);
 assert.equal(editor.draft.resources.diamondThreshold,35);
 assert.deepEqual([...inDraft('configDraftConflicts.keys()')],['resources.diamondThreshold']);
 console.log('通过：其他页面抢先保存时，合并最新版本并保留当前角色的草稿，等待用户核对');
+
+const authWindow = new EventTarget(), authDocument = new EventTarget();
+const authReads = [], resumeJobs = [];
+let display = '', blanked = false, invalidations = 0, reloads = 0, refreshedAccounts = 0;
+let clock = 10000;
+authDocument.hidden = false;
+authDocument.body = {
+  style: { getPropertyValue: () => display, getPropertyPriority: () => '', setProperty(_name, value) { display = value; } },
+  replaceChildren() { blanked = true; },
+};
+authWindow.fetch = (route, {signal}) => {
+  assert.equal(route, '/api/auth/status');
+  return new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), {once:true});
+    authReads.push(data => resolve({ok:true, json:async () => data}));
+  });
+};
+authWindow.addEventListener('cw-system-identity-invalidated', () => { invalidations++; });
+const resumeContext = vm.createContext({
+  window:authWindow, document:authDocument, AbortController, Event, Date:{now:() => clock},
+  location:{ reload() { reloads++; } }, history:{replaceState(){}},
+  setInterval:noOp, setTimeout(job) { return resumeJobs.push(job); },
+  consoleSuspended:false, consoleResumeTimer:0, lastConsoleResume:0,
+  consoleIdentity:new AbortController(), consoleReadRequests:{abortStale:noOp},
+  stream:{readyState:1}, EventSource:{CLOSED:2},
+  subscribe:noOp, flushQueuedLogs:noOp, refreshAccountStatuses() { refreshedAccounts++; },
+  refreshLoop:noOp, refreshStages:noOp, refreshOverview:noOp,
+  queueManualWorldRefresh:noOp, syncChatView:noOp, refreshVisibleGiftLibrary:noOp,
+});
+vm.runInContext(readFileSync(new URL('../src/system-auth-client.js', import.meta.url), 'utf8'), resumeContext);
+vm.runInContext([
+  part('function resumeConsolePage()', "window.addEventListener('cw-system-identity-invalidated'"),
+  part("window.addEventListener('focus', resumeConsolePage);", 'setInterval(refreshAccountStatuses, 3000)'),
+].join('\n'), resumeContext);
+const signedIn = {enabled:true, authenticated:true, user:{id:'alpha'}, csrf:'fixture-session'};
+const bootAuth = authWindow.systemAuth.check();
+authReads.shift()(signedIn); await bootAuth;
+assert.equal(display, '');
+const pollingAuth = authWindow.systemAuth.check();
+authWindow.dispatchEvent(new Event('focus'));
+authWindow.dispatchEvent(new Event('focus'));
+assert.equal(resumeJobs.length, 1, '同一次聚焦只安排一个恢复任务');
+const resumed = resumeJobs.shift()();
+assert.equal(display, '', '可见页面等待认证回读时不能隐藏整个页面');
+assert.equal(authReads.length, 1, '聚焦应与等待中的认证回读共用请求');
+authReads.shift()(signedIn);
+await Promise.all([pollingAuth, resumed]);
+assert.equal(display, '');
+assert.equal(refreshedAccounts, 1);
+assert.equal(reloads, 0);
+clock += 2000;
+authWindow.dispatchEvent(new Event('focus'));
+const switched = resumeJobs.shift()();
+assert.equal(display, '');
+authReads.shift()({...signedIn, user:{id:'beta'}, csrf:'different-fixture-session'});
+await switched;
+assert.equal(display, 'none');
+assert.equal(blanked, true);
+assert.equal(invalidations, 1);
+assert.equal(reloads, 1);
+console.log('通过：闲置后聚焦与认证轮询共用回读，页面保持可见，身份变化仍清空并重载');

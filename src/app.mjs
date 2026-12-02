@@ -25,6 +25,7 @@ import { runStages, stageFailureLimit } from './stages.mjs';
 import { createPhoneLogin } from './phone-login.mjs';
 import { worldName } from './world-name.mjs';
 import { privateDataPath, projectDataDirectory } from './data-directory.mjs';
+import { tenantDirectory, tenantLayout } from './tenant-data.mjs';
 import { loadAutomationSettings } from './automation-settings.mjs';
 import { bindCliMail } from './scene-verification.mjs';
 
@@ -748,8 +749,19 @@ async function accountsCli(args) {
     if (values.help) {
       console.log(`node src/app.mjs accounts login-phone --phone <手机号或账号> [--password 密码 | --code 短信验证码]
   可选: --label 备注  --probe  --save  --owner 系统用户名或ID  --guest  --yes  --connect
-默认只打印结果，不加 --save 不写入。新账号保存时需要 --yes 和明确归属，角色经游戏确认后可用于托管。也可用 CW_PHONE / CW_PHONE_PASSWORD / CW_PHONE_CODE。`);
+默认只打印结果，不加 --save 不保存游戏账号。新账号保存时需要 --yes 和明确归属，角色经游戏确认后可用于托管。
+已启用系统用户存储时，登录前需要 --owner 或 --guest 指定设备档案归属。也可用 CW_PHONE / CW_PHONE_PASSWORD / CW_PHONE_CODE。`);
       return;
+    }
+    const directory = projectDataDirectory();
+    const requestedUser = auth => values.owner && auth.read().users.find(row => row.enabled
+      && (row.id === values.owner || row.username === values.owner.toLowerCase()));
+    let deviceOwner;
+    if (tenantLayout(directory)) {
+      if (Boolean(values.owner) === Boolean(values.guest))
+        throw Error('已启用系统用户存储，请在登录前通过 --owner 或 --guest 指定设备档案归属');
+      deviceOwner = values.guest ? GUEST_OWNER : requestedUser(openAuthStore(directory))?.id;
+      if (!deviceOwner) throw Error('未找到指定的启用系统用户');
     }
     const phone = values.phone ?? process.env.CW_PHONE;
     if (!phone) throw new Error('缺少 --phone（手机号或账号），也可设置 CW_PHONE');
@@ -759,7 +771,7 @@ async function accountsCli(args) {
     if (!password && !code) code = await readSecret('短信验证码: ');
     if (!password && !code) throw new Error('密码和短信验证码至少填一个');
 
-    const client = createPhoneLogin();
+    const client = createPhoneLogin({ deviceDirectory:deviceOwner ? tenantDirectory(directory, deviceOwner) : undefined });
     const result = password
       ? await client.loginWithPassword(phone, password)
       : await client.loginWithSms(phone, code);
@@ -786,20 +798,19 @@ async function accountsCli(args) {
       return;
     }
     if (values.owner && values.guest) throw Error('请选择一个归属：系统用户或访客');
-    const directory = projectDataDirectory();
     const ownership = createAccountOwnership(directory);
     const auth = openAuthStore(directory);
     const familyKey = accountId(credential);
     const checkedOwner = latest => {
       const family = loginProfiles(latest, credential);
       const first = family.find(row => row.id === familyKey) ?? family[0];
-      const user = values.owner && auth.read().users.find(row => row.enabled
-        && (row.id === values.owner || row.username === values.owner.toLowerCase()));
+      const user = requestedUser(auth);
       if (values.owner && !user) throw Error('未找到指定的启用系统用户');
       if (!first && (!values.yes || !user && !values.guest)) throw Error('保存新账号须使用 --yes，并以 --owner 或 --guest 明确归属');
       const owner = user?.id ?? (values.guest ? GUEST_OWNER : first && ownership.assignedOwnerOf(first.id));
       if (!owner || owner !== GUEST_OWNER && !auth.read().users.some(row => row.id === owner && row.enabled))
         throw Error('现有账号归属待核对，暂时无法保存');
+      if (deviceOwner && owner !== deviceOwner) throw Error('设备档案归属已变化，请按当前系统用户重新登录');
       ownership.assertClaim([familyKey, ...family.map(row => row.id)], owner, latest.accounts);
       return { owner, family, first };
     };

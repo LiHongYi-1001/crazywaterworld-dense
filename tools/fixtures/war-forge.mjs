@@ -83,10 +83,11 @@ export function warForgeFixture() {
     return type.decode(type.encode(value).finish());
   };
   const nowOf = () => Math.floor((Date.now() + (f.client.serverClockOffsetMs || 0)) / 1000);
-  f.client.sendWatch = async (name, body, { beforeSend } = {}) => {
+  f.client.sendWatch = async (name, body, { beforeSend, onSent } = {}) => {
     protocol[name].decode(protocol[name].encode(body).finish());
     if (beforeSend && !beforeSend()) throw Object.assign(new Error('隔离样本取消发送'), { notSent: true });
     f.client.writes.push({ name, body: structuredClone(body) });
+    onSent?.();
     await f.beforeSend?.(name, body);
     if (f.reject) throw Object.assign(new Error('模拟服务端明确拒绝'), { prompt: { prompt: 1 }, request: name });
     if (f.unknown) return;

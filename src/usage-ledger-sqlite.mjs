@@ -7,6 +7,7 @@ import { sqliteWriterRegistered } from './sqlite-writers.mjs';
 const require = createRequire(import.meta.url);
 const connections = new Map();
 const readConnections = new Map();
+const readIdleMs = 60_000;
 const buckets = ['counters', 'confirmed'];
 const plain = value => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const text = value => JSON.stringify(value);
@@ -29,6 +30,8 @@ function verifyWalVersion(version) {
 }
 
 function openDatabase(file, readOnly) {
+  // Windows profile paths include both hashes and can exceed SQLite's legacy path limit.
+  if (process.platform === 'win32') file = path.toNamespacedPath(file);
   const version = process.versions.sqlite;
   if (hasWalFix(version)) return new (require('node:sqlite').DatabaseSync)(file, { readOnly });
   let BetterSQLite;
@@ -330,7 +333,8 @@ export function sqliteUsageStorage(db) {
   function checked(marker) {
     const row = query('SELECT payload FROM ledger_meta WHERE name=?').get('migration');
     const meta = row && data(row.payload);
-    if (meta?.id !== marker.migrationId || meta.phase !== 'active' || meta.schemaVersion !== 1)
+    if (meta?.id !== marker.migrationId || meta.phase !== 'active' || meta.schemaVersion !== 1 ||
+        meta.accountHash !== marker.accountHash)
       throw Error('SQLite 账本切换状态待核对');
   }
   return {
@@ -397,31 +401,41 @@ export function sqliteUsageStorage(db) {
   };
 }
 
-export function openSQLiteUsageStorage(file) {
+function closeStorageConnection(entries,target) {
+  const entry = entries.get(target);
+  if (!entry) return;
+  clearTimeout(entry.idle);
+  entry.db.close();
+  entries.delete(target);
+}
+
+export function openSQLiteUsageStorage(file, {readOnly:onlyRead=false,idleClose=false} = {}) {
   const target = sqliteLedgerPath(file);
-  const readOnly = sqliteWriterRegistered(target);
+  const readOnly = onlyRead || sqliteWriterRegistered(target);
   const entries = readOnly ? readConnections : connections;
-  if (readOnly && connections.has(target)) {
-    connections.get(target).db.close();
-    connections.delete(target);
-  }
+  if (readOnly) closeStorageConnection(connections,target);
   if (!entries.has(target)) {
     if (!fs.existsSync(target)) throw Error('缺少切换标记所指的 SQLite 账本');
     const db = connectUsageSQLite(target,{ readOnly });
     entries.set(target, { db, storage:sqliteUsageStorage(db) });
   }
-  return entries.get(target).storage;
+  const entry = entries.get(target);
+  if (readOnly) {
+    clearTimeout(entry.idle);
+    // A direct caller may keep its returned storage object. Only callers
+    // that retrieve it immediately before each synchronous read opt in.
+    if (!idleClose) entry.keepOpen = true;
+    if (!entry.keepOpen) {
+      entry.idle = setTimeout(()=>closeStorageConnection(readConnections,target),readIdleMs);
+      entry.idle.unref();
+    }
+  }
+  return entry.storage;
 }
 
 export function closeSQLiteUsageStorage(file) {
   const target = sqliteLedgerPath(file);
-  for (const entries of [connections,readConnections]) {
-    const entry = entries.get(target);
-    if (entry) {
-      entry.db.close();
-      entries.delete(target);
-    }
-  }
+  for (const entries of [connections,readConnections]) closeStorageConnection(entries,target);
 }
 
 // 发布或回滚中断后，发现已有生效的 SQLite 数据时保留原账本写入权。

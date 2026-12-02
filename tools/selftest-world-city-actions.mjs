@@ -6,7 +6,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { warForgeFixture, warForgeSettings } from './fixtures/war-forge.mjs';
 import { createUsageLedger, loadAutomationSettings, saveAutomationSettings, validateSettings } from '../src/automation-settings.mjs';
-import { cityWarReservedFleets, planCityWar, readCityWar, runCityWar } from '../src/city-war.mjs';
+import { cityWarEnabled, cityWarReservedFleets, cityWarTargetSelected, planCityWar, readCityWar, runCityWar } from '../src/city-war.mjs';
 import { planCityWarSpeed } from '../src/city-war-speed.mjs';
 import { applyCityWarAssignment, mergeCityWarAssignment, saveCityWarAssignmentDraft } from '../src/city-war-assignment.mjs';
 import { runWorldCityAction, worldCityCommands } from '../src/world-city-actions.mjs';
@@ -66,6 +66,15 @@ function addAttackCity(f, own = 7, enemy = 8) {
 }
 
 try {
+  await test('手动派遣复核超过截止时间时不读取也不发送', async () => {
+    const { f, settings, ledger, view } = fixture();
+    const info = await view(3), calls = f.calls.length;
+    await assert.rejects(runWorldCityAction(f.client, f.protocol, f.config, f.player, settings, ledger,
+      { cityId:3, cityKey:info.city.key, action:'move', fleetIds:['1远征船'], maxPetrol:10000 },
+      { enabled:() => true, mapLoader:f.mapLoader, deadline:Date.now()-1 }), /复核超时/);
+    assert.equal(f.calls.length, calls);
+    assert.equal(f.client.writes.length, 0);
+  });
   await test('敌方已宣战可攻击，本盟受攻可防守，本盟领土可普通派遣，详情读取不发送游戏动作', async () => {
     const { f, view } = fixture();
     const hostile = await view(2), ally = await view(3);
@@ -272,6 +281,71 @@ try {
     assert.deepEqual(planCityWar(snapshot, effective).actions.map(row => [row.buildingId, row.cityId]), [['1远征船', 2], ['2远征船', 4]]);
     assert.deepEqual(loaded.settings.cityWar.cityRefs, ['1:4']);
   });
+  await test('临时指派期间编辑、预览和保存使用常驻目标，显式选择同城也不会扩大范围', async () => {
+    const { saveStore } = await import('../src/accounts.mjs');
+    const { createConsole } = await import('../src/server.mjs');
+    const { f, settings } = fixture();
+    f.alignScenarioOne();
+    f.state.cities[2].guildIdx = 1;
+    f.state.war.declarations.push({ attackGuildIdx: 2, defenceGuildIdx: 1, cityId: 3 });
+    const id = 'city-editor';
+    Object.assign(settings.cityWar, { mode:'legacy', enabled:false, defenceEnabled:false, fleetIds:['1远征船','2远征船'] });
+    const assignment = { worldId:String(f.player.worldId), playerId:String(f.player.playerId), guildId:String(f.player.guildId),
+      scenarioId:f.player.scenarioId, startTime:f.state.war.startTime, endTime:f.state.war.endTime,
+      expiresAt:f.state.war.endTime*1000, fleets:{ '1远征船':{ direction:'defence', cityId:3, cityName:'本场目标' } } };
+    saveStore({ version:1, activeId:id, accounts:[{ id, label:id, url:'ws://127.0.0.1:1', login:{}, automation:{ enabled:false } }] });
+    saveAutomationSettings(id, settings, { revision:0, cityWarAssignment:assignment });
+    await bindConsoleFixtureGuests();
+    const app = createConsole({ port:0 }), origin = await app.listen();
+    const call = async (route, body) => {
+      const response = await fetch(origin+'/api/'+route+'?account='+id,
+        body ? { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body) } : {});
+      return { status:response.status, data:await response.json() };
+    };
+    try {
+      await call('settings');
+      const session = app.sessions.get(id);
+      session.client=f.client; session.player=f.player; session.paused=false;
+      const edit = (await call('settings')).data;
+      assert.equal(edit.settings.cityWar.defenceEnabled,false);
+      assert.equal(edit.settings.cityWar.defenceTargetMode,'alliance');
+      assert.deepEqual(edit.settings.cityWar.defenceCityRefs,[]);
+      assert.deepEqual(edit.cityWarAssignment.fleets,assignment.fleets);
+      Object.assign(edit.settings.cityWar,{ mode:'defence', defenceTargetMode:'selected', defenceCityRefs:['1:3'] });
+      const preview = await call('settings/preview',{ category:'cityWar', settings:edit.settings });
+      assert.equal(preview.status,200,JSON.stringify(preview.data));
+      const saved = await call('settings',{ settings:edit.settings, revision:edit.revision,
+        cityWarAssignmentEndTime:edit.cityWarAssignment.endTime });
+      assert.equal(saved.status,200,JSON.stringify(saved.data));
+      const stored = loadAutomationSettings(id);
+      assert.deepEqual(stored.settings.cityWar.defenceCityRefs,['1:3']);
+      assert.equal(stored.settings.cityWar.defenceTargetMode,'selected');
+      assert.equal(cityWarTargetSelected(stored.settings.cityWar,{defence:true,ref:'1:7'},'2远征船'),false);
+      assert.deepEqual(stored.cityWarAssignment.fleets,assignment.fleets);
+      const stopping = structuredClone(saved.data.settings);
+      stopping.cityWar.fleetIds = [];
+      const stopped = await call('settings',{ settings:stopping, revision:saved.data.revision,
+        cityWarAssignmentEndTime:assignment.endTime });
+      assert.equal(stopped.status,200,JSON.stringify(stopped.data));
+      assert.equal(stopped.data.cityWarAssignment,null);
+      assert.deepEqual(stopped.data.settings.cityWar.defenceCityRefs,['1:3']);
+      assert.equal(cityWarEnabled(stopped.data.settings),false);
+      assert.equal(f.client.writes.length,0);
+    } finally {
+      app.server.closeAllConnections();
+      await app.close();
+    }
+  });
+  await test('旧版单向城战配置可清空参与舰队并保留旧目标', () => {
+    const settings = warForgeSettings();
+    Object.assign(settings.cityWar,{mode:'legacy',enabled:true,defenceEnabled:false,targetMode:'selected',cityRefs:['1:2'],fleetIds:[]});
+    const file=path.join(folder,'stopped-legacy-settings.json');
+    saveAutomationSettings('stopped-legacy',settings,{revision:0,file});
+    const stored=loadAutomationSettings('stopped-legacy',{file}).settings;
+    assert.deepEqual(stored.cityWar.fleetIds,[]);
+    assert.deepEqual(stored.cityWar.cityRefs,['1:2']);
+    assert.equal(cityWarEnabled(stored),false);
+  });
   await test('HTTP 保存攻守设定跨重启，战后恢复原配置和职责，保留期间保存的其他改动', async () => {
     const { saveStore } = await import('../src/accounts.mjs');
     const { createConsole } = await import('../src/server.mjs');
@@ -314,11 +388,7 @@ try {
         assert.equal(saved.data.cityWarAssignmentEndTime, f.state.war.endTime);
       }
       const saved = (await call('settings')).data;
-      assert.equal(saved.settings.cityWar.defenceEnabled, true);
-      assert.equal(saved.settings.cityWar.fleetRoles['3远征船'], 'defence');
-      assert.equal(saved.settings.cityWar.fleetRoles['2远征船'], 'attack');
-      assert.deepEqual(saved.settings.cityWar.defenceCityRefs, ['1:3']);
-      assert.deepEqual(saved.settings.cityWar.cityRefs, ['1:2', '1:4']);
+      assert.deepEqual(saved.settings.cityWar, settings.cityWar);
       const orders = saved.cityWarAssignment.fleets;
       assert.equal(orders['1远征船'].cityId, 2);
       assert.equal(orders['2远征船'].cityId, 4);
@@ -331,7 +401,6 @@ try {
         '远征舰队 2 队接续进攻' + orders['2远征船'].cityName,
         '远征舰队 3 队接续防守' + orders['3远征船'].cityName,
       ]);
-      assert.equal(saved.settings.cityWar.enabled, true);
       assert.deepEqual(loadAutomationSettings('city-a').settings.cityWar, settings.cityWar);
       assert.equal((await call('settings', null, 'city-b')).data.settings.cityWar.defenceEnabled, false);
       const toggled = await call('loop/control', { confirm: true, key: 'cityWar.dispatchSpeedUp', enabled: true, revision: saved.revision });

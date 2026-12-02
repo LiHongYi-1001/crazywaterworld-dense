@@ -7,14 +7,16 @@ import { treasureRewardOptions } from './treasure-reward-filter.mjs';
 import { taskSettings } from './automation.mjs';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
 import { usageLedgerContext, usageLedgerScopes } from './usage-ledger-context.mjs';
-import { sqliteMerchantJournal } from './business-ledger-store.mjs';
+import { scopedBusinessFile, sqliteMerchantJournal } from './business-ledger-store.mjs';
 import { isSQLiteUsageMarker, openSQLiteUsageStorage, sqliteLedgerPath, verifyLegacyUsageAuthority } from './usage-ledger-sqlite.mjs';
+import { ensureUsageShardWriter, resolveUsageShardFile } from './usage-ledger-shards.mjs';
+import { tenantDirectory, tenantLayout, tenantOwner } from './tenant-data.mjs';
 import { sqliteWriterRegistered, writeSQLiteSync } from './sqlite-writers.mjs';
 import { activityAutomationDefaults } from './activity-automation.mjs';
 import { checkOrderSpendConflict } from './order-material-spends.mjs';
 import { DEFAULT_APPOINTMENT_PRIORITIES, normalizeAppointmentPriorities } from './appointment-priorities.mjs';
 import { expeditionFormations, validateLineupSettings } from './saved-lineups.mjs';
-import { normalizeCityWarAssignment } from './city-war-assignment.mjs';
+import { cityWarFleetMode, cityWarFollowFleet, normalizeCityWarAssignment } from './city-war-assignment.mjs';
 import { expeditionBuffName, expeditionRaidName, guildAidMaterialOptions, RESOURCE } from './config.mjs';
 import { DEFAULT_UNAVAILABLE_CHECK_MINUTES } from './reward-schedule.mjs';
 import { MILITARY_TOPICS, militaryOptionKey, militaryTopicFields } from './military-settings.mjs';
@@ -23,7 +25,15 @@ import { recruitRewardTiers, ticketRecruitSizes } from './ticket-recruitment.mjs
 
 // 设置与登录凭据分开保存。导出只包含设置，不包含账号、凭据或用量账本。
 export const dataDirectory = () => process.env.CW_DATA_DIR ? path.resolve(process.env.CW_DATA_DIR) : path.resolve(import.meta.dirname, '../data');
-export const settingsFile = () => path.join(dataDirectory(), 'automation-settings.json');
+export function settingsFile(owner) {
+  const directory = dataDirectory();
+  return path.join(tenantLayout(directory) ? tenantDirectory(directory,owner) : directory, 'automation-settings.json');
+}
+
+function accountSettingsFile(accountId) {
+  const directory = dataDirectory();
+  return settingsFile(tenantLayout(directory) ? tenantOwner(directory, accountId) : undefined);
+}
 export const usageFile = () => path.join(dataDirectory(), 'automation-usage.json');
 export const SETTINGS_FORMAT = 'crazywaterword-automation';
 const RELATED_SETTINGS_FORMAT = 'crazywaterworld-automation';
@@ -93,6 +103,8 @@ export const DEFAULT_SETTINGS = {
     returnSpeedUp: false, returnTargetSeconds: 60,
     dailyDiamondLimit: 0, fleetSpeedLimits: {} },
   cityWar: { enabled: false, defenceEnabled: false, defenceTakeover: false, nativeCount: 0, fleetIds: [], fleetRoles: {}, fleetTargets: {}, targetMode: 'alliance', targetPriority: 'fewestAllied', cityRefs: [],
+    mode:'legacy', fleetModes:{},
+    followEnabled:false, followPlayerId:'', followDefault:'same', fleetFollow:{},
     defenceTargetMode: 'alliance', defenceTargetPriority: 'original', defenceCityRefs: [], autoRepair: true,
     repairSpeedUp: false, repairSpeedUpWaitSeconds: 5, dispatchSpeedUp: false, dispatchTargetSeconds: 60, dispatchSpeedUpWaitSeconds: 0,
     returnSpeedUp: false, returnTargetSeconds: 60, fleetSpeedLimits: {},
@@ -158,6 +170,7 @@ Object.assign(DEFAULT_SETTINGS.military, {heroRecruitKeepTickets:0, heroRecruitD
 
 const int = (max = 1_000_000_000, min = 0) => ({ kind: 'number', min, max });
 const strings = (max = 300) => ({ kind: 'list', max });
+const followFleetIdPattern = /^[1-9]\d{0,8}远征船$/;
 const mineNameFields = ['attackPlayerNames', 'chasePlayerNames', 'protectedPlayerNames'];
 
 export function mineRoleName(value) {
@@ -182,7 +195,8 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
    'schedule.afkUpgrade', ...Object.keys(DEFAULT_SETTINGS.afk).map(key => 'afk.' + key), 'petRoom.levelMode', 'petRoom.levelUids',
    ...['useSelectedTypes','shipTypes','fallbackEnabled','fallbackShipTypes','fallbackWindows'].map(key=>'treasure.'+key),
   'cityWar.repairSpeedUp', 'cityWar.repairSpeedUpWaitSeconds', 'cityWar.dispatchSpeedUp', 'cityWar.dispatchTargetSeconds', 'cityWar.dispatchSpeedUpWaitSeconds',
-  'cityWar.fleetTargets', 'cityWar.fleetSpeedLimits',
+  'cityWar.fleetTargets', 'cityWar.fleetSpeedLimits', 'cityWar.mode', 'cityWar.fleetModes',
+  'cityWar.followEnabled', 'cityWar.followPlayerId', 'cityWar.followDefault', 'cityWar.fleetFollow',
   'cityWar.returnSpeedUp', 'cityWar.returnTargetSeconds', 'treasure.returnSpeedUp', 'treasure.returnTargetSeconds',
   'limitedBoss.speedTargetSeconds', 'limitedBoss.returnSpeedUp', 'limitedBoss.returnTargetSeconds',
   'treasure.followMode', 'treasure.marchSpeedUp', 'treasure.marchTargetSeconds', 'treasure.dailyDiamondLimit',
@@ -324,6 +338,11 @@ const constraints = {
   'treasure.avoidPlayerIds': strings(100), 'treasure.participationMode': { kind: 'choice', values: ['untilFull', 'always'] },
   'treasure.maxRepairCost': int(10000000), 'treasure.dailyRepairPetrolLimit': int(100000000),
   'cityWar.fleetIds': strings(10), 'cityWar.fleetRoles': { kind: 'fleetChoices', values: ['inherit', 'attack', 'defence'] },
+  'cityWar.mode': { kind: 'choice', values: ['legacy', 'off', 'attack', 'defence', 'follow'] },
+  'cityWar.fleetModes': { kind: 'fleetChoices', values: ['inherit', 'attack', 'defence', 'follow'] },
+  'cityWar.followPlayerId': { kind: 'text', max: 19 },
+  'cityWar.followDefault': { kind: 'choice', values: ['off', 'same'], pattern: followFleetIdPattern },
+  'cityWar.fleetFollow': { kind: 'fleetChoices', values: ['inherit', 'off', 'same'], pattern: followFleetIdPattern },
   'cityWar.fleetTargets': { kind: 'fleetTargets' },
   'cityWar.fleetSpeedLimits': { kind: 'fleetSpeedLimits' },
   'cityWar.targetMode': { kind: 'choice', values: ['alliance', 'selected'] },
@@ -538,13 +557,14 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
           errors[name] = '工厂、绿洲、油罐的比例须在 0–100 之间，至少一项大于 0';
         else output[group][key] = [...value];
       } else if (rule?.kind === 'choice') {
-        if (!rule.values.includes(value)) errors[name] = '请选择有效选项';
+        if (!rule.values.includes(value) && !(typeof value === 'string' && rule.pattern?.test(value))) errors[name] = '请选择有效选项';
         else output[group][key] = value;
       } else if (rule?.kind === 'text') {
         if (typeof value !== 'string' || value !== value.trim() || value.length > rule.max) errors[name] = '请选择有效选项';
         else output[group][key] = value;
       } else if (rule?.kind === 'fleetChoices') {
-        const validChoice = choice => rule.values.includes(choice) || (rule.multiple && Array.isArray(choice) &&
+        const validChoice = choice => rule.values.includes(choice) || (typeof choice === 'string' && rule.pattern?.test(choice)) ||
+          (rule.multiple && Array.isArray(choice) &&
           new Set(choice).size === choice.length && choice.every(option => option !== 'inherit' && rule.values.includes(option)));
         if (!plain(value) || Object.keys(value).length > 10 ||
             Object.entries(value).some(([id, choice]) => !/^[1-9]\d*远征船$/.test(id) || !validChoice(choice)))
@@ -677,15 +697,29 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   if (output.treasure.checkWindowEnabled && !output.treasure.checkWindows.length) errors['treasure.checkWindows'] ||= '开启限时检查后请至少填写一个时段';
   for (const field of ['followPlayerIds', 'avoidPlayerIds']) if (output.treasure[field].some(value => !/^[1-9]\d{0,18}$/.test(value) || BigInt(value) > (1n << 63n) - 1n)) errors['treasure.' + field] = '角色ID必须为完整的正整数文本，不能使用科学计数法';
   if (output.treasure.fleetIds.some(value => !/^[1-9]\d*远征船$/.test(value))) errors['treasure.fleetIds'] = '请选择有效的远征舰队';
-  if ((output.cityWar.enabled || output.cityWar.defenceEnabled) && !output.cityWar.fleetIds.length) errors['cityWar.fleetIds'] = '请明确选择参与城战接续的舰队';
-  if (output.cityWar.fleetIds.some(value => !/^[1-9]\d*远征船$/.test(value))) errors['cityWar.fleetIds'] = '请选择有效的远征舰队';
   const war = output.cityWar;
-  const needsGlobalCity = (direction, opposite) => !war.fleetIds.length || war.fleetIds.some(id =>
-    war.fleetRoles[id] !== opposite && (war.fleetRoles[id] !== direction || !war.fleetTargets[id]?.[direction]));
-  if (war.enabled && war.targetMode === 'selected' && !war.cityRefs.length && needsGlobalCity('attack', 'defence'))
+  const legacy = war.mode === 'legacy';
+  const fleetModes = new Map(war.fleetIds.map(id => [id, cityWarFleetMode(war, id)]));
+  const legacyOrdinaryFleets = war.fleetIds.filter(id => fleetModes.get(id) === 'legacy' && !cityWarFollowFleet(war, id));
+  const legacyRole = id => war.fleetModes[id] === 'inherit' ? undefined : war.fleetRoles[id];
+  if (war.fleetIds.some(value => !/^[1-9]\d*远征船$/.test(value))) errors['cityWar.fleetIds'] = '请选择有效的远征舰队';
+  const needsFollowPlayer = (legacy && war.followEnabled && war.fleetIds.length > 0) || [...fleetModes.values()].includes('follow');
+  if ((needsFollowPlayer || war.followPlayerId) &&
+      (!/^[1-9]\d{0,18}$/.test(war.followPlayerId) || BigInt(war.followPlayerId) > (1n << 63n) - 1n))
+    errors['cityWar.followPlayerId'] = '请选择一位本盟盟友';
+  const explicitCityFleets = war.fleetIds.filter(id => ['attack','defence'].includes(war.fleetModes[id]));
+  if (explicitCityFleets.some(id => !war.fleetTargets[id]?.[war.fleetModes[id]]))
+    errors['cityWar.fleetTargets'] ||= '请为每支单独设定攻守的舰队选择目标城市';
+  const needsGlobalCity = (direction, opposite, legacyEnabled) =>
+    war.fleetIds.some(id => fleetModes.get(id) === direction && war.fleetModes[id] !== direction) ||
+    legacyEnabled && legacyOrdinaryFleets.some(id =>
+      legacyRole(id) !== opposite && (legacyRole(id) !== direction || !war.fleetTargets[id]?.[direction]));
+  const needsGlobalAttack = war.targetMode === 'selected' && needsGlobalCity('attack', 'defence', legacy && war.enabled);
+  const needsGlobalDefence = war.defenceTargetMode === 'selected' && needsGlobalCity('defence', 'attack', legacy && war.defenceEnabled);
+  if (needsGlobalAttack && !war.cityRefs.length)
     errors['cityWar.cityRefs'] = '沿用全局目标的进攻舰队需要至少一座全局城市';
   if (output.cityWar.cityRefs.some(value => !/^[1-9]\d{0,3}:[1-9]\d{0,5}$/.test(value))) errors['cityWar.cityRefs'] = '城市选项必须包含有效场景和城市编号';
-  if (war.defenceEnabled && war.defenceTargetMode === 'selected' && !war.defenceCityRefs.length && needsGlobalCity('defence', 'attack'))
+  if (needsGlobalDefence && !war.defenceCityRefs.length)
     errors['cityWar.defenceCityRefs'] = '沿用全局目标的防守舰队需要至少一座全局城市';
   if (output.cityWar.defenceCityRefs.some(value => !/^[1-9]\d{0,3}:[1-9]\d{0,5}$/.test(value)))
     errors['cityWar.defenceCityRefs'] = '防守城市必须包含有效场景和城市编号';
@@ -706,7 +740,11 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
       'forge.buildingIds': 'forgeBuildings', 'forge.recipeIds': 'forgeRecipes',
       'guildShip.rewardIncludes': 'guildShipRewards', 'guildShip.blockedMaterials': 'materials',
     };
+    const limitWarCatalog = !legacy || !war.fleetIds.length || Object.keys(war.fleetModes).length > 0 ||
+      legacyOrdinaryFleets.length < war.fleetIds.length;
     for (const [name, collection] of Object.entries(collections)) {
+      if (limitWarCatalog && name === 'cityWar.cityRefs' && !needsGlobalAttack) continue;
+      if (limitWarCatalog && name === 'cityWar.defenceCityRefs' && !needsGlobalDefence) continue;
       const [group, key] = name.split('.');
       const options = collection === 'treasureRewards' ? catalog.treasureRewards ?? catalog.materials : catalog[collection];
       const allowed = new Set((options ?? []).map(v => String(v.value)));
@@ -715,8 +753,13 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
     const crops = new Set((catalog.crops ?? []).map(v => v.value));
     if (output.farm.crops.some(v => !crops.has(v.id))) errors['farm.crops'] = '包含当前游戏中不存在的作物';
     const cities = new Set((catalog.cityTargets ?? []).map(city => city.value));
-    if (war.fleetIds.some(id => {
-      const direction = war.fleetRoles[id];
+    if (explicitCityFleets.some(id => {
+      const ref = war.fleetTargets[id]?.[war.fleetModes[id]];
+      return ref && !cities.has(ref);
+    }) || legacyOrdinaryFleets.some(id => {
+      const direction = legacyRole(id);
+      const directionEnabled = direction === 'attack' && war.enabled || direction === 'defence' && war.defenceEnabled;
+      if (limitWarCatalog && !directionEnabled) return false;
       const ref = war.fleetTargets[id]?.[direction];
       return ref && !cities.has(ref);
     }))
@@ -801,7 +844,7 @@ export function accountKey(accountId) {
   return accountId;
 }
 
-export function loadAutomationSettings(accountId, { file = settingsFile() } = {}) {
+export function loadAutomationSettings(accountId, { file = accountSettingsFile(accountId) } = {}) {
   const key = accountKey(accountId);
   const { store } = readSettingsSnapshot(file, target => ({ store:readJson(target, { version:1, accounts:{} }) }));
   checkSettingsStore(store);
@@ -832,16 +875,17 @@ function checkSettingsStore(store) {
 }
 
 // 每次读取先比较文件标识和时间。替换或原地改写后，下一次读取重新解析。
-let settingsReadCache;
+const settingsReadCache = new Map();
 function readSettingsSnapshot(file, read) {
   const resolved = path.resolve(file), stamp = fileStamp(resolved);
-  if (stamp !== null && settingsReadCache?.file === resolved && settingsReadCache.stamp === stamp) {
-    return { store:settingsReadCache.store };
+  const cached = settingsReadCache.get(resolved);
+  if (stamp !== null && cached?.stamp === stamp) {
+    return { store:cached.store };
   }
-  settingsReadCache = undefined;
+  settingsReadCache.delete(resolved);
   const snapshot = read(resolved);
   if (stamp !== null && validSettingsStore(snapshot.store) && stamp === fileStamp(resolved)) {
-    settingsReadCache = { file:resolved, stamp, store:snapshot.store };
+    settingsReadCache.set(resolved,{ stamp,store:snapshot.store });
   }
   return snapshot;
 }
@@ -909,7 +953,7 @@ function savedSettingsIndex(file) {
 }
 
 export function loadRecoverableAutomationSettings(accountId, {
-  file = settingsFile(), previouslySaved = false, knownAccounts = [],
+  file = accountSettingsFile(accountId), previouslySaved = false, knownAccounts = [],
 } = {}) {
   const key = accountKey(accountId);
   const inspect = (useCache = true) => {
@@ -976,7 +1020,7 @@ export function loadRecoverableAutomationSettings(accountId, {
 }
 
 export function saveAutomationSettings(accountId, input, {
-  revision, file = settingsFile(), catalog = null, cityWarAssignment, recoveryId,
+  revision, file = accountSettingsFile(accountId), catalog = null, cityWarAssignment, recoveryId,
 } = {}) {
   const settings = validateSettings(input, { catalog });
   const nextAssignment = normalizeCityWarAssignment(cityWarAssignment);
@@ -1026,7 +1070,7 @@ function settingsCopyEntry(store, index, id) {
   return readSettingsEntry(entry, store.version);
 }
 
-export function readAutomationSettingsForCopy(account, { file = settingsFile() } = {}) {
+export function readAutomationSettingsForCopy(account, { file = accountSettingsFile(account.id) } = {}) {
   const store = readJson(file, { version:1, accounts:{} });
   checkSettingsStore(store);
   const entry = settingsCopyEntry(store, savedSettingsIndex(file), account.id);
@@ -1064,7 +1108,12 @@ export function planCopiedAutomationSettings(source, target, fields) {
   return { settings:next, changes };
 }
 
-export function saveCopiedAutomationSettings(input, targets, { file = settingsFile() } = {}) {
+export function saveCopiedAutomationSettings(input, targets, { file } = {}) {
+  if (file === undefined) {
+    if (!targets.length) return [];
+    file = accountSettingsFile(targets[0].id);
+    if (targets.some(({ id }) => accountSettingsFile(id) !== file)) throw Error('不能跨系统用户保存配置');
+  }
   const common = input == null ? null : validateSettings(input);
   return withFileLock(file, () => {
     const store = readJson(file, { version:1, accounts:{} });
@@ -1266,7 +1315,7 @@ function petFeedHandoffs(entry, selectKeys, worldId, playerId) {
   });
 }
 
-export function createUsageLedger(accountId, { file = usageFile(), now = Date.now } = {}) {
+export function createUsageLedger(accountId, { file = usageFile(), now = Date.now, sqliteStorage } = {}) {
   const key = accountKey(accountId);
   const prepare = original => {
     const day = beijingDay(now());
@@ -1289,34 +1338,41 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
     return prepare(Object.hasOwn(store.accounts, key) ? store.accounts[key] : null);
   };
   const inspect = visit => {
-    const store = readUsageSnapshot(file);
+    const target = resolveUsageShardFile(file, key);
+    if (!target) return visit(prepare(null));
+    const store = readUsageSnapshot(target);
     if (isSQLiteUsageMarker(store)) {
-      return openSQLiteUsageStorage(file).read(store, key, (original, taskEntries, selectKeys) => visit(prepare(original), taskEntries, selectKeys));
+      return openSQLiteUsageStorage(target,{readOnly:target !== file,idleClose:true})
+        .read(store, key, (original, taskEntries, selectKeys) => visit(prepare(original), taskEntries, selectKeys));
     }
     return visit(legacyEntry(store));
   };
   const consumptionReport = ({ limit = 100, scope = null, after } = {}) => {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw Error('流水查询数量无效');
     if (scope !== null && !usageLedgerScopes.includes(scope)) throw Error('流水分类无效');
-    const marker = readUsageSnapshot(file);
+    const target = resolveUsageShardFile(file, key);
+    if (!target) return { backend:'sqlite', events:[] };
+    const marker = readUsageSnapshot(target);
     if (!isSQLiteUsageMarker(marker)) {
       legacyEntry(marker);
       return { backend:'json', events:[] };
     }
-    return { backend:'sqlite', events:openSQLiteUsageStorage(file).events(marker, key, limit, scope, after) };
+    return { backend:'sqlite', events:openSQLiteUsageStorage(target,{readOnly:target !== file,idleClose:true}).events(marker, key, limit, scope, after) };
   };
   const mutate = (method, write) => (...args) => {
-    const dbFile = sqliteLedgerPath(file);
+    const target = resolveUsageShardFile(file, key, {create:true});
+    const dbFile = target === file ? sqliteLedgerPath(file) : ensureUsageShardWriter(target);
     if (sqliteWriterRegistered(dbFile)) {
       if (['confirm','cancel','rejectGuildAidGift'].includes(method) && args[0]) {
         const { id, day } = args[0];
         args[0] = { id, day };
       }
-      return writeSQLiteSync(dbFile,'usage',{file,method,account:key,now:now(),args});
+      return writeSQLiteSync(dbFile,'usage',{file:target,method,account:key,now:now(),args});
     }
     const marker = fs.existsSync(dbFile) ? readUsageSnapshot(file) : null;
     if (isSQLiteUsageMarker(marker)) {
-      return openSQLiteUsageStorage(file).mutate(marker, key, (original, persist, addEvent, selectKeys, lookup) => {
+      const storage = sqliteStorage ? sqliteStorage() : openSQLiteUsageStorage(file);
+      return storage.mutate(marker, key, (original, persist, addEvent, selectKeys, lookup) => {
         const entry = prepare(original);
         const save = () => persist(entry);
         const audit = (phase, { id, uniqueKey, reservation, details, settled, actual = null, countedDay = null, observation }) => {
@@ -1347,7 +1403,7 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
     accountId: key,
     merchantJournal(event, { recent } = {}) {
       if (recent !== undefined && (!Number.isSafeInteger(recent) || recent < 1)) throw Error('海商王历史期数无效');
-      const target = file + '.merchant.json', database = sqliteMerchantJournal(target);
+      const target = file + '.merchant.json', database = sqliteMerchantJournal(scopedBusinessFile(target,{account:key}));
       if (database) return database.read(key, event, recent);
       const journals = readJson(target, { version: 1, accounts: {} });
       if (journals.version !== 1 || !plain(journals.accounts)) throw new Error('海商王历史文件格式异常');
@@ -1360,7 +1416,7 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
     saveMerchantJournal(event, journal) {
       if (!/^\d+:\d+$/.test(event) || !plain(journal)) throw new Error('海商王历史期数无效');
       const target = file + '.merchant.json';
-      const database = sqliteMerchantJournal(target);
+      const database = sqliteMerchantJournal(scopedBusinessFile(target,{account:key}));
       if (database) return database.save(key, event, journal);
       withFileLock(target, () => {
         const journals = readJson(target, { version: 1, accounts: {} });
@@ -1497,12 +1553,13 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       return true;
     }),
     recordJourney: mutate('recordJourney', ({ save, entry, audit }, uniqueKey, expectedId, phase, route) => {
-      if (!audit || !['outbound','arrived','returning','returned'].includes(phase) || !plain(route)) return false;
+      if (!['outbound','arrived','returning','returned'].includes(phase) || !plain(route)) return false;
       const record = entry.keys[uniqueKey], details=record?.details;
-      if (!record?.confirmed || record.id!==expectedId || !plain(details) || details.journey?.[phase]) return false;
+      if (!record?.confirmed || record.id!==expectedId || !plain(details) || details.journey?.[phase] ||
+        !audit && !(details.kind === 'cityDispatch' && details.follow)) return false;
       record.details = { ...details,journey:{...details.journey,[phase]:copy(route)} };
       save();
-      audit(phase,{id:expectedId,uniqueKey,details:{ ...details,observedRoute:route }});
+      audit?.(phase,{id:expectedId,uniqueKey,details:{ ...details,observedRoute:route }});
       return true;
     }),
     archiveHomelandDaily: mutate('archiveHomelandDaily', ({ save, entry, audit }, uniqueKey, expectedId, currentDay) => {
@@ -1750,12 +1807,28 @@ export function createUsageLedger(accountId, { file = usageFile(), now = Date.no
       if (deactivated) audit?.('released', {id:record.id,uniqueKey,details:record.details});
       return true;
     }),
-    releaseCompletedKey: mutate('releaseCompletedKey', ({ save, entry, audit }, uniqueKey, { expectedRecordId } = {}) => {
+    releaseCompletedKey: mutate('releaseCompletedKey', ({ save, entry, audit }, uniqueKey, { expectedRecordId, followReturned } = {}) => {
       const record = Object.hasOwn(entry.keys, uniqueKey) ? entry.keys[uniqueKey] : null;
       if (!record) return;
       if (expectedRecordId !== undefined && record.id !== expectedRecordId) return;
       if (!record.confirmed || Object.hasOwn(entry.pending, record.id)) throw new Error('待确认任务不可释放');
       if (record.details?.kind === 'factoryDeferred') return;
+      const d = record.details;
+      if (d?.kind === 'cityDispatch' && d.follow && !(followReturned === true && expectedRecordId === record.id)) {
+        const slot = /^cityWar:(\d+):([1-9]\d*)$/.exec(uniqueKey);
+        const { allyFleet, startedAt } = d.follow;
+        if (!slot || slot[1] !== d.worldId || !/^[1-9]\d{0,18}$/.test(d.playerId) ||
+            !/^[1-9]\d{0,18}:[1-9]\d*$/.test(allyFleet) || !Number.isSafeInteger(startedAt) ||
+            !Number.isSafeInteger(d.warStartTime) || startedAt < d.warStartTime)
+          throw Error('城战跟随记录未能核对，保留本队占用');
+        const scope = 'cityWarFollow:' + d.worldId + ':' + d.playerId + ':' + slot[2];
+        const prior = entry.keys[scope]?.details;
+        const trips = prior?.kind === 'cityWarFollow' && prior.guildId === d.guildId &&
+          prior.warStartTime === d.warStartTime && prior.scenarioId === d.scenarioId ? { ...prior.trips } : {};
+        trips[allyFleet] = Math.max(trips[allyFleet] ?? 0, startedAt);
+        entry.keys[scope] = { id:record.id, confirmed:true, details:{ kind:'cityWarFollow',
+          worldId:d.worldId, playerId:d.playerId, guildId:d.guildId, scenarioId:d.scenarioId, warStartTime:d.warStartTime, trips } };
+      }
       delete entry.keys[uniqueKey];
       save();
       audit?.('released', { id:record.id, uniqueKey, details:record.details });

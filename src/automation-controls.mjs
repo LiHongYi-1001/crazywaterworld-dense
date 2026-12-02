@@ -2,6 +2,7 @@ import { automationTasks } from './automation.mjs';
 import { ACTIVITY_AUTOMATION, ACTIVITY_CATEGORIES, activityTaskBlocker } from './activity-automation.mjs';
 import { scheduledShops } from './shop-types.mjs';
 import { configMenu } from './menu-navigation.mjs';
+import { cityWarDirectionEnabled, usesCityWarModes } from './city-war-assignment.mjs';
 
 // 这里只定义界面的唯一入口；保存时仍使用原字段，不迁移或重置既有值。
 const controls = [];
@@ -74,6 +75,7 @@ add('treasure.marchSpeedUp','巨轮去程加速','世界与挑战',{gates:['trea
 add('treasure.returnSpeedUp','巨轮回程加速','世界与挑战',{gates:['treasure.enabled','resources.allowDiamonds']});
 add('cityWar.enabled','城战自动接续','世界与挑战');
 add('cityWar.defenceEnabled','城战防守接续','世界与挑战');
+add('cityWar.followEnabled','城战跟随','世界与挑战',{taskKey:'城战接续',configTarget:'cityWar'});
 add('cityWar.repairSpeedUp','城战维修钻石加速','世界与挑战',{gates:['resources.allowDiamonds']});
 add('cityWar.dispatchSpeedUp','城战去程加速','世界与挑战',{gates:['resources.allowDiamonds']});
 add('cityWar.returnSpeedUp','城战回程加速','世界与挑战',{gates:['resources.allowDiamonds']});
@@ -157,14 +159,21 @@ export const idleControlFields=idleAutomationControls.flatMap(c=>c.fields);
 export const automationControls = controls;
 export const automationControlFields = controls.flatMap(c=>c.fields);
 const get = (settings,path) => path.split('.').reduce((obj,key)=>obj?.[key],settings);
+const cityWarModes = new Map([['cityWar.enabled','attack'], ['cityWar.defenceEnabled','defence'], ['cityWar.followEnabled','follow']]);
 export function automationControlView(settings) {
+  const war = settings?.cityWar;
+  const modeManaged = usesCityWarModes(war);
+  const cityWarActive = (!modeManaged && (war?.enabled || war?.defenceEnabled)) ||
+    ['attack','defence','follow'].some(direction => cityWarDirectionEnabled(war, direction));
   return controls.map(c => {
     const blockedBy = (c.gates ?? []).filter(path => get(settings, path) !== true).map(path => controls.find(x => x.key === path)?.label ?? path);
     if (['cityWar.repairSpeedUp','cityWar.dispatchSpeedUp','cityWar.returnSpeedUp'].includes(c.key)
-      && !settings?.cityWar?.enabled && !settings?.cityWar?.defenceEnabled) blockedBy.push('城战进攻或防守接续');
+      && !cityWarActive) blockedBy.push('城战派遣模式');
     const activityBlocker = activityTaskBlocker(settings, c.taskKey ?? c.key);
     if (activityBlocker) blockedBy.push(activityBlocker);
-    return { ...c, enabled: c.fields.every(path => get(settings, path) === true), blockedBy, activityBlocker };
+    const direction = cityWarModes.get(c.key);
+    const enabled = modeManaged && direction ? cityWarDirectionEnabled(war, direction) : c.fields.every(path => get(settings, path) === true);
+    return { ...c, enabled, ...(modeManaged && direction && { modeManaged:true }), blockedBy, activityBlocker };
   });
 }
 export function activityIdleModules(settings) {
@@ -179,6 +188,7 @@ export function activityIdleModules(settings) {
 export function setAutomationControl(settings,key,enabled) {
  const control=controls.find(c=>c.key===key);
  if(!control || typeof enabled!=='boolean') throw new Error('无效的挂机控制项');
+ if(cityWarModes.has(key) && usesCityWarModes(settings.cityWar)) throw new Error('请在联盟城战配置中更改全局或逐队模式');
  const next=structuredClone(settings);
  for(const path of control.fields){
    const parts=path.split('.');

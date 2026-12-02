@@ -7,6 +7,8 @@ import {dispatchOrder,dispatchReservationReason,fleetRecordReason,readFleetOccup
 const active=new WeakSet(),watchers=new WeakMap(),refused=new WeakMap();
 const valid=n=>Number.isSafeInteger(n)&&n>=0;
 const now=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
+const scopeOf=player=>({worldId:exactAutomationId(player?.worldId),playerId:exactAutomationId(player?.playerId),
+ guildId:exactAutomationId(player?.guildId),scenarioId:valid(player?.scenarioId)&&player.scenarioId>0?player.scenarioId:undefined});
 const idle=f=>f?.state===1&&!f.curGridIdx&&!f.treasureLootUid&&!(f.chipWar?.rewardTs>0);
 const keyFor=(world,id,source)=>(source==='cityWar'?'cityWar:':'treasureRepair:')+world+':'+id.replace('远征船','');
 const fleetName=id=>'舰队'+id.replace('远征船','');
@@ -44,11 +46,14 @@ function maintenanceRecords(snapshot,ledger){
 }
 
 export async function readFleetMaintenance(client,player,settings,ledger,{readRecords=true}={}){
-  const checkedAt=now(client),policies=maintenancePolicies(settings,checkedAt),snapshot={checkedAt,worldId:exactAutomationId(player?.worldId),playerId:exactAutomationId(player?.playerId),enabled:policies.length>0,fuel:null,pendingFuel:0,rows:[],reason:'',usage:ledger.snapshot({includeFactoryTasks:false}),keys:{}};
+ const checkedAt=now(client),policies=maintenancePolicies(settings,checkedAt),scope=scopeOf(player),epoch=client.connectionEpoch;
+ const snapshot={checkedAt,...scope,enabled:policies.length>0,fuel:null,pendingFuel:0,rows:[],reason:'',usage:ledger.snapshot({includeFactoryTasks:false}),keys:{}};
+ const sameScope=()=>client.connected!==false&&client.connectionEpoch===epoch&&Object.entries(scopeOf(player)).every(([key,value])=>value===scope[key]);
  if(!policies.length)return snapshot;
   const ownId=snapshot.playerId;if(!snapshot.worldId||!ownId){snapshot.reason='角色或区服未同步';return snapshot;}
  const read=async(name,body={})=>rewardData(await client.request(name+'Request',body,name+'Response',8000));
  let own,bag;try{[own,bag]=await Promise.all([read('MyFleets'),read('AllItem')]);}catch{snapshot.reason='舰队或汽油未同步，暂不维修';return snapshot;}
+ if(!sameScope()){snapshot.reason='角色、联盟或场景已变化，暂不维修';return snapshot;}
  if(!Array.isArray(own?.fleets)||!Array.isArray(bag?.items)){snapshot.reason='舰队或库存数据未完整返回';return snapshot;}
  const fuel=bag.items.filter(i=>i.itemId==='汽油');if(fuel.length>1||fuel.some(i=>!valid(i.num))){snapshot.reason='汽油数量未确认';return snapshot;}snapshot.fuel=fuel[0]?.num??0;
  const pending=ledger.pendingCounters();for(const name of ['treasurePetrol','cityWarPetrol','radarPetrol','piratePetrol','worldBossPetrol','chipMinePetrol','limitedBossPetrol','resourceFieldPetrol']){if(!valid(pending[name]??0)){snapshot.reason='待确认汽油记录异常';return snapshot;}snapshot.pendingFuel+=pending[name]??0;}
@@ -67,7 +72,8 @@ export async function readFleetMaintenance(client,player,settings,ledger,{readRe
    if(!valid(row.cost)||!row.cost)throw Error('费用无效');
   }catch{row.condition='普通维修报价未同步';row.state='unknown';}
   }
-  if(readRecords)snapshot.keys=maintenanceRecords(snapshot,ledger);
+ if(!sameScope()){snapshot.reason='角色、联盟或场景已变化，暂不维修';return snapshot;}
+ if(readRecords)snapshot.keys=maintenanceRecords(snapshot,ledger);
   return snapshot;
 }
 function effectiveKeys(snapshot){
@@ -75,7 +81,8 @@ function effectiveKeys(snapshot){
  for(const[key,record]of Object.entries(keys)){
   if(!key.startsWith('cityWar:'+snapshot.worldId+':')&&!key.startsWith('treasureRepair:'+snapshot.worldId+':'))continue;
   const row=snapshot.rows.find(r=>r.id===record.details?.buildingId);
-  if(record.confirmed&&row&&idle(row.fleet)&&['cityDispatch','cityRepair','treasureRepair'].includes(record.details?.kind))delete keys[key];
+  const exactDispatch=record.details?.kind==='cityDispatch'&&(record.details.follow||valid(record.details.queuedAt));
+  if(record.confirmed&&row&&idle(row.fleet)&&!exactDispatch&&['cityDispatch','cityRepair','treasureRepair'].includes(record.details?.kind))delete keys[key];
  }return keys;
 }
 export function planFleetMaintenance(snapshot,settings,client){
@@ -101,7 +108,8 @@ export function planFleetMaintenance(snapshot,settings,client){
 }
 function reconcile(snapshot,ledger){
  if(snapshot.reason)return;
- settleFleetSnapshot(ledger,{worldId:snapshot.worldId,playerId:snapshot.playerId,fleets:snapshot.rows.map(r=>r.fleet).filter(Boolean),now:snapshot.checkedAt,kinds:['cityDispatch','cityRepair','treasureRepair']});
+ settleFleetSnapshot(ledger,{worldId:snapshot.worldId,playerId:snapshot.playerId,guildId:snapshot.guildId,scenarioId:snapshot.scenarioId,
+  fleets:snapshot.rows.map(r=>r.fleet).filter(Boolean),now:snapshot.checkedAt,kinds:['cityDispatch','cityRepair','treasureRepair']});
  snapshot.keys=maintenanceRecords(snapshot,ledger);
 }
 export async function runFleetMaintenance(client,player,{getSettings,ledger,enabled=()=>true,onStep,onView}={}){
@@ -124,7 +132,7 @@ export async function runFleetMaintenance(client,player,{getSettings,ledger,enab
    if(failure&&failure.until>Date.now()&&failure.signature===signature){view.condition='服务端此前拒绝，等待状态变化后复查';continue;}
    const counters=step.source==='cityWar'?{cityWarPetrol:step.cost,cityWarRepairs:1}:{treasurePetrol:step.cost,treasureRepairPetrol:step.cost,treasureRepairs:1};
    const limits={[step.policy.counter]:step.policy.dailyLimit||undefined};
-   const details={kind:step.kind,buildingId:step.buildingId,playerId:fresh.playerId,worldId:fresh.worldId,guildId:exactAutomationId(player?.guildId),
+   const details={kind:step.kind,buildingId:step.buildingId,playerId:fresh.playerId,worldId:fresh.worldId,guildId:fresh.guildId,
     beforeDurability:step.beforeDurability,maxDura:step.maxDura,sentAt:fresh.checkedAt,postBattle:true};
    const ticket=ledger.reserve(counters,limits,{}, {uniqueKey:step.uniqueKey,details});
    const beforeSend = () => enabled() && settings === getSettings() && client.connected &&

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
+import { tenantLayout } from './tenant-data.mjs';
 import { connectUsageSQLite, setUsageSQLiteJournal, usageSQLiteMetadata, usageSQLiteTransaction } from './usage-ledger-sqlite.mjs';
 import { businessLedgerDatabase, businessLedgerMarker, businessLedgerNames, checkedBusinessState, closeBusinessLedger,
   exportBusinessDocuments, importBusinessDocument, initialiseBusinessSQLite, validBusinessLedgerName } from './business-ledger-store.mjs';
@@ -10,6 +11,10 @@ import { businessLedgerDatabase, businessLedgerMarker, businessLedgerNames, chec
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const snapshotHash = records => hash(JSON.stringify(Object.entries(records).sort(([left],[right]) => left.localeCompare(right))));
 const exists = file => fs.lstatSync(file, { throwIfNoEntry:false });
+
+function assertSharedBusinessLayout(directory) {
+  if (tenantLayout(directory)) throw Error('业务账本已按系统用户拆分，请使用系统用户存储核验工具');
+}
 
 function ledgerFile(directory, name) {
   if (!validBusinessLedgerName(name)) throw Error('业务账本清单路径异常');
@@ -59,6 +64,7 @@ function openPublished(directory, { readOnly = false } = {}) {
 // 在停写目录上调用。校验完整的临时库通过后才发布启用标记。
 export function migrateBusinessLedgers(directory, { journalMode = 'wal' } = {}) {
   directory = fs.realpathSync(directory);
+  assertSharedBusinessLayout(directory);
   const target = businessLedgerDatabase(directory), marker = businessLedgerMarker(directory);
   return withFileLock(target, () => {
     closeBusinessLedger(directory);
@@ -110,6 +116,7 @@ export function migrateBusinessLedgers(directory, { journalMode = 'wal' } = {}) 
 
 export function archiveBusinessLedgers(directory, backupDirectory) {
   directory = fs.realpathSync(directory);
+  assertSharedBusinessLayout(directory);
   backupDirectory = path.resolve(backupDirectory);
   if (!path.relative(directory,backupDirectory).startsWith('..' + path.sep)) throw Error('备份必须放在正式数据目录外');
   fs.mkdirSync(backupDirectory,{recursive:true});
@@ -152,6 +159,7 @@ function checkJSONDestinations(directory, documents, sources) {
 // 回滚从最后提交版本导出，已经归档的停机原件继续保留。
 export function rollbackBusinessLedgers(directory) {
   directory = fs.realpathSync(directory);
+  assertSharedBusinessLayout(directory);
   return withFileLock(businessLedgerDatabase(directory), () => {
     closeBusinessLedger(directory);
     const {db,state} = openPublished(directory);
@@ -175,6 +183,7 @@ export function rollbackBusinessLedgers(directory) {
 
 export function readBusinessLedgerSnapshot(directory) {
   directory = fs.realpathSync(directory);
+  assertSharedBusinessLayout(directory);
   const {db} = openPublished(directory,{readOnly:true});
   try {
     return usageSQLiteTransaction(db,false,() => {

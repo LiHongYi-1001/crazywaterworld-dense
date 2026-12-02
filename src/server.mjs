@@ -147,8 +147,8 @@ import { shopCatalog } from './shop-types.mjs';
 import { beijingDay, leagueFightLimitText, loadRecoverableAutomationSettings, saveAutomationSettings, settingsFile, validateSettings, settingsCatalog, settingsFromNative, newAccountSettings, nativeTaskValues, applyNativeTask, hasExtraWork, createUsageLedger, exportAutomationSettings, importAutomationSettings, SettingsError, settingsUiRules, DEMAND_SOURCES, DEFAULT_SETTINGS, readAutomationSettingsForCopy, planCopiedAutomationSettings, settingsCopyPaths, saveCopiedAutomationSettings } from './automation-settings.mjs';
 import { budgetPreview, exactAutomationId, automationWireId, archivedFarmSpeedUpBlockReason, archivedFactorySpeedUpBlockReason, createActionGuard, farmSpeedUpBlockReason, factorySpeedUpBlockReason, nativePreferenceEnabled, needsCargoDemand, pendingBaseMaterialSpends, AutomationSkip } from './automation-policy.mjs';
 import { readTreasureLoot, readTreasurePlanRecords, planTreasureLoot, previewTreasureOpponents, treasureAutomationEnabled } from './treasure-loot.mjs';
-import { readCityWar, readCityWarPlanRecords, planCityWar, cityWarEnabled, cityWarReservedFleets, eligibleWarFleets, refreshCityWarReservations } from './city-war.mjs';
-import { applyCityWarAssignment, cityWarAssignmentExpired, cityWarAssignmentMatchesPlayer, mergeCityWarAssignment, saveCityWarAssignmentDraft } from './city-war-assignment.mjs';
+import { readCityWar, readCityWarPlanRecords, planCityWar, cityWarDirectionEnabled, cityWarEnabled, cityWarReservedFleets, eligibleWarFleets, refreshCityWarReservations } from './city-war.mjs';
+import { applyCityWarAssignment, cityWarAssignmentExpired, cityWarAssignmentMatchesPlayer, cityWarFleetMode, cityWarFollowFleet, mergeCityWarAssignment, saveCityWarAssignmentDraft } from './city-war-assignment.mjs';
 import { cityWarSpeedEnabled, watchCityWarSpeed, readCityWarSpeed, planCityWarSpeed } from './city-war-speed.mjs';
 import { fleetSpeedControlKey, planManualFleetSpeed, readFleetSpeedStatus, runFleetSpeed, watchFleetSpeed } from './fleet-speed.mjs';
 import { readWorldOnlineReward, worldOnlineRewardKey } from './world-online-rewards.mjs';
@@ -169,6 +169,7 @@ import { accountId as credentialAccountId, addRoleProfile, loginIdentity, loginP
 import { confirmPendingImportSettings, exportAccountBundle, planAccountImport, takePendingAccountImport } from './account-backup.mjs';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
 import { bindSceneVerification, startSceneLedgers } from './scene-verification.mjs';
+import { claimTenantStorage, tenantDirectory, tenantLayout } from './tenant-data.mjs';
 import { historyCutoff } from './verification-db.mjs';
 import { captureState, inspectCaptureRecovery, recoverCapture } from './capture.mjs';
 import { createPhoneLogin } from './phone-login.mjs';
@@ -243,6 +244,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   try { ownership.recover(() => loadStore().accounts); }
   catch (error) { if (error.status !== 503) throw error; }
   const currentOwner = () => auth.requestPrincipal() ?? GUEST_OWNER;
+  const deviceDirectoryFor = owner => tenantLayout(DATA_DIR) ? tenantDirectory(DATA_DIR,owner) : undefined;
   const visibleStore = (owner = currentOwner()) => ownership.view(loadStore(), owner);
   function ownedAccount(store, selector, owner = currentOwner()) {
     try {
@@ -406,6 +408,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     alipay:{ label:'支付宝', sessions:new Map(), create:() => alipayLoginFactory({ protocol:refreshProtocol(), findBrowser:findAppBrowser }) },
     douyin:{ label:'抖音', sessions:new Map(), create:() => douyinLoginFactory({ findBrowser:findAppBrowser }) },
     wechat:{ label:'微信', sessions:new Map(), create:owner => wechatLoginFactory({
+      deviceDirectory:deviceDirectoryFor(owner),
       onEvent: event => emit(null, 'warn', event.message, { taskKey:'system' }, owner),
     }) },
   };
@@ -657,7 +660,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         readPublished:() => loadStore().accounts });
       if (drafts.length) {
         try {
-          const file = settingsFile();
+          const file = settingsFile(owner);
           withFileLock(file, () => {
             const applicable = drafts.filter(draft => {
               const account = store.accounts.find(row => row.id === draft.account.id);
@@ -702,7 +705,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     return { ok:true, account:accounts[0], accounts };
   }
 
-  let logId = 0, closing = false, sceneLedgers;
+  let logId = 0, closing = false, sceneLedgers, tenantLease;
   const logAccountNames = new Map();
   const rememberLogName = account => logAccountNames.set(account.id, account.label || account.lastSeen?.nickname || '');
 
@@ -839,9 +842,11 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
 
   function loadConsoleSettings(id, previousRevision = 0) {
     const store = loadStore(), account = store.accounts.find(row => row.id === id);
+    const owner = tenantLayout(DATA_DIR) ? ownership.assignedOwnerOf(id) : undefined;
     const entry = loadRecoverableAutomationSettings(id, {
+      file:settingsFile(owner),
       previouslySaved: previousRevision > 0,
-      knownAccounts: store.accounts.map(row => row.id),
+      knownAccounts: store.accounts.filter(row => owner === undefined || ownership.assignedOwnerOf(row.id) === owner).map(row => row.id),
     });
     if (entry.recovery && account?.automation?.enabled === true) {
       account.automation = { ...account.automation, enabled:false };
@@ -1132,10 +1137,10 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     return saved;
   }
 
-  function settingsView(session) {
+  function settingsView(session, { editable = false } = {}) {
     const saved = syncSavedSettings(session);
     const assignment = activeCityWarAssignment(session);
-    const settings = session.preferences ? applyCityWarAssignment(session.preferences, assignment) : settingsFromNative(session.loop.tasks, {
+    const settings = session.preferences ? (editable ? session.preferences : applyCityWarAssignment(session.preferences, assignment)) : settingsFromNative(session.loop.tasks, {
       rounds: session.loop.rounds, everySeconds: session.loop.everyMs / 1000, fishingGoldReserve: session.loop.fishingGoldReserve,
     });
     const baseRevision = createHash('sha256').update(JSON.stringify([session.loop.tasks, session.loop.rounds, session.loop.everyMs, session.loop.fishingGoldReserve])).digest('hex');
@@ -1145,7 +1150,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       cityWarAssignment: assignment ? { fleets: assignment.fleets, scenarioId: assignment.scenarioId, endTime: assignment.endTime } : null };
   }
 
-  function saveConsoleSettings(session, input, { revision, catalog = null, recoveryId }) {
+  function saveConsoleSettings(session, input, { revision, catalog = null, recoveryId, editable = false }) {
     const saved = syncSavedSettings(session);
     if (revision !== saved.revision) throw new SettingsError({ revision: '设置已在其他页面更新，请重新载入后再保存' });
     const assignment = activeCityWarAssignment(session);
@@ -1153,10 +1158,12 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       changeCityWarAssignmentWindow(session, null, '本次城战已结束，已恢复原攻守设置');
       throw new SettingsError({ revision: '临时城战设定已结束，请刷新配置后再保存' });
     }
-    const draft = assignment ? saveCityWarAssignmentDraft(validateSettings(input, { catalog }), saved.settings, assignment) : null;
+    const draft = assignment ? saveCityWarAssignmentDraft(validateSettings(input, { catalog }), saved.settings, assignment,
+      { projected:!editable }) : null;
     const next = draft?.settings ?? input;
     const prior = saved.settings.cityWar, war = next?.cityWar;
     for (const id of Array.isArray(war?.fleetIds) ? war.fleetIds : []) {
+      if (cityWarFleetMode(war, id) !== 'legacy' || war.fleetModes?.[id] === 'inherit' || cityWarFollowFleet(war, id)) continue;
       const direction = war.fleetRoles?.[id];
       if (direction !== 'attack' && direction !== 'defence' || war.fleetTargets?.[id]?.[direction]) continue;
       if (prior.fleetRoles[id] !== direction || prior.fleetTargets[id]?.[direction] || !prior.fleetIds.includes(id))
@@ -2249,7 +2256,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       if (parsed.pathname.startsWith('/api/settings') && body.length > 262144) throw new SettingsError({ import: '配置文件不能超过 256 KB' });
       if (route === 'GET /api/settings') {
         const { session } = scoped_(parsed);
-        json(settingsView(session));
+        json(settingsView(session, { editable:true }));
         return;
       }
       if (route === 'GET /api/usage-ledger') {
@@ -2328,8 +2335,6 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           json({ error:redactText(error.message), fields:redactLog(error.fields) }, 400);
           return;
         }
-        const assignment = payload.export === true && activeCityWarAssignment(session);
-        if (assignment) settings = validateSettings(saveCityWarAssignmentDraft(settings, session.preferences, assignment).settings, options);
         json({ settings, revision: session.preferencesRevision });
         return;
       }
@@ -2343,15 +2348,16 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       if (route === 'POST /api/settings') {
         const { session } = scoped_(parsed);
         const payload = jsonBody();
-        const current = settingsView(session);
+        const current = settingsView(session, { editable:true });
         if (!current.revision && payload.baseRevision !== current.baseRevision) throw new SettingsError({ revision: '现有挂机开关已变化，请重新载入后再保存' });
         if (Object.hasOwn(payload, 'cityWarAssignmentEndTime') && payload.cityWarAssignmentEndTime !== (current.cityWarAssignment?.endTime ?? null))
           throw new SettingsError({ revision: '临时城战设定已变化，请重新载入后再保存' });
-        const entry = saveConsoleSettings(session, payload.settings, { revision: payload.revision, catalog: current.catalog, recoveryId:payload.recoveryId });
+        const entry = saveConsoleSettings(session, payload.settings, { revision: payload.revision, catalog: current.catalog,
+          recoveryId:payload.recoveryId, editable:true });
         adoptPreferences(session, entry);
         if (session.client) for (const task of automationTasks) rewardSchedule(session.client).clearTask(task.key);
         emit(session, 'info', '游戏配置已保存。正在运行的任务从下次检查开始使用新配置。');
-        json(settingsView(session));
+        json(settingsView(session, { editable:true }));
         return;
       }
       if (route === 'GET /api/merchant/overview') {
@@ -2447,9 +2453,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         const payload = jsonBody();
         const config = loadConfigSafe();
         if (!config) throw new Error('缺少游戏配置表，暂时不能预览');
-        const draft = validateSettings(payload.settings ?? settingsView(session).settings, { catalog: settingsCatalog(config) });
+        const draft = validateSettings(payload.settings ?? settingsView(session, { editable:true }).settings, { catalog: settingsCatalog(config) });
         const assignment = activeCityWarAssignment(session);
-        const cityWarDraft = assignment ? saveCityWarAssignmentDraft(draft, session.preferences, assignment) : null;
+        const cityWarDraft = assignment ? saveCityWarAssignmentDraft(draft, session.preferences, assignment, { projected:false }) : null;
         const settings = cityWarDraft ? applyCityWarAssignment(cityWarDraft.settings, cityWarDraft.assignment) : draft;
         const category = payload.category ?? 'base';
         if (!['base', 'world', 'heroes', 'daily', 'trialSweeps', 'runtime', 'cityWar', 'forge', 'antique', 'heroTickets','antiqueTickets','activity', 'radar', 'pirateHunt', 'fleetDispatch','worldBoss','pirateSweep','heroExtra','petRoom','trialAuto','leagueBattle','guildRecruit','guildFort','guildTech','chipMine','limitedBoss','pirateRoutine','merchant','guildMutual','guildShip','weekMerchant','heroRaidAuto','welfareExtras','passStage','expedition','appoint','snap','ultra','blindBox','catcher','resourceFieldUpgrade','weekRotation','military','discountShop','shopSweep','homeland'].includes(category)) throw new Error('不支持的预览分类');
@@ -2781,7 +2787,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             return { ...output(plan, { fleets: state.fleets.length, targets: state.targets.length }, '联盟城战'), onlineReward: online, cityWar: {
               fleets: plan.fleets, targets: plan.targets, nativeLimit: state.nativeLimit, startTime: state.startTime,
               endTime: state.endTime, inWindow: state.inWindow, fuel: state.fuel, reservedFleetIds: plan.reservedFleetIds,
-              reason: state.reason, speedBlockers, defenceEnabled: settings.cityWar.defenceEnabled, defenceTargets: plan.defenceTargets, defenceReservedFleetIds: plan.defenceReservedFleetIds } };
+              reason: state.reason, speedBlockers, defenceEnabled: cityWarDirectionEnabled(settings.cityWar, 'defence'), defenceTargets: plan.defenceTargets, defenceReservedFleetIds: plan.defenceReservedFleetIds } };
           }
           if (category === 'activity') {
             const state = await activityView(client, client.festivals ?? [], config);
@@ -3182,7 +3188,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         if (!Array.isArray(selected) || !selected.length || selected.some(row => typeof row?.id !== 'string'
           || !row.id || row.id === sourceId || typeof row.version !== 'string') ||
           new Set(selected.map(row => row.id)).size !== selected.length) throw new Error('请选择要复制配置的其他角色');
-        const file = settingsFile();
+        const file = settingsFile(owner);
         const prepare = () => {
           const store = visibleStore(owner), source = findRole(store, sourceId);
           const targets = selected.map(row => findRole(store, row.id));
@@ -3209,7 +3215,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           return;
         }
         const { saved, sourceName } = withFileLock(ACCOUNTS_PATH, () => withFileLock(ownership.file, () =>
-          withFileLock(file, () => withFileLock(giftAutomation.file, () => {
+          withFileLock(file, () => withFileLock(giftAutomation.fileFor(owner), () => {
             const { entries, previewKey, sourceName, settings } = prepare();
             if ((payload.mode !== undefined || payload.previewKey !== undefined) && payload.previewKey !== previewKey)
               throw new Error('复制范围已变化，请重新预览差异');
@@ -3256,7 +3262,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         if (!selected.length) throw new Error('没有可导出的账号');
         const activeId = selected.some(a => a.id === store.activeId) ? store.activeId : selected[0].id;
         const backup = ids !== undefined || includeSettings !== undefined
-          ? exportAccountBundle(selected, activeId, includeSettings === true)
+          ? exportAccountBundle(selected, activeId, includeSettings === true, currentOwner())
           : { version: store.version, activeId, accounts: selected };
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store',
           'content-disposition': 'attachment; filename="accounts.json"' });
@@ -3281,7 +3287,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           return;
         }
         if (payload?.confirm !== true) throw new Error('请确认导入账号备份');
-        const configFile = settingsFile();
+        const configFile = settingsFile(owner);
         const { result, saved } = withFileLock(ACCOUNTS_PATH, () => withFileLock(ownership.file, () => withFileLock(configFile, () => {
           const store = loadStore();
           const plan = planAccountImport(store, payload.backup, owner, ownership);
@@ -3433,7 +3439,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           const code = String(payload.code ?? '').trim();
           if (!phone) throw new Error('请输入手机号或账号');
           if (!password && !code) throw new Error('请输入密码或短信验证码');
-          const client = phoneLoginFactory(), check = permit.check;
+          const client = phoneLoginFactory({deviceDirectory:deviceDirectoryFor(owner)}), check = permit.check;
           pending = { id: randomUUID(), phone, owner, permit, createdAt: Date.now(), entries: [], errors: [], controller: new AbortController() };
           pending.release = permit.onRevoke(() => disposePhonePending(pending));
           pending.timer = setTimeout(() => disposePhonePending(pending), PHONE_PENDING_MS);
@@ -3497,7 +3503,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         if (smsSending.has(phone)) throw new Error('验证码正在发送，请稍候');
         smsSending.add(phone);
         try {
-          const client = phoneLoginFactory();
+          const client = phoneLoginFactory({deviceDirectory:deviceDirectoryFor(permit.owner)});
           await client.requestSmsCode(phone);
           smsSendAt.set(phone, Date.now());
           permit.check();
@@ -3558,7 +3564,10 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         needConfirm(payload);
         const flow = requireScanFlow(scanChannels.douyin, payload.id);
         const check = auth.requestCheck();
-        json(await flow.login.verifyInline(payload.id, { key:payload.key, input:payload.input }, () => {
+        json(await flow.login.verifyInline(payload.id, {
+          key:payload.key, input:payload.input, frame:payload.frame, frameId:payload.frameId,
+          viewerId:payload.viewerId, viewClosed:payload.viewClosed,
+        }, () => {
           check();
           flow.permit.check();
         }));
@@ -6660,7 +6669,16 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   return {
     server,
     async listen() {
-      sceneLedgers ??= startSceneLedgers(DATA_DIR,message=>emit(null,'warn','核验流水同步：'+message));
+      if (!sceneLedgers) {
+        tenantLease = tenantLayout(DATA_DIR) ? claimTenantStorage(DATA_DIR) : null;
+        try {
+          sceneLedgers = startSceneLedgers(DATA_DIR,message=>emit(null,'warn','核验流水同步：'+message));
+        } catch (error) {
+          tenantLease?.release();
+          tenantLease = null;
+          throw error;
+        }
+      }
       return new Promise((resolve) => {
         server.listen(port, host, () => {
           const address=`http://${host}:${server.address().port}`;
@@ -6719,7 +6737,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         server.close(() => {
           const settling = [...sessions.values()].flatMap(session=>[session.queueTail,session.loop.job]);
           Promise.allSettled([traceLog.close(), scanClosing, resourceClosing, artClosing, giftClosing, ...disconnected,...settling])
-            .then(()=>sceneLedgers?.close()).then(resolve, error=>{ emit(null,'warn','核验账本关闭：'+error.message); resolve(); });
+            .then(()=>sceneLedgers?.close()).finally(()=>tenantLease?.release())
+            .then(resolve, error=>{ emit(null,'warn','核验账本关闭：'+error.message); resolve(); });
         });
         server.closeAllConnections();
       });

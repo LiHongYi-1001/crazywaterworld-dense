@@ -12,6 +12,7 @@ import { petRoomScope, readPetRoomTargets, servicePetRoomTargets } from './pet-r
 import { planMilitaryHeroRecruit, reconcileMilitaryHeroRecruit, runMilitaryHeroRecruit } from './military-hero-recruit.mjs';
 import { serviceCargo } from './cargo.mjs';
 import { planCityWar, readCityWar, readCityWarPlanRecords, runCityWar } from './city-war.mjs';
+import { CITY_WAR_CHECK_MS, cityWarReadTimeout } from './city-war-budget.mjs';
 import { cityWarFleetAssignments, cityWarScoringSettings } from './city-war-assignment.mjs';
 import { cityWarSpeedEnabled, planCityWarSpeed, readCityWarSpeed, runCityWarSpeed } from './city-war-speed.mjs';
 import { pendingPetrol } from './dispatch-preview.mjs';
@@ -48,11 +49,12 @@ function militaryCityFleetBlocker(client, settings, id) {
   return settings.cityWar.reserveDuringWar ? '' : dispatchReservationReason(client, settings, 'cityWar', id);
 }
 
-async function readMilitaryState(client, protocol, config, player, settings) {
+async function readMilitaryState(client, protocol, config, player, settings, {deadline} = {}) {
   const state = { day:dayOf(clock(client)), subject:null, score:null, target:null, endTime:null, reason:'' };
   if (!rankWindow(client, config, player)) return { ...state, reason:'军备竞赛尚未开放' };
   if (!protocol.CrossRankInfoRequest || !protocol.CrossRankInfoResponse) return { ...state, reason:'军备竞赛协议待更新' };
-  const raw = await read(client, 'CrossRankInfo');
+  const raw = deadline === undefined ? await read(client, 'CrossRankInfo') :
+    await client.request('CrossRankInfoRequest', {}, 'CrossRankInfoResponse', cityWarReadTimeout(deadline), {deadline});
   if (raw?.grouping === true) return { ...state, reason:'军备竞赛正在分组' };
   if (!positive(raw?.settleTime) || !positive(raw?.subjectId) || !positive(raw?.roomLevel) || raw.grouping !== false)
     return { ...state, reason:'本场主题或结算时间待同步' };
@@ -287,11 +289,11 @@ export async function runMilitaryScoring(client, protocol, config, player, { get
   const spending = spendingForTheme(source, state.kind);
   const current = () => !stopped && enabled() && client.connected && client.connectionEpoch === epoch && originalActor === identity()
     && settingsStamp(getSettings()) === signature && dayOf(clock(client)) === state.day && clock(client) < state.endTime;
-  const beforeAction = async step => {
+  const beforeAction = async (step, {deadline} = {}) => {
     if (!current()) throw new AutomationSkip('军备竞赛条件已变化');
     const blocked = spendingBlocker(step, spending);
     if (blocked) throw new AutomationSkip(blocked);
-    const fresh = await readMilitaryState(client, protocol, config, player, source);
+    const fresh = await readMilitaryState(client, protocol, config, player, source, {deadline});
     if (!current() || fresh.subject !== state.subject || fresh.endTime !== state.endTime || fresh.reason) {
       stopped = true;
       throw new AutomationSkip(fresh.reason || '军备竞赛已切换主题或场次');
@@ -311,6 +313,7 @@ export async function runMilitaryScoring(client, protocol, config, player, { get
         await servicePetRoomTargets(client, config, { ...options, player, report:onStep });
     }
     else if (state.kind === 'city') {
+      const deadline = Date.now() + CITY_WAR_CHECK_MS;
       if (actions.some(action => action.kind === 'cityDispatch' || action.kind === 'cityRepair')) {
         const reportedFleets = new Set();
         const fleetBlocker = id => {
@@ -318,10 +321,10 @@ export async function runMilitaryScoring(client, protocol, config, player, { get
           if (reason && !reportedFleets.has(id)) { reportedFleets.add(id); wait(id + '：' + reason); }
           return reason;
         };
-        await runCityWar(client, protocol, config, player, { ...options, mapLoader, fleetBlocker });
+        await runCityWar(client, protocol, config, player, { ...options, mapLoader, fleetBlocker, deadline });
       }
-      if (current() && cityWarSpeedEnabled(settings))
-        await runCityWarSpeed(client, protocol, config, player, { ...options, mapLoader });
+      if (current() && cityWarSpeedEnabled(settings) && Date.now() < deadline)
+        await runCityWarSpeed(client, protocol, config, player, { ...options, mapLoader, deadline });
     }
     else {
       const guard = createActionGuard(client, options.getSettings, ledger, { enabled:current, player, militarySpeedUp:spending });

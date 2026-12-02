@@ -94,26 +94,28 @@ export function createCityRepairReports(client) {
     invalidate();
   }
 
-  async function refresh(fleets, state, current = () => true) {
+  async function refresh(fleets, state, current = () => true, { deadline: cycleDeadline = Infinity } = {}) {
     if (!fleets?.length || !current()) return;
     const earliest = Math.min(...fleets.map(f => f.earliest ?? f.moveStartTs));
     const latest = Math.max(...fleets.map(f => f.moveStartTs));
     if (!natural(earliest) || !natural(latest) || earliest < state.startTime || latest >= state.endTime) return;
     // 缺失战报可能晚于返航入库。即使漏收新战报推送，维修仍在进行时也会限频复查。
     if (proof && proof.since <= earliest && proof.until >= latest && (now() - proof.until) * 1000 < retryMs) return;
-    if (pending) return pending;
-    if (Date.now() < retryAt) return;
+    if (pending || Date.now() < retryAt) return;
+    const deadline = Math.min(cycleDeadline, Date.now() + timeoutMs);
+    if (Date.now() >= deadline) return;
     const signature = JSON.stringify([state.worldId,state.playerId,state.guildId,state.startTime,state.endTime,earliest,latest]);
     if (scan?.signature !== signature) scan = { signature, pageNo:0, ids:new Set(), until:now(), descending:true, last:Infinity };
-    const batch = scan, epoch = generation, deadline = Date.now() + timeoutMs;
-    const active = () => epoch === generation && batch === scan && Date.now() < deadline && current();
+    const batch = scan, epoch = generation;
+    let finished = false;
+    const active = () => !finished && epoch === generation && batch === scan && Date.now() < deadline && current();
     retryAt = Date.now() + retryMs;
     let timer;
-    const wait = new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); });
+    const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(1, deadline - Date.now())); });
     const read = async () => {
       for (let i = 0; i < pagesPerCheck && active(); i++) {
         const page = await client.request('CampaignReportsRequest', { pageNo:batch.pageNo }, 'CampaignReportsResponse',
-          Math.max(1, deadline - Date.now()), { beforeSend:active });
+          Math.max(1, deadline - Date.now()), { beforeSend:active, deadline });
         if (!active()) return;
         if (!Array.isArray(page?.reports) || !natural(page.total) || batch.total != null && page.total !== batch.total) {
           scan = undefined;
@@ -143,10 +145,11 @@ export function createCityRepairReports(client) {
     pending = Promise.race([read(), wait]).catch(() => {}); // 战报读取失败时仍可按原派遣凭据核对。
     try { await pending; }
     finally {
+      finished = true;
       clearTimeout(timer);
       if (epoch === generation) pending = undefined;
     }
   }
 
-  return { observe, clear, snapshot, refresh, invalidate };
+  return { observe, clear, snapshot, refresh, invalidate, nextCheckAt:() => retryAt };
 }

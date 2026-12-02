@@ -3,12 +3,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_GATEWAY } from './client.mjs';
 import { DouyinLoginError, exchangeDouyinGameLogin, readDouyinGameCache } from './douyin-game-login.mjs';
 import { LinuxBrowserError, launchLinuxBrowser, linuxBrowserDisplay } from './linux-browser.mjs';
+import { startVerificationCast } from './douyin-verification-cast.mjs';
 
 const home = 'https://www.douyin.com/';
 const active = new Set(['starting', 'waiting', 'verifying', 'authorizing']);
 const durations = { starting:90_000, waiting:5*60_000, verifying:10*60_000, authorizing:2*60_000, captured:10*60_000 };
 const imageValid = value => typeof value === 'string' && value.length <= 1_500_000 && /^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(value);
 const viewport = { width:1280, height:900 };
+const verificationFrameInterval = 140;
+const viewerIdleMs = 3000;
 const verificationKeys = new Set(['Tab','Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown']);
 
 async function launchBrowser(findBrowser, { headless = true } = {}) {
@@ -92,11 +95,60 @@ export function createDouyinLogin({ findBrowser, launch = options => launchBrows
     return target.page.mouse.up().catch(() => {});
   }
 
+  function requestMouseRelease(target) {
+    if (target.inputBusy) target.releasePending = true;
+    else return releaseMouse(target);
+  }
+
+  function stopFrameViewer(target, keepViewer = false) {
+    const viewer = target.frameViewer;
+    if (!keepViewer) target.frameViewer = null;
+    target.frameData = target.lastScreenshot = null;
+    if (!viewer) return;
+    clearTimeout(viewer.timer);
+    const cast = viewer.cast;
+    viewer.cast = viewer.generation = null;
+    viewer.primed = false;
+    void cast?.stop();
+  }
+
+  function retireViewerId(target, id) {
+    target.closedViewers.add(id);
+    if (target.closedViewers.size > 16) target.closedViewers.delete(target.closedViewers.values().next().value);
+  }
+
+  function openFrameViewer(session, target, id) {
+    let viewer = target.frameViewer;
+    if (viewer?.id !== id) {
+      if (viewer) {
+        retireViewerId(target, viewer.id);
+        stopFrameViewer(target);
+        void requestMouseRelease(target);
+      }
+      viewer = { id, primed:false };
+      target.frameViewer = viewer;
+    }
+    if (!viewer.cast) {
+      const generation = viewer.generation = {};
+      viewer.cast = startVerificationCast(session.context, target.page, {
+        viewport, isCurrent:() => target.frameViewer === viewer && viewer.generation === generation
+          && verificationActive(session, target),
+      });
+    }
+    clearTimeout(viewer.timer);
+    viewer.timer = setTimeout(() => {
+      if (target.frameViewer === viewer) stopFrameViewer(target, true);
+    }, viewerIdleMs);
+    viewer.timer.unref?.();
+    return viewer;
+  }
+
   function clearVerification(session) {
     const target = session.verificationTarget;
     if (!target) return;
     session.verificationTarget = null;
     target.page.off?.('framenavigated', target.onNavigation);
+    stopFrameViewer(target);
     void releaseMouse(target);
   }
 
@@ -104,7 +156,8 @@ export function createDouyinLogin({ findBrowser, launch = options => launchBrows
     const saved = session.verificationTarget;
     if (saved?.page === page && saved.url === url) return;
     clearVerification(session);
-    const target = { key:randomUUID(), page, url, pressed:false, busy:false, lastFrameAt:-Infinity };
+    const target = { key:randomUUID(), page, url, pressed:false, inputBusy:false,
+      frameBusy:false, lastFrameAt:-Infinity, frameId:0, closedViewers:new Set() };
     target.onNavigation = frame => {
       if (session.verificationTarget === target && frame === page.mainFrame()) clearVerification(session);
     };
@@ -128,22 +181,23 @@ export function createDouyinLogin({ findBrowser, launch = options => launchBrows
       && Number.isInteger(event.y) && event.y >= 0 && event.y < viewport.height;
   }
 
-  async function verifyInline(id, { key, input = [] }, check) {
-    if (!Array.isArray(input) || input.length > 24 || !input.every(validInput)) throw new DouyinLoginError('验证操作格式无效');
-    const session = requireSession(id);
-    const target = session?.verificationTarget;
-    if (!verificationActive(session, target)) return { active:false };
-    if (target.busy) return { active:true, busy:true };
-    if (!input.length && now() - target.lastFrameAt < 180) return { active:true };
-    target.busy = true;
+  async function verificationAvailable(session, target, check) {
+    check();
+    if (!verificationActive(session, target)) return false;
+    const cookies = await session.context.cookies(home);
+    check();
+    return verificationActive(session, target) && !signedInCookie(cookies, now());
+  }
+
+  async function forwardVerificationInput(session, target, input, viewerId, check) {
+    const { page } = target;
+    const currentInput = () => verificationActive(session, target)
+      && (viewerId == null || target.frameViewer?.id === viewerId);
+    target.inputBusy = true;
     try {
-      const { page } = target, context = session.context;
-      check();
-      if (signedInCookie(await context.cookies(home),now())) return { active:false };
-      // 只处理用户在当前验证页上提交的输入，页面换过后先返回新画面。
-      for (const event of key === target.key ? input : []) {
+      for (const event of input) {
         check();
-        if (!verificationActive(session, target)) return { active:false };
+        if (!currentInput()) return false;
         if (event.type === 'release') await releaseMouse(target);
         else if (event.type === 'text') await page.keyboard.insertText(event.text);
         else if (event.type === 'key') await page.keyboard.press(event.key);
@@ -151,7 +205,7 @@ export function createDouyinLogin({ findBrowser, launch = options => launchBrows
         else {
           await page.mouse.move(event.x, event.y);
           check();
-          if (!verificationActive(session, target)) return { active:false };
+          if (!currentInput()) return false;
           if (event.type === 'down' && !target.pressed) {
             target.pressed = true;
             await page.mouse.down();
@@ -165,21 +219,103 @@ export function createDouyinLogin({ findBrowser, launch = options => launchBrows
         }
       }
       check();
-      if (!verificationActive(session, target)) return { active:false };
-      if (now() - target.lastFrameAt < 180) return { active:true };
-      const frame = await page.screenshot({ type:'jpeg', quality:65, scale:'css', timeout:3000 });
-      check();
-      if (!verificationActive(session, target)) return { active:false };
-      if (signedInCookie(await context.cookies(home),now())) return { active:false };
-      check();
-      if (!verificationActive(session, target)) return { active:false };
-      target.lastFrameAt = now();
-      return { active:true, key:target.key, ...viewport, frame:'data:image/jpeg;base64,' + frame.toString('base64') };
+      return currentInput();
     } catch (error) {
       await releaseMouse(target);
-      if (!verificationActive(session, target)) return { active:false };
+      if (!currentInput()) return false;
       throw error;
-    } finally { target.busy = false; }
+    } finally {
+      if (target.releasePending) await releaseMouse(target);
+      target.releasePending = false;
+      target.inputBusy = false;
+    }
+  }
+
+  function rememberFrame(target, data) {
+    if (target.frameData === data) return;
+    target.frameData = data;
+    target.frameId++;
+  }
+
+  function frameResponse(target, key, frameId, pushed = false) {
+    const view = pushed ? { active:true, pushed:true } : { active:true };
+    return target.frameData && (key !== target.key || frameId !== target.frameId)
+      ? { ...view, key:target.key, ...viewport, frameId:target.frameId,
+        frame:'data:image/jpeg;base64,' + target.frameData } : view;
+  }
+
+  async function readVerificationFrame(session, target, key, frameId, viewerId, check) {
+    check();
+    if (!verificationActive(session, target) || target.closedViewers.has(viewerId)) return { active:false };
+    const viewer = viewerId == null ? null : openFrameViewer(session, target, viewerId);
+    const source = viewer?.cast;
+    const currentFrame = () => verificationActive(session, target) &&
+      (!viewer || target.frameViewer === viewer && viewer.cast === source);
+    const useLatest = () => {
+      const cast = source?.snapshot();
+      if (!cast?.data || cast.state !== 'ready') return null;
+      target.lastScreenshot = null;
+      rememberFrame(target, cast.data);
+      return frameResponse(target, key, frameId, true);
+    };
+    const ready = useLatest();
+    if (ready) return ready;
+    if (viewer?.primed && source.snapshot().state === 'starting') return frameResponse(target, key, frameId);
+    if (target.frameBusy || now() - target.lastFrameAt < verificationFrameInterval) return { active:true };
+    const { page } = target;
+    if (viewer) viewer.primed = true;
+    target.frameBusy = true;
+    target.lastFrameAt = now();
+    try {
+      const frame = await page.screenshot({ type:'jpeg', quality:65, scale:'css', timeout:3000 });
+      if (!currentFrame() || !await verificationAvailable(session, target, check) || !currentFrame()) return { active:false };
+      const latest = useLatest();
+      if (latest) return latest;
+      if (!target.lastScreenshot?.equals(frame)) {
+        target.lastScreenshot = frame;
+        rememberFrame(target, frame.toString('base64'));
+      }
+      return frameResponse(target, key, frameId);
+    } catch (error) {
+      if (!currentFrame()) return { active:false };
+      throw error;
+    } finally { target.frameBusy = false; }
+  }
+
+  async function verifyInline(id, { key, input = [], frame = true, frameId, viewerId, viewClosed = false }, check) {
+    if (!Array.isArray(input) || input.length > 24 || !input.every(validInput) || typeof frame !== 'boolean'
+      || frameId != null && (!Number.isSafeInteger(frameId) || frameId < 1)
+      || viewerId != null && (typeof viewerId !== 'string' || !/^[0-9a-f]{16}$/.test(viewerId))
+      || typeof viewClosed !== 'boolean' || viewClosed && (!viewerId || frame || input.length > 1 || input[0] && input[0].type !== 'release'))
+      throw new DouyinLoginError('验证操作格式无效');
+    const session = requireSession(id);
+    const target = session?.verificationTarget;
+    if (!await verificationAvailable(session, target, check)) return { active:false };
+    if (viewClosed) {
+      retireViewerId(target, viewerId);
+      if (target.frameViewer?.id === viewerId) {
+        stopFrameViewer(target);
+        await requestMouseRelease(target);
+      }
+      return { active:false };
+    }
+    if (target.closedViewers.has(viewerId)) return { active:false };
+    // 只处理当前验证画面上的真实用户输入，截图可以同时进行。
+    if (key === target.key && input.length) {
+      if (viewerId != null && target.frameViewer?.id !== viewerId) return { active:false };
+      if (target.inputBusy) {
+        // 单独的释放请求常来自关闭窗口，须在现有输入结束后释放鼠标。
+        if (input.length === 1 && input[0].type === 'release') {
+          void requestMouseRelease(target);
+          return { active:true };
+        }
+        return { active:true, busy:true };
+      }
+      if (!await forwardVerificationInput(session, target, input, viewerId, check)) return { active:false };
+    }
+    check();
+    if (!verificationActive(session, target)) return { active:false };
+    return frame ? readVerificationFrame(session, target, key, frameId, viewerId, check) : { active:true };
   }
 
   function stop(session, value, error = null) {

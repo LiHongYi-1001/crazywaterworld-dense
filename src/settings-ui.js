@@ -723,7 +723,7 @@ const militaryThemes = [
   ['hero', '英雄培养', ['AllowUniversal', 'Recruit'],
     '联动「英雄养成」升星和「英雄招募」耗券单抽。招募按本场积分目标、招募券保留量和每日上限执行。', ['heroes', 'hero-recruit']],
   ['city', '城战杀敌', ['RepairAllowDiamonds', 'DispatchAllowDiamonds', 'ReturnAllowDiamonds'],
-    '联动「联盟城战」的攻守接续，两个方向都关闭时检查进攻。维修、去程和回程各按本主题授权，保留秒数和逐队额度沿用联盟城战。', ['cityWar']],
+    '联动「联盟城战」的全局与逐队模式。旧配置的攻守两个方向都关闭时检查进攻。维修、去程和回程各按本主题授权，保留秒数和逐队额度沿用联盟城战。', ['cityWar']],
 ];
 const militaryAuthorizationLabels = {
   UseAccelerators: ['使用加速器', '遵守全局加速器保留量。'],
@@ -797,9 +797,10 @@ const configFieldChildren = {
   'limitedBoss.returnSpeedUp': ['limitedBoss.returnTargetSeconds'],
   'pirateSweep.windowEnabled': ['pirateSweep.startMinute', 'pirateSweep.endMinute'],
   'pirateHunt.windowEnabled': ['pirateHunt.startMinute', 'pirateHunt.endMinute'],
-  'cityWar.fleetIds': ['cityWar.fleetRoles'],
-  'cityWar.targetMode': ['cityWar.targetPriority', 'cityWar.cityRefs'],
-  'cityWar.defenceTargetMode': ['cityWar.defenceTargetPriority', 'cityWar.defenceCityRefs'],
+  'cityWar.mode': ['cityWar.targetMode', 'cityWar.targetPriority', 'cityWar.cityRefs',
+    'cityWar.defenceTargetMode', 'cityWar.defenceTargetPriority', 'cityWar.defenceCityRefs',
+    'cityWar.followPlayerId', 'cityWar.followDefault'],
+  'cityWar.fleetIds': ['cityWar.fleetModes'],
   'cityWar.autoRepair': ['cityWar.maxRepairCost'],
   'cityWar.repairSpeedUp': ['cityWar.repairSpeedUpWaitSeconds'],
   'cityWar.dispatchSpeedUp': ['cityWar.dispatchTargetSeconds'],
@@ -1422,25 +1423,37 @@ const configGroups = [
   { id: 'cityWar', title: '联盟城战', category: 'world', fields: [
     configField('schedule.guildWelfare', '领取联盟福利礼包'),
     configField('schedule.guildTitleReward', '联盟每日职级礼包', 'switch', { help:'默认开启。按服务器提供的可领取职级核对每日礼包，不以当前职位替代；确认奖励回执及当日领取时间后才记为成功。' }),
-    configField('schedule.worldOnlineRewards', '领取城战在线奖励', 'switch', { help: '在服务器城战时段内，按实际计时逐档领取免费在线奖励。独立于下方城战接续开关；默认关闭，保存后随挂机检查，不自动启动挂机。请求结果未知时等待计数确认，不重复领取。' }),
-    configField('cityWar.enabled', '进攻接续', 'switch', { help: '接续我盟已宣战的进攻目标。接续时机取决于各队今日原生委任次数和设置的等待次数。' }),
-    configField('cityWar.defenceTakeover', '防守队开战接管', 'switch', { when:d=>d.cityWar.defenceEnabled, help:'仅在服务器城战时段内，对已分配防守目标且满足派遣条件的舰队生效。若该队仍开着游戏原生委任，先关闭并回读确认，再安排驻防。' }),
-    configField('cityWar.defenceEnabled', '防守接续', 'switch', { help: '开启后，允许有防守职责的舰队支援敌盟已宣战且仍归我盟的城市。共用城战次数和预算。' }),
-    configField('cityWar.fleetIds', '城战参与舰队', 'multi', { catalog: 'expeditionFleets', empty: '请选择参与接续的舰队' }),
-    configField('cityWar.fleetRoles', '逐队攻守职责', 'fleetChoices', { fleets: 'cityWar.fleetIds', targets: 'cityWar.fleetTargets', wide: true,
-      options: [['inherit', '沿用全局'], ['attack', '仅进攻'], ['defence', '仅防守']],
-      help: '沿用全局时使用全局攻守目标。选择仅进攻或仅防守时，为该方向指定一座城市。地图临时指派在本场优先。' }),
-    configField('cityWar.targetMode', '进攻目标来源', 'choice', { options: [['alliance', '跟随联盟已宣战目标'], ['selected', '只进攻指定城市']], help: '决定允许进攻哪些城市，具体顺序由进攻目标优先策略决定。' }),
+    configField('schedule.worldOnlineRewards', '领取城战在线奖励', 'switch', { help: '在服务器城战时段内，按实际计时逐档领取免费在线奖励。独立于舰队城战模式；默认关闭，保存后随挂机检查，不自动启动挂机。请求结果未知时等待计数确认，不重复领取。' }),
+    configField('cityWar.mode', '全局默认模式', 'choice', { options: configCityWarDefaultModes,
+      getChoiceValue: () => configCityWarModeSelection(configEditor.draft.cityWar), refreshChoices:true,
+      setChoiceValue: mode => {
+        if (!configCityWarModes.some(([value]) => value === mode)) return;
+        configFoldedFields.delete('cityWar.mode');
+        configSet('cityWar.mode', mode);
+      },
+      help: '用于没有单独设定的舰队。逐队设定优先，地图临时指派在本场优先执行。' }),
+    configField('cityWar.fleetIds', '城战参与舰队', 'multi', { catalog: 'expeditionFleets', empty: '请选择参与城战的舰队',
+      help: '清空参与舰队即可停止派遣，并保留目标设置。本场临时指派单独显示在上方。' }),
+    configField('cityWar.fleetModes', '逐队模式和目标', 'cityWarModes', { wide: true,
+      help: '每队可沿用全局，或单独设进攻、防守、跟随。进攻和防守选择城池，跟随选择盟友舰队。' }),
+    configField('cityWar.followPlayerId', '跟随盟友', 'players', { single: true,
+      when: d => configCityWarUsesGlobal(d.cityWar, 'follow') }),
+    configField('cityWar.followDefault', '全局跟随目标来源', 'choice', { when: d => configCityWarUsesGlobal(d.cityWar, 'follow'),
+      options: () => [['same', '盟友同号舰队'], ...configCityWarFollowFleets()],
+      getChoiceValue: () => configGet('cityWar.followDefault') === 'off' ? 'same' : configGet('cityWar.followDefault'), refreshChoices:true,
+      help: '己方 1、2、3 队可分别跟随盟友的同号舰队，也可同跟盟友的某一队。' }),
+    configField('cityWar.targetMode', '全局进攻目标来源', 'choice', { when:d=>configCityWarUsesGlobal(d.cityWar,'attack'), options: [['alliance', '跟随联盟已宣战目标'], ['selected', '只进攻指定城市']], help: '决定全局允许进攻哪些城市，具体顺序由进攻目标优先策略决定。' }),
     configField('cityWar.nativeCount','接续前等待原生委任次数','number',{unit:'次/队',help:'0 表示直接按城战条件检查。正数表示每队今日累计达到该次数后接续。-1 表示每队用满 VIP 委任额度后接续。'}),
-    configField('cityWar.targetPriority', '城战目标优先', 'choice', { options: [['fewestAllied', '排队接近就近，差距大选少'], ['original', '沿用集结／指定城市顺序']], help: '在目标来源允许的已宣战城市中，以本盟最少队数为基准，差0至9队的城市优先选距离舰队出发城最近的；差10队及以上不参与就近比较；计入本盟普通及优先队列、交战、已同步路途及本轮已安排舰队。多联盟同攻、无法拆分本盟数量时跳过该点，不把未知当作0人。发送前重新核对，不改变游戏原生委任选点。' }),
-    configField('cityWar.cityRefs', '指定目标城市', 'multi', { catalog: 'cityTargets', empty: '请选择当前场景城市', when: d => d.cityWar.targetMode === 'selected', help: '只在勾选的城市中选择。启用人数少优先时先比较舰队数，同数量再按勾选顺序；场景不匹配或未被本联盟宣战时跳过。' }),
-    configField('cityWar.defenceTargetMode', '防守目标来源', 'choice', { options: [['alliance', '本盟所有有效受宣战城市'], ['selected', '只防守指定城市']], help: '独立设置防守范围。只有受到有效宣战且仍归本盟的城市可选出战。' }),
-    configField('cityWar.defenceTargetPriority', '防守目标优先', 'choice', { options: [['original', '沿用集结或指定顺序'], ['fewestAllied', '队数少优先，接近时就近']], help: '按人数选城时，需要确认本盟的防守、交战和在途队数。' }),
-    configField('cityWar.defenceCityRefs', '指定防守城市', 'multi', { catalog: 'cityTargets', empty: '请选择当前场景城市', when: d => d.cityWar.defenceTargetMode === 'selected' }),
+    configField('cityWar.targetPriority', '全局进攻目标优先', 'choice', { when:d=>configCityWarUsesGlobal(d.cityWar,'attack'), options: [['fewestAllied', '排队接近就近，差距大选少'], ['original', '沿用集结／指定城市顺序']], help: '在目标来源允许的已宣战城市中，以本盟最少队数为基准，差0至9队的城市优先选距离舰队出发城最近的；差10队及以上不参与就近比较；计入本盟普通及优先队列、交战、已同步路途及本轮已安排舰队。多联盟同攻、无法拆分本盟数量时跳过此城。' }),
+    configField('cityWar.cityRefs', '全局指定进攻城池', 'multi', { catalog: 'cityTargets', empty: '请选择当前场景城市', when: d => configCityWarUsesGlobal(d.cityWar,'attack') && d.cityWar.targetMode === 'selected', help: '只在勾选的城市中选择。场景不匹配或未被本联盟宣战时跳过。' }),
+    configField('cityWar.defenceTargetMode', '全局防守目标来源', 'choice', { when:d=>configCityWarUsesGlobal(d.cityWar,'defence'), options: [['alliance', '本盟所有有效受宣战城市'], ['selected', '只防守指定城市']], help: '只有受到有效宣战且仍归本盟的城市可选出战。' }),
+    configField('cityWar.defenceTargetPriority', '全局防守目标优先', 'choice', { when:d=>configCityWarUsesGlobal(d.cityWar,'defence'), options: [['original', '沿用集结或指定顺序'], ['fewestAllied', '队数少优先，接近时就近']], help: '按人数选城时，需要确认本盟的防守、交战和在途队数。' }),
+    configField('cityWar.defenceCityRefs', '全局指定防守城池', 'multi', { catalog: 'cityTargets', empty: '请选择当前场景城市', when: d => configCityWarUsesGlobal(d.cityWar,'defence') && d.cityWar.defenceTargetMode === 'selected' }),
+    configField('cityWar.defenceTakeover', '防守队开战接管', 'switch', { when:d=>configCityWarUses(d.cityWar,'defence'), help:'仅在服务器城战时段内，对已分配防守目标且满足派遣条件的舰队生效。若该队仍开着游戏原生委任，先关闭并回读确认，再安排驻防。' }),
     configField('cityWar.autoRepair', '耐久不足时维修', 'switch', { help: '按服务器普通维修报价核对汽油预算，维修完成后再出战。维修中的钻石加速可在下方单独开启。' }),
     configField('cityWar.repairBelowPercent', '低于此耐久比例先维修', 'number', { unit: '%', help: '还必须满足一次攻城的实际耐久消耗；已在行军、战斗、维修、驻外或其他任务中的舰队不被抢占。' }),
     configField('cityWar.maxRepairCost', '单次维修汽油上限', 'number', { unit: '汽油', when: d => d.cityWar.autoRepair, help: '0表示不限单次费用；超过非零预算就跳过整次，不假设可指定部分维修量。' }),
-    configField('cityWar.repairSpeedUp', '维修钻石加速', 'switch', { help: '仅在服务器返回的城战时段内，对所选城战舰队的当前维修生效。需要开启进攻或防守接续及全局钻石权限，消费计入每日钻石总额度。按当天累计加速分钟数的实际阶梯价核算。' }),
+    configField('cityWar.repairSpeedUp', '维修钻石加速', 'switch', { help: '仅在服务器返回的城战时段内，对已参与跟随或攻守接续的舰队维修生效。需要全局钻石权限，消费计入每日钻石总额度。按当天累计加速分钟数的实际阶梯价核算。' }),
     configField('cityWar.repairSpeedUpWaitSeconds', '省钻最多等待', 'number', { unit: '秒', when: d => d.cityWar.repairSpeedUp, help: '默认最多等5秒跨过分钟计费临界点。例如剩2:01时等2秒再加速，初始费率下由30钻降至20钻；剩1:01时同理。可在此时间内自然修好时直接等待。0表示立即加速。' }),
     configField('cityWar.dispatchSpeedUp', '去程加速', 'switch', { help: '用钻石加速所选舰队前往有效城战目标的已确认行军。' }),
     configField('cityWar.dispatchTargetSeconds', '去程保留秒数', 'number', { unit: '秒', when: d => d.cityWar.dispatchSpeedUp, help: '去程剩余时间达到此值时停止加速，默认 60 秒。' }),
@@ -1453,7 +1466,7 @@ const configGroups = [
     configField('cityWar.petrolReserve', '出战或维修后保留汽油', 'number', { unit: '汽油' }),
     configField('cityWar.dailyPetrolLimit', '每日城战汽油预算', 'number', { unit: '汽油', help: '接续出战与工具维修共用，0表示不限额；未知请求继续占用，库存与保留量仍检查。' }),
     configField('cityWar.dailyDispatchLimit', '每日工具接续出战上限', 'number', { unit: '次', help: '至少1次，不包含游戏原生委任次数。原生额度按账号真实VIP规则读取，不固定为4。' }),
-    configField('cityWar.reserveDuringWar', '城战期间为所选舰队保留任务', 'switch', { help: '城战时段内，存在已启用方向的有效目标时为城战预留所选舰队。已出发的舰队等空闲后再安排。' }),
+    configField('cityWar.reserveDuringWar', '城战期间为所选舰队保留任务', 'switch', { help: '有效城战时段内，优先为跟随或有有效目标的攻守接续预留舰队。已出发的舰队等空闲后再安排。' }),
     configField('cityWar.checkEverySeconds', '城战检查间隔', 'number', { unit: '秒' }),
   ] },
   { id: 'heroes', title: '英雄养成', category: 'heroes', fields: [
@@ -1591,6 +1604,77 @@ function configGet(key) { return configValueAt(configEditor.draft, key); }
 function configLineupOptions() {
   return [['', '当前游戏阵容'], ...(configGet('lineups.presets') ?? []).map(preset => [preset.id, preset.name])];
 }
+function configCityWarFollowFleets() {
+  const ids = new Set([
+    '1远征船', '2远征船', '3远征船',
+    ...(configEditor.data.catalog.expeditionFleets ?? []).map(row => row.value),
+    configGet('cityWar.followDefault'), ...Object.values(configGet('cityWar.fleetFollow') ?? {}),
+  ].filter(id => /^[1-9]\d{0,8}远征船$/.test(id)));
+  return [...ids].map(id => [id, '跟随盟友 ' + id.slice(0, -3) + ' 队']);
+}
+const configCityWarModes = [['attack', '进攻'], ['defence', '防守'], ['follow', '跟随']];
+function configCityWarGlobalMode(war) {
+  if (war.mode && war.mode !== 'legacy') return war.mode;
+  return war.enabled || war.defenceEnabled || war.followEnabled ? 'legacy' : 'off';
+}
+function configCityWarDefaultModes() {
+  return configCityWarModeSelection(configEditor.draft.cityWar)
+    ? configCityWarModes : [['', '请选择全局模式', true], ...configCityWarModes];
+}
+function configCityWarModeSelection(war) {
+  const mode = configCityWarGlobalMode(war);
+  if (mode !== 'legacy') return mode === 'off' ? '' : mode;
+  if (war.followEnabled && war.followPlayerId && war.followDefault !== 'off') return 'follow';
+  if (war.enabled && war.defenceEnabled) return '';
+  return war.enabled ? 'attack' : war.defenceEnabled ? 'defence' : '';
+}
+function configCityWarUsesGlobal(war, mode) {
+  return configCityWarModeSelection(war) === mode;
+}
+function configCityWarFleetSetting(war, id) {
+  return war.fleetModes?.[id] ?? (configCityWarGlobalMode(war) === 'legacy' ? 'legacy' : 'inherit');
+}
+function configCityWarLegacyFollow(war, id) {
+  const override = configCityWarFleetSetting(war, id) === 'legacy' ? war.fleetFollow?.[id] : null;
+  return override && override !== 'inherit' ? override : war.followDefault ?? 'same';
+}
+function configCityWarFleetUses(war, id, mode) {
+  const setting = configCityWarFleetSetting(war, id);
+  if (setting !== 'inherit' && setting !== 'legacy') return setting === mode;
+  const global = configCityWarGlobalMode(war);
+  if (global !== 'legacy') return global === mode;
+  const follow = war.followEnabled && configCityWarLegacyFollow(war, id) !== 'off';
+  if (mode === 'follow') return follow;
+  if (follow && war.followPlayerId) return false;
+  const role = setting === 'legacy' ? war.fleetRoles?.[id] : 'inherit';
+  return mode === 'attack' ? war.enabled && role !== 'defence' : war.defenceEnabled && role !== 'attack';
+}
+function configCityWarFleetSelection(war, id) {
+  const setting = configCityWarFleetSetting(war, id);
+  if (setting !== 'legacy') return setting;
+  const role = war.fleetRoles?.[id], follow = war.fleetFollow?.[id];
+  if (configCityWarFleetUses(war, id, 'follow') && war.followPlayerId)
+    return follow && follow !== 'inherit' ? 'follow' : 'inherit';
+  const global = configCityWarModeSelection(war);
+  if (role === 'attack' || role === 'defence') {
+    if (!configCityWarFleetUses(war, id, role)) return '';
+    return global === role && !war.fleetTargets?.[id]?.[role] ? 'inherit' : role;
+  }
+  if (global === 'follow') {
+    if (war.enabled && war.defenceEnabled) return '';
+    return war.enabled ? 'attack' : war.defenceEnabled ? 'defence' : '';
+  }
+  return 'inherit';
+}
+function configCityWarUses(war, mode) {
+  const ids = war.fleetIds ?? [];
+  return ids.length ? ids.some(id => configCityWarFleetUses(war, id, mode)) : configCityWarUsesGlobal(war, mode);
+}
+function configCityWarAllyInFleet() {
+  const war = configEditor.draft?.cityWar;
+  return !!war && !configCityWarUsesGlobal(war, 'follow') &&
+    (war.fleetIds ?? []).some(id => configCityWarFleetSelection(war, id) === 'follow');
+}
 function configClearFieldErrors() {
   configEditor.errors = {};
   configEditor.errorScope = null;
@@ -1641,7 +1725,8 @@ function configRecheckErrors() {
     for (const key of Object.keys(errors)) {
       if (remaining[key] || key === 'cityWar.fleetTargets' || key === 'revision') continue;
       delete errors[key];
-      const field = key === 'factory.speedUpSources' ? 'factory.demandPriority' : key;
+      const field = key === 'factory.speedUpSources' ? 'factory.demandPriority'
+        : key === 'cityWar.followPlayerId' && configCityWarAllyInFleet() ? 'cityWar.fleetModes' : key;
       configEditor.widgets.get(field)?.clearError();
     }
     if (!Object.keys(errors).length && !Object.keys(remaining).length) {
@@ -2005,6 +2090,8 @@ function configActivateGroup(id, focus = false, writeHash = true, forcePreview =
   if (visible && Object.hasOwn(configNativeWorkGroups, id)) void refreshConfigNativeWork();
   if (visible && id === 'treasure' && !configEditor.playerData && snapshot.connected &&
       !snapshot.paused && !disconnected.has(current) && configGet('treasure.followPlayerIds')?.length) void configRefreshPlayers();
+  if (visible && id === 'cityWar' && !configEditor.playerData && snapshot.connected &&
+      !snapshot.paused && !disconnected.has(current) && configCityWarUses(configEditor.draft.cityWar,'follow') && configGet('cityWar.followPlayerId')) void configRefreshPlayers();
   if (id === 'guild-mutual' && configVisible() && !configEditor.playerData && !configEditor.playerError &&
       !snapshot.paused && !disconnected.has(current)) void configRefreshPlayers();
   if (group.category === 'activity') {
@@ -2035,9 +2122,12 @@ function configApplyHash() {
 }
 function configUpdateVisibility() {
   if (!configEditor.draft) return;
+  const inlineAlly = configCityWarAllyInFleet();
   for (const [key, widget] of configEditor.widgets) {
-    const error = configEditor.errors[key] || (key === 'factory.demandPriority' && configEditor.errors['factory.speedUpSources'])
-      || (key === 'cityWar.fleetRoles' && configEditor.errors['cityWar.fleetTargets']);
+    const error = (key !== 'cityWar.followPlayerId' || !inlineAlly) && configEditor.errors[key] ||
+      (key === 'factory.demandPriority' && configEditor.errors['factory.speedUpSources']) ||
+      (key === 'cityWar.fleetModes' && (configEditor.errors['cityWar.fleetTargets'] || configEditor.errors['cityWar.fleetFollow'] ||
+        inlineAlly && configEditor.errors['cityWar.followPlayerId']));
     widget.row.hidden = !!widget.spec.when && !widget.spec.when(configEditor.draft) && !error;
     if (error && widget.error.hidden) {
       widget.error.textContent = error;
@@ -2085,10 +2175,10 @@ function paintCityWarSpeedNotice() {
   const { cityWar:war, resources } = configEditor.draft;
   const issues = [];
   if (war.repairSpeedUp || war.dispatchSpeedUp || war.returnSpeedUp) {
-    if (!war.enabled && !war.defenceEnabled) issues.push(['先开启进攻或防守接续', 'cityWar.enabled']);
-    else if (!war.fleetIds.length) issues.push(['请先选择城战舰队', 'cityWar.fleetIds']);
-    else if (!war.fleetIds.some(id => war.enabled && war.fleetRoles[id] !== 'defence' || war.defenceEnabled && war.fleetRoles[id] !== 'attack'))
-      issues.push(['已选舰队的职责与启用方向不符', 'cityWar.fleetRoles']);
+    if (!war.fleetIds.length) issues.push(['请先选择城战舰队', 'cityWar.fleetIds']);
+    else if (configCityWarUses(war,'follow') && !war.followPlayerId) issues.push(['请先选择跟随盟友', 'cityWar.followPlayerId']);
+    else if (!['attack','defence','follow'].some(mode => configCityWarUses(war,mode)))
+      issues.push(['请设定全局或逐队城战模式', 'cityWar.mode']);
     if (!resources.allowDiamonds) issues.push(['全局钻石权限已关闭', 'resources.allowDiamonds']);
     else if (!resources.diamondDailyLimit) issues.push(['全局每日钻石额度为 0', 'resources.diamondDailyLimit']);
   }
@@ -2457,9 +2547,22 @@ function configRenderField(spec) {
     control.oninput = () => configSet(spec.key, control.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean)); box.append(control);
   } else if (spec.kind === 'choice') {
     control = el('select', 'config-select'); control.id = id;
-    const options = typeof spec.options === 'function' ? spec.options() : spec.options;
-    for (const [value, text] of options) { const option = el('option', '', text); option.value = value; control.append(option); }
-    control.value = spec.getChoiceValue?.() ?? configGet(spec.key);
+    let previousOptions = '';
+    const paint = () => {
+      const options = typeof spec.options === 'function' ? spec.options() : spec.options;
+      const optionsKey = JSON.stringify(options);
+      if (optionsKey !== previousOptions) {
+        previousOptions = optionsKey;
+        clear(control).append(...options.map(([value, text, placeholder]) => {
+          const option = new Option(text, value);
+          if (placeholder === true) option.hidden = option.disabled = true;
+          return option;
+        }));
+      }
+      control.value = spec.getChoiceValue?.() ?? configGet(spec.key);
+    };
+    paint();
+    if (spec.refreshChoices) refresh = paint;
     const setValue = spec.setChoiceValue ?? (value => configSet(spec.key, value));
     control.onchange = () => setValue(spec.numeric ? Number(control.value) : control.value);
     box.append(control);
@@ -2515,13 +2618,19 @@ function configRenderField(spec) {
     }
     box.append(control);
   } else if (spec.kind === 'players') {
-    control = configPlayerPicker(spec, id); box.append(control);
+    control = configPlayerPicker(spec, id, paint => {
+      configEditor.playerWidgets.push(paint);
+      if (spec.key === 'cityWar.followPlayerId') refresh = paint;
+    }); box.append(control);
   } else if (spec.kind === 'multi') {
     control = configMultiselect(spec, id); box.append(control);
+  } else if (spec.kind === 'cityWarModes') {
+    const fleetPlan = configCityWarModePicker(id);
+    control = fleetPlan.control; refresh = fleetPlan.refresh; box.append(control);
   } else if (spec.kind === 'fleetChoices') {
     control = el('div', 'config-fleet-choices'); control.id = id; control.tabIndex = -1;
     const opts = new Map();
-    const cities = spec.targets ? configFleetCityOptions() : null;
+    const options = typeof spec.options === 'function' ? spec.options() : spec.options;
     let previousIds = '';
     refresh = () => {
       const ids = configGet(spec.fleets) ?? [];
@@ -2542,7 +2651,7 @@ function configRenderField(spec) {
             continue;
           }
           const select = el('select', 'config-select');
-          for (const [value, text] of spec.options) {
+          for (const [value, text] of options) {
             const option = el('option', '', text); option.value = value; select.append(option);
           }
           select.onchange = () => {
@@ -2551,60 +2660,16 @@ function configRenderField(spec) {
             else next[fleetId] = select.value;
             configSet(spec.key, next);
           };
-          if (!cities) {
-            const label = el('label', 'config-fleet-choice');
-            label.append(el('span', '', fleetName), select);
-            opts.set(fleetId, { select });
-            control.append(label);
-            continue;
-          }
-          select.setAttribute('aria-label', fleetName + '攻守职责');
-          const section = el('div', 'config-fleet-plan config-war-role-row'), targets = el('div', 'config-fleet-city-targets');
-          const directions = {};
-          for (const [key, title] of [['attack', '进攻城市'], ['defence', '防守城市']]) {
-            const choice = cities.cloneNode(true);
-            choice.setAttribute('aria-label', fleetName + ' ' + title);
-            choice.onchange = () => {
-              const next = { ...configGet(spec.targets) }, order = { ...next[fleetId] };
-              if (choice.value) order[key] = choice.value;
-              else delete order[key];
-              if (Object.keys(order).length) next[fleetId] = order;
-              else delete next[fleetId];
-              configSet(spec.targets, next);
-            };
-            targets.append(choice);
-            directions[key] = choice;
-          }
-          const temporary = el('p', 'dim config-fleet-temporary');
-          section.append(el('span', '', fleetName), select, targets, temporary);
-          control.append(section);
-          opts.set(fleetId, { select, directions, targets, temporary });
+          const label = el('label', 'config-fleet-choice');
+          label.append(el('span', '', fleetName), select);
+          opts.set(fleetId, { select });
+          control.append(label);
         }
       }
-      for (const [fleetId, { select, directions, targets, temporary, paint }] of opts) {
+      for (const [fleetId, { select, paint }] of opts) {
         const choice = configGet(spec.key)?.[fleetId] ?? 'inherit';
-        if (paint) {
-          paint(choice);
-          continue;
-        }
-        select.value = choice;
-        if (!directions) continue;
-        const assignment = configEditor.data.cityWarAssignment, order = assignment?.fleets?.[fleetId];
-        targets.hidden = select.value === 'inherit';
-        for (const [key, choice] of Object.entries(directions)) {
-          choice.hidden = choice.disabled = select.value !== key;
-          const stored = configGet(spec.targets)?.[fleetId]?.[key];
-          const [group, targetField] = spec.targets.split('.');
-          const previous = configEditor.baseline?.[group]?.[targetField]?.[fleetId]?.[key];
-          const value = order?.direction === key && assignment.scenarioId && stored === previous
-            ? assignment.scenarioId + ':' + order.cityId : stored ?? '';
-          if (value && !Array.from(choice.options).some(option => option.value === value))
-            choice.add(new Option(value + '（未同步）', value));
-          choice.value = value;
-          choice.title = choice.selectedOptions[0]?.text ?? '';
-        }
-        temporary.hidden = !order;
-        temporary.textContent = order ? '本场临时 · ' + cityWarAssignmentText(order) : '';
+        if (paint) paint(choice);
+        else select.value = choice;
       }
     };
     refresh(); box.append(control);
@@ -2801,7 +2866,9 @@ function configErrors(error, scope) {
   else configMessage(error.message, 'error');
   let first;
   for (const [key, text] of Object.entries(configEditor.errors)) {
-    const lookup = key === 'factory.speedUpSources' ? 'factory.demandPriority' : key === 'cityWar.fleetTargets' ? 'cityWar.fleetRoles' : key;
+    const lookup = key === 'factory.speedUpSources' ? 'factory.demandPriority'
+      : ['cityWar.fleetTargets','cityWar.fleetFollow'].includes(key) || key === 'cityWar.followPlayerId' && configCityWarAllyInFleet()
+        ? 'cityWar.fleetModes' : key;
     let widget = configEditor.widgets.get(lookup);
     if (!widget && !first && !scope && configVisible()) {
       const field = configEditor.fields.get(lookup);
@@ -2829,6 +2896,100 @@ function configFleetCityOptions() {
     groups.get(scene).append(new Option(city.label, city.value));
   }
   return select;
+}
+
+function configCityWarModePicker(id) {
+  const control = el('div','config-fleet-choices');
+  control.id = id; control.tabIndex = -1;
+  const rows = new Map();
+  let fleetIds = '';
+  function refresh() {
+    const war = configEditor.draft.cityWar, ids = war.fleetIds ?? [];
+    const idsKey = JSON.stringify(ids);
+    if (idsKey !== fleetIds) {
+      fleetIds = idsKey;
+      clear(control); rows.clear();
+      if (!ids.length) control.append(el('p','config-help','请先选择参与舰队。'));
+      for (const fleetId of ids) {
+        const fleetName = configEditor.data.catalog.expeditionFleets?.find(row => row.value === fleetId)?.label ?? fleetId;
+        const row = el('div','config-fleet-plan config-war-role-row');
+        const mode = el('select','config-select');
+        const placeholder = new Option('请选择逐队模式','');
+        placeholder.hidden = placeholder.disabled = true;
+        mode.append(placeholder,new Option('沿用全局','inherit'),...configCityWarModes
+          .map(([value,label]) => new Option(label,value)));
+        mode.setAttribute('aria-label',fleetName+'城战模式');
+        mode.onchange = () => {
+          if (mode.value) configSet('cityWar.fleetModes',{...configGet('cityWar.fleetModes'),[fleetId]:mode.value});
+        };
+        const recordMode = value => {
+          if (configCityWarFleetSetting(configEditor.draft.cityWar, fleetId) === 'legacy')
+            configSet('cityWar.fleetModes',{...configGet('cityWar.fleetModes'),[fleetId]:value});
+        };
+        const options = el('div','config-fleet-city-targets');
+        const city = configFleetCityOptions();
+        city.onchange = () => {
+          const direction = mode.value;
+          if (direction !== 'attack' && direction !== 'defence') return;
+          const targets = {...configGet('cityWar.fleetTargets')}, target = {...targets[fleetId]};
+          if (city.value) target[direction] = city.value;
+          else delete target[direction];
+          if (Object.keys(target).length) targets[fleetId] = target;
+          else delete targets[fleetId];
+          configSet('cityWar.fleetTargets',targets);
+          recordMode(direction);
+        };
+        const following = el('div','config-war-follow-targets');
+        let paintAlly;
+        const ally = configPlayerPicker({key:'cityWar.followPlayerId',label:fleetName+'跟随盟友',single:true},
+          id + '-ally-' + fleetId, paint => { paintAlly = paint; });
+        const follow = el('select','config-select');
+        follow.append(new Option('盟友同号舰队','same'),
+          ...configCityWarFollowFleets().map(([value,label]) => new Option(label,value)));
+        follow.setAttribute('aria-label',fleetName+'盟友舰队');
+        follow.onchange = () => {
+          configSet('cityWar.fleetFollow',{...configGet('cityWar.fleetFollow'),[fleetId]:follow.value});
+          recordMode('follow');
+        };
+        const temporary = el('p','dim config-fleet-temporary');
+        const allyField = el('div'), fleetField = el('label');
+        allyField.append(el('span','config-help','跟随盟友（各队共用）'), ally);
+        fleetField.append(el('span','config-help','盟友舰队'), follow);
+        following.append(allyField, fleetField);
+        options.append(city);
+        row.append(el('span','',fleetName),mode,options,following,temporary); control.append(row);
+        rows.set(fleetId,{fleetName,mode,options,city,following,follow,paintAlly,temporary});
+      }
+    }
+    for (const [fleetId, row] of rows) {
+      const setting = configCityWarFleetSelection(war,fleetId);
+      row.mode.value = setting;
+      const hasCity = setting === 'attack' || setting === 'defence';
+      row.city.hidden = row.city.disabled = !hasCity;
+      row.options.hidden = !hasCity;
+      row.following.hidden = row.follow.disabled = setting !== 'follow';
+      if (hasCity) {
+        const value = war.fleetTargets?.[fleetId]?.[setting] ?? '';
+        row.city.setAttribute('aria-label',row.fleetName + (setting === 'attack' ? '进攻城市' : '防守城市'));
+        if (value && !Array.from(row.city.options).some(option => option.value === value))
+          row.city.add(new Option(value + '（未同步）',value));
+        row.city.value = value;
+        row.city.title = row.city.selectedOptions[0]?.text ?? '';
+      } else if (setting === 'follow') {
+        const value = war.fleetFollow?.[fleetId];
+        row.follow.value = /^[1-9]\d{0,8}远征船$/.test(value) ? value : 'same';
+        row.paintAlly();
+      }
+      const order = configEditor.data.cityWarAssignment?.fleets?.[fleetId];
+      row.temporary.hidden = !order;
+      row.temporary.textContent = order ? '本场临时 · ' + cityWarAssignmentText(order) : '';
+    }
+  }
+  configEditor.playerWidgets.push(() => {
+    for (const row of rows.values()) if (!row.following.hidden) row.paintAlly();
+  });
+  refresh();
+  return {control,refresh};
 }
 
 function configRevealField(widget) {
@@ -2905,7 +3066,7 @@ function configPlayerPowerLabel(power) {
   return count === null ? '战力待同步' : '战力 ' + count.toLocaleString('zh-CN');
 }
 
-function configPlayerPicker(spec, id) {
+function configPlayerPicker(spec, id, register = paint => configEditor.playerWidgets.push(paint)) {
   const root = el('div', 'config-player-picker'); root.id = id; root.tabIndex = -1; root.setAttribute('role', 'group'); root.setAttribute('aria-label', spec.label);
   const world = spec.worldPlayers === true, labelKind = world ? '玩家' : '盟友';
   const prefix = world ? 'worldPlayer' : 'player';
@@ -3007,7 +3168,7 @@ function configPlayerPicker(spec, id) {
   if(world)panel.append(nextRank);
   if (!spec.single) panel.append(manual, manualError);
   details.append(panel); root.append(selected, details);
-  configEditor.playerWidgets.push(paint); paint(); return root;
+  register(paint); paint(); return root;
 }
 
 function configFleetMineText(options, choice) {
@@ -4249,12 +4410,22 @@ async function configPreview() {
       if(data.moduleActivities)root.append(data.moduleActivities.length?table(['活动','状态','进度'],data.moduleActivities.map(r=>[r.name,r.status,r.progress])):el('p','dim','尚无对应活动数据'));
       if(data.fields.length)root.append(table(['参数','草稿值'],data.fields.map(f=>{
         const value=configGet(f.key);
+        const allies = configEditor.playerData;
+        const fleetOptions = f.kind === 'fleetChoices' && (typeof f.options === 'function' ? f.options() : f.options);
         const text = ['dailies.arenaMode','dailies.arenaTarget'].includes(f.key) ? f.options.find(([id]) => id === value)?.[1]
           : f.key === 'expedition.raidId' ? f.options().find(([id]) => id === String(value))?.[1]
+          : ['cityWar.mode','cityWar.followDefault'].includes(f.key) ? f.options().find(([id]) => id === (f.getChoiceValue?.() ?? value))?.[1]
+          : f.key === 'cityWar.followPlayerId' ? (value ? [...(allies?.members ?? []), ...(allies?.selectedLabels ?? [])]
+            .find(row => row.id === value)?.name ?? '盟友昵称待同步' : '未选')
+          : f.kind === 'cityWarModes' ? configGet('cityWar.fleetIds').map(id => {
+            const setting = configCityWarFleetSelection(configEditor.draft.cityWar,id);
+            return id + '：' + (setting === 'inherit' ? '沿用全局'
+              : configCityWarModes.find(([mode]) => mode === setting)?.[1] ?? '请选择逐队模式');
+          }).join('、') || '未选择舰队'
           : f.kind === 'fleetChoices' && f.multiple ? configGet(f.fleets).map(id =>
-            id + '：' + configFleetMineText(f.options, value?.[id] ?? 'inherit')).join('、') || '未选择舰队'
+            id + '：' + configFleetMineText(fleetOptions, value?.[id] ?? 'inherit')).join('、') || '未选择舰队'
           : f.kind === 'fleetChoices' ? Object.entries(value ?? {}).filter(([id]) => configGet(f.fleets).includes(id))
-          .map(([id, choice]) => id + '：' + (f.options.find(([option]) => option === choice)?.[1] || choice)).join('、') || '沿用全局' : null;
+          .map(([id, choice]) => id + '：' + (fleetOptions.find(([option]) => option === choice)?.[1] || choice)).join('、') || '沿用全局' : null;
         return [f.label,text??(typeof value==='boolean'?(value?'开':'关'):Array.isArray(value)?value.map(v=>typeof v==='object'?JSON.stringify(v):String(v)).join('、')||'未选':String(value??'未配置'))];
       })));
       const runtimeRows=data.trialSweeps?data.groupRows.filter(c=>!['schedule.trialSweep','trials.ads','trials.paid'].includes(c.key)):data.groupRows;
@@ -4339,10 +4510,12 @@ async function configPreview() {
         : nativeCount > 0 ? '每队今日原生委任达到 ' + nativeCount + ' 次后接续' : '满足城战条件即接续（等待 0 次原生委任）';
       root.append(el('p', 'config-help', waitPolicy + ' · 汽油 ' + (state.fuel ?? '未确认') + '。' +
         (state.startTime && state.endTime ? '服务器城战时段：' + new Date(state.startTime * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' 至 ' + new Date(state.endTime * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '尚未取得有效城战时段。')));
-      if (state.fleets?.length) root.append(table(['舰队 / 职责', '实际状态', '游戏内原生委任', '接续条件'], state.fleets.map(f => {
+      if (state.fleets?.length) root.append(table(['舰队 / 执行方式', '实际状态', '游戏内原生委任', '出战条件'], state.fleets.map(f => {
         const nativeState = f.nativeOn === true ? '已开启' : f.nativeOn === false ? '已关闭' : '开关未同步';
         const count = f.used == null ? '今日次数未同步' : '今日 ' + f.used + (f.limit == null ? '' : '/' + f.limit) + ' 次';
-        return [f.name + ' · ' + (({ attack: '仅进攻', defence: '仅防守' })[f.role] ?? '沿用全局'), f.state,
+        const policy = f.followFleetId ? '跟随盟友 ' + f.followFleetId.replace(/远征船$/, '') + ' 队'
+          : ({ attack: '仅进攻', defence: '仅防守' })[f.role] ?? '沿用全局';
+        return [f.name + ' · ' + policy, f.state,
           nativeState + ' · ' + count, f.reason || '满足舰队条件'];
       })));
       if (state.targets?.length) root.append(table(['已宣战目标', '本盟队况', '单队汽油', '目标标记'], state.targets.map(t => [t.name,

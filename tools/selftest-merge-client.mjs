@@ -54,4 +54,90 @@ await test('角色归属失效后拦截下一包，已发请求正常接收回�
   assert.deepEqual(await original,{ok:true});
  } finally { f.client.stop(); }
 });
+await test('门外读取和发送排队超时，放行后也不会迟到发送', async () => {
+  const f = fixture(), entered = deferred(), release = deferred();
+  try {
+    const hold = f.client.interleaveRead(async () => { entered.resolve(); await release.promise; });
+    await entered.promise;
+    const request = f.client.request('WaitingReadRequest', {}, 'WaitingReadResponse', 20);
+    const watch = f.client.sendWatch('WaitingWriteRequest', {}, { window:15, deadline:Date.now() + 40 });
+    await Promise.all([request, watch].map(pending => assert.rejects(pending, {
+      code:'REQUEST_PRE_SEND_TIMEOUT', notSent:true,
+    })));
+    assert.ok(f.client.readGate);
+    assert.equal(f.sent.length, 0);
+    release.resolve();
+    await hold;
+    await turn();
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.client.connected, true);
+  } finally { release.resolve(); f.client.stop(); }
+});
+await test('串行协议队列超时不放行后续请求越过在途回包', async () => {
+  const f = fixture(), expired = deferred();
+  try {
+    const hold = f.client.interleaveRead(async () => {
+      const first = f.client.request('FirstRequest', {}, 'FirstResponse', 1000);
+      const queued = f.client.request('ExpiredRequest', {}, 'ExpiredResponse', 1000, { deadline:Date.now() + 20 });
+      const last = f.client.request('LastRequest', {}, 'LastResponse', 1000);
+      await assert.rejects(queued, { code:'REQUEST_PRE_SEND_TIMEOUT', notSent:true });
+      expired.resolve();
+      await first;
+      return last;
+    });
+    await expired.promise;
+    assert.deepEqual(f.sent.map(row => row.name), ['FirstRequest']);
+    f.reply('FirstResponse');
+    await turn();
+    assert.deepEqual(f.sent.map(row => row.name), ['FirstRequest','LastRequest']);
+    f.reply('LastResponse', { ok:true });
+    assert.deepEqual(await hold, { ok:true });
+  } finally { f.client.stop(); }
+});
+await test('安全读取从入队计时，超时的后续读不回收正在使用的门', async () => {
+  const f = fixture(), entered = deferred(), release = deferred();
+  try {
+    const first = f.client.interleaveRead(async () => { entered.resolve(); await release.promise; });
+    await entered.promise;
+    let launched = false;
+    await assert.rejects(f.client.interleaveRead(() => { launched = true; }, { acquireTimeout:20 }), {
+      code:'READ_ACQUIRE_TIMEOUT', notSent:true,
+    });
+    assert.ok(f.client.readGate);
+    release.resolve();
+    await first;
+    await turn();
+    assert.equal(launched, false);
+    assert.equal(f.client.readGate, null);
+  } finally { release.resolve(); f.client.stop(); }
+});
+await test('已发复核到期标为已发送并隔离旧连接，避免迟到同名回包串单', async () => {
+  const f = fixture();
+  try {
+    const reply = f.client.request('ReadRequest', {}, 'ReadResponse', 1000, { deadline:Date.now() + 25 });
+    assert.deepEqual(f.sent.map(row => row.name), ['ReadRequest']);
+    await assert.rejects(reply, { code:'REQUEST_RESPONSE_TIMEOUT', sent:true });
+    assert.equal(f.closed.length, 1);
+    assert.equal(f.client.connected, false);
+    assert.equal(f.client.pending.length, 0);
+  } finally { f.client.stop(); }
+});
+await test('剩余预算不够完整观察时不发送，最终写入门也检查截止时间', async () => {
+  const f = fixture(), actualNow = Date.now;
+  let time = actualNow();
+  Date.now = () => time;
+  try {
+    await assert.rejects(f.client.sendWatch('WatchRequest', {}, { window:50, deadline:time + 20 }), {
+      code:'REQUEST_PRE_SEND_TIMEOUT', notSent:true,
+    });
+    const deadline = time + 50;
+    f.client.on('frame', () => { time = deadline; });
+    await assert.rejects(f.client.request('ReadRequest', {}, 'ReadResponse', 1000, { deadline }), {
+      code:'REQUEST_PRE_SEND_TIMEOUT', notSent:true,
+    });
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.client.pending.length, 0);
+    assert.equal(f.client.watchers.length, 0);
+  } finally { Date.now = actualNow; f.client.stop(); }
+});
 console.log('PASS merge client: '+passed+' cases');

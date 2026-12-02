@@ -6,7 +6,7 @@ import { hasReward } from './activity-actions.mjs';
 import { rewardData } from './missing-rewards.mjs';
 import { beijingDay } from './automation-settings.mjs';
 import { giftCodeCatalog } from './gift-code-catalog.mjs';
-import { readLedgerJson, writeLedgerJson } from './business-ledger-store.mjs';
+import { readLedgerJson, scopedBusinessFile, writeLedgerJson } from './business-ledger-store.mjs';
 
 const messages = {
   GIFT_CODE_EXPIRED:'礼包码已过期', GIFT_CODE_INVALID:'礼包码无效',
@@ -34,7 +34,7 @@ export function parseCodes(input) {
   if(!codes.length||codes.length>100||codes.some(c=>c.length>128))throw Error('每批1至100个不同的礼包码，每个最多128个字符');
   return codes;
 }
-const fileFor = id => path.join(DATA_DIR, 'gift-codes-' + encodeURIComponent(id) + '.json');
+const fileFor = id => scopedBusinessFile(path.join(DATA_DIR, 'gift-codes-' + encodeURIComponent(id) + '.json'),{account:id});
 function store(id, rows) {
   writeLedgerJson(fileFor(id), rows);
 }

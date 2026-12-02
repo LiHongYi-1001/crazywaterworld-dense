@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { dataDirectory } from './automation-settings.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
-import { writeLedgerJson, readLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
+import { writeLedgerJson, readLedgerJson, scopedBusinessFile, withLedgerLock } from './business-ledger-store.mjs';
 
 export function updateSelectedPlayerLabels(account,player,settings,data) {
   const world=exactAutomationId(player.worldId),role=exactAutomationId(player.playerId);
   const selected=new Set([
-    ...(settings?.treasure?.avoidPlayerIds??[]),...(settings?.treasure?.followPlayerIds??[]),
+    ...(settings?.treasure?.avoidPlayerIds??[]),...(settings?.treasure?.followPlayerIds??[]),settings?.cityWar?.followPlayerId,
     ...(settings?.chipMine?.attackPlayerIds??[]),...(settings?.chipMine?.chasePlayerIds??[]),
     ...(settings?.chipMine?.protectedPlayerIds??[]),settings?.guildMutualOnce?.memberId,
     ...(settings?.guildMutual?.memberIds??[]),...(settings?.guildMutual?.blockedMemberIds??[]),
@@ -15,7 +15,7 @@ export function updateSelectedPlayerLabels(account,player,settings,data) {
   data.selectedLabels=[];
   if(!world||!role||!selected.size)return data;
   const key=createHash('sha256').update(JSON.stringify([account,world,role])).digest('hex');
-  const file=path.join(dataDirectory(),'selected-player-labels',key+'.json');
+  const file=scopedBusinessFile(path.join(dataDirectory(),'selected-player-labels',key+'.json'),{account});
   return withLedgerLock(file,()=>{
     const previous=readLedgerJson(file,{}), next={}, seen=new Set();
     for(const row of data.members) {

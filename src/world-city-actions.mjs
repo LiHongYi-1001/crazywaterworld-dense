@@ -1,5 +1,6 @@
 import { exactAutomationId } from './automation-policy.mjs';
 import { readCityWar } from './city-war.mjs';
+import { CITY_WAR_CHECK_MS, CITY_WAR_CONFIRM_MS, cityWarDeadlineError, cityWarReadTimeout } from './city-war-budget.mjs';
 import { cityWarFleetAssignments, cityWarSettingsForWindow } from './city-war-assignment.mjs';
 import { dispatchReservationReason, fleetRecordReason } from './fleet-availability.mjs';
 import { settleFleetSnapshot } from './fleet-settlement.mjs';
@@ -11,13 +12,14 @@ const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min;
 const clock = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
 const fleetNumber = id => /^([1-9]\d*)远征船$/.exec(id ?? '')?.[1];
 const actor = player => [player.worldId, player.playerId, player.guildId, player.scenarioId || 1].map(exactAutomationId).join(':');
-const read = (client, name, body = {}) => client.request(name + 'Request', body, name + 'Response', 8000);
+const read = async (client, name, body, deadline) => client.request(name + 'Request', body, name + 'Response',
+  cityWarReadTimeout(deadline), { deadline });
 const declarationWindow = state => [state.worldId, state.guildId, state.startTime].join(':');
 const declarationJournal = (client,state,cityId) => sceneVerification(client,'declareWar',declarationWindow(state)+':'+cityId,'手动');
 const ownDeclaration = (state, { cityId, attackGuildIdx, defenceGuildIdx }) =>
   cityId === state.mapCity.id && attackGuildIdx === state.guildIdx && defenceGuildIdx === state.mapCity.owner;
 
-async function declarationReason(client, protocol, config, state) {
+async function declarationReason(client, protocol, config, state, deadline) {
   const city = state.mapCity, guild = state.guildIdx;
   if (city.owner === guild) return '本盟已占有此城';
   if (city.capital) return '主城不能宣战';
@@ -41,7 +43,7 @@ async function declarationReason(client, protocol, config, state) {
   if (city.blackWater.includes(city.id)) return '黑潮中的城市不能宣战';
   if (!city.neighbors.some(row => row.guildIdx === guild && !city.blackWater.includes(row.id))) return '需要相邻且未受黑潮影响的本盟城市';
   try {
-    const { stage } = await read(client, 'SeasonTaskStage');
+    const { stage } = await read(client, 'SeasonTaskStage', {}, deadline);
     if (!integer(stage) || !integer(city.level, 1)) return '赛季城市等级未同步';
     if (stage > 0) {
       const stages = config.tables?.[state.scenarioId + '_SeasonTaskCfg']?.data ?? [];
@@ -51,12 +53,12 @@ async function declarationReason(client, protocol, config, state) {
     }
     const firstFortSeason = config.tables?.FortSeasonUnlockCfg?.data?.[0]?.season;
     if (integer(firstFortSeason, 1) && city.season >= firstFortSeason) {
-      const { fort } = await read(client, 'CityFortInfo', { cityId: city.id });
+      const { fort } = await read(client, 'CityFortInfo', { cityId: city.id }, deadline);
       if (fort && fort.cityId !== city.id) return '该城工事信息未同步';
       if (fort?.type === '干扰器' && fort.state === protocol.FortState?.FORT_ACTIVE) return '该城的干扰器正在生效';
     }
-  } catch {
-    return '赛季开放或城市工事状态未同步';
+  } catch (error) {
+    return cityWarDeadlineError(error) ? '宣战条件核对超时，请重新检查' : '赛季开放或城市工事状态未同步';
   }
   return '';
 }
@@ -105,11 +107,14 @@ function cityWarFleetChoices(state, assignments) {
   });
 }
 
-export async function worldCityCommands(client, protocol, config, state, settings, ledger, { checkDeclare = true, onlyAssignment = false } = {}) {
-  const commands = Object.fromEntries(Object.keys(cityActionNames).map(action => [action, { reason: state.reason || '城市归属未同步' }]));
+export async function worldCityCommands(client, protocol, config, state, settings, ledger, {
+  checkDeclare = true, onlyAssignment = false, deadline = Date.now() + CITY_WAR_CHECK_MS,
+} = {}) {
+  const reason = state.reason || (state.timedOut ? '城战复核超时，请重新检查' : '城市归属未同步');
+  const commands = Object.fromEntries(Object.keys(cityActionNames).map(action => [action, { reason }]));
   const city = state.mapCity;
   const view = { city: null, commands, fleets: [] };
-  if (!city) return view;
+  if (!city || state.timedOut) return view;
   view.city = { id: city.id, name: city.name,
     key: [state.worldId, state.playerId, state.guildId, state.scenarioId, city.id, city.owner].join(':') };
   if (city.merging) return view;
@@ -125,7 +130,7 @@ export async function worldCityCommands(client, protocol, config, state, setting
     : !city.declarations.some(row => ownDeclaration(state, row)) ? '本盟尚未对该城有效宣战' : warReason };
   if (onlyAssignment) return view;
   commands.move.reason = own ? '' : '只能派遣至本盟已占有的城市';
-  if (checkDeclare) commands.declare.reason = await declarationReason(client, protocol, config, state);
+  if (checkDeclare) commands.declare.reason = await declarationReason(client, protocol, config, state, deadline);
   view.fleets = availableFleets(client, state, settings, ledger);
   const move = commands.move;
   move.petrolPerFleet = 0;
@@ -135,7 +140,9 @@ export async function worldCityCommands(client, protocol, config, state, setting
   return view;
 }
 
-export async function runWorldCityAction(client, protocol, config, player, settings, ledger, payload, { enabled, mapLoader } = {}) {
+export async function runWorldCityAction(client, protocol, config, player, settings, ledger, payload, {
+  enabled, mapLoader, deadline = Date.now() + CITY_WAR_CHECK_MS,
+} = {}) {
   const { cityId, cityKey, action, fleetIds = [], maxPetrol, warStartTime } = payload;
   const assignment = action === 'attack' || action === 'defence';
   if (!integer(cityId, 1) || cityId > 2147483647 || typeof cityKey !== 'string' || !Object.hasOwn(cityActionNames, action)
@@ -154,12 +161,16 @@ export async function runWorldCityAction(client, protocol, config, player, setti
   };
   client.on?.('message', onMessage);
   try {
-    const state = await readCityWar(client, protocol, config, player, settings.cityWar, { cityId, mapLoader, assignmentOnly: assignment });
+    const state = await readCityWar(client, protocol, config, player, settings.cityWar, { cityId, mapLoader, deadline, assignmentOnly: assignment });
+    if (state.timedOut) throw Error(state.reason || '城战复核超时，请重新检查');
     if (!current() || changed) throw new Error('城市或舰队状态已变化，请刷新后重选');
-    const fleetSnapshot = { worldId: state.worldId, playerId: state.playerId, fleets: state.fleets, now: state.now,
+    const fleetSnapshot = { worldId: state.worldId, playerId: state.playerId, guildId: state.guildId, scenarioId: state.scenarioId,
+      fleets: state.fleets, now: state.now,
       kinds: ['cityMove', 'cityDispatch', 'cityRepair', 'treasureRepair'] };
     if (!assignment) settleFleetSnapshot(ledger, fleetSnapshot);
-    const view = await worldCityCommands(client, protocol, config, state, settings, ledger, { checkDeclare: action === 'declare', onlyAssignment: assignment });
+    const view = await worldCityCommands(client, protocol, config, state, settings, ledger,
+      { checkDeclare: action === 'declare', onlyAssignment: assignment, deadline });
+    cityWarReadTimeout(deadline);
     if (view.city?.key !== cityKey) throw new Error('城市归属或场景已变化，请刷新后重选');
     const command = view.commands[action];
     if (command.reason) throw new Error(command.reason);
@@ -174,14 +185,15 @@ export async function runWorldCityAction(client, protocol, config, player, setti
           startTime: state.startTime, endTime: state.endTime,
           expiresAt: Math.ceil(state.endTime * 1000 - (client.serverClockOffsetMs || 0)) } };
     }
-    const beforeSend = () => current() && !changed;
+    const beforeSend = () => current() && !changed && Date.now() < deadline;
+    const confirmBy = () => Math.min(deadline, Date.now() + CITY_WAR_CONFIRM_MS);
     const label = cityActionNames[action] + ' ' + view.city.name;
     if (action === 'declare') {
       const request = 'DeclareWarRequest';
       const journal = declarationJournal(client,state,cityId);
       const ticket = await journal?.prepare({request,label,cityId,target:view.city.name,warStart:state.startTime,guildId:state.guildId});
       try {
-        await client.sendWatch(request, { cityId }, { window: 600, beforeSend });
+        await client.sendWatch(request, { cityId }, { window: 600, beforeSend, deadline });
         await journal?.transition(ticket,'sent');
       } catch (error) {
         if (conclusivelyUnsent(error,request)) {
@@ -189,7 +201,7 @@ export async function runWorldCityAction(client, protocol, config, player, setti
           throw error;
         }
       }
-      const reply = current() ? await read(client, 'WarDeclaration').catch(() => null) : null;
+      const reply = current() ? await read(client, 'WarDeclaration', {}, confirmBy()).catch(() => null) : null;
       if (current() && reply?.declarations?.some(row => ownDeclaration(state, row))) {
         await journal?.transition(ticket,'confirmed',{source:'本盟宣战列表回读'});
         return { status:'confirmed', label:label+'已确认' };
@@ -222,14 +234,14 @@ export async function runWorldCityAction(client, protocol, config, player, setti
       throw error;
     }
     try {
-      await client.sendWatch(request, body, { window: 600, beforeSend });
+      await client.sendWatch(request, body, { window: 600, beforeSend, deadline });
     } catch (error) {
       if (error.notSent || error.prompt && error.request === request) {
         for (const ticket of tickets.values()) ledger.cancel(ticket);
         throw error;
       }
     }
-    const own = current() ? await read(client, 'MyFleets').catch(() => null) : null;
+    const own = current() ? await read(client, 'MyFleets', {}, confirmBy()).catch(() => null) : null;
     if (current() && Array.isArray(own?.fleets)) settleFleetSnapshot(ledger, { ...fleetSnapshot, fleets: own.fleets, now: clock(client) });
     const keys = ledger.keyRecords();
     const confirmed = [...tickets.keys()].filter(key => !keys[key] || keys[key].confirmed).length;

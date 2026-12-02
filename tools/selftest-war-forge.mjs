@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { warForgeFixture, warForgeSettings } from './fixtures/war-forge.mjs';
 import { defaultSettings, validateSettings, importAutomationSettings, createUsageLedger, saveAutomationSettings, loadAutomationSettings, nativeTaskValues } from '../src/automation-settings.mjs';
-import { cityPetrolCost, readCityWar, planCityWar, runCityWar, cityWarReservedFleets } from '../src/city-war.mjs';
+import { cityPetrolCost, readCityWar, planCityWar, runCityWar, cityWarEnabled, cityWarReservedFleets } from '../src/city-war.mjs';
 import { readEquipmentForge, planEquipmentForge, runEquipmentForge, syncForgeAfterHandoff, manualForgeOptions, executeManualForge } from '../src/equipment-forge.mjs';
 import { readTreasureLoot, planTreasureLoot, runTreasureLoot } from '../src/treasure-loot.mjs';
 import { runLoop } from '../src/loop.mjs';
@@ -779,7 +779,8 @@ await check('默认关闭、旧设置和版本1导入兼容且不写旧文件', 
   assert.deepEqual(loaded.settings.treasure, original.treasure); assert.deepEqual(fs.readFileSync(file), before);
   const imported = importAutomationSettings({ format: 'crazywaterword-automation', version: 1, settings: original });
   assert.equal(imported.cityWar.enabled, false); assert.equal(imported.forge.enabled, false);
-  const bad = warForgeSettings(); bad.cityWar.fleetIds = []; assert.throws(() => validateSettings(bad), /舰队/);
+  const stopped = warForgeSettings(); stopped.cityWar.fleetIds = [];
+  assert.equal(cityWarEnabled(validateSettings(stopped)), false);
   const badForge = warForgeSettings(); badForge.forge.recipeIds = []; assert.throws(() => validateSettings(badForge), /配方/);
   badForge.forge.recipeIds = ['1001']; badForge.forge.dailyLimit = 0; assert.throws(() => validateSettings(badForge), /1–1000/);
 });
@@ -994,7 +995,11 @@ await check('城战未知结果跨重建与换日保留预算和舰队锁定', a
   now+=3000;u=createUsageLedger('a',{file,now:()=>now});await warRun(f,s,u);
   assert.equal(f.client.writes.length,1);assert.equal(u.pendingCounters().cityWarPetrol,40);
   assert.equal(u.snapshot().counters.cityWarDispatches??0,0);
-  f.state.fleets[0].state=2;f.state.fleets[0].targetCityId=2;await warRun(f,s,u);assert.equal(u.snapshot().uncertain,0);
+  f.state.fleets[0].state=2;f.state.fleets[0].targetCityId=2;
+  await warRun(f,s,u);assert.equal(u.snapshot().uncertain,1);
+  const sentAt=Object.values(u.keyRecords()).find(record=>record.details?.kind==='cityDispatch').details.sentAt;
+  Object.assign(f.state.fleets[0],{moveStartTs:sentAt,moveEndTs:sentAt+30});
+  await warRun(f,s,u);assert.equal(u.snapshot().uncertain,0);
 });
 await check('城战明确拒绝释放预约，暂停或目标变化时不发送', async () => {
   const f=warForgeFixture(),s=warForgeSettings(),u=ledger();s.cityWar.fleetIds=['1远征船'];f.reject=true;

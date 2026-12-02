@@ -144,9 +144,11 @@ function eventView(row) {
 
 const eventColumns = 'v.seq,o.account,o.id,o.kind,o.world,o.player,o.status,o.closed_at,o.payload,v.phase,v.at,v.evidence';
 
-export function verificationHistoryRows(db, after, limit) {
+export function verificationHistoryRows(db, after, limit, account) {
+  const accountFilter = account === undefined ? '' : ' AND o.account=?';
   return db.prepare(`SELECT ${eventColumns}
-    FROM verification_event v JOIN verification_operation o ON o.id=v.operation WHERE v.seq>? ORDER BY v.seq LIMIT ?`).all(after,limit)
+    FROM verification_event v JOIN verification_operation o ON o.id=v.operation WHERE v.seq>?${accountFilter} ORDER BY v.seq LIMIT ?`)
+    .all(after,...(account === undefined ? [] : [account]),limit)
     .map(eventView);
 }
 
@@ -158,16 +160,30 @@ export function recentVerificationRows(db,account,{limit,now}) {
     ORDER BY o.updated_at DESC,v.seq DESC`).all(account,historyCutoff(now),limit).map(eventView);
 }
 
-export function trimVerification(db,{ now, through, limit = 200 }) {
-  const cutoff = historyCutoff(now);
-  const eligible = `SELECT o.id FROM verification_operation o
-    WHERE o.closed_at<=? AND NOT EXISTS (SELECT 1 FROM verification_event e WHERE e.operation=o.id AND e.seq>?)
-    ORDER BY o.closed_at LIMIT ?`;
-  const expiredGuards = 'SELECT rowid FROM verification_dedup WHERE until_at<=? ORDER BY until_at LIMIT ?';
-  if (!db.prepare(eligible).get(cutoff,through,1) && !db.prepare(expiredGuards).get(now,1)) return 0;
+function trimQueries(account) {
+  return {
+    eligible:`SELECT o.id FROM verification_operation o
+      WHERE ${account === undefined ? '' : 'o.account=? AND '}o.closed_at<=?
+      AND NOT EXISTS (SELECT 1 FROM verification_event e WHERE e.operation=o.id AND e.seq>?)
+      ORDER BY o.closed_at LIMIT ?`,
+    expiredGuards:`SELECT rowid FROM verification_dedup WHERE ${account === undefined ? '' : 'account=? AND '}
+      until_at<=? ORDER BY until_at LIMIT ?`,
+    args:account === undefined ? [] : [account],
+  };
+}
+
+export function verificationTrimReady(db,{ now, through, account }) {
+  if (!hasVerificationTable(db)) return false;
+  const { eligible, expiredGuards, args } = trimQueries(account);
+  return Boolean(db.prepare(eligible).get(...args,historyCutoff(now),through,1) || db.prepare(expiredGuards).get(...args,now,1));
+}
+
+export function trimVerification(db,{ now, through, account, limit = 200 }) {
+  if (!verificationTrimReady(db,{now,through,account})) return 0;
+  const { eligible, expiredGuards, args } = trimQueries(account);
   return usageSQLiteTransaction(db,true,() => {
-    const count = db.prepare(`DELETE FROM verification_operation WHERE id IN (${eligible})`).run(cutoff,through,limit).changes;
-    db.prepare(`DELETE FROM verification_dedup WHERE rowid IN (${expiredGuards})`).run(now,limit);
+    const count = db.prepare(`DELETE FROM verification_operation WHERE id IN (${eligible})`).run(...args,historyCutoff(now),through,limit).changes;
+    db.prepare(`DELETE FROM verification_dedup WHERE rowid IN (${expiredGuards})`).run(...args,now,limit);
     return count;
   });
 }

@@ -1,19 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { accountId, describeAccount, loginIdentity, loginProfiles, profileWorld, readBackupAccounts } from './accounts.mjs';
 import { exactRoleIdentity } from './account-ownership.mjs';
-import { exportAutomationSettings, importAutomationSettings, loadAutomationSettings, settingsFromNative } from './automation-settings.mjs';
+import { exportAutomationSettings, importAutomationSettings, loadAutomationSettings, settingsFile, settingsFromNative } from './automation-settings.mjs';
 import { taskSettings } from './automation.mjs';
 
 export const ACCOUNT_BUNDLE_FORMAT = 'crazywaterword-accounts';
 const portableFields = ['id', 'label', 'url', 'login', 'loginFrameHex', 'source', 'capturedAt', 'addedAt', 'lastSeen', 'roleId'];
 
-export function exportAccountBundle(accounts, activeId, includeSettings) {
+export function exportAccountBundle(accounts, activeId, includeSettings, owner) {
   return {
     format: ACCOUNT_BUNDLE_FORMAT, version: 1, includeSettings, activeId,
     accounts: accounts.map(account => {
       const portable = Object.fromEntries(portableFields.map(field => [field, account[field] ?? null]));
       if (includeSettings) {
-        const saved = loadAutomationSettings(account.id);
+        const saved = loadAutomationSettings(account.id, owner === undefined ? undefined : {file:settingsFile(owner)});
         portable.settings = exportAutomationSettings(saved.revision > 0 ? saved.settings
           : settingsFromNative(taskSettings(account.automation?.tasks), account.automation));
       }
@@ -55,7 +55,7 @@ export function planAccountImport(store, backup, owner, ownership) {
     if (modern && hasSettings) {
       try { settings = importAutomationSettings(raw.settings); }
       catch { throw new Error('备份中的第 ' + (index + 1) + ' 个账号配置无效'); }
-      revision = loadAutomationSettings(id).revision;
+      revision = loadAutomationSettings(id,{file:settingsFile(owner)}).revision;
     }
     const pending = !existing || ownership.isPending(id);
     if (pending) {

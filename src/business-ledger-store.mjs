@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { isMainThread } from 'node:worker_threads';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
-import { connectUsageSQLite, usageSQLiteMetadata, usageSQLiteTransaction } from './usage-ledger-sqlite.mjs';
-import { sqliteWriterRegistered, writeSQLiteSync } from './sqlite-writers.mjs';
+import { connectUsageSQLite, setUsageSQLiteJournal, usageSQLiteMetadata, usageSQLiteTransaction } from './usage-ledger-sqlite.mjs';
+import { registerSQLiteWriter, sqliteWriterRegistered, writeSQLiteSync } from './sqlite-writers.mjs';
+import { tenantDirectory, tenantLayout, tenantOwner, tenantSharedDirectory } from './tenant-data.mjs';
 
 export const merchantLedgerName = 'automation-usage.json.merchant.json';
 export const businessLedgerDatabase = directory => path.resolve(directory, 'business-ledgers.sqlite');
@@ -13,6 +17,7 @@ const historyFolders = new Set(['activity-history', 'gear-first-seen', 'selected
 const isHistoryFile = (folder,name) => (folder === 'gear-first-seen' ? /^[a-f0-9]{32}\.json$/ : /^[a-f0-9]{64}\.json$/).test(name);
 const isAccountFile = name => /^gift-codes-[^/\\\x00-\x1f]+\.json$/.test(name);
 const sessions = new Map();
+const scopedWriters = new Map();
 const writes = new Set();
 const staged = new Map();
 const object = value => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
@@ -47,6 +52,37 @@ function location(file) {
   const nested = historyFolders.has(folder);
   const name = (nested ? folder + '/' : '') + path.basename(absolute);
   return validBusinessLedgerName(name) ? { directory:nested ? path.dirname(parent) : parent, name } : null;
+}
+
+export function scopedBusinessFile(file, { owner, account } = {}) {
+  const loc = location(file);
+  if (!loc || !tenantLayout(loc.directory)) return file;
+  const root = fs.realpathSync(loc.directory);
+  if (loc.name === 'gift-code-library.json') return path.join(tenantSharedDirectory(root), loc.name);
+  const assigned = account === undefined ? owner : tenantOwner(root,account);
+  if (!assigned || owner !== undefined && owner !== assigned) throw Error('业务账本缺少已确认的系统用户归属');
+  return path.join(tenantDirectory(root,assigned), loc.name);
+}
+
+function partitionFor(directory) {
+  const parent = path.dirname(directory), root = path.dirname(parent), key = path.basename(directory);
+  if (path.basename(parent) !== 'system-users') return null;
+  const layout = tenantLayout(root);
+  if (!layout) throw Error('业务分库启用标记缺失');
+  if (!/^(?:shared|[a-f0-9]{64})$/.test(key)) throw Error('业务分库路径无效');
+  for (const entry of [parent,directory]) {
+    const stat = fs.lstatSync(entry,{throwIfNoEntry:false});
+    if (stat && !stat.isDirectory()) throw Error('业务分库路径无效');
+  }
+  const provisioned = key === 'shared' || layout.ownerHashes.includes(key) ? null :
+    path.join(tenantSharedDirectory(root),'business-provisioned',key + '.json');
+  return { root,key,migrationId:layout.migrationId,provisioned,
+    required:provisioned === null || fs.existsSync(provisioned) };
+}
+
+function verifyPartition(state, { key, migrationId }) {
+  if (state.partition?.key !== key || state.partition?.migrationId !== migrationId || state.phase !== 'active')
+    throw Error('业务分库与系统用户归属不一致');
 }
 
 export function initialiseBusinessSQLite(db) {
@@ -119,27 +155,113 @@ export function checkedBusinessState(db) {
   return state;
 }
 
+// Offline staging and the first write by a newly created owner share the
+// same publication path. A partially published file is never used as JSON.
+export function initialiseScopedBusinessLedger(directory, { key, migrationId, documents = {}, journalMode = 'wal' }) {
+  const target = businessLedgerDatabase(directory), marker = businessLedgerMarker(directory);
+  const expected = Object.fromEntries(Object.entries(documents));
+  fs.mkdirSync(directory,{recursive:true,mode:0o700});
+  return withFileLock(target, () => {
+    const pointer = readJson(marker,null);
+    if (fs.existsSync(target)) {
+      const db = connectUsageSQLite(target,{readOnly:true});
+      try {
+        const state = checkedBusinessState(db);
+        verifyPartition(state,{key,migrationId});
+        if (pointer) {
+          if (pointer.version !== 1 || pointer.id !== state.id) throw Error('业务分库启用标记无效');
+          return target;
+        }
+        if (!isDeepStrictEqual(exportBusinessDocuments(db),expected)) throw Error('未启用的业务分库与预期数据不一致');
+        atomicJson(marker,{version:1,id:state.id});
+        return target;
+      } finally { db.close(); }
+    }
+    if (pointer) throw Error('业务分库缺失');
+    const id = randomUUID(), draft = target + '.' + id + '.tmp';
+    try {
+      const db = connectUsageSQLite(draft);
+      try {
+        initialiseBusinessSQLite(db);
+        usageSQLiteTransaction(db,true,()=>{
+          for (const [name,value] of Object.entries(documents)) importBusinessDocument(db,name,value);
+          usageSQLiteMetadata(db,'business-sources',[]);
+          usageSQLiteMetadata(db,'business-migration',{version:1,id,phase:'active',partition:{key,migrationId}});
+        });
+        if (db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok' ||
+            db.prepare('PRAGMA foreign_key_check').get() ||
+            !isDeepStrictEqual(exportBusinessDocuments(db),expected)) throw Error('业务分库写入校验失败');
+        setUsageSQLiteJournal(db,journalMode);
+      } finally { db.close(); }
+      fs.renameSync(draft,target);
+      atomicJson(marker,{version:1,id});
+      return target;
+    } finally {
+      if (fs.existsSync(draft)) fs.unlinkSync(draft);
+    }
+  });
+}
+
 export function closeBusinessLedger(directory) {
   const file = businessLedgerDatabase(directory), session = sessions.get(file);
   if (session) { session.db.close(); sessions.delete(file); }
 }
 
-function route(file) {
+export async function closeScopedBusinessLedgers(directory) {
+  const root = path.resolve(directory);
+  const owned = [...scopedWriters].filter(([, entry]) => entry.root === root);
+  for (const [file] of sessions) {
+    if (path.dirname(path.dirname(path.dirname(file))) === root &&
+        path.basename(path.dirname(path.dirname(file))) === 'system-users') closeBusinessLedger(path.dirname(file));
+  }
+  await Promise.all(owned.map(async ([file, entry]) => {
+    try { await entry.close(); }
+    finally { scopedWriters.delete(file); }
+  }));
+}
+
+function route(file, write = false) {
   const loc = location(file);
   if (!loc) return null;
-  const marker = readJson(businessLedgerMarker(loc.directory), null), source = businessLedgerDatabase(loc.directory);
-  const exists = fs.existsSync(source);
-  if (marker === null && !exists) return null;
+  if (tenantLayout(loc.directory)) throw Error('业务账本请求缺少系统用户范围');
+  const partition = partitionFor(loc.directory), source = businessLedgerDatabase(loc.directory);
+  const markerFile = businessLedgerMarker(loc.directory);
+  if (partition) {
+    const sharedDocument = loc.name === 'gift-code-library.json';
+    if (sharedDocument !== (partition.key === 'shared')) throw Error('业务账本分库路径不匹配');
+    for (const entry of [source,markerFile]) {
+      const stat = fs.lstatSync(entry,{throwIfNoEntry:false});
+      if (stat && !stat.isFile()) throw Error('业务分库文件路径无效');
+    }
+  }
+  let marker = readJson(markerFile,null), exists = fs.existsSync(source);
+  if (partition) {
+    if (!marker && !partition.required && write) {
+      initialiseScopedBusinessLedger(loc.directory,partition);
+      marker = readJson(markerFile,null);
+      exists = fs.existsSync(source);
+    }
+    if (!marker && !exists && !partition.required && !write) return { empty:true };
+    if (marker && exists && write && isMainThread && !sqliteWriterRegistered(source)) {
+      const close = registerSQLiteWriter(source,'business');
+      scopedWriters.set(source,{root:partition.root,close});
+    }
+  }
+  if (marker === null && !exists && !partition) return null;
   if (!marker || marker.version !== 1 || typeof marker.id !== 'string' || !exists) throw Error('业务账本切换待核对，已暂停相关操作');
   const managed = sqliteWriterRegistered(source);
   let session = sessions.get(source);
   if (!session || session.managed !== managed) {
     session?.db.close();
-    session = { db:connectUsageSQLite(source,{ readOnly:managed }), managed };
+    session = { db:connectUsageSQLite(source,{ readOnly:managed || !!partition && isMainThread }), managed };
     sessions.set(source,session);
   }
   const { db } = session;
   const state = checkedBusinessState(db);
+  if (partition) {
+    verifyPartition(state,partition);
+    if (write && partition.provisioned && !partition.required) atomicJson(partition.provisioned,{id:partition.migrationId});
+  }
   if (state.id !== marker.id || state.phase === 'rolling-back') throw Error('业务账本切换待核对，已暂停相关操作');
   return state.phase === 'active' ? { db, name:loc.name, id:marker.id, source, managed } : null;
 }
@@ -159,7 +281,7 @@ const documentText = (db, name) => db.prepare('SELECT payload FROM business_docu
 const stagedKey = ({ source, name }) => source + '\u0000' + name;
 
 export function commitBusinessDocument(file, value, expected) {
-  const storage = route(file);
+  const storage = route(file,true);
   if (!storage) throw Error('业务 SQLite 写入尚未启用');
   return visit(storage, true, (db, name) => {
     if (expected !== undefined && documentText(db,name) !== expected) {
@@ -173,13 +295,14 @@ export function commitBusinessDocument(file, value, expected) {
 export function readLedgerJson(file, fallback) {
   const storage = route(file);
   if (!storage) return readJson(file, fallback);
+  if (storage.empty) return fallback;
   const context = staged.get(stagedKey(storage));
   const payload = context ? context.current : visit(storage,false,documentText);
   return payload === null ? fallback : JSON.parse(payload);
 }
 
 export function writeLedgerJson(file, value) {
-  const storage = route(file);
+  const storage = route(file,true);
   if (!storage) return atomicJson(file, value);
   const context = staged.get(stagedKey(storage));
   if (context) {
@@ -192,7 +315,7 @@ export function writeLedgerJson(file, value) {
 }
 
 export function withLedgerLock(file, work) {
-  const storage = route(file);
+  const storage = route(file,true);
   if (!storage) return withFileLock(file,work);
   if (!storage.managed) return visit(storage,true,work);
   // These callbacks are synchronous document edits. Compare the original
@@ -213,10 +336,12 @@ export function withLedgerLock(file, work) {
 }
 
 export function sqliteMerchantJournal(file) {
-  const storage = route(file);
+  let storage = route(file);
   if (!storage) return null;
   return {
     read(account, event, recent) {
+      if (storage.empty) storage = route(file);
+      if (storage.empty) return event ? null : [];
       return visit(storage, false, db => {
         if (event) {
           const row = db.prepare('SELECT payload FROM merchant_period WHERE account=? AND event=?').get(account,event);
@@ -230,8 +355,11 @@ export function sqliteMerchantJournal(file) {
       });
     },
     save(account, event, journal) {
-      if (storage.managed) return writeSQLiteSync(storage.source,'merchant-period',{file,account,event,journal});
-      visit(storage, true, db => {
+      const writable = route(file,true);
+      if (!writable) throw Error('海商王 SQLite 写入尚未启用');
+      storage = writable;
+      if (writable.managed) return writeSQLiteSync(writable.source,'merchant-period',{file,account,event,journal});
+      visit(writable, true, db => {
         if (!usageSQLiteMetadata(db, 'merchant-header')) usageSQLiteMetadata(db, 'merchant-header', { version:1 });
         putMerchantPeriod(db, account, event, journal);
       });

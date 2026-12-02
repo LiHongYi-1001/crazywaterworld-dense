@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultSettings, validateSettings, importAutomationSettings, loadAutomationSettings, createUsageLedger } from '../src/automation-settings.mjs';
+import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { closeSQLiteUsageStorage, sqliteLedgerPath } from '../src/usage-ledger-sqlite.mjs';
+import { registerSQLiteWriter } from '../src/sqlite-writers.mjs';
 import { readTreasureLoot, planTreasureLoot, runTreasureLoot } from '../src/treasure-loot.mjs';
 import { readCityWar, planCityWar, runCityWar } from '../src/city-war.mjs';
-import { applyCityWarAssignment } from '../src/city-war-assignment.mjs';
+import { applyCityWarAssignment, cityWarSettingsForWindow } from '../src/city-war-assignment.mjs';
 import { treasureCycleFixture, treasureCycleSettings } from './fixtures/treasure-cycle.mjs';
 import { warForgeFixture, warForgeSettings } from './fixtures/war-forge.mjs';
 
@@ -30,17 +33,56 @@ const warFixture = () => {
   return f;
 };
 
+const followAlly = '9007199254744551';
+const configureWarFollow = (settings, values = {}) => Object.assign(settings.cityWar, {
+  followEnabled: true, followPlayerId: followAlly, followDefault: 'same', fleetFollow: {},
+  targetPriority: 'original', ...values,
+});
+const followTrip = (snapshot, fleetId, cityId, direction = 'attack') => ({
+  fleetId, cityId, direction, startedAt: snapshot.now - 3, validUntil: snapshot.now + 120,
+});
+function addAllyFleetsToWorld(fixture, getFleets) {
+  const request = fixture.client.request;
+  fixture.client.request = async (name, ...args) => {
+    const reply = await request(name, ...args);
+    if (name === 'WorldInfoRequest') {
+      const type = fixture.protocol.WorldInfoResponse;
+      reply.fleets.push(...type.decode(type.encode({ fleets: getFleets() }).finish()).fleets);
+    }
+    return reply;
+  };
+}
+
+const allyMarch = (fixture, changes = {}) => ({
+  owner: { playerId: followAlly, guildId: fixture.player.guildId }, buildingId: '1远征船',
+  state: 2, cityId: 1, startCityId: 1, targetCityId: 3,
+  moveStartTs: fixture.state.war.startTime + 20, moveEndTs: fixture.state.war.startTime + 180,
+  ...changes,
+});
+
+function addDefenceCity(f) {
+  f.config.tables['1_CityCfg'].data.push({ id: 4, name: '我盟受攻城', guildIndex: 0 });
+  f.map.cityInfo[4] = { gridIdx: 11 };
+  f.state.cities.push({ id: 4, state: 2, guildIdx: 7 });
+  f.state.war.declarations.push({ cityId: 4, attackGuildIdx: 8, defenceGuildIdx: 7 });
+}
+
 try {
   await check('新增设置、0/100边界、旧值及导入兼容，读取不改旧文件', () => {
     const old = validateSettings(defaultSettings()); delete old.treasure.personalProgressLimit; delete old.cityWar.targetPriority;
+    delete old.cityWar.mode; delete old.cityWar.fleetModes;
     old.treasure.maxProgress = 87; old.cityWar.targetMode = 'selected'; old.cityWar.cityRefs = ['1:3'];
     const file = path.join(directory, 'old.json'); fs.writeFileSync(file, JSON.stringify({ version: 1, accounts: { old: { settings: old, revision: 21 } } }));
     const bytes = fs.readFileSync(file); const loaded = loadAutomationSettings('old', { file });
     assert.equal(loaded.settings.treasure.personalProgressLimit, 20); assert.equal(loaded.settings.cityWar.targetPriority, 'fewestAllied');
+    assert.equal(loaded.settings.cityWar.mode, 'legacy');
+    assert.deepEqual(loaded.settings.cityWar.fleetModes, {});
     assert.equal(loaded.revision, 21); assert.deepEqual(fs.readFileSync(file), bytes);
     const imported = importAutomationSettings({ format: 'crazywaterword-automation', version: 1, settings: old });
     assert.deepEqual(imported, loaded.settings);
-    const preserved = structuredClone(imported); delete preserved.treasure.personalProgressLimit; delete preserved.cityWar.targetPriority; assert.deepEqual(preserved, old);
+    const preserved = structuredClone(imported); delete preserved.treasure.personalProgressLimit; delete preserved.cityWar.targetPriority;
+    delete preserved.cityWar.mode; delete preserved.cityWar.fleetModes;
+    assert.deepEqual(preserved, old);
     for (const n of [0, 20, 100]) { const s = defaultSettings(); s.treasure.personalProgressLimit = n; assert.equal(validateSettings(s).treasure.personalProgressLimit, n); }
     for (const n of [-1, 101, 20.5, '20']) { const s = defaultSettings(); s.treasure.personalProgressLimit = n; assert.throws(() => validateSettings(s)); }
     const bad = defaultSettings(); bad.cityWar.targetPriority = 'random'; assert.throws(() => validateSettings(bad));
@@ -212,6 +254,448 @@ try {
     assert.equal((await warPlan(f, s)).actions.length, 0);
     f.state.fleets.forEach(fleet => { fleet.autoFight.todayTimes = 4; }); s.cityWar.petrolReserve = 50000; assert.equal((await warPlan(f, s)).actions.length, 0);
     s.cityWar.petrolReserve = 0; f.state.war.startTime += 7200; f.state.war.endTime += 7200; assert.equal((await warPlan(f, s)).actions.length, 0);
+  });
+  await check('城战跟随支持同号、固定盟友舰队及逐队覆盖', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s);
+    const snapshot = await readWar(f, s);
+    snapshot.follow = { playerId: followAlly, reason: '', trips: [
+      followTrip(snapshot, '1远征船', 3), followTrip(snapshot, '2远征船', 2),
+    ] };
+    const cities = () => {
+      const planned = planCityWar(snapshot, s).actions;
+      return ['1远征船', '2远征船'].map(id => planned.find(row => row.buildingId === id)?.cityId);
+    };
+    assert.deepEqual(cities(), [3, 2]);
+    s.cityWar.followDefault = '1远征船';
+    assert.deepEqual(cities(), [3, 3]);
+    s.cityWar.followDefault = 'off';
+    s.cityWar.fleetFollow = { '2远征船': '1远征船' };
+    assert.deepEqual(cities(), [2, 3]);
+    s.cityWar.followDefault = '1远征船';
+    s.cityWar.fleetFollow = { '2远征船': 'off' };
+    assert.deepEqual(cities(), [3, 2]);
+    s.cityWar.followEnabled = false;
+    assert.deepEqual(cities(), [2, 2]);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('本场临时指派优先于跟随，其余舰队仍按各自规则', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, { followDefault: '1远征船' });
+    const snapshot = await readWar(f, s);
+    snapshot.follow = { playerId: followAlly, reason: '', trips: [followTrip(snapshot, '1远征船', 3)] };
+    const { worldId, guildId, playerId, scenarioId, startTime, endTime } = snapshot;
+    const settings = applyCityWarAssignment(s, {
+      worldId, guildId, playerId, scenarioId, startTime, endTime, expiresAt: endTime * 1000,
+      fleets: { '1远征船': { cityId: 2, cityName: '目标甲', direction: 'attack' } },
+    });
+    assert.deepEqual(planCityWar(snapshot, settings).actions.map(row => row.cityId), [2, 3]);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('跟随独立于既有职责和指定城市，只接受指定盟友当前有效的城战行程', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, {
+      fleetIds: ['1远征船'], targetMode: 'selected', cityRefs: ['1:2'],
+      fleetRoles: { '1远征船': 'defence' }, fleetTargets: { '1远征船': { defence: '1:4' } },
+    });
+    const snapshot = await readWar(f, s);
+    const trip = followTrip(snapshot, '1远征船', 3);
+    snapshot.follow = { playerId: followAlly, reason: '', trips: [trip] };
+    assert.equal(planCityWar(snapshot, s).actions[0]?.cityId, 3);
+    s.cityWar.enabled = false;
+    s.cityWar.defenceEnabled = false;
+    assert.equal(planCityWar(snapshot, s).actions[0]?.cityId, 3);
+    for (const follow of [
+      { playerId: '9007199254744553', trips: [trip] },
+      { playerId: followAlly, trips: [{ ...trip, validUntil: snapshot.now - 1 }] },
+      { playerId: followAlly, trips: [{ ...trip, cityId: 99 }] },
+      { playerId: followAlly, trips: [{ ...trip, direction: 'defence' }] },
+      { playerId: followAlly, trips: [] },
+    ]) {
+      snapshot.follow = { reason: '', ...follow };
+      assert.equal(planCityWar(snapshot, s).actions.length, 0);
+    }
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('真实协议识别盟友一二三队，按同号及逐队指定独立跟随各路', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, { enabled: false, defenceEnabled: false, fleetIds: ['1远征船', '2远征船', '3远征船'] });
+    f.config.tables['1_CityCfg'].data.push({ id: 4, name: '目标丙', guildIndex: 0 });
+    f.map.cityInfo[4] = { gridIdx: 11 };
+    f.state.cities.push({ id: 4, state: 2, guildIdx: 8 });
+    f.state.war.declarations.push({ attackGuildIdx: 7, defenceGuildIdx: 8, cityId: 4 });
+    const marches = [
+      allyMarch(f, { buildingId: '3远征船', targetCityId: 4 }),
+      allyMarch(f, { buildingId: '1远征船', targetCityId: 3 }),
+      allyMarch(f, { buildingId: '2远征船', targetCityId: 2 }),
+    ];
+    addAllyFleetsToWorld(f, () => marches);
+    const cities = async () => Object.fromEntries((await warPlan(f, s)).actions.map(row => [row.buildingId, row.cityId]));
+    assert.deepEqual(await cities(), { '1远征船': 3, '2远征船': 2, '3远征船': 4 });
+    s.cityWar.fleetFollow = { '1远征船': '2远征船', '2远征船': '3远征船', '3远征船': 'off' };
+    assert.deepEqual(await cities(), { '1远征船': 2, '2远征船': 4 });
+    const result = await runCityWar(f.client, f.protocol, f.config, f.player, { getSettings: () => s, ledger: ledger(), mapLoader: f.mapLoader });
+    assert.equal(result.results.filter(row => row.status === 'confirmed').length, 2);
+    assert.deepEqual(Object.fromEntries(f.client.writes.map(row => [row.body.buildingId[0], row.body.cityId])),
+      { '1远征船': 2, '2远征船': 4 });
+  });
+  await check('共享派遣额度先给跟随队，本场临时指派优先于跟随', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, { followDefault: 'off', fleetFollow: { '2远征船': '1远征船' }, dailyDispatchLimit: 1 });
+    addAllyFleetsToWorld(f, () => [allyMarch(f)]);
+    const snapshot = await readWar(f, s);
+    const withFollow = planCityWar(snapshot, s).actions;
+    assert.deepEqual(withFollow.map(row => [row.buildingId, row.cityId]), [['2远征船', 3]]);
+    const { worldId, guildId, playerId, scenarioId, startTime, endTime } = snapshot;
+    const assigned = applyCityWarAssignment(s, {
+      worldId, guildId, playerId, scenarioId, startTime, endTime, expiresAt: endTime * 1000,
+      fleets: { '1远征船': { cityId: 2, cityName: '目标甲', direction: 'attack' } },
+    });
+    assert.deepEqual(planCityWar(snapshot, assigned).actions.map(row => [row.buildingId, row.cityId]), [['1远征船', 2]]);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('跟随与常规攻守可分别安排三支队，跟随队按盟友实际去向', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, {
+      defenceEnabled: true, followDefault: 'off', fleetIds: ['1远征船', '2远征船', '3远征船'],
+      fleetRoles: { '1远征船': 'attack', '2远征船': 'defence', '3远征船': 'defence' },
+      fleetTargets: { '1远征船': { attack: '1:2' }, '2远征船': { defence: '1:4' }, '3远征船': { defence: '1:4' } },
+      fleetFollow: { '2远征船': '1远征船' },
+    });
+    f.config.tables['1_CityCfg'].data.push({ id: 4, name: '我盟受攻城', guildIndex: 0 });
+    f.map.cityInfo[4] = { gridIdx: 11 };
+    f.state.cities.push({ id: 4, state: 2, guildIdx: 7 });
+    f.state.war.declarations.push({ cityId: 4, attackGuildIdx: 8, defenceGuildIdx: 7 });
+    addAllyFleetsToWorld(f, () => [allyMarch(f)]);
+    const plan = await warPlan(f, s);
+    assert.deepEqual(plan.actions.map(row => [row.buildingId, row.cityId, Boolean(row.follow), Boolean(row.defence)]), [
+      ['2远征船', 3, true, false], ['1远征船', 2, false, false], ['3远征船', 4, false, true],
+    ]);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('全局默认模式决定继承舰队的目标，逐队保留值和旧开关不能混入', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    addDefenceCity(f);
+    addAllyFleetsToWorld(f, () => [allyMarch(f, { buildingId: '3远征船' })]);
+    configureWarFollow(s, {
+      enabled: true, defenceEnabled: true, fleetIds: ['1远征船'], mode: 'attack',
+      fleetModes: { '1远征船': 'inherit' }, followDefault: '3远征船', fleetFollow: { '1远征船': '2远征船' },
+      targetMode: 'selected', cityRefs: ['1:2'], defenceTargetMode: 'selected', defenceCityRefs: ['1:4'],
+      fleetRoles: { '1远征船': 'defence' }, fleetTargets: { '1远征船': { attack: '1:3' } },
+    });
+    for (const [mode, expected] of [
+      ['attack', [[2, false, null]]], ['defence', [[4, true, null]]],
+      ['follow', [[3, false, '3远征船']]], ['off', []],
+    ]) {
+      s.cityWar.mode = mode;
+      const plan = await warPlan(f, s);
+      assert.deepEqual(plan.actions.map(row => [row.cityId, Boolean(row.defence), row.follow?.trip.fleetId ?? null]), expected, mode);
+    }
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('逐队指定的进攻城、防守城和盟友队可同时派遣，旧开关关闭时仍按逐队模式运行', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    addDefenceCity(f);
+    addAllyFleetsToWorld(f, () => [allyMarch(f, { buildingId: '2远征船', targetCityId: 2 })]);
+    configureWarFollow(s, {
+      enabled: false, defenceEnabled: false, followEnabled: false,
+      fleetIds: ['1远征船', '2远征船', '3远征船'], mode: 'defence', followDefault: '3远征船',
+      defenceTargetMode: 'selected', defenceCityRefs: ['1:4'], targetMode: 'selected', cityRefs: ['1:2'],
+      fleetModes: { '1远征船': 'attack', '2远征船': 'inherit', '3远征船': 'follow' },
+      fleetTargets: { '1远征船': { attack: '1:3' } }, fleetFollow: { '3远征船': '2远征船' },
+    });
+    const plan = await warPlan(f, s);
+    assert.deepEqual(plan.actions.map(row => [row.buildingId, row.cityId, Boolean(row.defence), row.follow?.trip.fleetId ?? null]), [
+      ['3远征船', 2, false, '2远征船'], ['1远征船', 3, false, null], ['2远征船', 4, true, null],
+    ]);
+    assert.equal(f.client.writes.length, 0);
+    const sent = await runCityWar(f.client, f.protocol, f.config, f.player, { getSettings: () => s, ledger: usage, mapLoader: f.mapLoader });
+    assert.equal(sent.results.length, 3);
+    assert(sent.results.every(row => row.status === 'confirmed'));
+    assert.deepEqual(f.client.writes.map(row => [row.body.buildingId[0], row.body.cityId]), [
+      ['3远征船', 2], ['1远征船', 3], ['2远征船', 4],
+    ]);
+    assert.equal(usage.snapshot().counters.cityWarDispatches, 3);
+  });
+  await check('模式混编共用派遣预算，本场临时指派优先且仅替代被指派的队', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    addAllyFleetsToWorld(f, () => [allyMarch(f)]);
+    configureWarFollow(s, {
+      enabled: false, defenceEnabled: false, followEnabled: false, mode: 'attack',
+      fleetModes: { '2远征船': 'follow' }, fleetFollow: { '2远征船': '1远征船' },
+      targetMode: 'selected', cityRefs: ['1:2'], dailyDispatchLimit: 1,
+    });
+    const snapshot = await readWar(f, s);
+    const targets = settings => planCityWar(snapshot, settings).actions.map(row => [row.buildingId, row.cityId]);
+    assert.deepEqual(targets(s), [['2远征船', 3]]);
+    const { worldId, guildId, playerId, scenarioId, startTime, endTime } = snapshot;
+    const assigned = applyCityWarAssignment(s, {
+      worldId, guildId, playerId, scenarioId, startTime, endTime, expiresAt: endTime * 1000,
+      fleets: { '2远征船': { cityId: 2, cityName: '目标甲', direction: 'attack' } },
+    });
+    assert.deepEqual(targets(assigned), [['2远征船', 2]]);
+    const next = { ...snapshot, startTime: startTime + 1 };
+    assert.deepEqual(planCityWar(next, assigned).actions.map(row => [row.buildingId, row.cityId]), [['2远征船', 3]]);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('跟随目标暂缺以及逐队目标失效时等待，同一轮其他合法舰队可使用预算', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, {
+      enabled: true, defenceEnabled: true, mode: 'follow', followDefault: '1远征船',
+      fleetIds: ['1远征船', '2远征船', '3远征船'], fleetModes: { '2远征船': 'attack', '3远征船': 'attack' },
+      targetMode: 'selected', cityRefs: ['1:2'],
+      fleetTargets: { '2远征船': { attack: '1:2' }, '3远征船': { attack: '1:99' } },
+    });
+    addAllyFleetsToWorld(f, () => [allyMarch(f, { buildingId: '3远征船' })]);
+    const plan = await warPlan(f, s);
+    assert.deepEqual(plan.actions.map(row => [row.buildingId, row.cityId]), [['2远征船', 2]]);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('启用跟随仍受战期、委任等待和派遣预算约束', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, { fleetIds: ['1远征船'] });
+    const snapshot = await readWar(f, s);
+    snapshot.follow = { playerId: followAlly, reason: '', trips: [followTrip(snapshot, '1远征船', 3)] };
+    const step = planCityWar(snapshot, s).actions[0];
+    assert.equal(step?.cityId, 3);
+    assert.equal(planCityWar({ ...snapshot, inWindow: false, now: snapshot.endTime }, s).actions.length, 0);
+    for (const counters of [{ cityWarDispatches: s.cityWar.dailyDispatchLimit },
+      { cityWarPetrol: s.cityWar.dailyPetrolLimit - step.cost + 1 }]) {
+      assert.equal(planCityWar(snapshot, s, { usage: { counters } }).actions.length, 0);
+    }
+    snapshot.fleets[0].autoFight.todayTimes = 0;
+    assert.equal(planCityWar(snapshot, s).actions.length, 0);
+  });
+  await check('防守跟随可由同一行程的排队或交战确认，普通调动及未定批次继续等待', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, { fleetIds: ['1远征船'], enabled: false, defenceEnabled: false });
+    f.config.tables['1_CityCfg'].data.push({ id: 4, name: '我盟受攻城', guildIndex: 0 });
+    f.map.cityInfo[4] = { gridIdx: 11 };
+    f.state.cities.push({ id: 4, state: 2, guildIdx: 7, defenceFleetNum: 1, priorityDefFleetNum: 0 });
+    f.state.war.declarations.push({ cityId: 4, attackGuildIdx: 8, defenceGuildIdx: 7 });
+    let fleet = allyMarch(f, { targetCityId: 4 });
+    addAllyFleetsToWorld(f, () => [fleet]);
+    assert.equal((await warPlan(f, s)).actions.length, 0);
+    fleet = { ...fleet, state: 5, cityId: 4, startCityId: 0, targetCityId: 0, moveStartTs: 0, moveEndTs: 0 };
+    let step = (await warPlan(f, s)).actions[0];
+    assert.equal(step?.cityId, 4);
+    assert.equal(step.defence, true);
+    fleet = { ...fleet, state: 3 };
+    assert.equal((await warPlan(f, s)).actions.length, 0);
+    f.state.cities.find(city => city.id === 4).battlePoints = [
+      { index: 1, rightFighter: { name: '己方舰队', guildIdx: 7, isNpc: false } },
+    ];
+    step = (await warPlan(f, s)).actions[0];
+    assert.equal(step?.cityId, 4);
+    assert.equal(step.defence, true);
+    assert.equal(step.follow.trip.state, '交战中');
+    f.client.emit('close');
+    f.client.connectionEpoch = 1;
+    assert.equal((await warPlan(f, s)).actions.length, 0);
+    assert.equal(f.client.writes.length, 0);
+  });
+  await check('最终派遣门收到盟友返航推送后停止发送并释放预算', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    configureWarFollow(s, { fleetIds: ['1远征船'] });
+    const outbound = allyMarch(f);
+    addAllyFleetsToWorld(f, () => [outbound]);
+    const step = (await warPlan(f, s)).actions[0];
+    assert.equal(step?.cityId, 3);
+    const send = f.client.sendWatch;
+    let enteredSendGate = false;
+    f.client.sendWatch = async (name, ...args) => {
+      if (name === 'MoveFleetsToCityRequest') {
+        enteredSendGate = true;
+        const type = f.protocol.SCFleet;
+        const fleets = [allyMarch(f, { cityId: 3, startCityId: 3, targetCityId: 1, moveStartTs: outbound.moveStartTs + 20 })];
+        f.client.emit('message', { name: 'SCFleet', body: type.decode(type.encode({ fleets }).finish()) });
+      }
+      return send(name, ...args);
+    };
+    await runCityWar(f.client, f.protocol, f.config, f.player, { getSettings: () => s, ledger: usage, mapLoader: f.mapLoader });
+    assert.equal(enteredSendGate, true);
+    assert.equal(f.client.writes.length, 0);
+    assert.equal(usage.snapshot().uncertain, 0);
+    assert.equal(usage.pendingCounters().cityWarPetrol ?? 0, 0);
+  });
+  await check('过早回读到空闲和派遣结果未知都不触发重发', async () => {
+    for (const unknown of [false, true]) {
+      const f = warFixture(), s = warForgeSettings(), usage = ledger();
+      configureWarFollow(s, { fleetIds: ['1远征船'] });
+      addAllyFleetsToWorld(f, () => [allyMarch(f)]);
+      f.unknown = unknown;
+      const run = () => runCityWar(f.client, f.protocol, f.config, f.player, { getSettings: () => s, ledger: usage, mapLoader: f.mapLoader });
+      const first = (await run()).results[0];
+      assert.equal(first?.status, unknown ? 'unknown' : 'confirmed');
+      const { cost } = first.step;
+      // 旧的空闲快照没有返航路段或战斗掉耐久的证据。
+      Object.assign(f.state.fleets[0], { state: 1, cityId: 1, targetCityId: 0, moveStartTs: 0, moveEndTs: 0 });
+      f.unknown = false;
+      f.client.emit('close');
+      f.client.connectionEpoch = 1;
+      await run();
+      assert.equal(f.client.writes.length, 1);
+      assert.equal(usage.snapshot().counters.cityWarDispatches, 1);
+      assert.equal(usage.snapshot().counters.cityWarPetrol, cost);
+      assert.equal(usage.pendingCounters().cityWarPetrol ?? 0, unknown ? cost : 0);
+    }
+  });
+  for (const backend of ['JSON', 'SQLite']) await check(backend + ' 核实己队返航后重读盟友去向并继续跟随同一行程', async () => {
+    const f = warFixture(), s = warForgeSettings();
+    configureWarFollow(s, { fleetIds: ['1远征船'] });
+    const march = allyMarch(f);
+    addAllyFleetsToWorld(f, () => [march]);
+    const file = path.join(directory, `usage-${sequence++}.json`);
+    const openLedger = () => createUsageLedger('虚构验证账号', { file });
+    const run = usage => runCityWar(f.client, f.protocol, f.config, f.player, { getSettings: () => s, ledger: usage, mapLoader: f.mapLoader });
+    let stopWriter;
+    const closeWriter = async () => {
+      if (!stopWriter) return;
+      closeSQLiteUsageStorage(file);
+      await stopWriter();
+      stopWriter = undefined;
+    };
+    try {
+      if (backend === 'SQLite') {
+        fs.writeFileSync(file, JSON.stringify({ version: 1, accounts: {} }));
+        prepareUsageLedgerSQLite(file);
+        activateUsageLedgerSQLite(file);
+        stopWriter = registerSQLiteWriter(sqliteLedgerPath(file), 'usage');
+      }
+      const first = (await run(openLedger())).results[0];
+      assert.equal(first?.status, 'confirmed');
+      const { uniqueKey, cost } = first.step;
+      assert.equal(first.step.follow.trip.startedAt, march.moveStartTs);
+      const own = f.state.fleets[0], departure = own.moveStartTs;
+      f.client.serverClockOffsetMs = 35_000;
+      Object.assign(own, { state: 2, cityId: 3, startCityId: 3, targetCityId: 1,
+        moveStartTs: departure + 31, moveEndTs: departure + 45, durability: 1900 });
+      await run(openLedger());
+      assert.equal(f.client.writes.length, 1);
+      assert.equal(openLedger().hasKey(uniqueKey), true);
+
+      if (backend === 'SQLite') {
+        await closeWriter();
+        stopWriter = registerSQLiteWriter(sqliteLedgerPath(file), 'usage');
+      }
+      f.client.emit('close');
+      f.client.connectionEpoch = 1;
+      f.client.serverClockOffsetMs = 46_000;
+      Object.assign(own, { state: 1, cityId: 1, startCityId: 0, targetCityId: 0, moveStartTs: 0, moveEndTs: 0 });
+      const reopened = openLedger();
+      assert.equal(reopened.snapshot().counters.cityWarDispatches, 1);
+      assert.equal(reopened.snapshot().counters.cityWarPetrol, cost);
+      assert.equal(reopened.pendingCounters().cityWarPetrol ?? 0, 0);
+      const retry = (await run(reopened)).results[0];
+      assert.equal(retry?.status, 'confirmed');
+      assert.equal(retry.step.follow.trip.startedAt, march.moveStartTs);
+      assert.equal(retry.step.cityId, first.step.cityId);
+      await run(reopened);
+      assert.equal(f.client.writes.length, 2);
+      assert.equal(reopened.snapshot().counters.cityWarDispatches, 2);
+      assert.equal(reopened.snapshot().counters.cityWarPetrol, cost * 2);
+    } finally {
+      await closeWriter();
+    }
+  });
+  await check('同秒旧推送之后的返航回读拦截整条跟随派遣链路', async () => {
+    const clock = Date.now, fixed = clock();
+    Date.now = () => fixed;
+    try {
+      const f = warFixture(), s = warForgeSettings(), usage = ledger();
+      configureWarFollow(s, { fleetIds:['1远征船'] });
+      const outbound = allyMarch(f), now = Math.floor(fixed / 1000);
+      let reported = outbound;
+      addAllyFleetsToWorld(f, () => [reported]);
+      assert.equal((await readWar(f, s)).follow.trips[0].cityId, 3);
+      const type = f.protocol.SCFleet;
+      f.client.emit('message', {name:'SCFleet', body:type.decode(type.encode({fleets:[outbound]}).finish())});
+      reported = allyMarch(f, {cityId:3, startCityId:3, targetCityId:1, moveStartTs:now-1, moveEndTs:now+30});
+      const result = await runCityWar(f.client,f.protocol,f.config,f.player,{getSettings:()=>s,ledger:usage,mapLoader:f.mapLoader});
+      assert.equal(result.actions.length,0);
+      assert.equal(f.client.writes.length,0);
+    } finally { Date.now = clock; }
+  });
+  await check('最后发送门收到本队出发推送时拦截旧派遣并释放额度', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    s.cityWar.fleetIds=['1远征船'];
+    const send = f.client.sendWatch;
+    f.client.sendWatch = (name, body, options) => {
+      if (name === 'MoveFleetsToCityRequest') {
+        const type = f.protocol.SCMyFleetUpdate;
+        const otherTrip = { ...f.state.fleets[0], state:2, targetCityId:body.cityId===2 ? 3 : 2 };
+        f.client.emit('message',{name:'SCMyFleetUpdate',body:type.decode(type.encode({fleets:[otherTrip]}).finish())});
+      }
+      return send(name,body,options);
+    };
+    await runCityWar(f.client,f.protocol,f.config,f.player,{getSettings:()=>s,ledger:usage,mapLoader:f.mapLoader});
+    assert.equal(f.client.writes.length,0);
+    assert.equal(usage.pendingCounters().cityWarPetrol ?? 0,0);
+    assert.equal(usage.snapshot().counters.cityWarDispatches ?? 0,0);
+  });
+  await check('同角色切换场景后旧计划不发送，同开战时刻的异场指派失效', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    s.cityWar.fleetIds=['1远征船'];
+    const live = await readWar(f,s);
+    const {worldId,playerId,guildId,scenarioId,startTime,endTime}=live;
+    const order = {worldId,playerId,guildId,scenarioId,startTime,endTime,
+      fleets:{'1远征船':{direction:'attack',cityId:2,cityName:'隔离城池'}},expiresAt:endTime*1000};
+    const projected = applyCityWarAssignment(s,order);
+    assert.equal(cityWarSettingsForWindow(projected,live),projected);
+    assert.equal(cityWarSettingsForWindow(projected,{...live,scenarioId:scenarioId+1}),s);
+    await runCityWar(f.client,f.protocol,f.config,f.player,{getSettings:()=>projected,ledger:usage,mapLoader:f.mapLoader,
+      beforeAction(){ f.player.scenarioId=scenarioId+1; }});
+    assert.equal(f.client.writes.length,0);
+    assert.equal(usage.snapshot().uncertain,0);
+  });
+  await check('实际发送前已开始的同城行军不可用作本次扣费确认', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    s.cityWar.fleetIds=['1远征船'];
+    f.unknown = true;
+    let preexistingDeparture;
+    const result = await runCityWar(f.client,f.protocol,f.config,f.player,{getSettings:()=>s,ledger:usage,mapLoader:f.mapLoader,
+      beforeAction(step) {
+        preexistingDeparture = Math.floor(Date.now()/1000)+5;
+        Object.assign(f.state.fleets[0],{state:2,targetCityId:step.cityId,moveStartTs:preexistingDeparture,moveEndTs:preexistingDeparture+60});
+        f.client.serverClockOffsetMs=20000;
+      }});
+    assert.equal(f.client.writes.length,1);
+    assert.equal(result.results[0]?.status,'unknown');
+    const record=usage.keyRecord(result.results[0].step.uniqueKey);
+    assert(record.details.sentAt > preexistingDeparture);
+    assert.equal(record.confirmed,false);
+    assert.equal(usage.pendingCounters().cityWarDispatches,1);
+  });
+  await check('整轮复核截止时不发请求，等待下一次城战检查', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    const result = await runCityWar(f.client,f.protocol,f.config,f.player,{getSettings:()=>s,ledger:usage,
+      mapLoader:f.mapLoader,deadline:Date.now()-1});
+    assert.equal(f.calls.length,0);
+    assert.equal(f.client.writes.length,0);
+    assert.equal(result.timedOut,true);
+    assert(result.nextCheckAt > Date.now());
+  });
+  await check('已发派遣的确认读取未发送且超时，保留该队预占并继续其他队', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    Object.assign(s.cityWar,{fleetIds:['1远征船','2远征船'],targetPriority:'original'});
+    f.state.fuel = 80;
+    f.beforeSend = (name,body) => { if (name==='MoveFleetsToCityRequest') f.unknown = body.buildingId[0]==='1远征船'; };
+    const original = f.client.request;
+    let failedRead = false;
+    f.client.request = async (name,...args) => {
+      if (name==='MyFleetsRequest' && f.client.writes.length===1 && !failedRead) {
+        failedRead = true;
+        throw Object.assign(Error('队列读取超时'),{code:'REQUEST_PRE_SEND_TIMEOUT',notSent:true,request:name});
+      }
+      return original(name,...args);
+    };
+    const result = await runCityWar(f.client,f.protocol,f.config,f.player,{getSettings:()=>s,ledger:usage,mapLoader:f.mapLoader});
+    assert.equal(failedRead,true);
+    assert.deepEqual(result.results.map(row=>[row.step.buildingId,row.status]),[['1远征船','unknown'],['2远征船','confirmed']]);
+    assert.equal(f.client.writes.length,2);
+    assert.equal(usage.pendingCounters().cityWarPetrol,40);
+    assert.equal(usage.confirmedCounters().cityWarDispatches,1);
+    assert.equal(result.timedOut,true);
   });
 } finally {
   const report = { at: new Date().toISOString(), kind: '虚构受控数据，真实协议编解码；未连接游戏', passed: results.filter(x => x.passed).length, total: results.length, results };

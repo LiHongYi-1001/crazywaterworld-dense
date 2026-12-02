@@ -7,9 +7,9 @@ import { exchangeWechatGameCode, WECHAT_GAME_APPID } from './wechat/game-auth.mj
 import { WECHAT_STAGES, wechatFailure, notifyWechatStage } from './wechat/diagnostics.mjs';
 
 const activePhases = new Set(['starting', 'waiting', 'scanned', 'authorizing', 'captured']);
-async function nativeLoginCode(buffer, { identityKey, ...options }) {
+async function nativeLoginCode(buffer, { identityKey, deviceDirectory, ...options }) {
   notifyWechatStage(options.onStage, 'device');
-  const device = createWechatDevice(identityKey);
+  const device = createWechatDevice(identityKey, { directory:deviceDirectory });
   try { return await getWechatLoginCode(buffer, { ...options, device }); }
   finally { device.appDeviceId.fill(0); device.sessDevice.fill(0); }
 }
@@ -28,7 +28,7 @@ function abortable(promise, signal) {
 // memory and are released as soon as the exchange ends or the user cancels.
 export function createWechatLogin({ createQr = createWechatQrSession, getCode = nativeLoginCode,
   exchange = exchangeWechatGameCode, fetcher = fetch, now = Date.now, startTimeoutMs = 60000,
-  authorizationTimeoutMs = 120000, capturedTimeoutMs = 600000, pollDelayMs = 250, onEvent } = {}) {
+  authorizationTimeoutMs = 120000, capturedTimeoutMs = 600000, pollDelayMs = 250, onEvent, deviceDirectory } = {}) {
   let current = null, closed = false;
   const snapshot = s => ({ id: s?.id ?? null, phase: s?.phase ?? 'cancelled', qrImage: s?.qrImage ?? null,
     expiresAt: s?.expiresAt ?? null, error: s?.error ?? null, ...(s?.diagnostic ? { diagnostic: { ...s.diagnostic } } : {}) });
@@ -73,7 +73,10 @@ export function createWechatLogin({ createQr = createWechatQrSession, getCode = 
           const buffer = await abortable(s.qr.getLoginBuffer({ signal: s.controller.signal, onStage }), s.controller.signal);
           if (!live(s)) return;
           setStage(s, 'code');
-          const code = await abortable(getCode(buffer, { appId: WECHAT_GAME_APPID, identityKey: s.qr.identityKey, signal: s.controller.signal, onStage }), s.controller.signal);
+          const code = await abortable(getCode(buffer, {
+            appId: WECHAT_GAME_APPID, identityKey: s.qr.identityKey, signal: s.controller.signal, onStage,
+            ...(deviceDirectory === undefined ? {} : { deviceDirectory }),
+          }), s.controller.signal);
           if (!live(s)) return;
           setStage(s, 'game-public');
           const credential = await abortable(exchange(code, { fetcher, signal: s.controller.signal, onStage }), s.controller.signal);

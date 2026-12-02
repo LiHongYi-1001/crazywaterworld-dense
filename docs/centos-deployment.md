@@ -223,7 +223,22 @@ if ($LASTEXITCODE -eq 0) { scp data-centos82.tar.gz ops@server.example.com:/opt/
 </details>
 
 <details>
+<summary>升级已有 SQLite 账本和系统用户存储</summary>
+
+本机以 systemd 运行，且新版代码已部署到 `/opt/app/current` 时，可使用维护脚本。操作会短暂停止控制台。脚本适用于已使用 SQLite 共享账本或账号分库的部署。
+
+```bash
+sudo bash /opt/app/current/tools/migrate-history-linux.sh
+```
+
+脚本先停服务，把本机完整数据备份到 `/opt/app/backups/history-migration-*/data`，再用服务运行用户核对或迁移用量分库和系统用户存储。已有分区时会校验当前布局。需要指定旧 APP 与微信设备档案归属时，在命令末尾加该系统用户名。核对通过后，脚本启动服务并检查本机 `17323` 是否响应。迁移失败时按提示检查备份与服务状态。 [SQLite 备份、校验与回退条件](SQLite账本改造方案.md)
+
+</details>
+
+<details>
 <summary>抖音要求网页人工验证时</summary>
+
+优先在扫码页点「在控制台验证」，直接操作站内的抖音官方验证画面。需要改用服务器验证窗口时，再设置下面的私有图形会话。
 
 在服务器复用第 5 步的 `dnf_c82`。
 
@@ -280,7 +295,7 @@ sudo -u crazywaterworld -H env DISPLAY=:91 XAUTHORITY=/opt/app/display/Xauthorit
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:5991:127.0.0.1:5991 ops@server.example.com
 ```
 
-**预期结果** 自检输出「有界面浏览器通过」。从控制台点「打开验证窗口」后，VNC 中能看到抖音官方网页。
+**预期结果** 自检输出「有界面浏览器通过」。从控制台点「打开服务器验证窗口」后，VNC 中能看到抖音官方网页。
 
 </details>
 

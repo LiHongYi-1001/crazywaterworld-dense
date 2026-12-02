@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { rewardData } from './missing-rewards.mjs';
 import { createCityRepairReports } from './city-war-repair-reports.mjs';
+import { CITY_WAR_CONFIRM_MS, CITY_WAR_READ_MS, CITY_WAR_RETRY_MS, cityWarDeadlineError, cityWarReadTimeout } from './city-war-budget.mjs';
 
 const watchers = new WeakMap();
 const sending = new WeakSet();
@@ -486,12 +487,14 @@ function boundedSpeedRead(promise, timeout, message) {
   })]).finally(() => clearTimeout(timer));
 }
 
-export async function readFleetSpeedStatus(client) {
+export async function readFleetSpeedStatus(client, { deadline = Infinity, timeout = requestTimeout } = {}) {
   const watcher = watchFleetSpeed(client);
+  const wait = deadline === Infinity ? timeout : cityWarReadTimeout(deadline, timeout);
+  const options = deadline === Infinity ? undefined : { deadline:Math.min(deadline, Date.now() + wait) };
   const [wallet, own] = await boundedSpeedRead(Promise.all([
-    client.request('AllResourceRequest', {}, 'AllResourceResponse', requestTimeout).then(rewardData),
-    client.request('MyFleetsRequest', {}, 'MyFleetsResponse', requestTimeout),
-  ]), requestTimeout, '舰队与钻石余额读取超时');
+    client.request('AllResourceRequest', {}, 'AllResourceResponse', wait, options).then(rewardData),
+    client.request('MyFleetsRequest', {}, 'MyFleetsResponse', wait, options),
+  ]), wait, '舰队与钻石余额读取超时');
   const ruby = wallet.list?.filter(row => row.res === 4);
   if (!Array.isArray(own.fleets) || ruby?.length !== 1 || !integer(ruby[0].amount))
     throw new Error('舰队或钻石余额未完整同步');
@@ -576,7 +579,7 @@ export function settleFleetSpeeds(ledger, snapshot) {
   return changes;
 }
 
-export async function runFleetSpeed(client, step, { config, settings, snapshot, ledger, allowed }) {
+export async function runFleetSpeed(client, step, { config, settings, snapshot, ledger, allowed, deadline = Infinity }) {
   const skip = reason => ({ step, status: 'skipped', skipped: true, reason });
   if (sending.has(client)) return skip('其他舰队加速正在发送');
   const failures = rejected.get(client) ?? new Map();
@@ -589,9 +592,12 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
   let pricingTicket, ticket, stopped = false;
   const watcher = watchFleetSpeed(client), today = dayOf(snapshot.now);
   const details = { ...step, sentAt: clock(client), confirmBy: clockMs(ledger) + secondsToConfirm * 1000 };
-  const deadline = Date.now() + requestTimeout;
   const manual = step.kind === 'manualFleetSpeed';
+  const retryTimeout = reason => ({ ...skip(reason), retryAt:Date.now() + CITY_WAR_RETRY_MS, timedOut:true });
   try {
+    const wait = deadline === Infinity ? requestTimeout : cityWarReadTimeout(deadline, CITY_WAR_READ_MS);
+    const sendDeadline = Math.min(deadline, Date.now() + wait);
+    if (deadline !== Infinity && wait <= 600) return retryTimeout('本轮加速复核时间不足，稍后重新核对');
     const costs = { diamonds:step.cost }, limits = { diamonds:settings.resources.diamondDailyLimit };
     if (!manual) {
       const count = step.activity + (step.repair ? 'RepairSpeedUps' : 'DispatchSpeedUps');
@@ -600,9 +606,10 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
       limits[step.fleetCounter] = step.fleetLimit;
     }
     ticket = ledger.reserve(costs, limits, {}, { uniqueKey:step.uniqueKey, details });
-    await boundedSpeedRead(client.sendWatch(step.request, step.body, { window: 600, beforeSend: () => {
+    await boundedSpeedRead(client.sendWatch(step.request, step.body, {
+      window:600, ...(deadline === Infinity ? {} : { deadline:sendDeadline }), beforeSend: () => {
       const now = clock(client), remaining = step.end - now;
-      if (stopped || Date.now() >= deadline || !allowed() || dayOf(now) !== today || ledger.snapshot().day !== ticket.day || remaining <= 0) return false;
+      if (stopped || Date.now() >= sendDeadline || !allowed() || dayOf(now) !== today || ledger.snapshot().day !== ticket.day || remaining <= 0) return false;
       if (!manual) {
         const policy = settings[step.activity], control = fleetSpeedControlKey(step.activity, step).split('.')[1];
         const goal = travelTargetSeconds(step.activity, policy, step.returning);
@@ -628,8 +635,8 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
         pricingTicket = watcher.reserveRepair(quote.minutes);
       }
       return true;
-    } }), requestTimeout, '加速发送确认超时');
-    const after = await readFleetSpeedStatus(client);
+    } }), wait, '加速发送确认超时');
+    const after = await readFleetSpeedStatus(client, {deadline, timeout:deadline === Infinity ? requestTimeout : CITY_WAR_CONFIRM_MS});
     if (allowed(false)) {
       const match = settleFleetSpeeds(ledger, { ...after, playerId: step.playerId, worldId: step.worldId,
         baseline: { [step.uniqueKey]: { id: ticket.id } } }).find(row => row.key === step.uniqueKey);
@@ -638,18 +645,21 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
     }
     return { step, status: 'unknown', sent: true, note: '加速结果待确认，保留钻石额度' };
   } catch (error) {
-    if (!ticket) return skip(error.message);
+    const timedOut = deadline !== Infinity && cityWarDeadlineError(error);
+    if (!ticket) return timedOut ? retryTimeout(error.message) : skip(error.message);
     const explicitlyRejected = error.prompt && error.request === step.request;
     if (error.notSent || explicitlyRejected) {
       watcher.cancelRepair(pricingTicket);
       ledger.cancel(ticket);
     }
-    if (error.notSent) return skip(manual ? '发送前舰队状态或钻石报价已变化，请重新查看报价' : '发送前舰队、时段或加速授权已变化');
+    if (error.notSent) return timedOut ? retryTimeout('加速发送前复核超时，稍后重新核对')
+      : skip(manual ? '发送前舰队状态或钻石报价已变化，请重新查看报价' : '发送前舰队、时段或加速授权已变化');
     if (explicitlyRejected && step.activity === 'cityWar') {
       failures.set(step.uniqueKey, { end: step.end, until: Date.now() + 300000 });
       rejected.set(client, failures);
     }
-    return { step, status: explicitlyRejected ? 'rejected' : 'unknown', ok: false, error: error.message };
+    return { step, status: explicitlyRejected ? 'rejected' : 'unknown', ok: false, error: error.message,
+      ...(timedOut && !explicitlyRejected ? { timedOut:true } : {}) };
   } finally {
     stopped = true;
     sending.delete(client);

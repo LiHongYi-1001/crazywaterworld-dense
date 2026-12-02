@@ -8,6 +8,7 @@ import { createUsageLedger, defaultSettings, validateSettings, importAutomationS
 import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
 import { closeSQLiteUsageStorage } from '../src/usage-ledger-sqlite.mjs';
 import { watchCityWarSpeed, repairSpeedQuote, readCityWarSpeed, planCityWarSpeed, runCityWarSpeed } from '../src/city-war-speed.mjs';
+import { CITY_WAR_CONFIRM_MS, CITY_WAR_READ_MS } from '../src/city-war-budget.mjs';
 import { planManualFleetSpeed, readFleetSpeedStatus, runFleetSpeed } from '../src/fleet-speed.mjs';
 import { runLoop } from '../src/loop.mjs';
 import { createFleetScanSchedule, fleetScanView } from '../src/fleet-scan-schedule.mjs';
@@ -724,7 +725,8 @@ try {
     const state = await f.read();
     const plan = () => planCityWarSpeed(state,f.config,f.settings,f.ledger);
     assert.equal(plan().actions.length, 0);
-    assert.equal(plan().nextAt, state.now + 3);
+    const observed = state.fleets.find(fleet => fleet.buildingId === f.fleet.buildingId);
+    assert.equal(plan().nextAt, observed.moveEndTs - f.settings.cityWar.dispatchTargetSeconds);
     f.settings.cityWar.dispatchSpeedUpWaitSeconds = 0;
     f.settings.cityWar.fleetSpeedLimits = { '1远征船':{ dispatch:120, dispatchSingle:29 } };
     assert.equal(plan().actions.length, 0);
@@ -801,10 +803,12 @@ try {
       return new Promise(() => {});
     };
     try {
-      globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 8000 ? 20 : ms, ...args);
+      globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === CITY_WAR_READ_MS ? 20 : ms, ...args);
       const result = await f.run();
       assert.equal(result.results[0].status, 'unknown');
       assert.match(result.results[0].error, /发送确认超时/);
+      assert.equal(result.timedOut, true);
+      assert(result.nextCheckAt >= Date.now());
     } finally { globalThis.setTimeout = timer; }
     assert.equal(lateSend(), false);
     assert.equal(f.ledger.pendingCounters().diamonds, 30);
@@ -813,6 +817,38 @@ try {
     assert.equal(expired.filter(row => row.timedOut).length, 1);
     assert.equal(f.ledger.confirmedCounters().diamonds ?? 0, 0);
     assert.deepEqual(f.client.writes, []);
+  });
+  await test('剩余复核时间不足时重新安排加速检查，未发送不占钻石额度', async () => {
+    const f = fixture();
+    const result = await f.run({ deadline:Date.now() + 500 });
+    assert.equal(result.timedOut, true);
+    assert(result.nextCheckAt >= Date.now());
+    assert.deepEqual(f.client.writes, []);
+    assert.equal(f.ledger.pendingCounters().diamonds ?? 0, 0);
+  });
+  await test('维修战报回读超时，已能核对归属的另一队仍可加速', async () => {
+    const f = nativeReturnRepair({ withDispatch:false }), timer = globalThis.setTimeout;
+    const other = f.state.fleets[1], request = f.client.request;
+    Object.assign(other, { state:2, targetCityId:2, moveStartTs:f.now()-5, moveEndTs:f.now()+88 });
+    recordCitySpeedSource(f, other);
+    Object.assign(f.settings.cityWar, { fleetIds:[f.fleet.buildingId,other.buildingId], dispatchSpeedUp:true });
+    let reports = 0;
+    const deadline = Date.now() + 8000;
+    f.client.request = async (name, body, response, timeout, options) => {
+      if (name !== 'CampaignReportsRequest') return request(name,body,response,timeout,options);
+      reports++;
+      assert(timeout <= CITY_WAR_CONFIRM_MS && options.deadline < deadline);
+      return new Promise(() => {});
+    };
+    try {
+      globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms > 600 && ms <= CITY_WAR_CONFIRM_MS ? 20 : ms, ...args);
+      const result = await f.run({ deadline });
+      assert.equal(reports, 1);
+      assert(result.repairHolds.some(hold => hold.buildingId === f.fleet.buildingId));
+      assert.deepEqual(f.client.writes.map(row => row.body.buildingId), [other.buildingId]);
+      assert.equal(result.results[0].status, 'confirmed');
+      assert.equal(f.ledger.confirmedCounters().diamonds, 30);
+    } finally { globalThis.setTimeout = timer; }
   });
   await test('丢失回包后核对同一行程和扣钻，确认后不重复已达标加速', async () => {
     const f = fixture('march', 128); f.settings.cityWar.dispatchTargetSeconds = 70; f.mode = 'lost';

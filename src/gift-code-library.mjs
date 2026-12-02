@@ -4,7 +4,8 @@ import { DATA_DIR } from './accounts.mjs';
 import { beijingDay } from './automation-settings.mjs';
 import { giftCodeCatalog } from './gift-code-catalog.mjs';
 import { parseCodes } from './gift-codes.mjs';
-import { writeLedgerJson as atomicJson, readLedgerJson as readJson, withLedgerLock as withFileLock } from './business-ledger-store.mjs';
+import { writeLedgerJson as atomicJson, readLedgerJson as readJson, scopedBusinessFile,
+  withLedgerLock as withFileLock } from './business-ledger-store.mjs';
 
 const XIAOMI_GAME = '62416703';
 const XIAOMI_PUBLISHER = '1672495402';
@@ -187,8 +188,9 @@ async function readSourceBody(response) {
 
 export function createGiftCodeLibrary({ directory = DATA_DIR, fetcher = fetch, now = Date.now,
   setTimer = setTimeout, clearTimer = clearTimeout, onSync } = {}) {
-  const publicFile = path.join(directory, 'gift-code-library.json');
-  const manualFile = owner => path.join(directory, 'gift-code-manual-' + createHash('sha256').update(owner).digest('hex') + '.json');
+  const publicFile = scopedBusinessFile(path.join(directory, 'gift-code-library.json'));
+  const manualFile = owner => scopedBusinessFile(
+    path.join(directory, 'gift-code-manual-' + createHash('sha256').update(owner).digest('hex') + '.json'),{owner});
   const savedPublic = () => readJson(publicFile, { rows:[] });
   function view(owner, { includeHistory = false } = {}) {
     const saved = savedPublic();

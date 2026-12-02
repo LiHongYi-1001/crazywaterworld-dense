@@ -241,10 +241,11 @@ function scanFixture(currentCredential) {
     state, status: () => ({...state, qrImage:state.phase === 'waiting' ? qr : null}),
     async start() { state.phase = 'waiting'; return this.status(); },
     async cancel() { state.phase = 'cancelled'; },
-    async verifyInline(id, { input }, check) {
+    async verifyInline(id, { input, frame, frameId, viewerId, viewClosed }, check) {
       assert.equal(id,state.id);
       check();
       this.verificationInput = input;
+      this.verificationOptions = { frame, frameId, viewerId, viewClosed };
       return state.phase === 'verifying' ? { active:true,frame:'data:image/jpeg;base64,YQ==' } : { active:false };
     },
     async removeDevices(id, deviceIds, { check }) {
@@ -429,7 +430,7 @@ try {
   assert.equal((await request(beta, douyin+'cancel', {id:douyinId})).status, 403);
   assert.equal((await request(beta, douyin+'roles', {id:douyinId,confirm:true})).status, 403);
   assert.equal((await request(beta, douyin+'save', {id:douyinId,role:'forged',confirm:true})).status, 403);
-  const verification = { id:douyinId,input:[{ type:'down',x:10,y:20 }],confirm:true };
+  const verification = { id:douyinId,input:[{ type:'down',x:10,y:20 }],frame:false,frameId:4,viewerId:'0123456789abcdef',confirm:true };
   assert.equal((await request(null, douyin+'verification',verification)).status,401);
   assert.equal((await request(beta, douyin+'verification',verification)).status,403);
   assert.equal((await request(alphaSecond, douyin+'verification',verification)).status,403);
@@ -440,6 +441,15 @@ try {
   assert.equal(frame.headers.get('cache-control'),'no-store');
   assert.equal(frame.data.active,true);
   assert.deepEqual(controllers.at(-1).verificationInput,verification.input);
+  assert.deepEqual(controllers.at(-1).verificationOptions,{
+    frame:false,frameId:4,viewerId:verification.viewerId,viewClosed:undefined,
+  });
+  const viewClosed = { id:douyinId,input:[{ type:'release' }],frame:false,viewerId:verification.viewerId,viewClosed:true,confirm:true };
+  assert.equal((await request(alphaSecond, douyin+'verification',viewClosed)).status,403);
+  assert.equal((await request(alpha, douyin+'verification',viewClosed)).status,200);
+  assert.deepEqual(controllers.at(-1).verificationOptions,{
+    frame:false,frameId:undefined,viewerId:verification.viewerId,viewClosed:true,
+  });
   controllers.at(-1).state.phase = 'captured';
   let douyinReady;
   for (let tries = 0; tries < 12; tries++) {

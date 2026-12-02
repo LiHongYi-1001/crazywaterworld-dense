@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { exactAutomationId } from './automation-policy.mjs';
-import { readLedgerJson, writeLedgerJson } from './business-ledger-store.mjs';
+import { readLedgerJson, scopedBusinessFile, writeLedgerJson } from './business-ledger-store.mjs';
+import { tenantLayout } from './tenant-data.mjs';
 
 const base = [
   ['GOLD', '金币', '通用资源'], ['RUBY', '钻石', '通用资源'], ['EXP', '经验', '通用资源'],
@@ -50,6 +52,23 @@ function roleKey(account, player) {
 }
 
 export function createDailyResourceStats(file, { now = Date.now } = {}) {
+  if (!tenantLayout(path.dirname(file))) return resourceStats(file,now);
+  const owners = new Map();
+  const scoped = account => {
+    const target = scopedBusinessFile(file,{account});
+    if (!owners.has(target)) owners.set(target,resourceStats(target,now));
+    return owners.get(target);
+  };
+  return {
+    noteSent(account,...args) { return scoped(account).noteSent(account,...args); },
+    observe(account,...args) { return scoped(account).observe(account,...args); },
+    view(account,...args) { return scoped(account).view(account,...args); },
+    flush() { for (const stats of owners.values()) stats.flush(); },
+    close() { for (const stats of owners.values()) stats.close(); owners.clear(); },
+  };
+}
+
+function resourceStats(file, now) {
   let data = {};
   let warning = '';
   try {

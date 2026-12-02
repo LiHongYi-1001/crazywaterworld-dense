@@ -11,6 +11,7 @@ import {
   recordsInWorld
 } from '../src/fleet-settlement.mjs';
 import { fleetRecordReason } from '../src/fleet-availability.mjs';
+import { runFleetMaintenance } from '../src/fleet-maintenance.mjs';
 import { readAllianceRadar, runAllianceRadar } from '../src/alliance-radar.mjs';
 import { exactAutomationId } from '../src/automation-policy.mjs';
 import { planRadarPreview } from '../src/dispatch-preview.mjs';
@@ -561,6 +562,72 @@ await test('读取中切换世界、舰队重复或回包缺失时不释放', as
     };
   await checkFleetSettlement(c, player, l);
   assert(l.keyRecords()[key].details.active);
+});
+await test('缺少联盟或场景的战后读取保留原跟随派遣，完整维修回读允许重跟', async () => {
+  const l = make(), id = '1远征船', key = 'cityWar:' + world + ':1';
+  const scope = { playerId:'9001', guildId:'233', scenarioId:3 };
+  add(l, key, { ...scope, worldId:world, kind:'cityDispatch', buildingId:id, fromCityId:1, cityId:2,
+    warStartTime:now-80, sentAt:now-60, moveStartTs:now-59, moveEndTs:now-49, beforeDurability:2060,
+    follow:{allyFleet:'9002:1',startedAt:now-65} }, true, {cityWarPetrol:40,cityWarDispatches:1});
+  const returned = { ...home(id), cityId:1, durability:2000 };
+  for (const incomplete of [{ playerId:scope.playerId }, { ...scope, scenarioId:undefined },
+    { ...scope, guildId:'234' }, { ...scope, scenarioId:2 }]) {
+    assert.deepEqual(settle(l, [returned], { ...incomplete,kinds:['cityDispatch','cityRepair','treasureRepair'] }), []);
+    assert(l.hasKey(key));
+    assert(!l.hasKey('cityWarFollow:' + world + ':9001:1'));
+  }
+  const client = {
+    connected:true,connectionEpoch:1,
+    request:async name => {
+      if (name === 'MyFleetsRequest') return {fleets:[returned]};
+      if (name === 'AllItemRequest') return {items:[]};
+      if (name === 'FleetRepairParamRequest') return {unitRepairCost:1,unitRepairTime:1};
+      throw Error('意外的维修读取 ' + name);
+    },
+    sendWatch:async()=>{ assert.fail('汽油不足的夹具不应执行维修'); },
+  };
+  const settings = {cityWar:{enabled:true,autoRepair:true,fleetIds:[id],maxRepairCost:0,dailyPetrolLimit:0,petrolReserve:0}};
+  await runFleetMaintenance(client,{...scope,worldId:world},{getSettings:()=>settings,ledger:l});
+  assert(!l.hasKey(key));
+  assert(!l.hasKey('cityWarFollow:' + world + ':9001:1'));
+  assert.equal(l.confirmedCounters().cityWarPetrol,40);
+  assert.equal(l.confirmedCounters().cityWarDispatches,1);
+});
+await test('新城战派遣以真实发送回执为时间下界，早出发、早到城和异场景均不能确认', () => {
+  const l = make(), id = '1远征船', key = 'cityWar:' + world + ':1';
+  const scope = { playerId:'9001', guildId:'233', scenarioId:3 };
+  const details = { ...scope, worldId:world, kind:'cityDispatch', buildingId:id, fromCityId:1, cityId:2,
+    warStartTime:now-80, queuedAt:now-40 };
+  add(l,key,details,false,{cityWarPetrol:40,cityWarDispatches:1});
+  const oldTimes = { moveStartTs:now-20,moveEndTs:now-11 };
+  const move = { ...home(id), ...oldTimes, state:2,cityId:1,startCityId:1,targetCityId:2 };
+  const arrival = { ...home(id), ...oldTimes,state:5,cityId:2,curGridIdx:1 };
+  assert.deepEqual(settle(l,[move],scope),[]);
+  l.updateKeyDetails(key,{...details,sentAt:now-10});
+  assert.deepEqual(settle(l,[move],scope),[]);
+  assert.deepEqual(settle(l,[arrival],scope),[]);
+  assert.deepEqual(settle(l,[{...move,moveStartTs:now-8,moveEndTs:now+1}],{...scope,scenarioId:2}),[]);
+  assert.equal(l.keyRecord(key).confirmed,false);
+  assert.equal(l.pendingCounters().cityWarDispatches,1);
+  assert(settle(l,[{...arrival,moveStartTs:0,moveEndTs:0}],scope).some(change=>change.key===key));
+  assert.equal(l.keyRecord(key).details.arrivalConfirmedAt,now);
+  assert.equal(l.confirmedCounters().cityWarDispatches,1);
+});
+await test('未确认发送的城战旧批次可用预留时间双回读归档，保留已记用量', () => {
+  const l = make(), id = '1远征船', key = 'cityWar:' + world + ':1';
+  const scope = { playerId:'9001', guildId:'233', scenarioId:3 };
+  add(l,key,{...scope,worldId:world,kind:'cityDispatch',buildingId:id,fromCityId:1,cityId:2,
+    warStartTime:now-240,warEndTime:now-120,queuedAt:now-200},false,{cityWarPetrol:40,cityWarDispatches:1});
+  const baseline = l.keyRecords(), readStartedAt = l.reservationTime(key) + 120001;
+  const opts = {...scope,baseline,readStartedAt,cityWarRead:{client:{connectionEpoch:1},fuel:111,
+    war:{startTime:now-240,endTime:now-120}}};
+  const landed = {...home(id),cityId:1};
+  assert.deepEqual(settle(l,[landed],opts),[]);
+  const changes = settle(l,[landed],{...opts,readStartedAt:readStartedAt+1000});
+  assert(changes.some(change=>change.reason.includes('结果未知')));
+  assert(!l.hasKey(key));
+  assert.equal(l.snapshot().counters.cityWarPetrol,40);
+  assert.equal(l.confirmedCounters().cityWarDispatches ?? 0,0);
 });
 await test('未确认的货轮请求仅在目标已消失且舰队到家时解除占用，保留未知预算', () => {
   const l = make(),

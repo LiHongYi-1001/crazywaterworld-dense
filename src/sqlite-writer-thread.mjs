@@ -1,77 +1,87 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { acceptDatabaseWriter, canonicalDatabasePath } from './sqlite-writer-owner.mjs';
-import { closeSQLiteUsageStorage, connectUsageSQLite, setUsageSQLiteJournal, sqliteLedgerPath } from './usage-ledger-sqlite.mjs';
-import { createUsageLedger } from './automation-settings.mjs';
-import { businessLedgerDatabase, closeBusinessLedger, commitBusinessDocument, sqliteMerchantJournal } from './business-ledger-store.mjs';
-import { hasVerificationTable, initialiseVerification, trimVerification, writeVerification } from './verification-db.mjs';
-import { initialiseUsageHistoryIndex, initialiseVerificationHistory, projectVerificationHistory, trimUsageHistory, trimVerificationHistory } from './verification-history.mjs';
+import { connectUsageSQLite, setUsageSQLiteJournal, sqliteLedgerPath, sqliteUsageStorage } from './usage-ledger-sqlite.mjs';
 
-const { file, kind, token } = workerData;
+const { file, kind, token, previousCloses = [] } = workerData;
+for (const wake of previousCloses) Atomics.wait(wake,0,0);
 acceptDatabaseWriter(file,token);
 const usageMethods = new Set(['reserve','resolveKey','confirm','cancel','updateKeyDetails','releaseCompletedKey',
   'recordJourney',
   'markDailyCompletion','deferShopSweep','archiveCityWarHold','archiveHomelandDaily','archiveGuildAidAsk','archiveLeagueFight','rebaseFactoryProduction','archiveEndedFarmSpeedUp',
   'rebaseProductionAfterHandoff','archiveForgeAfterHandoff','reconcileMissingCleanup','rejectGuildAidGift']);
-let db, logicalUsage, verificationReady = false;
+let db, usageStorage, business, verification, history, createUsageLedger;
+let verificationReady = false, walReady = false;
 
-function connection() {
-  if (!db) {
-    db = connectUsageSQLite(file);
+function connection(wal = true) {
+  db ??= connectUsageSQLite(file);
+  if (wal && !walReady) {
     if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') setUsageSQLiteJournal(db,'wal');
+    walReady = true;
   }
   return db;
 }
 
-function businessFile(document) {
+function businessFile(document, database) {
   const parent = path.dirname(document);
   const nested = ['activity-history','gear-first-seen','selected-player-labels'].includes(path.basename(parent));
-  return canonicalDatabasePath(businessLedgerDatabase(nested ? path.dirname(parent) : parent));
+  return canonicalDatabasePath(database(nested ? path.dirname(parent) : parent));
 }
 
-function dispatch(command,args) {
+async function dispatch(command,args) {
   if (command === 'usage' && kind === 'usage') {
     if (!usageMethods.has(args.method) || canonicalDatabasePath(sqliteLedgerPath(args.file)) !== file)
       throw Error('SQLite 用量写入路由不匹配');
-    logicalUsage = args.file;
-    return createUsageLedger(args.account,{file:args.file,now:()=>args.now})[args.method](...args.args);
+    createUsageLedger ??= (await import('./automation-settings.mjs')).createUsageLedger;
+    return createUsageLedger(args.account,{
+      file:args.file,now:()=>args.now,
+      sqliteStorage:()=>usageStorage ??= sqliteUsageStorage(connection(false)),
+    })[args.method](...args.args);
   }
   if (kind === 'business' && ['business-document','merchant-period'].includes(command)) {
-    if (businessFile(args.file) !== file) throw Error('业务 SQLite 写入路由不匹配');
-    if (command === 'business-document') return commitBusinessDocument(args.file,args.value,args.expected);
-    const journal = sqliteMerchantJournal(args.file);
+    business ??= await import('./business-ledger-store.mjs');
+    if (businessFile(args.file,business.businessLedgerDatabase) !== file) throw Error('业务 SQLite 写入路由不匹配');
+    if (command === 'business-document') return business.commitBusinessDocument(args.file,args.value,args.expected);
+    const journal = business.sqliteMerchantJournal(args.file);
     if (!journal) throw Error('海商王 SQLite 写入尚未启用');
     return journal.save(args.account,args.event,args.journal);
   }
   if (['usage','rewards','challenge'].includes(kind) && command.startsWith('verification-')) {
-    if (command === 'verification-trim') return hasVerificationTable(connection()) ? trimVerification(db,args) : 0;
+    verification ??= await import('./verification-db.mjs');
+    if (command === 'verification-trim') return verification.hasVerificationTable(connection()) ? verification.trimVerification(db,args) : 0;
     if (!verificationReady) {
-      initialiseVerification(connection());
+      verification.initialiseVerification(connection());
       verificationReady = true;
     }
-    return writeVerification(db,command.slice('verification-'.length),args);
+    return verification.writeVerification(db,command.slice('verification-'.length),args);
   }
-  if (kind === 'usage' && command === 'usage-index') return initialiseUsageHistoryIndex(connection());
-  if (kind === 'usage' && command === 'usage-trim') return trimUsageHistory(connection(),args);
+  if (kind === 'usage' && ['usage-index','usage-trim'].includes(command)) {
+    history ??= await import('./verification-history.mjs');
+    return command === 'usage-index' ? history.initialiseUsageHistoryIndex(connection()) : history.trimUsageHistory(connection(),args);
+  }
   if (kind === 'history' && command.startsWith('history-')) {
-    if (!db) initialiseVerificationHistory(connection());
+    history ??= await import('./verification-history.mjs');
+    if (!db) history.initialiseVerificationHistory(connection());
     if (command === 'history-prepare') return;
-    if (command === 'history-project') return projectVerificationHistory(db,args);
-    if (command === 'history-trim') return trimVerificationHistory(db,args);
+    if (command === 'history-project') return history.projectVerificationHistory(db,args);
+    if (command === 'history-trim') return history.trimVerificationHistory(db,args);
   }
   throw Error('未知的 SQLite 写入命令');
 }
 
-parentPort.on('message',({ id, command, args, reply, wake })=>{
+async function handle({ id, command, args, reply, wake }) {
   if (command === 'close') {
-    if (logicalUsage) closeSQLiteUsageStorage(logicalUsage);
-    if (kind === 'business') closeBusinessLedger(path.dirname(file));
+    business?.closeBusinessLedger(path.dirname(file));
     db?.close();
     parentPort.close();
+    if (wake) {
+      Atomics.store(wake,0,1);
+      Atomics.notify(wake,0);
+    }
     return;
   }
   let response;
-  try { response = { id,result:dispatch(command,args) }; }
+  try { response = { id,result:await dispatch(command,args) }; }
   catch (error) {
     // 内置 node:sqlite 在事务外也可能用 ERR_SQLITE_ERROR 携带 SQLite 锁错误码。
     const busy = error.code === 'ERR_SQLITE_ERROR' && [5,6].includes(error.errcode & 255);
@@ -89,4 +99,12 @@ parentPort.on('message',({ id, command, args, reply, wake })=>{
       reply.close();
     }
   } else parentPort.postMessage(response);
+}
+
+// Lazy module loading must finish before the next accepted command runs.
+let tail = Promise.resolve(), closing = false;
+parentPort.on('message', message=>{
+  if (closing) return;
+  if (message.command === 'close') closing = true;
+  tail = tail.then(()=>handle(message));
 });

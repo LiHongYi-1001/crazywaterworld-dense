@@ -8,6 +8,7 @@ import { atomicJson, readJson } from '../src/json-store.mjs';
 import { beijingDay, createUsageLedger } from '../src/automation-settings.mjs';
 import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite, rollbackUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
 import { closeSQLiteUsageStorage, connectUsageSQLite, sqliteLedgerPath, sqliteUsageStorage, usageSQLiteMetadata } from '../src/usage-ledger-sqlite.mjs';
+import { registerSQLiteWriter, writeSQLite } from '../src/sqlite-writers.mjs';
 import { fleetRecoveryNeeded, outstandingFleets, readFleetSettlementRecords } from '../src/fleet-settlement.mjs';
 import { fleetRecordReason, readFleetOccupancyRecords, readFleetPlanRecords } from '../src/fleet-availability.mjs';
 import { productionPreviewFingerprint, readProductionLedger } from '../src/production-snapshot.mjs';
@@ -391,6 +392,33 @@ try {
     assert.equal(usageSQLiteMetadata(retired,'migration').phase,'retired');
     assert.equal(retired.prepare('SELECT count(*) AS total FROM ledger_event WHERE account=?').get(account).total, auditRows);
   } finally { retired.close(); }
+
+  // A cold async request must retain its place ahead of a synchronous
+  // request even while the writer is loading the ledger implementation.
+  const queuedFile = path.join(folder,'queued.json'), queuedDatabase = sqliteLedgerPath(queuedFile);
+  atomicJson(queuedFile,{version:1,accounts:{}});
+  prepareUsageLedgerSQLite(queuedFile,{journalMode});
+  activateUsageLedgerSQLite(queuedFile);
+  const releaseWriter = registerSQLiteWriter(queuedDatabase,'usage');
+  try {
+    const now = versionAt(day), workerLedger = createUsageLedger('fifo',{file:queuedFile,now:()=>now});
+    const unique = {uniqueKey:'fifo:1'};
+    const index = journalMode === 'wal' ? writeSQLite(queuedDatabase,'usage-index') : null;
+    const first = writeSQLite(queuedDatabase,'usage',{
+      file:queuedFile,account:'fifo',method:'reserve',now,args:[{diamonds:1},{},{},unique],
+    });
+    assert.throws(()=>workerLedger.reserve({diamonds:1},{},{},unique),/阻止重复发送/);
+    const [,ticket] = await Promise.all([index,first]);
+    workerLedger.confirm(ticket);
+    assert.equal(workerLedger.confirmedCounters().diamonds,1);
+    const reader=connectUsageSQLite(queuedDatabase,{readOnly:true});
+    try { assert.equal(reader.prepare('PRAGMA journal_mode').get().journal_mode,journalMode); }
+    finally { reader.close(); }
+  } finally {
+    closeSQLiteUsageStorage(queuedFile);
+    await releaseWriter();
+  }
+
   console.log(JSON.stringify({
     journalMode, accounts:originalEntries.length, keys:countKeys, pending:pendingCount, checkedOriginalPending,
     lockWaitMs:Number(busyMs.toFixed(2)), json, sqlite,

@@ -173,7 +173,7 @@ export function outstandingFleets(records, worldId, { reconcileReleasedRadar = f
     const match = fleetKey.exec(key),
       d = r.details;
     if (!match || match[1] !== String(worldId) || !d?.buildingId) return false;
-    if (r.expired) return reconcileExpiredCityWar && !r.confirmed && cityWarKinds.has(d.kind) && integer(d.sentAt);
+    if (r.expired) return reconcileExpiredCityWar && !r.confirmed && cityWarKinds.has(d.kind) && integer(d.sentAt ?? d.queuedAt);
     if (d.kind === 'radarSend') return d.active !== false ||
       (reconcileReleasedRadar && !r.confirmed && radarIdleReleaseReasons.includes(d.releaseReason));
     if (d.kind === 'resourceFieldDispatch') return d.active !== false || d.outcome === 'returnChecking' ||
@@ -225,14 +225,43 @@ function personalBattleMatches(details, report) {
 }
 
 function pastCityWar(details, war, now) {
-  if (!integer(details.sentAt) || !integer(details.warStartTime) || !integer(now) || details.sentAt < details.warStartTime) return false;
+  // 只有判断旧批次是否可以归档时，才允许使用预留时间。
+  const attemptedAt = details.sentAt ?? details.queuedAt;
+  if (!integer(attemptedAt) || !integer(details.warStartTime) || !integer(now) || attemptedAt < details.warStartTime) return false;
   const { startTime, endTime } = war ?? {};
-  return (integer(startTime) && integer(endTime) && endTime > startTime && startTime > details.sentAt) ||
-    (startTime === details.warStartTime && integer(endTime) && endTime > details.sentAt && now >= endTime);
+  return (integer(startTime) && integer(endTime) && endTime > startTime && startTime > attemptedAt) ||
+    (startTime === details.warStartTime && integer(endTime) && endTime > attemptedAt && now >= endTime);
 }
 
 const journeyKinds = new Set(['cityMove','cityDispatch','treasureDispatch','resourceFieldDispatch','radarSend',
   'pirateFirst','pirateRepeat','worldBoss','chipMine','chipMineCombat','limitedBoss','limitedBossStage']);
+
+function cityDispatchFleetMatches(details, fleet, worldId, playerId, guildId, scenarioId) {
+  return !!playerId && !!guildId && integer(scenarioId) && scenarioId > 0 &&
+    details.worldId === worldId && details.playerId === playerId && details.guildId === guildId && details.scenarioId === scenarioId &&
+    (!fleet.owner || exactAutomationId(fleet.owner.playerId) === playerId &&
+      (zeroId(fleet.owner.guildId) || exactAutomationId(fleet.owner.guildId) === guildId)) &&
+    (zeroId(fleet.ownerPlayerId) || exactAutomationId(fleet.ownerPlayerId) === playerId) &&
+    zeroId(fleet.treasureLootUid) && !fleet.chipWar?.rewardTs;
+}
+
+function cityFollowReturned(details, fleet, now) {
+  const departure = details.moveStartTs ?? details.arrivalConfirmedAt;
+  if (!integer(details.warStartTime) || !integer(details.sentAt) || details.sentAt < details.warStartTime || !integer(departure) ||
+    departure < details.sentAt || !integer(now) || now <= departure || !integer(details.fromCityId) ||
+    details.fromCityId <= 0 || !integer(details.cityId) || details.cityId <= 0 ||
+    details.fromCityId === details.cityId || fleet.cityId !== details.fromCityId ||
+    !zeroId(fleet.targetCityId) || !zeroId(fleet.targetGridIdx) || fleet.moveEndTs > now ||
+    fleet.repairing?.endTs > now || (!zeroId(fleet.moveStartTs) && (!integer(fleet.moveStartTs) || fleet.moveStartTs < departure))) return false;
+  const returning = details.journey?.returning;
+  const reverseArrived = returning?.fromCityId === details.cityId && returning.cityId === details.fromCityId &&
+    integer(returning.at) && returning.at > departure && integer(returning.endAt) && returning.endAt > returning.at &&
+    now >= Math.min(returning.endAt, fleet.moveStartTs === returning.at && fleet.moveEndTs > returning.at
+      ? fleet.moveEndTs : returning.endAt);
+  // 瞬间返抵可能缺少反向行军状态。已确认本趟出战且归队耐久下降，也可确认上一趟结束。
+  return reverseArrived || integer(fleet.durability) && fleet.durability >= 0 &&
+    integer(details.beforeDurability) && fleet.durability < details.beforeDurability;
+}
 
 function observeFleetJourney(ledger,key,record,fleet,now,playerId) {
   const d = record.details;
@@ -260,12 +289,15 @@ function observeFleetJourney(ledger,key,record,fleet,now,playerId) {
         positive(toCity)&&positive(originalCity)&&actualFromCity===toCity&&fleet.targetCityId===originalCity;
       if (returns && (saved.outbound || positive(d.moveStartTs) || positive(d.arrivalConfirmedAt))) {
         track('returning',{fromCityId:actualFromCity,cityId:fleet.targetCityId,fromGrid:fleet.startGridIdx,
-          toGrid:fleet.targetGridIdx,at:fleet.moveStartTs??green});
+          toGrid:fleet.targetGridIdx,at:fleet.moveStartTs??green,
+          ...(d.kind === 'cityDispatch' && d.follow && positive(fleet.moveStartTs) &&
+            integer(fleet.moveEndTs) && fleet.moveEndTs > fleet.moveStartTs && {endAt:fleet.moveEndTs})});
       }
     }
   } else if (positive(toGrid) ? fleet.curGridIdx===toGrid : positive(toCity)&&fleet.cityId===toCity) {
     track('arrived',{cityId:fleet.cityId,toGrid:fleet.curGridIdx,at:green});
   } else if (fleetAtHome(fleet) && (saved.returning||saved.arrived||saved.outbound||d.observed||positive(d.moveStartTs))) {
+    if (d.kind === 'cityDispatch' && d.follow && !cityFollowReturned(d, fleet, now)) return;
     track('returned',{fromCityId:saved.returning?.fromCityId,cityId:fleet.cityId,
       fromGrid:saved.returning?.fromGrid,toGrid:fleet.curGridIdx,at:green});
   }
@@ -360,6 +392,13 @@ export function settleFleetSnapshot(
       home = fleetAtHome(fleet);
     if (d.manual && d.playerId && (playerId && d.playerId !== playerId
       || fleet.owner && exactAutomationId(fleet.owner.playerId) !== d.playerId)) continue;
+    const following = d.kind === 'cityDispatch' && !!d.follow;
+    const timingRequired = cityWarKinds.has(d.kind) && integer(d.queuedAt);
+    const exactDispatch = following || d.kind === 'cityDispatch' && timingRequired;
+    if (exactDispatch && !cityDispatchFleetMatches(d, fleet, worldId, playerId, guildId, scenarioId)) {
+      cityWarIdleReads.get(cityWarRead?.client)?.entries.delete(r.id);
+      continue;
+    }
     observeFleetJourney(ledger,key,r,fleet,now,playerId);
     if (d.kind === 'chipMineRecall') {
       if (d.player === playerId && home && !fleet.targetGridIdx && (!d.intent || releaseMineReturns)) {
@@ -528,7 +567,7 @@ export function settleFleetSnapshot(
           changes.push({ key, reason: '城战旧批次结果未知，已核对舰队归队和汽油库存并解除占用' });
           continue;
         }
-        if (r.expired) continue;
+        if (r.expired || timingRequired && (!integer(d.sentAt) || d.sentAt < d.queuedAt || !integer(now) || d.sentAt > now)) continue;
         const observed = repairKinds.has(d.kind)
           ? (fleet.state === 4 && fleet.repairing?.endTs > now) ||
             (integer(fleet.durability) &&
@@ -541,6 +580,7 @@ export function settleFleetSnapshot(
         const repairStart = fleet.repairing?.startTs;
         const observedRepair = repairKinds.has(d.kind) && fleet.state === 4 && integer(d.sentAt)
           && integer(repairStart) && repairStart >= d.sentAt;
+        if (timingRequired && d.kind === 'cityRepair' && fleet.state === 4 && integer(repairStart) && !observedRepair) continue;
         const departureAt = d.kind === 'cityDispatch' ? cityDispatchDepartureAt(fleet, { ...d, playerId: d.playerId ?? playerId }, now) : null;
         // 短航程可能首个回包即已到城。只记本次已观察到的抵达时间，供反向航程核对。
         const arrived = d.kind === 'cityDispatch' && d.manual !== true && fleet.state !== 2 && fleet.cityId === d.cityId
@@ -551,9 +591,12 @@ export function settleFleetSnapshot(
           && zeroId(fleet.treasureLootUid) && !fleet.chipWar?.rewardTs
           && integer(d.fromCityId) && d.fromCityId > 0 && integer(d.cityId) && d.cityId > 0 && d.fromCityId !== d.cityId
           && integer(d.warStartTime) && d.warStartTime > 0 && integer(d.sentAt) && d.sentAt >= d.warStartTime
-          && integer(now) && now >= d.sentAt;
+          && integer(now) && now >= d.sentAt
+          && (!timingRequired || [fleet.moveStartTs, fleet.moveEndTs].every(at => zeroId(at) || integer(at) && at >= d.sentAt && at <= now));
+        if (exactDispatch && departureAt === null && !arrived) continue;
         const evidence = observedRepair ? { ...d, playerId: d.playerId ?? playerId, repairStart }
-          : departureAt !== null ? { ...d, playerId: d.playerId ?? playerId, moveStartTs: departureAt }
+          : departureAt !== null ? { ...d, playerId: d.playerId ?? playerId, moveStartTs: departureAt,
+            ...(exactDispatch && {moveEndTs:fleet.moveEndTs}) }
           : arrived ? { ...d, arrivalConfirmedAt: now } : undefined;
         if (ledger.resolveKey(key, true, evidence, d.kind === 'cityDispatch' ? { expectedPendingId: r.id } : undefined) === false) continue;
         if (d.kind==='cityDispatch' && (departureAt!==null || arrived))
@@ -562,8 +605,15 @@ export function settleFleetSnapshot(
         changes.push({ key, reason: '确认城战或维修' });
       }
       if (confirmed && home) {
-        ledger.releaseCompletedKey(key);
-        changes.push({ key, reason: '已返航，释放舰队槽位' });
+        const followReturned = following && cityFollowReturned(d, fleet, now);
+        // 行军尚未到达时出现的旧空闲快照，不能切断后续返航证据。
+        if (following && !followReturned && integer(now) && (
+          now <= (d.moveStartTs ?? d.arrivalConfirmedAt ?? d.sentAt) ||
+          now < (d.journey?.returning?.endAt ?? d.moveEndTs)
+        )) continue;
+        ledger.releaseCompletedKey(key, { expectedRecordId:r.id, followReturned });
+        changes.push({ key, reason: followReturned ? '本队已确认归队，可重新核对盟友行程'
+          : following ? '本队已空闲，保留原跟随行程凭据' : '已返航，释放舰队槽位' });
       }
     }
   }
@@ -643,10 +693,13 @@ export function fleetRecoveryNeeded(ledger, owner) {
 
 export async function checkFleetSettlement(client, player, ledger, { afterPush = false, releaseMineReturns = false } = {}) {
   const worldId = exactAutomationId(player?.worldId),
-    owner = exactAutomationId(player?.playerId);
+    owner = exactAutomationId(player?.playerId),
+    guildId = exactAutomationId(player?.guildId),
+    scenarioId = player?.scenarioId || 1;
   const epoch = client.connectionEpoch;
   const sameOwner = () =>
-    client.connectionEpoch === epoch && exactAutomationId(player.worldId) === worldId && exactAutomationId(player.playerId) === owner;
+    client.connectionEpoch === epoch && exactAutomationId(player.worldId) === worldId && exactAutomationId(player.playerId) === owner &&
+    exactAutomationId(player.guildId) === guildId && (player.scenarioId || 1) === scenarioId;
   if (!ledger?.keyRecords || !worldId) return [];
   const active = checking.get(client);
   if (active) {
@@ -672,7 +725,7 @@ export async function checkFleetSettlement(client, player, ledger, { afterPush =
     const oldCityHolds = outstanding.filter(([key, record]) => {
       const d = record.details, at = ledger.reservationTime?.(key);
       return cityWarKinds.has(d.kind) && !record.confirmed && d.playerId === owner && d.worldId === worldId &&
-        d.guildId === exactAutomationId(player.guildId) && integer(at) && readStartedAt >= at + 120000 &&
+        d.guildId === guildId && integer(at) && readStartedAt >= at + 120000 &&
         (!integer(d.warEndTime) || d.warEndTime <= clock());
     });
     const [own, radar, pirate, cargo, wallet, war, bag] = await Promise.all([
@@ -697,8 +750,8 @@ export async function checkFleetSettlement(client, player, ledger, { afterPush =
       : null;
     const ruby = wallet?.list?.filter(row => row.res === 4);
     const snapshot = {
-      worldId, playerId: owner, guildId: exactAutomationId(player.guildId), fleets: own.fleets, events: radarEvents(radar?.radarInfo), kills: pirate?.records,
-      scenarioId: player.scenarioId || 1, resourceFields: fields?.info?.fields,
+      worldId, playerId: owner, guildId, scenarioId, fleets: own.fleets, events: radarEvents(radar?.radarInfo), kills: pirate?.records,
+      resourceFields: fields?.info?.fields,
       diamonds: ruby?.length === 1 ? normalize(ruby[0].amount) : null,
       cargoUids: cargoIds && cargoIds.every(Boolean) && new Set(cargoIds).size === cargoIds.length ? cargoIds : null,
       now, readStartedAt, baseline, releaseMineReturns,

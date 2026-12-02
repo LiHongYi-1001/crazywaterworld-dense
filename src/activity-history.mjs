@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { privateDataPath, projectDataDirectory } from './data-directory.mjs';
-import { writeLedgerJson, readLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
+import { writeLedgerJson, readLedgerJson, scopedBusinessFile, withLedgerLock } from './business-ledger-store.mjs';
 
 const windowLimit = 250;
 const validWindow = row => Number.isSafeInteger(row?.startTime) && Number.isSafeInteger(row?.endTime) &&
@@ -9,7 +9,7 @@ const validWindow = row => Number.isSafeInteger(row?.startTime) && Number.isSafe
 
 function historyFile(account, world) {
   const scope = createHash('sha256').update(JSON.stringify([account, world])).digest('hex');
-  return privateDataPath(path.join(projectDataDirectory(), 'activity-history', scope + '.json'));
+  return scopedBusinessFile(privateDataPath(path.join(projectDataDirectory(), 'activity-history', scope + '.json')),{account});
 }
 
 export function rememberActivityWindows(account, world, directory) {

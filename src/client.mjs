@@ -5,6 +5,29 @@ import { publicChatType } from './chat-channel.mjs';
 
 const readScope = new AsyncLocalStorage();
 export const READ_GATE_LIMIT_MS = 20_000;
+const preSendTimeout = request => Object.assign(new Error('等待发送时隙超时，未发送请求'), {
+  code:'REQUEST_PRE_SEND_TIMEOUT', request, notSent:true, released:true,
+});
+const readAcquireTimeout = () => Object.assign(new Error('账号忙，未取得安全读取时隙，请稍后重试'), {
+  code:'READ_ACQUIRE_TIMEOUT', notSent:true,
+});
+function assertSendTime(request, deadline) {
+  if (deadline !== undefined && (!Number.isFinite(deadline) || Date.now() >= deadline)) throw preSendTimeout(request);
+}
+function waitForTurn(previous, deadline, timeoutError, run) {
+  let timer, canceled = false;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => { canceled = true; reject(timeoutError()); }, Math.max(0, deadline - Date.now()));
+  });
+  const scheduled = previous.then(() => {
+    clearTimeout(timer);
+    if (canceled || Date.now() >= deadline) throw timeoutError();
+    return run();
+  });
+  scheduled.then(() => clearTimeout(timer), () => clearTimeout(timer));
+  // 调用者可先收到未发送超时，串行尾部仍等前序真实操作结束。
+  return { scheduled, result:Promise.race([scheduled, expired]) };
+}
 // 仅同步授权谓词；失败发生在socket.send之前，调用者可安全撤销未发送预留。
 function assertBeforeSend(name, beforeSend) {
   if (!beforeSend) return;
@@ -226,7 +249,8 @@ export class GameClient extends EventEmitter {
     return this.sendSeqNo;
   }
 
-  send(name, body, { beforeSend, onSent } = {}) {
+  send(name, body, { beforeSend, onSent, deadline } = {}) {
+    assertSendTime(name, deadline);
     assertBeforeSend(name, beforeSend);
     if (this.heldByRead()) throw new Error('页面读取进行中，直接发送已拒绝，请通过请求队列重试');
     const context = readScope.getStore();
@@ -246,6 +270,7 @@ export class GameClient extends EventEmitter {
     try {
       assertBeforeSend(name, this.authorizeSend);
       assertBeforeSend(name, beforeSend);
+      assertSendTime(name, deadline);
     }
     catch (error) { if (this.sendSeqNo === seq) this.sendSeqNo = previousSeq; throw error; }
     try { this.socket.send(frame); }
@@ -268,22 +293,23 @@ export class GameClient extends EventEmitter {
     const parent = readScope.getStore();
     if (parent?.client === this && parent.active) return Promise.resolve().then(() => whileCurrent() ? work() : undefined);
     const epoch = this.connectionEpoch;
+    const deadline = Date.now() + acquireTimeout;
     const run = async () => {
       if (!whileCurrent()) return;
       if (epoch !== this.connectionEpoch) throw new Error('旧连接读取已取消');
       let open;
       this.readGate = new Promise(resolve => { open = resolve; });
       const context = { client: this, active: true, epoch };
-      const deadline = Date.now() + acquireTimeout;
       let started = false;
       try {
         while (epoch === this.connectionEpoch && this.connected && (this.pending.length || this.watchers.length)) {
           if (!whileCurrent()) return;
-          if (Date.now() >= deadline) throw new Error('账号忙，未取得安全读取时隙，请稍后重试');
+          if (Date.now() >= deadline) throw readAcquireTimeout();
           await sleep(5);
         }
         if (!whileCurrent()) return;
         if (epoch !== this.connectionEpoch || !this.connected) throw new Error('not connected');
+        if (Date.now() >= deadline) throw readAcquireTimeout();
         started = true;
         return await readScope.run(context, work);
       } finally {
@@ -295,54 +321,69 @@ export class GameClient extends EventEmitter {
         open();
       }
     };
-    const job = (this.readTail ?? Promise.resolve()).then(run, run);
-    this.readTail = job;
-    const clear = () => { if (this.readTail === job) this.readTail = null; };
-    job.then(clear, clear);
-    return job;
+    const waiting = this.readTail?.catch(() => {}) ?? Promise.resolve();
+    const {scheduled, result} = waitForTurn(waiting, deadline, readAcquireTimeout, run);
+    this.readTail = scheduled;
+    const clear = () => { if (this.readTail === scheduled) this.readTail = null; };
+    scheduled.then(clear, clear);
+    return result;
   }
 
   heldByRead() {
     return this.readGate != null && readScope.getStore()?.client !== this;
   }
 
-  request(name, body, responseName = `${name.slice(0, -7)}Response`, timeout = 15000, { beforeSend, onSent } = {}) {
-    try { assertBeforeSend(name, beforeSend); } catch (error) { return Promise.reject(error); }
+  queueProtocolSend(name, deadline, beforeSend, work) {
+    try {
+      assertSendTime(name, deadline);
+      assertBeforeSend(name, beforeSend);
+    } catch (error) { return Promise.reject(error); }
     const context = readScope.getStore();
     const epoch = this.connectionEpoch;
-    if (context?.client === this && (!context.active || context.epoch !== epoch)) return Promise.reject(new Error('读取任务已结束'));
-    if (this.heldByRead()) return this.readGate.then(() => {
-      if (epoch !== this.connectionEpoch) throw Object.assign(new Error('连接已变化，未发送请求'), { notSent: true, request: name });
-      return this.request(name, body, responseName, timeout, { beforeSend, onSent });
-    });
-    const run = () => this.requestNow(name, body, responseName, timeout, { beforeSend, onSent });
-    return context?.client === this ? this.queueReadRequest(context, run) : run();
+    const timeoutError = () => preSendTimeout(name);
+    const inactive = () => Object.assign(new Error('读取任务已结束'), { notSent:true, request:name });
+    if (context?.client === this && (!context.active || context.epoch !== epoch)) return Promise.reject(inactive());
+    if (context?.client === this) {
+      const {scheduled, result} = waitForTurn(context.wireTail ?? Promise.resolve(), deadline, timeoutError, () => {
+        if (!context.active || context.epoch !== this.connectionEpoch) throw inactive();
+        return work();
+      });
+      context.wireTail = scheduled.catch(() => {});
+      return result;
+    }
+    const run = () => {
+      if (epoch !== this.connectionEpoch) throw Object.assign(new Error('连接已变化，未发送请求'), { notSent:true, request:name });
+      assertSendTime(name, deadline);
+      return this.heldByRead() ? waitForTurn(this.readGate, deadline, timeoutError, run).result : work();
+    };
+    try { return run(); } catch (error) { return Promise.reject(error); }
   }
 
-  queueReadRequest(context, work) {
-    const job = (context.wireTail ?? Promise.resolve()).then(() => {
-      if (!context.active || context.epoch !== this.connectionEpoch) throw new Error('读取任务已结束');
-      return work();
-    });
-    context.wireTail = job.catch(() => {});
-    return job;
+  request(name, body, responseName = `${name.slice(0, -7)}Response`, timeout = 15000, { beforeSend, onSent, deadline } = {}) {
+    const sendDeadline = deadline === undefined ? Date.now() + Math.max(1, Number(timeout) || 1) : deadline;
+    return this.queueProtocolSend(name, sendDeadline, beforeSend, () =>
+      this.requestNow(name, body, responseName, timeout, { beforeSend, onSent, deadline, sendDeadline }));
   }
 
-  requestNow(name, body, responseName, timeout, { beforeSend, onSent } = {}) {
+  requestNow(name, body, responseName, timeout, { beforeSend, onSent, deadline, sendDeadline } = {}) {
     const context = readScope.getStore();
     return new Promise((resolve, reject) => {
+      assertSendTime(name, sendDeadline);
       assertBeforeSend(name, beforeSend);
+      const replyTimeout = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
       const entry = { name, responseName, resolve, reject, timer: null, order: this.sendOrder, guildChat:guildChat(name,body) };
       entry.timer = setTimeout(() => {
         this.pending = this.pending.filter((item) => item !== entry);
-        reject(new Error(`timeout waiting for ${[responseName].flat().join(' or ')} (sent ${name})`));
+        reject(Object.assign(new Error(`timeout waiting for ${[responseName].flat().join(' or ')} (sent ${name})`), {
+          code:'REQUEST_RESPONSE_TIMEOUT', request:name, sent:true,
+        }));
         // 读取超时后旧回包可能迟到；断开旧连接，避免被归到后续写操作。
-        if (context?.client === this) this.failConnection('页面读取超时，已关闭旧连接以隔离迟到回包');
-      }, timeout);
+        if (context?.client === this || deadline !== undefined) this.failConnection('请求复核超时，已关闭旧连接以隔离迟到回包');
+      }, replyTimeout);
       this.pending.push(entry);
       this.sendOrder += 1;
       try {
-        this.send(name, body, { beforeSend, onSent });
+        this.send(name, body, { beforeSend, onSent, deadline:sendDeadline });
       } catch (error) {
         clearTimeout(entry.timer);
         this.pending = this.pending.filter((item) => item !== entry);
@@ -353,24 +394,19 @@ export class GameClient extends EventEmitter {
 
   // 有一部分请求服务端没有配套的 *Response，成功时静默，失败时只推一条 PromptResponse。
   // 这类请求用 sendWatch：发送后守着 prompt 一小段时间，守到了就是被拒，没守到就当作成功。
-  sendWatch(name, body, { window = 350, beforeSend } = {}) {
-    try { assertBeforeSend(name, beforeSend); } catch (error) { return Promise.reject(error); }
-    const context = readScope.getStore();
-    const epoch = this.connectionEpoch;
-    if (context?.client === this && (!context.active || context.epoch !== epoch)) return Promise.reject(new Error('读取任务已结束'));
-    if (this.heldByRead()) return this.readGate.then(() => {
-      if (epoch !== this.connectionEpoch) throw Object.assign(new Error('连接已变化，未发送请求'), { notSent: true, request: name });
-      return this.sendWatch(name, body, { window, beforeSend });
-    });
-    const run = () => this.sendWatchNow(name, body, { window, beforeSend });
-    return context?.client === this ? this.queueReadRequest(context, run) : run();
+  sendWatch(name, body, { window = 350, beforeSend, onSent, deadline } = {}) {
+    // 必须留足 Prompt 观察窗口。提前结束观察无法区分静默成功与尚未返回的拒绝。
+    const sendDeadline = deadline === undefined ? Date.now() + READ_GATE_LIMIT_MS : deadline - window;
+    return this.queueProtocolSend(name, sendDeadline, beforeSend, () =>
+      this.sendWatchNow(name, body, { window, beforeSend, onSent, sendDeadline }));
   }
 
-  sendWatchNow(name, body, { window, beforeSend }) {
+  sendWatchNow(name, body, { window, beforeSend, onSent, sendDeadline }) {
+    assertSendTime(name, sendDeadline);
     assertBeforeSend(name, beforeSend);
     const order = this.sendOrder;
     this.sendOrder += 1;
-    const seq = this.send(name, body, { beforeSend });
+    const seq = this.send(name, body, { beforeSend, onSent, deadline:sendDeadline });
     return new Promise((resolve, reject) => {
       const watcher = { name, order, resolve, reject, timer: null, guildChat:guildChat(name,body) };
       watcher.timer = setTimeout(() => {

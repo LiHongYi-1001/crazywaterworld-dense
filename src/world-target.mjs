@@ -1,6 +1,6 @@
 import {readTreasureLoot,readTreasurePlanRecords,planTreasureLoot,treasureTypeRestriction} from './treasure-loot.mjs';
-import {readCityWar,readCityWarPlanRecords,planCityWar,cityWarEnabled,cityWarReservedFleets,cityWarTargetSelected,eligibleWarFleets} from './city-war.mjs';
-import {cityWarSettingsForWindow} from './city-war-assignment.mjs';
+import {readCityWar,readCityWarPlanRecords,planCityWar,cityWarDirectionEnabled,cityWarEnabled,cityWarReservedFleets,cityWarTargetSelected,eligibleWarFleets} from './city-war.mjs';
+import {cityWarFollowFleet,cityWarSettingsForWindow} from './city-war-assignment.mjs';
 import {readAllianceRadar} from './alliance-radar.mjs';
 import {planRadarPreview,pendingPetrol} from './dispatch-preview.mjs';
 import {inspectHunt} from './pirates.mjs';
@@ -65,10 +65,13 @@ export async function readWorldTarget(client,protocol,config,player,settings,led
  const defence=state.defenceTargets.find(t=>t.id===id);
  const preferences=cityWarSettingsForWindow(settings,state).cityWar;
  const selectedByFleet=row=>preferences.fleetIds.some(fleetId=>cityWarTargetSelected(preferences,row,fleetId));
+ const hasFollowingFleet=preferences.fleetIds.some(fleetId=>cityWarFollowFleet(preferences,fleetId));
  if(!target&&!defence&&!state.reason)view.notes.push('此城市没有本联盟当前有效的进攻或防守宣战');
- else if(target&&preferences.enabled&&!selectedByFleet(target))view.notes.push('此城市不在已保存的进攻目标范围');
- else if(defence&&!preferences.defenceEnabled)view.notes.push('此城市为防守目标，防守接续未开启');
- else if(defence&&!selectedByFleet(defence))view.notes.push('此城市不在已保存的防守目标范围');
+ else if(!hasFollowingFleet){
+  if(target&&cityWarDirectionEnabled(preferences,'attack')&&!selectedByFleet(target))view.notes.push('此城市不在已保存的进攻目标范围');
+  else if(defence&&!cityWarDirectionEnabled(preferences,'defence'))view.notes.push('此城市为防守目标，防守接续未开启');
+  else if(defence&&!selectedByFleet(defence))view.notes.push('此城市不在已保存的防守目标范围');
+ }
  state.targets=target?[target]:[];
  state.defenceTargets=defence?[defence]:[];
  const plan=planCityWar(state,settings,{usage:ledger.snapshot(),keys:readCityWarPlanRecords(ledger,state,settings),pendingPetrol:pendingPetrol(ledger)});

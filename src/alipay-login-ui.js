@@ -48,35 +48,80 @@ function createDouyinVerificationPanel(post, trigger) {
   dialog.append(bar,notice,image);
   document.body.append(dialog);
   const allowedKeys = new Set(['Tab','Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown']);
+  const frameInterval = 150;
+  const pushedFrameInterval = 110;
   let viewer;
 
-  function enqueue(event) {
-    if (!viewer?.key || image.hidden) return;
-    if (viewer.input.length >= 72) {
-      if (event.type !== 'up' && event.type !== 'release') return;
-      viewer.input.length = 0;
-    }
-    viewer.input.push(event);
+  const isOpen = active => viewer === active && dialog.open && dialog.isConnected;
+
+  function paintNotice(active) {
+    const message = active.inputError || active.frameError || (active.key
+      ? '点击或拖动抖音页面完成验证。' : '正在等待抖音验证页面…');
+    if (notice.textContent !== message) notice.textContent = message;
   }
+
+  function releasePointer(active) {
+    const pointer = active.pointer;
+    active.pointer = null;
+    if (pointer != null && image.hasPointerCapture(pointer)) image.releasePointerCapture(pointer);
+  }
+
+  function clearTarget(active) {
+    active.revision++;
+    active.key = active.frameId = null;
+    active.pushed = false;
+    active.input.length = 0;
+    releasePointer(active);
+    image.hidden = true;
+    image.removeAttribute('src');
+  }
+
+  function scheduleInput(active, wait) {
+    if (!isOpen(active) || !active.key || active.sending || !active.input.length) return;
+    if (wait && active.inputTimer != null) return;
+    clearTimeout(active.inputTimer);
+    active.inputTimer = null;
+    if (!wait) void sendInput(active);
+    else active.inputTimer = setTimeout(() => {
+      active.inputTimer = null;
+      void sendInput(active);
+    },wait);
+  }
+
+  function enqueue(event) {
+    const active = viewer;
+    if (!active?.key || image.hidden) return false;
+    if (event.type === 'move' && active.input.at(-1)?.type === 'move') {
+      active.input[active.input.length-1] = event;
+    } else {
+      // Give a pressed pointer room for its eventual up or release.
+      const terminal = event.type === 'up' || event.type === 'release';
+      if (active.input.length + active.sending >= (terminal ? 72 : 71)) return false;
+      active.input.push(event);
+    }
+    scheduleInput(active,event.type === 'move' ? 16 : 0);
+    return true;
+  }
+
   function point(event,type) {
     const bounds = image.getBoundingClientRect();
-    if (!bounds.width || !bounds.height || !viewer) return;
+    if (!bounds.width || !bounds.height || !viewer) return false;
     const coordinate = (p,start,length,size) => Math.max(0,Math.min(size-1,Math.floor((p-start)*size/length)));
-    enqueue({ type, x:coordinate(event.clientX,bounds.left,bounds.width,viewer.width),
+    return enqueue({ type, x:coordinate(event.clientX,bounds.left,bounds.width,viewer.width),
       y:coordinate(event.clientY,bounds.top,bounds.height,viewer.height) });
   }
   image.onpointerdown = event => {
     if (!viewer?.key || viewer.pointer != null || event.button !== 0) return;
+    if (!point(event,'down')) return;
     event.preventDefault();
-    image.focus();
+    image.focus({ preventScroll:true });
     image.setPointerCapture(event.pointerId);
     viewer.pointer = event.pointerId;
-    point(event,'down');
   };
   image.onpointermove = event => { if (viewer?.pointer === event.pointerId) point(event,'move'); };
   image.onpointerup = event => {
     if (viewer?.pointer !== event.pointerId) return;
-    point(event,'up');
+    if (!point(event,'up')) enqueue({ type:'release' });
     viewer.pointer = null;
   };
   image.onpointercancel = image.onlostpointercapture = event => {
@@ -97,36 +142,98 @@ function createDouyinVerificationPanel(post, trigger) {
     event.preventDefault();
   };
 
-  async function refresh(active) {
-    if (viewer !== active || !dialog.open || !dialog.isConnected) return;
+  async function sendInput(active) {
+    if (!isOpen(active) || !active.key || active.sending || !active.input.length) return;
+    const { key,revision } = active;
     const input = active.input.splice(0,24);
+    active.sending = input.length;
+    let wait = 0;
     try {
-      const result = await post('verification',{ id:active.id, key:active.key, input },{ quiet:true, signal:active.controller.signal });
-      if (viewer !== active || !dialog.open) return;
-      if (result.busy) active.input.unshift(...input);
-      if (!result.active) {
-        active.key = null;
-        active.input.length = 0;
-        active.pointer = null;
-        image.hidden = true;
-        image.removeAttribute('src');
-        notice.textContent = '正在等待抖音验证页面…';
-      } else if (result.frame && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(result.frame)) {
-        if (active.key !== result.key) {
-          active.input.length = 0;
-          active.pointer = null;
+      const result = await post('verification',{
+        id:active.id,viewerId:active.viewerId,key,input,frame:false,
+      },{ quiet:true, signal:active.controller.signal });
+      if (!isOpen(active) || active.revision !== revision) return;
+      if (!result.active) clearTarget(active);
+      else if (result.busy) {
+        active.input.unshift(...input);
+        wait = 45;
+      } else if (input.some(event => event.type !== 'release')) {
+        active.inputError = '';
+        if (active.frameTimer != null && !active.frameFailures && !document.hidden) {
+          clearTimeout(active.frameTimer);
+          const interval = active.pushed ? pushedFrameInterval : frameInterval;
+          const waitForFrame = Math.max(0,interval - (performance.now()-active.frameStarted));
+          active.frameTimer = setTimeout(() => refresh(active),waitForFrame);
         }
+      }
+      paintNotice(active);
+    } catch (error) {
+      if (isOpen(active) && active.revision === revision && !active.controller.signal.aborted) {
+        active.inputError = error.message;
+        const release = active.pointer != null || input.some(event => ['down','move','up'].includes(event.type));
+        active.input.length = 0;
+        releasePointer(active);
+        if (release) active.input.push({ type:'release' });
+        paintNotice(active);
+      }
+    } finally {
+      active.sending = 0;
+      scheduleInput(active,wait);
+    }
+  }
+
+  async function refresh(active) {
+    if (!isOpen(active)) return;
+    active.frameTimer = null;
+    let revision = active.revision;
+    const started = active.frameStarted = performance.now();
+    let interval = frameInterval;
+    try {
+      const result = await post('verification',{
+        id:active.id,viewerId:active.viewerId,key:active.key,input:[],frame:true,frameId:active.frameId,
+      },{ quiet:true, signal:active.controller.signal });
+      if (!isOpen(active) || active.revision !== revision) return;
+      if (!result.active) clearTarget(active);
+      else if (result.frame) {
+        if (typeof result.key !== 'string' || !result.key ||
+            !Number.isSafeInteger(result.width) || result.width <= 0 ||
+            !Number.isSafeInteger(result.height) || result.height <= 0 ||
+            !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(result.frame))
+          throw Error('抖音验证画面格式无效。');
+        const changed = active.key !== result.key;
+        if (changed) {
+          clearTarget(active);
+          revision = active.revision;
+        }
+        if (image.getAttribute('src') !== result.frame) image.src = result.frame;
+        if (changed && image.decode) await image.decode();
+        if (!isOpen(active) || active.revision !== revision) return;
         active.key = result.key;
         active.width = result.width;
         active.height = result.height;
-        if (image.getAttribute('src') !== result.frame) image.src = result.frame;
+        active.frameId = Number.isSafeInteger(result.frameId) && result.frameId > 0 ? result.frameId : null;
+        if (changed) active.inputError = '';
         image.hidden = false;
-        notice.textContent = '点击或拖动抖音页面完成验证。';
       }
+      active.pushed = result.active && result.pushed === true;
+      interval = active.pushed ? pushedFrameInterval : frameInterval;
+      if (result.active && !result.frame && !active.sending && active.pointer == null) interval = 240;
+      active.frameError = '';
+      active.frameFailures = 0;
+      paintNotice(active);
     } catch (error) {
-      if (viewer === active && !active.controller.signal.aborted) notice.textContent = error.message;
+      if (isOpen(active) && active.revision === revision && !active.controller.signal.aborted) {
+        active.frameError = error.message;
+        active.frameFailures++;
+        paintNotice(active);
+      }
+    } finally {
+      if (isOpen(active)) {
+        const wait = active.frameFailures ? Math.min(1600,200 * 2 ** Math.min(3,active.frameFailures))
+          : Math.max(45,interval - (performance.now()-started));
+        active.frameTimer = setTimeout(() => refresh(active), document.hidden ? Math.max(wait,600) : wait);
+      }
     }
-    if (viewer === active && dialog.open) active.timer = setTimeout(() => refresh(active),active.input.length ? 30 : 220);
   }
 
   function dispose() {
@@ -134,17 +241,24 @@ function createDouyinVerificationPanel(post, trigger) {
     viewer = null;
     if (!active) return;
     active.controller.abort();
-    clearTimeout(active.timer);
+    clearTimeout(active.frameTimer);
+    clearTimeout(active.inputTimer);
+    releasePointer(active);
     image.hidden = true;
     image.removeAttribute('src');
-    if (active.key) void post('verification',{ id:active.id, key:active.key, input:[{ type:'release' }] },{ quiet:true }).catch(() => {});
+    void post('verification',{
+      id:active.id,viewerId:active.viewerId,key:active.key ?? undefined,
+      input:active.key ? [{ type:'release' }] : [],frame:false,viewClosed:true,
+    },{ quiet:true }).catch(() => {});
   }
   dialog.addEventListener('close',() => { if (!dialog.open) dispose(); });
   return {
     open(id) {
       if (dialog.open) return;
       dispose();
-      viewer = { id, key:null, pointer:null, input:[], controller:new AbortController() };
+      const viewerId = Array.from(crypto.getRandomValues(new Uint8Array(8)),n=>n.toString(16).padStart(2,'0')).join('');
+      viewer = { id, viewerId, key:null, frameId:null, pushed:false, pointer:null, input:[], sending:0, revision:0,
+        inputError:'', frameError:'', frameFailures:0, controller:new AbortController() };
       notice.textContent = '正在加载抖音验证页面…';
       image.hidden = true;
       dialog.showModal();

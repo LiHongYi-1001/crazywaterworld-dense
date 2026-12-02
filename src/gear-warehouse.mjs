@@ -6,7 +6,7 @@ import { iconEntry, materialIcon } from './art.mjs';
 import { toNumber } from './client.mjs';
 import { displayMaterial } from './config.mjs';
 import { uidText } from './hero-equipment.mjs';
-import { writeLedgerJson, readLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
+import { writeLedgerJson, readLedgerJson, scopedBusinessFile, withLedgerLock } from './business-ledger-store.mjs';
 
 const stones = ['装备洗炼石', '红装备洗炼石', '锁定石'];
 const petStones = ['宠物洗炼石', '红宠物洗炼石', '锁定石'];
@@ -185,8 +185,8 @@ async function readPetAutoEntitlement(client, config) {
   return petAutoActive(client,endAt) ? { endAt, reason:'' } : { reason:'海兽自动洗炼需要有效的高级月卡权益' };
 }
 
-function firstSeen(role, rows) {
-  const file = path.join(dataDirectory(), 'gear-first-seen', digest(role) + '.json');
+function firstSeen(role, rows, account) {
+  const file = scopedBusinessFile(path.join(dataDirectory(), 'gear-first-seen', digest(role) + '.json'),{account});
   withLedgerLock(file, () => {
     const seen = readLedgerJson(file, {});
     const now = Date.now();
@@ -276,7 +276,7 @@ export async function readGearWarehouse(client, config, player, { enabled, ledge
     const record = row.kind === 'equipment' ? records[gearActionKey(role, row.uid)] : null;
     row.blocked = record && !record.confirmed && !observed(record.details, row, balances) ? '前次操作待核对，请刷新查看游戏结果' : '';
   }
-  firstSeen(role, rows);
+  firstSeen(role, rows, ledger?.accountId);
   return { rows, hints: materialHints, materials: stones.filter(id => Object.hasOwn(balances, id)).map(id => ({
     id, name: displayMaterial(config, id), num: balances[id], icon: materialIcon(id),
   })) };

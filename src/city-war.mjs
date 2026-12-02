@@ -4,12 +4,19 @@ import { cityWarFuel, readFleetSettlementRecords, recordsInWorld, settleFleetSna
 import { cityDispatchDepartureAt, watchFleetSpeed } from './fleet-speed.mjs';
 // 进攻按原生额度接续。防守开战接管须单独开启，并逐队核对原生委任。
 import { exactAutomationId } from './automation-policy.mjs';
-import { cityWarFleetAssignments, cityWarFleetPreferences, cityWarSettingsForWindow } from './city-war-assignment.mjs';
+import { cityWarDirectionEnabled, cityWarFleetAssignments, cityWarFleetMode, cityWarFleetPreferences, cityWarFollowFleet, cityWarSettingsForWindow } from './city-war-assignment.mjs';
+import { beginCityWarFollowRead, cityWarFollowCurrent, readCityWarFollow } from './city-war-follow.mjs';
+import { CITY_WAR_CHECK_MS, CITY_WAR_CONFIRM_MS, CITY_WAR_RETRY_MS, cityWarDeadlineError, cityWarReadTimeout, waitCityWarMap } from './city-war-budget.mjs';
 import { loadMapAsset } from './world.mjs';
+
+export { cityWarDirectionEnabled };
 
 const rows = (config, name) => config?.tables?.[name]?.data ?? [];
 const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min;
 const nowOf = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
+const sceneOf = player => integer(player?.scenarioId, 1) ? player.scenarioId : 1;
+const cityWarActorMatches = (player, snapshot) => sceneOf(player) === snapshot.scenarioId &&
+  ['worldId','playerId','guildId'].every(key => exactAutomationId(player?.[key]) === snapshot[key]);
 const day = time => Math.floor((time + 28800) / 86400);
 const fleetNo = id => /^([1-9]\d*)远征船$/.exec(id ?? '')?.[1];
 const nameOf = id => '远征舰队 ' + (fleetNo(id) || '?') + ' 队';
@@ -19,11 +26,14 @@ const rejected = new WeakMap();
 const nativeOffAttempts = new WeakMap();
 const defenceStateVersions = new WeakMap();
 const keyOf = (world, id) => 'cityWar:' + world + ':' + fleetNo(id);
-export const cityWarEnabled = settings => settings?.cityWar?.enabled === true || settings?.cityWar?.defenceEnabled === true;
+export function cityWarEnabled(settings) {
+  return eligibleWarFleets(settings?.cityWar).length > 0;
+}
 export const cityWarFleetRole = (preferences, id) => preferences?.fleetRoles?.[id] ?? 'inherit';
 const canAttack = (p, id) => p.enabled && cityWarFleetRole(p, id) !== 'defence';
 const canDefend = (p, id) => p.defenceEnabled && cityWarFleetRole(p, id) !== 'attack';
 export const eligibleWarFleets = p => (p?.fleetIds ?? []).filter(id => {
+  if (cityWarFollowFleet(p, id)) return true;
   const fleet = cityWarFleetPreferences(p, id);
   return canAttack(fleet, id) || canDefend(fleet, id);
 });
@@ -110,9 +120,11 @@ export function alliedCityMarches(client, playerId, guildId, worldFleets, ownFle
   return counts;
 }
 
-export async function readCityWar(client, protocol, config, player, preferences, { mapLoader = loadMapAsset, cityId = null, assignmentOnly = false } = {}) {
+export async function readCityWar(client, protocol, config, player, preferences, {
+  mapLoader = loadMapAsset, cityId = null, assignmentOnly = false, deadline = Date.now() + CITY_WAR_CHECK_MS,
+} = {}) {
   const now = nowOf(client), worldId = exactAutomationId(player?.worldId), guildId = exactAutomationId(player?.guildId);
-  const scenarioId = integer(player?.scenarioId, 1) ? player.scenarioId : 1;
+  const scenarioId = sceneOf(player), epoch = client.connectionEpoch;
   const snapshot = { now, worldId, guildId, playerId: exactAutomationId(player?.playerId), scenarioId,
     guildIdx: guildId ? Number(BigInt(guildId) % 1000n) : 0, nativeLimit: null, fuel: null,
     startTime: null, endTime: null, inWindow: false, fleets: [], targets: [], defenceTargets: [], buildings: [], repairs: {}, notes: [], reason: '',
@@ -133,19 +145,23 @@ export async function readCityWar(client, protocol, config, player, preferences,
   const get = async (request, body = {}) => {
     const response = request.replace(/Request$/, 'Response');
     if (!protocol?.[request] || !protocol?.[response]) throw new Error('当前协议缺少' + request);
-    return client.request(request, body, response, 8000);
+    return client.request(request, body, response, cityWarReadTimeout(deadline), { deadline });
   };
   try {
     const warRead = get('WarDeclarationRequest');
     const optionalCityRead = name => cityId === null ? get(name) : get(name).catch(() => null);
+    const allyId = exactAutomationId(preferences?.followPlayerId);
+    const followRead = allyId ? beginCityWarFollowRead(client, allyId) : null;
+    const worldRead = get('WorldInfoRequest', { screenCenter: { x: 0, y: 0 } });
     const [war, world, fleetReply, water, bag, guild, merge] = await Promise.all([
-      cityId === null ? warRead : warRead.catch(() => null), get('WorldInfoRequest', { screenCenter: { x: 0, y: 0 } }),
+      cityId === null ? warRead : warRead.catch(() => null), worldRead,
       assignmentOnly ? null : optionalCityRead('MyFleetsRequest'), get('OnWaterRequest'), assignmentOnly ? null : optionalCityRead('AllItemRequest'),
       get('GuildInfoRequest'), get('UniteWorldsPlanRequest'),
     ]);
     if (![world?.cities, water?.building, merge?.worldIds].every(Array.isArray) ||
       cityId === null && ![war?.declarations, fleetReply?.fleets, bag?.items].every(Array.isArray)) throw new Error('城战、城市、舰队、建筑或库存数据不完整');
     if (exactAutomationId(guild.guild?.guildId) !== guildId || exactAutomationId(player.guildId) !== guildId) throw new Error('联盟身份已变化');
+    if (!cityWarActorMatches(player, snapshot) || client.connectionEpoch !== epoch) throw new Error('角色、连接或场景已变化');
     snapshot.fleets = Array.isArray(fleetReply?.fleets) ? fleetReply.fleets : [];
     snapshot.buildings = water.building;
     snapshot.fuel = cityWarFuel(bag);
@@ -163,7 +179,7 @@ export async function readCityWar(client, protocol, config, player, preferences,
       const definition = cities.find(row => row.id === cityId);
       const live = world.cities.filter(row => row.id === cityId);
       if (definition && live.length === 1 && integer(live[0].guildIdx)) {
-        if (!assignmentOnly) map = await mapLoader(scenarioId, config?.resources);
+        if (!assignmentOnly) map = await waitCityWarMap(() => mapLoader(scenarioId, config?.resources), deadline);
         const blackWater = world.blackWaterId && world.blackWaterId !== '0'
           ? map?.pollutionData?.find(row => row.id === world.blackWaterId)?.citys ?? null : [];
         const neighbors = map?.cityInfo?.[cityId]?.neighbors;
@@ -183,7 +199,7 @@ export async function readCityWar(client, protocol, config, player, preferences,
     if (!Array.isArray(costs) || !costs.length) throw new Error('缺少场景 ' + scenarioId + ' 行军费用表 ' + costTable + '。' + refresh);
     if (!home) throw new Error('场景 ' + scenarioId + ' 的 ' + cityTable + ' 缺少联盟 ' + snapshot.guildIdx + ' 的主城。' + refresh);
     snapshot.homeCityId = home.id;
-    map ??= await mapLoader(scenarioId, config?.resources);
+    map ??= await waitCityWarMap(() => mapLoader(scenarioId, config?.resources), deadline);
     const marches=alliedCityMarches(client,snapshot.playerId,snapshot.guildId,world.fleets,fleetReply?.fleets,now);
     const origins = new Set([home.id, ...snapshot.fleets.map(f => f.cityId).filter(id => integer(id,1))]);
     for (const declaration of war.declarations) {
@@ -235,13 +251,27 @@ export async function readCityWar(client, protocol, config, player, preferences,
         countReason: alliedCount === null ? '本联盟防守队列或交战数据未确认' : '', petrol: 0, assemble: war.assembleCityId === id,
         distanceFrom: Object.fromEntries([...origins].map(origin => [origin, cityDistance(map, origin, id)])) });
     }
+    const activePreferences = cityWarSettingsForWindow({ cityWar:preferences }, snapshot).cityWar;
+    if (snapshot.inWindow && cityWarDirectionEnabled(activePreferences, 'follow')) {
+      snapshot.follow = readCityWarFollow(client, world.fleets, world.cities, snapshot, exactAutomationId(activePreferences.followPlayerId), followRead);
+    }
     for (const id of preferences?.fleetIds ?? []) {
       const fleet = snapshot.fleets.find(row => row.buildingId === id);
-      if (!preferences.autoRepair || !fleet || fleet.state !== 1 || !(fleet.durability < fleet.maxDura)) continue;
+      const threshold = Math.max(Math.ceil((fleet?.maxDura ?? 0) * (preferences?.repairBelowPercent ?? 100) / 100), snapshot.attackDura ?? 0);
+      if (!preferences.autoRepair || !fleet || fleet.state !== 1 || !(fleet.durability < threshold)) continue;
       try { snapshot.repairs[id] = await get('FleetRepairParamRequest', { buildingId: id }); }
-      catch (error) { snapshot.repairs[id] = { error: error.message }; }
+      catch (error) {
+        snapshot.repairs[id] = { error: error.message };
+        if (cityWarDeadlineError(error)) { snapshot.timedOut = true; break; }
+      }
     }
-  } catch (error) { snapshot.reason = '城战状态未确认：' + error.message; }
+    if (!cityWarActorMatches(player, snapshot) || client.connectionEpoch !== epoch) throw new Error('角色、连接或场景已变化');
+    cityWarReadTimeout(deadline);
+  } catch (error) {
+    snapshot.timedOut ||= cityWarDeadlineError(error);
+    snapshot.reason = snapshot.timedOut ? '城战复核超时，等待重新读取' : '城战状态未确认：' + error.message;
+  }
+  if (snapshot.timedOut) snapshot.nextCheckAt = Date.now() + CITY_WAR_RETRY_MS;
   return snapshot;
 }
 
@@ -289,8 +319,9 @@ export function cityWarReservedFleets(snapshot, settings, now = snapshot?.now) {
   settings = cityWarSettingsForWindow(settings, snapshot, now);
   const p = settings?.cityWar;
   if (!cityWarEnabled(settings) || !p.reserveDuringWar || snapshot?.reason || !(snapshot?.startTime <= now && now < snapshot.endTime)) return [];
-  return p.fleetIds.filter(id => (snapshot.targets ?? []).some(target => cityWarTargetSelected(p, target, id)) ||
-    (snapshot.defenceTargets ?? []).some(target => cityWarTargetSelected(p, target, id)));
+  const targets = [...(snapshot.targets ?? []), ...(snapshot.defenceTargets ?? [])];
+  return p.fleetIds.filter(id => cityWarFollowFleet(p, id) ? targets.length > 0 :
+    targets.some(target => cityWarTargetSelected(p, target, id)));
 }
 
 export function reserveCityWarFleets(client, preferences, snapshot, ids) {
@@ -322,7 +353,39 @@ export async function refreshCityWarReservations(client, protocol, config, playe
 export function readCityWarPlanRecords(ledger, snapshot, settings) {
   const current = cityWarSettingsForWindow(settings, snapshot);
   const fleetIds = snapshot.inWindow && !snapshot.reason && cityWarEnabled(current) ? current.cityWar.fleetIds : [];
-  return readFleetPlanRecords(ledger, snapshot.worldId, fleetIds, { prefixes:['cityWar:' + snapshot.worldId + ':'] });
+  const prefixes = ['cityWar:' + snapshot.worldId + ':'];
+  if (fleetIds.length && cityWarDirectionEnabled(current.cityWar, 'follow')) prefixes.push('cityWarFollow:' + snapshot.worldId + ':' + snapshot.playerId + ':');
+  return readFleetPlanRecords(ledger, snapshot.worldId, fleetIds, { prefixes });
+}
+
+function followTarget(snapshot, preferences, buildingId, allyFleetId, attack, defence, keys) {
+  const allyId = exactAutomationId(preferences.followPlayerId);
+  const observed = snapshot.follow;
+  if (!allyId || allyId === snapshot.playerId || observed?.playerId !== allyId)
+    return { reason:'跟随盟友或舰队状态未确认' };
+  const trips = (observed.trips ?? []).filter(trip => trip.fleetId === allyFleetId &&
+    (trip.direction === 'attack' || trip.direction === 'defence') &&
+    integer(trip.startedAt, snapshot.startTime) && trip.startedAt <= snapshot.now &&
+    integer(trip.validUntil, snapshot.now + 1));
+  if (trips.length !== 1) return { reason:trips.length ? '盟友舰队城战目标有冲突，等待确认'
+    : observed.reason || '等待盟友 ' + nameOf(allyFleetId) + ' 的有效城战行程' };
+  const [trip] = trips;
+  const target = (trip.direction === 'defence' ? defence : attack).find(row => row.id === trip.cityId);
+  if (!target) return { reason:'盟友的目标已无法从本队当前所在城合法派遣' };
+  const markerKey = 'cityWarFollow:' + snapshot.worldId + ':' + snapshot.playerId + ':' + fleetNo(buildingId);
+  const allyFleet = allyId + ':' + fleetNo(allyFleetId);
+  const previous = keys[markerKey]?.details;
+  if (previous?.kind === 'cityWarFollow' && previous.guildId === snapshot.guildId &&
+      previous.warStartTime === snapshot.startTime && previous.scenarioId === snapshot.scenarioId &&
+      previous.trips?.[allyFleet] >= trip.startedAt) return { reason:'原跟随行程的返航未确认，等待盟友新行程' };
+  return { target, trip, allyId, allyFleet, name:observed.name || '指定盟友' };
+}
+
+function sameFollowTrip(left, right) {
+  if (!left || !right) return left === right;
+  return left.allyId === right.allyId && left.trip.fleetId === right.trip.fleetId &&
+    left.trip.startedAt === right.trip.startedAt && left.trip.cityId === right.trip.cityId &&
+    left.trip.direction === right.trip.direction;
 }
 
 export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys = {}, pendingPetrol = 0, fleetBlocker } = {}) {
@@ -335,10 +398,15 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
   const currentKeys = Object.entries(keys).filter(([key, value]) => key.startsWith('cityWar:' + snapshot.worldId + ':') && !value.expired);
   for (const [, record] of currentKeys) if (!record.confirmed && record.details?.buildingId) plan.reservedFleetIds.push(record.details.buildingId);
   if (!p) return plan;
+  const follows = new Map();
   for (const id of p.fleetIds) {
     const fleet = snapshot.fleets.find(row => row.buildingId === id);
     const native = fleet?.autoFight;
-    plan.fleets.push({ buildingId: id, role: cityWarFleetRole(p, id), name: nameOf(id), state: fleet ? stateName(fleet) : '未取得',
+    const followFleetId = cityWarFollowFleet(p, id);
+    if (followFleetId) follows.set(id, followFleetId);
+    const mode = cityWarFleetMode(p, id);
+    plan.fleets.push({ buildingId: id, role: mode === 'legacy' ? cityWarFleetRole(p, id) : mode, name: nameOf(id), state: fleet ? stateName(fleet) : '未取得',
+      ...(followFleetId && {followFleetId}),
       nativeOn: native && Object.hasOwn(native, 'isOn') && typeof native.isOn === 'boolean' ? native.isOn : null,
       used: native && Object.hasOwn(native, 'todayTimes') && integer(native.todayTimes) ? native.todayTimes : null,
       limit: snapshot.nativeLimit, durability: fleet?.durability, maxDura: fleet?.maxDura, reason: fleet ? fleetGate(fleet, snapshot) : '未取得舰队状态' });
@@ -356,20 +424,28 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
     for (const view of plan.fleets) view.reason ||= '当前不在服务器城战时段';
     return plan;
   }
-  const selectedByFleet = row => p.fleetIds.some(id => cityWarTargetSelected(p, row, id));
-  const attackTargets = p.enabled ? snapshot.targets : [];
+  const selectedByFleet = row => follows.size > 0 || p.fleetIds.some(id => cityWarTargetSelected(p, row, id));
+  const attackTargets = snapshot.targets;
+  const defenceTargets = plan.defenceTargets;
   const fewest = p.targetPriority === 'fewestAllied';
-  plan.defenceTargets = plan.defenceTargets.filter(row => p.defenceEnabled ? selectedByFleet(row) : cityWarTargetSelected(p, row));
-  const defenceTargets = p.defenceEnabled ? plan.defenceTargets : [];
+  const attackEnabled = cityWarDirectionEnabled(p, 'attack'), defenceEnabled = cityWarDirectionEnabled(p, 'defence');
+  plan.defenceTargets = defenceTargets.filter(row => defenceEnabled || follows.size ? selectedByFleet(row) : cityWarTargetSelected(p, row));
   const fewestDefence = p.defenceTargetPriority === 'fewestAllied';
   const targetsByFleet = new Map();
   const countNotes = new Set();
   for (const { buildingId: id } of plan.fleets) {
     const fleet = snapshot.fleets.find(row => row.buildingId === id);
     const origin = fleet?.cityId || snapshot.homeCityId;
-    let attack = attackTargets.filter(row => row.id !== fleet?.cityId && cityWarTargetSelected(p, row, id));
-    let defence = defenceTargets.filter(row => row.id !== origin && Number.isFinite(row.distanceFrom?.[origin]) && cityWarTargetSelected(p, row, id));
-    // 先按每队职责和指定范围收窄，队数只用于同一方向的多个目标之间比较。
+    const allyFleet = follows.get(id);
+    let attack = attackTargets.filter(row => row.id !== fleet?.cityId && (allyFleet || cityWarTargetSelected(p, row, id)));
+    let defence = defenceTargets.filter(row => row.id !== origin && Number.isFinite(row.distanceFrom?.[origin]) &&
+      (allyFleet || cityWarTargetSelected(p, row, id)));
+    const follow = allyFleet ? followTarget(snapshot, p, id, allyFleet, attack, defence, keys) : null;
+    if (follow) {
+      attack = follow.target && !follow.target.defence ? [follow.target] : [];
+      defence = follow.target?.defence ? [follow.target] : [];
+    }
+    // 跟随队只看盟友的有效去向。普通接续队才比较各自允许的城市。
     const compareAttack = fewest && new Set(attack.map(row => row.id)).size > 1;
     const compareDefence = fewestDefence && defence.length > 1;
     if (compareAttack) attack = attack.filter(row => {
@@ -382,7 +458,7 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
       countNotes.add(row.name + '：本盟防守或在途数量未确认，按人数比较时跳过此城');
       return false;
     });
-    targetsByFleet.set(id, { fleet, origin, attack, defence, compareAttack, compareDefence });
+    targetsByFleet.set(id, { fleet, origin, attack, defence, compareAttack, compareDefence, follow });
   }
   plan.notes.push(...countNotes);
   // 把本人已在途和本次已安排的舰队纳入分配，避免同一轮将所有队伍都挤向同一处。
@@ -394,9 +470,13 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
   plan.reservedFleetIds = [...new Set(plan.reservedFleetIds)];
   plan.defenceReservedFleetIds = reservations.filter(id => targetsByFleet.get(id)?.defence.length);
   if (![...targetsByFleet.values()].some(({ attack, defence }) => attack.length || defence.length)) {
-    if (p.enabled) plan.notes.push('没有符合选择的本联盟有效宣战目标');
-    if (p.defenceEnabled) plan.notes.push('当前防守范围内没有可执行的受宣战目标');
-    for (const view of plan.fleets) view.reason ||= '当前职责没有可执行目标';
+    if (attackEnabled) plan.notes.push('没有符合选择的本联盟有效宣战目标');
+    if (defenceEnabled) plan.notes.push('当前防守范围内没有可执行的受宣战目标');
+    for (const view of plan.fleets) {
+      const reason = targetsByFleet.get(view.buildingId).follow?.reason;
+      if (!view.reason && reason) fleetWait(view, reason);
+      else view.reason ||= '当前职责没有可执行目标';
+    }
     return plan;
   }
   if (!integer(snapshot.fuel) || !integer(pendingPetrol)) {
@@ -406,9 +486,12 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
   }
   let fuel = snapshot.fuel - pendingPetrol, spent = usage.counters.cityWarPetrol ?? 0, dispatches = usage.counters.cityWarDispatches ?? 0;
   if (![spent, dispatches].every(n => integer(n))) { plan.notes.push('城战当日用量记录异常'); return plan; }
-  for (const view of plan.fleets) {
+  const assignedOrders = cityWarFleetAssignments(p);
+  const priority = ({buildingId}) => assignedOrders?.[buildingId] ? 0 : follows.has(buildingId) ? 1 : 2;
+  const dispatchOrder = [...plan.fleets].sort((a,b) => priority(a) - priority(b));
+  for (const view of dispatchOrder) {
     const id = view.buildingId;
-    const { fleet, origin, attack: available, defence, compareAttack, compareDefence } = targetsByFleet.get(id);
+    const { fleet, origin, attack: available, defence, compareAttack, compareDefence, follow } = targetsByFleet.get(id);
     let reason = view.reason || fleetBlocker?.(id);
     if(!reason&&Object.values(keys).some(r=>r.details?.kind==='worldBoss'&&r.details.buildingId===id&&r.details.active!==false))reason='世界Boss挑战尚未结束或结果待确认';
     if (!reason && Object.entries(keys).some(([key,r])=>key.startsWith('radar-send:'+snapshot.worldId+':') && r.details?.buildingId===id && r.details.active!==false)) reason='联盟情报尚在执行或结果待确认';
@@ -442,10 +525,10 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
     } else defend.sort(defenceOrder);
     const target = choices[0] ?? defend[0];
     if (!target) {
-      fleetWait(view, '当前职责没有可执行目标');
+      fleetWait(view, follow?.reason || '当前职责没有可执行目标');
       continue;
     }
-    const takeOver = target.defence === true && p.defenceTakeover === true;
+    const takeOver = !follow && target.defence === true && p.defenceTakeover === true;
     const nativeSwitch = fleet.autoFight?.isOn;
     if (!takeOver) reason = nativeGate(fleet, snapshot, p.nativeCount ?? 0);
     else if (snapshot.nativeLimit !== 0 && typeof nativeSwitch !== 'boolean') reason = '原生委任开关未同步，等待确认本队状态';
@@ -466,14 +549,17 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
     if (fuel - cost < p.petrolReserve) { fleetWait(view, '汽油不足或会低于保留量'); continue; }
     if (p.dailyPetrolLimit > 0 && spent + cost > p.dailyPetrolLimit) { fleetWait(view, '会超过今日城战汽油预算'); continue; }
     if (takeOver && nativeSwitch === true) {
-      plan.nativeOff.push({ buildingId:id, cityId:target.id });
+      plan.nativeOff.push({ buildingId:id, cityId:target.id, ...(follow && {follow}) });
       view.reason = '防守 ' + target.name + ' · 等待关闭原生委任';
       plan.notes.push(view.name + '：' + view.reason);
       continue;
     }
+    const followLabel = follow ? '跟随' + follow.name + ' ' + nameOf(follow.trip.fleetId) + ' · ' : '';
     plan.actions.push({ kind, request, body, buildingId: id, cityId: target.id, cost, ...(target.defence ? { defence: true } : {}),
+      ...(follow && {follow}),
       uniqueKey: keyOf(snapshot.worldId, id), beforeDurability: fleet.durability,
-      label: view.name + (kind === 'cityRepair' ? '维修后继续城战' : (target.defence ? '接续防守' : '接续进攻') + target.name), costs: cost ? [{ id: '汽油', num: cost }] : [] });
+      label: view.name + (followLabel ? ' · ' + followLabel : '') +
+        (kind === 'cityRepair' ? '维修后继续城战' : (target.defence ? '接续防守' : '接续进攻') + target.name), costs: cost ? [{ id: '汽油', num: cost }] : [] });
     fuel -= cost; spent += cost;
     if (kind === 'cityDispatch') {
       dispatches++;
@@ -485,47 +571,71 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
 }
 
 function reconcile(snapshot,ledger,baseline,cityWarRead,readStartedAt){
- if(!snapshot.reason)settleFleetSnapshot(ledger,{worldId:snapshot.worldId,playerId:snapshot.playerId,guildId:snapshot.guildId,fleets:snapshot.fleets,now:snapshot.now,kinds:['cityRepair','cityDispatch','pirateFirst'],baseline,
+ if(!snapshot.reason)settleFleetSnapshot(ledger,{worldId:snapshot.worldId,playerId:snapshot.playerId,guildId:snapshot.guildId,scenarioId:snapshot.scenarioId,fleets:snapshot.fleets,now:snapshot.now,kinds:['cityRepair','cityDispatch','pirateFirst'],baseline,
   warOver:Number.isFinite(snapshot.endTime)&&snapshot.endTime>0&&snapshot.now>=snapshot.endTime,cityWarRead,readStartedAt});
 }
 
-async function closeDefenceNative(client, protocol, snapshot, id, enabled) {
+async function closeDefenceNative(client, protocol, snapshot, id, enabled, fleetCurrent, deadline) {
   const request = 'SetFleetAutoFightRequest';
   if (!protocol[request]) return { note:'当前协议无法关闭原生委任' };
-  const scope = JSON.stringify([snapshot.worldId, snapshot.playerId, snapshot.guildId, snapshot.startTime]);
+  const scope = JSON.stringify([snapshot.worldId, snapshot.playerId, snapshot.guildId, snapshot.scenarioId, snapshot.startTime]);
   let attempt = nativeOffAttempts.get(client);
   if (attempt?.scope !== scope) {
-    attempt = { scope, pending:new Set() };
+    attempt = { scope, pending:new Map() };
     nativeOffAttempts.set(client, attempt);
   }
-  if (attempt.pending.has(id)) return { note:'本场已尝试关闭原生委任，等待该队回读' };
-  attempt.pending.add(id);
+  const retryAt = attempt.pending.get(id);
+  if (retryAt > Date.now()) return { note:'等待该队回读原生委任状态', nextCheckAt:retryAt };
+  attempt.pending.set(id, Date.now() + CITY_WAR_RETRY_MS);
+  let sent = false;
   try {
-    await client.sendWatch(request, { buildingIds:[id], isOn:false }, { window:600, beforeSend:enabled });
+    await client.sendWatch(request, { buildingIds:[id], isOn:false },
+      { window:600, deadline, beforeSend:() => enabled() && fleetCurrent(), onSent:() => { sent = true; } });
     if (!enabled()) return { note:'关闭请求已发送，等待确认本队状态' };
-    const reply = await client.request('MyFleetsRequest', {}, 'MyFleetsResponse', 8000);
-    const fleets = reply?.fleets?.filter(row => row.buildingId === id) ?? [];
+    const verifyBy = Math.min(deadline, Date.now() + CITY_WAR_CONFIRM_MS);
+    const reply = await client.request('MyFleetsRequest', {}, 'MyFleetsResponse', cityWarReadTimeout(verifyBy), { deadline:verifyBy });
+    const fleets = enabled() ? reply?.fleets?.filter(row => row.buildingId === id) ?? [] : [];
     if (fleets.length === 1 && fleets[0].autoFight?.isOn === false) return { confirmed:true, note:'已回读确认关闭原生委任' };
-    return { note:'已发送关闭原生委任，等待确认本队状态' };
+    return { note:'已发送关闭原生委任，等待确认本队状态', nextCheckAt:Date.now() + CITY_WAR_RETRY_MS };
   } catch (error) {
-    if (error.notSent) attempt.pending.delete(id);
-    return { note:(error.notSent ? '未发送关闭原生委任' : error.prompt && error.request === request
-      ? '关闭原生委任被拒绝' : '关闭原生委任结果待核对') + ' · ' + error.message };
+    if (!sent && error.notSent) attempt.pending.delete(id);
+    const timedOut = cityWarDeadlineError(error), nextCheckAt = Date.now() + CITY_WAR_RETRY_MS;
+    if (sent && timedOut) attempt.pending.set(id, nextCheckAt);
+    return { note:(!sent && error.notSent ? '未发送关闭原生委任' : error.prompt && error.request === request
+      ? '关闭原生委任被拒绝' : '关闭原生委任结果待核对') + ' · ' + error.message,
+      ...(timedOut && {timedOut,nextCheckAt}) };
   }
 }
 
-export async function runCityWar(client, protocol, config, player, { getSettings, ledger, enabled = () => true, mapLoader, onStep, beforeAction, canUseFleet = () => true, fleetBlocker } = {}) {
+export async function runCityWar(client, protocol, config, player, {
+  getSettings, ledger, enabled = () => true, mapLoader, onStep, beforeAction, canUseFleet = () => true, fleetBlocker,
+  deadline = Date.now() + CITY_WAR_CHECK_MS,
+} = {}) {
   if (!cityWarEnabled(getSettings?.()) || !enabled()) return { results: [], reservedFleetIds: [] };
   if (active.has(client)) return { results: [], reservedFleetIds: eligibleWarFleets(getSettings().cityWar), notes: ['城战检查正在进行'] };
   if (!ledger?.updateKeyDetails || !ledger?.releaseCompletedKey) throw new Error('缺少持久城战任务记录');
   active.add(client);
   const results = [];
   try {
+    const fleetObserver = watchFleetSpeed(client);
+    const timedNotes = new Set();
+    let timedOut = false, nextCheckAt = null;
+    const scheduleRetry = (reason, at = Date.now() + CITY_WAR_RETRY_MS, timeout = true) => {
+      if (reason) timedNotes.add(reason);
+      timedOut ||= timeout;
+      nextCheckAt = Math.min(nextCheckAt ?? Infinity, at);
+    };
+    const withinBudget = () => {
+      if (Date.now() < deadline) return true;
+      scheduleRetry('本轮城战复核超时，剩余舰队等待重查');
+      return false;
+    };
     const read = async () => {
       const baseline = readFleetSettlementRecords(ledger, exactAutomationId(player.worldId)),
         readStartedAt = ledger.reservationNow?.(), epoch = client.connectionEpoch;
-      const snapshot = await readCityWar(client, protocol, config, player, getSettings()?.cityWar, { mapLoader });
-      if (client.connected && epoch === client.connectionEpoch && enabled())
+      const snapshot = await readCityWar(client, protocol, config, player, getSettings()?.cityWar, { mapLoader, deadline });
+      if (snapshot.timedOut) scheduleRetry(snapshot.reason || '部分城战复核超时，等待重查', snapshot.nextCheckAt);
+      if (client.connected && epoch === client.connectionEpoch && enabled() && cityWarActorMatches(player, snapshot))
         reconcile(snapshot, ledger, baseline, {client,war:snapshot,fuel:snapshot.fuel}, readStartedAt);
       return snapshot;
     };
@@ -537,25 +647,30 @@ export async function runCityWar(client, protocol, config, player, { getSettings
       usage:ledger.snapshot(), keys:readCityWarPlanRecords(ledger, base, settings), pendingPetrol:pending(), fleetBlocker,
     });
     const fleetAvailable = id => !fleetBlocker?.(id) && canUseFleet(id);
+    const stillFollowing = (snapshot, step) => !step.follow || cityWarFollowCurrent(client, snapshot.follow, step.follow.trip);
     let plan = makePlan(snapshot), takeoverConfirmed = false;
     const takeoverNotes = [];
     for (const proposed of plan.nativeOff) {
-      if (!enabled() || !client.connected) break;
+      if (!enabled() || !client.connected || !withinBudget()) break;
       if (!fleetAvailable(proposed.buildingId)) continue;
       const settings = getSettings(), version = defenceStateVersion(client), epoch = client.connectionEpoch;
+      const fleetVersion = fleetObserver.fleetVersion(proposed.buildingId);
+      const fleetCurrent = () => fleetObserver.fleetVersion(proposed.buildingId) === fleetVersion;
       const fresh = await read();
+      if (fresh.timedOut && fresh.reason) break;
       fresh.attackDura = attackDura;
-      const eligible = makePlan(fresh).nativeOff.some(row => row.buildingId === proposed.buildingId && row.cityId === proposed.cityId);
+      const eligible = makePlan(fresh).nativeOff.find(row => row.buildingId === proposed.buildingId && row.cityId === proposed.cityId &&
+        sameFollowTrip(row.follow, proposed.follow));
       const allowed = () => client.connected && client.connectionEpoch === epoch && enabled() && getSettings() === settings
-        && defenceStateVersion(client) === version && fleetAvailable(proposed.buildingId) && exactAutomationId(player.worldId) === fresh.worldId
-        && exactAutomationId(player.playerId) === fresh.playerId && exactAutomationId(player.guildId) === fresh.guildId
-        && nowOf(client) >= fresh.startTime && nowOf(client) < fresh.endTime;
-      if (!eligible || !allowed()) continue;
-      const result = await closeDefenceNative(client, protocol, fresh, proposed.buildingId, allowed);
+        && defenceStateVersion(client) === version && fleetAvailable(proposed.buildingId) && cityWarActorMatches(player, fresh)
+        && nowOf(client) >= fresh.startTime && nowOf(client) < fresh.endTime && Date.now() < deadline && stillFollowing(fresh, eligible);
+      if (!eligible || !allowed() || !fleetCurrent()) continue;
+      const result = await closeDefenceNative(client, protocol, fresh, proposed.buildingId, allowed, fleetCurrent, deadline);
+      if (result.nextCheckAt) scheduleRetry(null, result.nextCheckAt, result.timedOut === true);
       takeoverNotes.push(nameOf(proposed.buildingId) + '：' + result.note);
       takeoverConfirmed ||= result.confirmed === true;
     }
-    if (takeoverConfirmed) {
+    if (takeoverConfirmed && client.connected && withinBudget()) {
       snapshot = await read();
       snapshot.attackDura = attackDura;
       plan = makePlan(snapshot);
@@ -564,62 +679,93 @@ export async function runCityWar(client, protocol, config, player, { getSettings
     let remainingFuel = snapshot.fuel;
     for (const proposed of plan.actions) {
       if(!fleetAvailable(proposed.buildingId))continue;
-      if (!enabled() || !cityWarEnabled(getSettings()) || !client.connected) break;
+      if (!enabled() || !cityWarEnabled(getSettings()) || !client.connected || !withinBudget()) break;
       const settings = getSettings(), version = defenceStateVersion(client), epoch = client.connectionEpoch;
+      const fleetVersion = fleetObserver.fleetVersion(proposed.buildingId);
       const preferences = JSON.stringify(settings.cityWar);
       const fresh = await read(); fresh.attackDura = snapshot.attackDura;
+      if (fresh.timedOut && fresh.reason) break;
       fresh.fuel = Math.min(fresh.fuel, remainingFuel);
       const reviewedSettings = cityWarSettingsForWindow(settings, fresh);
       const reviewed = makePlan(fresh, reviewedSettings);
       const step = reviewed.actions.find(row => row.uniqueKey === proposed.uniqueKey && row.kind === proposed.kind && row.cityId === proposed.cityId
-        && row.defence === proposed.defence && row.cost === proposed.cost);
-      if (!step || !fleetAvailable(step.buildingId) || settings !== getSettings() || !enabled() || exactAutomationId(player.guildId) !== fresh.guildId) continue;
+        && row.defence === proposed.defence && row.cost === proposed.cost && sameFollowTrip(row.follow, proposed.follow));
+      if (!step || !fleetAvailable(step.buildingId) || settings !== getSettings() || !enabled() ||
+          !cityWarActorMatches(player, fresh) || fleetObserver.fleetVersion(step.buildingId) !== fleetVersion) continue;
       const currentVip = rows(config, 'VipLevelCfg').find(row => row.level === player.vip?.vipLevel);
       const currentLimit = currentVip?.effects?.find(row => row[0] === '每日城战委任次数')?.[1];
-      const takeover = step.defence && reviewedSettings.cityWar.defenceTakeover;
-      if ((!takeover && settings.cityWar.nativeCount > 0 && currentLimit !== fresh.nativeLimit) || exactAutomationId(player.worldId) !== fresh.worldId ||
+      const takeover = !step.follow && step.defence && reviewedSettings.cityWar.defenceTakeover;
+      if ((!takeover && settings.cityWar.nativeCount > 0 && currentLimit !== fresh.nativeLimit) ||
           nowOf(client) < fresh.startTime || nowOf(client) >= fresh.endTime) continue;
       const failure = rejected.get(client)?.get(step.uniqueKey);
       if (failure && failure.until > Date.now() && failure.signature === JSON.stringify(step.body)) continue;
       if (beforeAction) {
-        await beforeAction(step);
+        try { await beforeAction(step, {deadline}); }
+        catch (error) {
+          if (!cityWarDeadlineError(error)) throw error;
+          scheduleRetry('城战派遣前复核超时，等待重查');
+          break;
+        }
         if (!enabled() || settings !== getSettings() || !client.connected) break;
       }
-      const details = { kind: step.kind, buildingId: step.buildingId, cityId: step.cityId, beforeDurability: step.beforeDurability, sentAt: fresh.now,
-        playerId: fresh.playerId, worldId: fresh.worldId, guildId: fresh.guildId, warStartTime: fresh.startTime, warEndTime:fresh.endTime,
+      if (!withinBudget()) break;
+      const sameConnection = () => client.connected && client.connectionEpoch === epoch && cityWarActorMatches(player, fresh);
+      const canSend = () => {
+        const now = nowOf(client);
+        return sameConnection() && enabled() && settings === getSettings() &&
+          JSON.stringify(settings.cityWar) === preferences &&
+          cityWarSettingsForWindow(settings, fresh, now) === reviewedSettings &&
+          (step.follow || cityWarTargetSelected(reviewedSettings.cityWar, { ref: fresh.scenarioId + ':' + step.cityId, defence: step.defence }, step.buildingId))
+          && now >= fresh.startTime && now < fresh.endTime && Date.now() < deadline && defenceStateVersion(client) === version
+          && fleetObserver.fleetVersion(step.buildingId) === fleetVersion && fleetAvailable(step.buildingId) && stillFollowing(fresh, step);
+      };
+      if (!canSend()) continue;
+      const details = { kind: step.kind, buildingId: step.buildingId, cityId: step.cityId, beforeDurability: step.beforeDurability, queuedAt:fresh.now,
+        playerId: fresh.playerId, worldId: fresh.worldId, guildId: fresh.guildId, scenarioId:fresh.scenarioId, warStartTime: fresh.startTime, warEndTime:fresh.endTime,
         ...(step.defence ? { defence: true } : {}) };
       if (step.kind === 'cityDispatch') {
         details.fromCityId = fresh.fleets.find(row => row.buildingId === step.buildingId).cityId || fresh.homeCityId;
+        if (step.follow) {
+          details.follow = { allyFleet:step.follow.allyFleet, startedAt:step.follow.trip.startedAt };
+        }
       }
       const ticket = ledger.reserve({ cityWarPetrol: step.cost, cityWarDispatches: step.kind === 'cityDispatch' ? 1 : 0, cityWarRepairs: step.kind === 'cityRepair' ? 1 : 0 },
         { cityWarPetrol: settings.cityWar.dailyPetrolLimit || undefined, cityWarDispatches: settings.cityWar.dailyDispatchLimit }, {}, { uniqueKey: step.uniqueKey, details });
       if (!enabled() || settings !== getSettings() || !client.connected) { ledger.cancel(ticket); break; }
-      const sameConnection = () => client.connected && client.connectionEpoch === epoch
-        && exactAutomationId(player.worldId) === details.worldId && exactAutomationId(player.playerId) === details.playerId
-        && exactAutomationId(player.guildId) === details.guildId;
-      let sendStartedAt = null, departureAt = null, departureConfirmed = false;
-      const unsubscribe = step.kind === 'cityDispatch' ? watchFleetSpeed(client).subscribe(fleets => {
+      let sent = false, sendStartedAt = null, sendTimeError = null, departureAt = null, departureEnd = null, departureConfirmed = false;
+      const unsubscribe = step.kind === 'cityDispatch' ? fleetObserver.subscribe(fleets => {
         if (sendStartedAt === null || departureAt !== null && departureAt >= sendStartedAt || !Array.isArray(fleets) || !sameConnection()) return;
         const own = fleets.filter(fleet => fleet?.buildingId === step.buildingId);
-        if (own.length === 1) departureAt = cityDispatchDepartureAt(own[0], { ...details, sentAt:sendStartedAt }, nowOf(client));
+        if (own.length !== 1) return;
+        departureAt = cityDispatchDepartureAt(own[0], { ...details, sentAt:sendStartedAt }, nowOf(client));
+        if (departureAt !== null && integer(own[0].moveEndTs, departureAt + 1)) departureEnd = own[0].moveEndTs;
       }) : null;
       const confirmDeparture = () => departureAt !== null && departureAt >= sendStartedAt && sameConnection()
-        && ledger.resolveKey(step.uniqueKey, true, { ...details, moveStartTs:departureAt }, { expectedPendingId:ticket.id });
+        && ledger.resolveKey(step.uniqueKey, true, { ...details, moveStartTs:departureAt,
+          ...(details.follow && departureEnd !== null && {moveEndTs:departureEnd}) }, { expectedPendingId:ticket.id });
       let entry;
       try {
-        await client.sendWatch(step.request, step.body, { window: 600, beforeSend: () => {
-          const now = nowOf(client);
-          const allowed = sameConnection() && enabled() && settings === getSettings() &&
-            JSON.stringify(settings.cityWar) === preferences &&
-            cityWarSettingsForWindow(settings, fresh, now) === reviewedSettings &&
-            cityWarTargetSelected(reviewedSettings.cityWar, { ref: fresh.scenarioId + ':' + step.cityId, defence: step.defence }, step.buildingId)
-            && now >= fresh.startTime && now < fresh.endTime
-            && defenceStateVersion(client) === version && fleetAvailable(step.buildingId);
-          if (allowed) sendStartedAt = now;
-          return allowed;
-        } });
+        await client.sendWatch(step.request, step.body, {
+          window:600,
+          deadline,
+          beforeSend:canSend,
+          onSent() {
+            sent = true;
+            const sentAt = nowOf(client);
+            try {
+              if (ledger.updateKeyDetails(step.uniqueKey, { ...details, sentAt }, { expectedActivePendingId:ticket.id }) !== true)
+                throw Error('实际发送时刻尚未写入账本');
+              details.sentAt = sendStartedAt = sentAt;
+            } catch (error) {
+              // 已经交给连接，继续等本次回执，账本写入失败时保留原预占。
+              sendTimeError = error;
+            }
+          },
+        });
+        if (sendStartedAt === null) throw sendTimeError ?? Error('未确认实际发送时刻');
         const baseline = readFleetSettlementRecords(ledger, fresh.worldId);
-        const after = await client.request('MyFleetsRequest', {}, 'MyFleetsResponse', 8000);
+        const verifyBy = Math.min(deadline, Date.now() + CITY_WAR_CONFIRM_MS);
+        const after = await client.request('MyFleetsRequest', {}, 'MyFleetsResponse', cityWarReadTimeout(verifyBy), { deadline:verifyBy });
         if (!sameConnection()) throw Error('连接或角色已变化，等待核对城战派遣状态');
         departureConfirmed = confirmDeparture();
         reconcile({ ...fresh, now: nowOf(client), fleets: after.fleets ?? [], reason: '' }, ledger, baseline);
@@ -628,7 +774,9 @@ export async function runCityWar(client, protocol, config, player, { getSettings
         entry = { step, ok: confirmed, sent: true, status: confirmed ? 'confirmed' : 'unknown',
           note: confirmed ? (step.kind === 'cityRepair' ? '服务器已确认维修状态或耐久增加' : '服务器已确认舰队前往城战目标') : '请求已发送，结果待确认；保留汽油和舰队锁定' };
       } catch (error) {
-        if (error.notSent) { ledger.cancel(ticket); continue; }
+        if (cityWarDeadlineError(error) || Date.now() >= deadline)
+          scheduleRetry(nameOf(step.buildingId) + '复核超时，等待重查');
+        if (!sent && error.notSent) { ledger.cancel(ticket); continue; }
         if (error.prompt && error.request === step.request) {
           ledger.cancel(ticket);
           const failures = rejected.get(client) ?? new Map(); rejected.set(client, failures);
@@ -636,12 +784,15 @@ export async function runCityWar(client, protocol, config, player, { getSettings
           entry = { step, ok: false, status: 'rejected', error: error.message };
         } else if (departureConfirmed || confirmDeparture()) {
           entry = { step, ok:true, sent:true, status:'confirmed', note:'服务器舰队推送已确认出发' };
-        } else entry = { step, ok: false, status: 'unknown', error: '结果未知，保留预算与舰队锁定：' + error.message };
+        } else entry = { step, ok: false, sent, status: 'unknown', error: '结果未知，保留预算与舰队锁定：' + error.message };
       } finally { unsubscribe?.(); }
       results.push(entry); onStep?.(entry);
-      if (entry.status !== 'rejected') remainingFuel -= step.cost;
-      if (entry.status === 'unknown') break;
+      if (entry.status === 'confirmed') remainingFuel -= step.cost;
+      if (entry.status === 'unknown') {
+        scheduleRetry(null, Date.now() + CITY_WAR_RETRY_MS, false);
+        if (!sameConnection()) break;
+      }
     }
-    return { ...plan, results, remainingFuel };
+    return { ...plan, results, remainingFuel, timedOut, nextCheckAt, notes:[...plan.notes,...timedNotes] };
   } finally { active.delete(client); }
 }

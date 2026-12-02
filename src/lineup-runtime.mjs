@@ -1,11 +1,11 @@
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
-import { readLedgerJson, writeLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
+import { readLedgerJson, scopedBusinessFile, writeLedgerJson, withLedgerLock } from './business-ledger-store.mjs';
 import { accountKey, dataDirectory } from './automation-settings.mjs';
 import { normalizeFormation, formationSignature } from './saved-lineups.mjs';
 
-const runtimeFile = () => path.join(dataDirectory(), 'lineup-runtime.json');
+const runtimeFile = account => scopedBusinessFile(path.join(dataDirectory(), 'lineup-runtime.json'),{account});
 const phases = new Set(['switching', 'battling', 'restoring', 'pending', 'conflict']);
 
 function ownerFile(accountId) {
@@ -50,8 +50,8 @@ function identity(role) {
   return { playerId: role.playerId, worldId: role.worldId };
 }
 
-function readStore() {
-  const store = readLedgerJson(runtimeFile(), { version: 1, accounts: {} });
+function readStore(file) {
+  const store = readLedgerJson(file, { version: 1, accounts: {} });
   if (store?.version !== 1 || !store.accounts || typeof store.accounts !== 'object' || Array.isArray(store.accounts)) {
     throw new Error('阵容恢复记录格式异常，已停止换阵');
   }
@@ -70,20 +70,21 @@ function recordFor(store, accountId) {
 
 export function readLineupRuntime(accountId) {
   accountKey(accountId);
-  const record = recordFor(readStore(), accountId);
+  const record = recordFor(readStore(runtimeFile(accountId)), accountId);
   if (!record) return { phase: 'idle', pending: false, transactionId: null };
   return { ...record, pending: true };
 }
 
 function updateRecord(accountId, transactionId, change) {
-  return withLedgerLock(runtimeFile(), () => {
-    const store = readStore();
+  const file = runtimeFile(accountId);
+  return withLedgerLock(file, () => {
+    const store = readStore(file);
     const current = recordFor(store, accountId);
     if ((current?.transactionId ?? null) !== transactionId) throw new Error('阵容恢复记录已变化，请刷新后重试');
     const next = change(current);
     if (next) store.accounts[accountId] = next;
     else delete store.accounts[accountId];
-    writeLedgerJson(runtimeFile(), store);
+    writeLedgerJson(file, store);
     return next;
   });
 }
@@ -144,7 +145,7 @@ export async function saveSharedGameFormation(client, formation, { beforeSend, e
 }
 
 async function recover(client, { accountId, role, resolution = 'auto', expectedTransactionId, onPhase, canRestore = () => client.connected !== false }) {
-  let record = recordFor(readStore(), accountId);
+  let record = recordFor(readStore(runtimeFile(accountId)), accountId);
   if (expectedTransactionId !== undefined && expectedTransactionId !== (record?.transactionId ?? null)) {
     throw new Error('阵容恢复记录已变化，请刷新后重试');
   }
@@ -214,7 +215,7 @@ export async function recoverLineup(client, options) {
 export async function withTemporaryLineup(client, { accountId, role, formation, enabled = () => true, canRestore, onPhase }, work) {
   const target = formation == null ? null : normalizeFormation(formation);
   return withLineupLock(accountId, async () => {
-    const pending = recordFor(readStore(), accountId);
+    const pending = recordFor(readStore(runtimeFile(accountId)), accountId);
     if (target || pending) role = identity(role);
     if (pending) await recover(client, { accountId, role, onPhase, canRestore });
     if (!enabled()) throw new Error('账号状态已变化，取消阵容挑战');

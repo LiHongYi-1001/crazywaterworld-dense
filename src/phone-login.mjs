@@ -176,10 +176,13 @@ export function createPhoneLogin({
   now = () => Date.now(),
   randomBytes = (size) => crypto.randomBytes(size),
   device: suppliedDevice = null,
+  deviceDirectory,
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('当前 Node.js 没有可用的 fetch');
 
-  const profile = suppliedDevice ?? ensureDeviceProfile(undefined, randomBytes);
+  const scopedFile = deviceDirectory === undefined ? undefined
+    : privateDataPath(path.join(deviceDirectory, 'ewan-device.json'), deviceDirectory);
+  const profile = suppliedDevice ?? ensureDeviceProfile(scopedFile, randomBytes);
   const di = profile?.di || randomBytes(32).toString('hex');
   const device = {
     di,

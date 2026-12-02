@@ -1737,7 +1737,7 @@ function renderLoop(data) {
     setTaskSwitch(input, task?.enabled === true);
     const row = input.closest('.task-setting');
     if (row) row.dataset.blocked=String(task?.enabled&&!!task?.blockedBy?.length);
-    input.title=task?.blockedBy?.length?'需先开启：'+task.blockedBy.join('、'):'';
+    input.title=task?.modeManaged?'由联盟城战的全局或逐队模式控制':task?.blockedBy?.length?'需先开启：'+task.blockedBy.join('、'):'';
     const blocker = $('activity-blocker-' + input.dataset.autoTask);
     if (blocker) {
       blocker.hidden = !task?.enabled || !task.activityBlocker;
@@ -1756,7 +1756,7 @@ function renderLoop(data) {
       }
       scan.hidden = !timing;
     }
-    input.disabled = !task || input.dataset.mapSetting !== undefined && savingMapControl(current);
+    input.disabled = !task || task.modeManaged === true || input.dataset.mapSetting !== undefined && savingMapControl(current);
   }
   filterIdleControls();
   loopAccount = current;
@@ -4988,7 +4988,8 @@ function resumeConsolePage() {
   if (consoleIdentity.signal.aborted || document.hidden || consoleResumeTimer || !consoleSuspended && Date.now() - lastConsoleResume < 1000) return;
   consoleReadRequests.abortStale();
   consoleResumeTimer = setTimeout(async () => {
-    const state = await window.systemAuth.revalidate().catch(() => null);
+    // 只读复核可与可见性恢复共用请求，普通窗口聚焦时无需隐藏页面。
+    const state = await window.systemAuth.check().catch(() => null);
     consoleResumeTimer = 0;
     if (!state || consoleIdentity.signal.aborted || document.hidden) return;
     consoleSuspended = false; lastConsoleResume = Date.now();
