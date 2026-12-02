@@ -145,7 +145,7 @@ export const DEFAULT_SETTINGS = {
     unlockFloors:false, clean:false, tech:false, upgrade:false, checkEverySeconds:300,
     maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180 },
   merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false },
-  guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', ...guildMutualOptions, ...guildMutualLaunch },
+  guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', memberGiftLimits:{}, askPublishMode:'single', ...guildMutualOptions, ...guildMutualLaunch },
   guildMutualOnce: guildMutualOnceOptions,
   antiqueTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1, targetTimes:0, allowSingleTail:false },
   heroTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1, targetTimes:0, allowSingleTail:false },
@@ -203,7 +203,7 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   'cityWar.defenceTakeover', 'cityWar.defenceTargetMode', 'cityWar.defenceTargetPriority', 'cityWar.defenceCityRefs', 'pet.dailyLimit', 'museum.collectRevenue', 'resources.autoUpgradeFields',
   'resources.fieldUpgradeLoop', 'resources.fieldUpgradeStartMinute', 'resources.fieldUpgradeEndMinute', 'resources.fieldUpgradeFleetIds', 'resources.fieldReleaseRatio', 'resources.fieldOccupyRatio',
   'resources.fieldRefillAfterLoss', 'factory.refillRules', 'factory.refillSpeedUp',
-  'resident.skipCropIngredients', 'cargo.lastLoadCompleteOnly', 'antique.smallGapFirst',
+  'resident.skipCropIngredients', 'cargo.lastLoadCompleteOnly', 'antique.smallGapFirst', 'guildMutual.memberGiftLimits', 'guildMutual.askPublishMode',
   'guildShip.produceMissing', 'guildShip.checkEverySeconds', 'reconnect.intervalSeconds', 'reconnect.jitterSeconds', 'reconnect.windowEnabled', 'reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds']);
 const constraints = {
   'afk.claimIntervalHours':int(720), 'afk.keepChips':int(), 'afk.maxLevelsPerRound':int(100,1),
@@ -258,11 +258,13 @@ const constraints = {
   'merchant.minDiscountPercent':int(99), 'merchant.speedDailyLimit':int(1000), 'merchant.keepSpeed':int(), 'merchant.arrivalWindowMinutes':int(120,1), 'merchant.buySpeedDailyLimit':int(50), 'merchant.targetLevel':int(5,1), 'merchant.dailyDiamondBudget':int(),
   'merchant.speedUpIntelPorts':int(100),
   'guildMutual.target':int(20), 'guildMutual.askTarget':int(20), 'guildMutual.keepStock':int(),
+  'guildMutual.askPublishMode':{kind:'choice',values:['single','full']},
   'guildMutual.mode':{kind:'choice',values:['all','selected']}, 'guildMutual.askMode':{kind:'choice',values:['season','manual']},
   'guildMutual.mutualMode':{kind:'choice',values:['custom','exchange']},
   'guildMutual.automationMode':{kind:'choice',values:['single','mixed']},
   'guildMutual.singleTrigger':{kind:'choice',values:['active','passive']},
   'guildMutual.singleStartMinute':int(1439),
+  'guildMutual.memberGiftLimits':{kind:'memberGiftLimits'},
   'guildMutual.blockedMemberIds':strings(100), 'guildMutual.nameIncludes':strings(100), 'guildMutual.nameExcludes':strings(100), 'guildMutual.memberIds':strings(100), 'guildMutual.askItems':strings(), 'guildMutual.allowedItems':strings(), 'guildMutual.blockedItems':strings(),
   'guildMutualOnce.memberId':{kind:'text',max:19}, 'guildMutualOnce.itemId':{kind:'text',max:120},
   'guildMutualOnce.giftCount':int(20), 'guildMutualOnce.claimCount':int(20),
@@ -556,6 +558,11 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
       } else if (rule?.kind === 'choice') {
         if (!rule.values.includes(value) && !(typeof value === 'string' && rule.pattern?.test(value))) errors[name] = '请选择有效选项';
         else output[group][key] = value;
+      } else if (rule?.kind === 'memberGiftLimits') {
+        if (!plain(value) || Object.keys(value).length > 100 || Object.entries(value).some(([id, limit]) =>
+          !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > (1n << 63n) - 1n || !Number.isSafeInteger(limit) || limit < 0))
+          errors[name] = '请选择有效盟友，并填写非负整数赠送上限';
+        else output[group][key] = { ...value };
       } else if (rule?.kind === 'text') {
         if (typeof value !== 'string' || value !== value.trim() || value.length > rule.max) errors[name] = '请选择有效选项';
         else output[group][key] = value;
@@ -805,7 +812,9 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
     materials, treasureRewards: treasureRewardOptions(config, materials),
     treasureShipTypes: [{value:'ORANGE',label:'万吨'},{value:'PURPLE',label:'中型'},{value:'BLUE',label:'小型'}],
     treasureFallbackTypes: [{value:'PURPLE',label:'中型'},{value:'BLUE',label:'小型'}],
-    guildAidMaterials: guildAidMaterialOptions(config).filter(row => !guildAidSeason || row.season <= guildAidSeason),
+    guildAidMaterials: guildAidMaterialOptions(config).map(row => ({
+      ...row, label:row.season > 0 ? `${row.label} · S${row.season}` : row.label,
+    })),
     guildTechnologies: rows('GuildTechCfg').filter(row=>!guildAidSeason||row.season===guildAidSeason)
       .map(row=>option(row.techId,(!guildAidSeason?'S'+row.season+' · ':'')+row.type+' · '+row.name)),
     heroRaidActivities:rows('HeroRaidCfg').map(r=>option(r.id,r.name+'（'+r.id+'）')),

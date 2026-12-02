@@ -740,7 +740,6 @@ const militaryAuthorizationLabels = {
 };
 const guildMutualMixed = draft => draft.guildMutual.automationMode === 'mixed';
 const guildMutualCustom = draft => guildMutualMixed(draft) && draft.guildMutual.mutualMode === 'custom';
-const guildMutualUsesShares = draft => draft.guildMutual.mode === 'selected' && draft.guildMutual.memberIds?.length >= 2;
 const loginSettingsSections = [
   ['挂机与重连', ['loop.everySeconds', 'loop.unavailableCheckMinutes', 'reconnect.enabled', 'reconnect.reclaimAfterKick', 'reconnect.intervalSeconds', 'reconnect.jitterSeconds']],
   ['指定时段', ['reconnect.windowEnabled', 'reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds']],
@@ -753,7 +752,7 @@ const configFieldChildren = {
     'military.' + key, ['Score', ...authorizations].map(suffix => 'military.' + key + suffix),
   ])),
   'guildMutual.giftEnabled': ['target', 'mode', 'blockedMemberIds', 'nameIncludes', 'nameExcludes', 'keepStock', 'allowedItems', 'blockedItems'].map(key => 'guildMutual.' + key),
-  'guildMutual.askEnabled': ['guildMutual.askTarget', 'guildMutual.askItems'],
+  'guildMutual.askEnabled': ['guildMutual.askPublishMode', 'guildMutual.askTarget', 'guildMutual.askItems'],
   'guildMutual.mode': ['guildMutual.memberIds'],
   'reconnect.windowEnabled': ['reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds'],
   'ads.noPrivilege': ['ads.waitSeconds'],
@@ -1049,18 +1048,20 @@ const configGroups = [
     configField('guildMutual.automationMode','常驻互助模式','choice',{options:[['single','单一互助'],['mixed','混合互助']],help:'单一与一位指定盟友互赠，沿用上方单次的盟友、物品和数量。混合用于多位盟友按挂机周期互助。'}),
     configField('guildMutual.singleTrigger','单一触发方式','choice',{options:[['active','定时主动'],['passive','被动响应']],when:d=>!guildMutualMixed(d),help:'被动在挂机轮次检测指定盟友的同物品新求助，触发后按上方高频设置运行。'}),
     configField('guildMutual.singleStartMinute','主动发起时间','time',{when:d=>!guildMutualMixed(d)&&d.guildMutual.singleTrigger==='active',help:'按北京时间在设定分钟启动当日互赠。暂停、离线或排队错过后等待次日。'}),
-    configField('guildMutual.mutualMode','混合选材策略','choice',{options:[['custom','自定义'],['exchange','刷贡献互助']],when:guildMutualMixed,help:'刷贡献互助按赛季使用橡胶圈、珍珠胸针或灭火器，仍遵守禁止赠送、盟友范围和库存保留。'}),
+    configField('guildMutual.mutualMode','混合选材策略','choice',{options:[['custom','自定义'],['exchange','刷贡献互助']],when:guildMutualMixed,help:'刷贡献互助自动选材。S1～S2 用橡胶圈，S3 用珍珠胸针，S4 起用灭火器。赠送仍遵守禁止名单和库存保留。'}),
     configField('guildMutual.giftEnabled','自动赠送','switch',{when:guildMutualMixed,help:'按盟友、物品和库存条件响应求助。'}),
-    configField('guildMutual.target','每日赠送上限','number',{when:d=>guildMutualMixed(d)&&!guildMutualUsesShares(d),unit:'次',help:'0 不赠送。今日已赠和仍占用额度的赠送都计入上限。'}),
+    configField('guildMutual.target','每日赠送上限','number',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='all',unit:'次',help:'0 不赠送。今日已赠和仍占用额度的赠送都计入上限。'}),
     configField('guildMutual.allowedItems','允许赠送物品','multi',{catalog:'guildAidMaterials',empty:'未选择，不限可互助物品',when:guildMutualCustom}),
     configField('guildMutual.blockedItems','禁止赠送物品','multi',{when:guildMutualMixed,catalog:'guildAidMaterials',empty:'未选择，无额外禁用物品'}),
     configField('guildMutual.keepStock','赠送后每种库存保留量','number',{when:guildMutualMixed,unit:'件'}),
     configField('guildMutual.mode','赠送对象','choice',{when:guildMutualMixed,options:[['all','本盟成员'],['selected','指定盟友']]}),
-    configField('guildMutual.memberIds','指定盟友','players',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected',help:'选两位及以上时，按游戏每日求助上限均分赠送份额。上限为 20 次时，选两位各 10 次。优先补足赠送进度较少的盟友。'}),
+    configField('guildMutual.memberIds','指定盟友','players',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected',help:'自动赠送仅处理所选盟友，优先补足当日赠送进度较少的盟友。'}),
+    configField('guildMutual.memberGiftLimits','逐盟友每日赠送上限','memberGiftLimits',{wide:true,when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected'&&d.guildMutual.memberIds.length>0,help:'填 0 停止向该盟友自动赠送。留空沿用原额度，选多位时按游戏每日求助上限自动均分。当天手动赠送和待确认赠送都占用该盟友额度。'}),
     configField('guildMutual.blockedMemberIds','禁止赠送对象','players',{when:guildMutualMixed,help:'禁止名单优先于指定名单，按完整角色 ID 匹配。'}),
     configField('guildMutual.nameIncludes','昵称包含任一关键词','names',{when:guildMutualMixed,help:'留空不限，关键词匹配忽略大小写。'}),
     configField('guildMutual.nameExcludes','昵称排除关键词','names',{when:guildMutualMixed}),
-    configField('guildMutual.askEnabled','自动发起求助','switch',{when:guildMutualMixed,help:'同一物品仍有有效求助时暂缓补发。每轮先收、再送，最后最多发起一条。'}),
+    configField('guildMutual.askEnabled','自动发起求助','switch',{when:guildMutualMixed,help:'每轮先收、再送，最后按所选方式发起求助。'}),
+    configField('guildMutual.askPublishMode','求助发起方式','choice',{options:[['single','每次 1 条'],['full','一次性发起']],when:guildMutualMixed,help:'每次 1 条时，同物品仍有有效求助就等待。一次性发起会逐条核对并补到当日目标，遇到未确认即停止。'}),
     configField('guildMutual.askTarget','每日求助目标','number',{when:guildMutualMixed,unit:'次',help:'包含游戏内已发起的求助，受游戏上限约束。0 不发布新求助。'}),
     configField('guildMutual.askItems','主动求助物品','multi',{catalog:'guildAidMaterials',empty:'未选择，优先约定物品',when:guildMutualCustom,help:'按选择顺序补发当前可求助的物品。留空时沿用允许赠送物品，再按已确认的订单缺料选择。'}),
     configField('guildMutual.claimEnabled','自动领取','switch',{when:guildMutualMixed,help:'每轮先领取已收到的个人求助材料，再检查赠送和求助。'}),
@@ -1683,6 +1684,10 @@ function configClearFieldErrors() {
 function configSet(key, value) {
   const [group, field] = key.split('.');
   configEditor.draft[group][field] = value;configEditor.previewSummary=null;
+  if (key === 'guildMutual.memberIds') {
+    const mutual = configEditor.draft.guildMutual;
+    mutual.memberGiftLimits = Object.fromEntries(Object.entries(mutual.memberGiftLimits ?? {}).filter(([id]) => value.includes(id)));
+  }
   if (key === 'farm.autoPlant' && value) configEditor.draft.farm.customPlant = false;
   if (key === 'farm.customPlant' && value) configEditor.draft.farm.autoPlant = false;
   const revisionError = configEditor.errors.revision;
@@ -2721,6 +2726,48 @@ function configRenderField(spec) {
     control = configPriorityEditor(spec, id); box.append(control);
   } else if (spec.kind === 'crops') {
     control = configCropEditor(spec, id); box.append(control);
+  } else if (spec.kind === 'memberGiftLimits') {
+    control = el('div', 'config-fleet-choices'); control.id = id; control.tabIndex = -1;
+    control.setAttribute('role', 'group'); control.setAttribute('aria-label', spec.label);
+    let previousRows;
+    refresh = () => {
+      const members = configEditor.playerData;
+      const labels = new Map([...(members?.selectedLabels ?? []), ...(members?.members ?? [])].map(row => [row.id, row]));
+      const ids = configGet('guildMutual.memberIds');
+      const names = ids.map(id => labels.get(id)?.name), occurrences = new Map();
+      const rows = ids.map((memberId, index) => {
+        const member = labels.get(memberId);
+        const name = member?.name || '盟友 ' + (index + 1) + ' · 昵称待同步';
+        const label = member && names.indexOf(name) !== names.lastIndexOf(name) ? name + ' · ' + configPlayerPowerLabel(member.power) : name;
+        const count = (occurrences.get(label) ?? 0) + 1;
+        occurrences.set(label, count);
+        return [memberId, label + (count > 1 ? ' · 第 ' + count + ' 位' : '')];
+      });
+      const snapshot = JSON.stringify(rows);
+      if (snapshot !== previousRows) {
+        previousRows = snapshot;
+        clear(control);
+        for (const [memberId, name] of rows) {
+          const row = el('div', 'config-fleet-choice'), quantity = el('label', 'config-crop-quantity'), input = el('input');
+          input.type = 'number'; input.min = '0'; input.max = String(Number.MAX_SAFE_INTEGER); input.step = '1'; input.dataset.memberId = memberId;
+          input.setAttribute('aria-label', name + '每日赠送上限');
+          input.oninput = () => {
+            const limits = { ...configGet(spec.key) };
+            if (input.value === '') delete limits[memberId];
+            else limits[memberId] = Number(input.value);
+            configSet(spec.key, limits);
+          };
+          quantity.append(input, el('span', 'config-help', '次'));
+          row.append(el('span', 'config-order-name', name), quantity); control.append(row);
+        }
+      }
+      const limits = configGet(spec.key) ?? {};
+      for (const input of control.querySelectorAll('input')) {
+        input.placeholder = ids.length === 1 ? String(configGet('guildMutual.target')) : '自动';
+        if (input !== document.activeElement) input.value = limits[input.dataset.memberId] ?? '';
+      }
+    };
+    refresh(); configEditor.playerWidgets.push(refresh); box.append(control);
   } else if (spec.kind === 'factoryRefillRules') {
     control = configFactoryRefillEditor(spec, id); box.append(control);
   } else if (spec.kind === 'shopRules') {

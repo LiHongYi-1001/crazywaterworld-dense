@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {guildMutualFixture} from './fixtures/guild-mutual.mjs';
-import {serviceGuildMutual,guildHelpMaterialChoice,readGuildMutualPreview,runGuildMutual,guildMutualTotals} from '../src/guild-mutual.mjs';
+import {serviceGuildMutual,guildHelpMaterialChoice,configuredSingleGuildMutual,readGuildMutualPreview,runGuildMutual,guildMutualTotals} from '../src/guild-mutual.mjs';
 import {manualGuildAid} from '../src/guild-aid-manual.mjs';
 import {defaultSettings,createUsageLedger,importAutomationSettings,exportAutomationSettings,settingsCatalog} from '../src/automation-settings.mjs';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-gap-mutual-'));let count=0;
@@ -37,6 +37,46 @@ await test('混合模式同物品未回赠时等待，领取后按游戏余量�
  await f.run();assert.equal(f.state.askUsed,3);
  assert.equal((await f.preview()).actions.length,0);
 });
+await test('混合一次性发起按游戏余量逐条确认，刷贡献 S4 自动选择灭火器',async()=>{
+ const f=setup();
+ f.player.worldId='4002001';
+ f.config.tables.GuildHelpCfg.data.push({id:'灭火器',season:4});
+ Object.assign(f.s.guildMutual,{mutualMode:'exchange',askEnabled:true,askTarget:20,askPublishMode:'full'});
+ f.state.askUsed=17;
+ f.state.own.push({reqId:'9007199254799990',reqItemId:'灭火器',endTime:Math.floor(Date.now()/1000)+3600});
+ const preview=await f.preview();
+ assert.deepEqual(preview.actions.map(action=>action.label),['发起灭火器求助 ×3']);
+ assert.equal(f.state.writes.length,0);
+ assert.equal((await f.run()).published,3);
+ assert.deepEqual(f.state.writes.map(row=>row.body.reqItemId),['灭火器','灭火器','灭火器']);
+ assert.equal(f.state.askUsed,20);
+ await f.run(f.reopen());
+ assert.equal(f.state.writes.length,3);
+});
+await test('混合一次性发起遇到待确认后停止，重建账本后继续防重',async()=>{
+ const f=setup(),send=f.client.sendWatch;
+ Object.assign(f.s.guildMutual,{askEnabled:true,askTarget:3,askPublishMode:'full',askItems:['橡胶圈']});
+ f.client.sendWatch=async(...args)=>{
+   if(f.state.askUsed===1) f.state.failure='askUnknown';
+   return send(...args);
+ };
+ const result=await f.run();
+ assert.equal(result.published,1);assert.equal(result.pending,true);assert.equal(f.state.writes.length,2);
+ f.state.failure='';f.client.sendWatch=send;
+ await f.run(f.reopen());
+ assert.equal(f.state.writes.length,2);
+ assert.equal(f.state.askUsed,1);
+});
+await test('混合求助方式兼容旧配置，独立保存并校验取值',()=>{
+ const settings=defaultSettings();delete settings.guildMutual.askPublishMode;
+ const read=()=>importAutomationSettings({format:'crazywaterword-automation',version:1,settings});
+ assert.equal(read().guildMutual.askPublishMode,'single');
+ settings.guildMutual.askPublishMode='full';settings.guildMutualOnce.publishMode='batch';
+ const stored=exportAutomationSettings(read()).settings;
+ assert.equal(stored.guildMutual.askPublishMode,'full');assert.equal(stored.guildMutualOnce.publishMode,'batch');
+ settings.guildMutual.askPublishMode='batch';
+ assert.throws(read,error=>!!error.fields?.['guildMutual.askPublishMode']);
+});
 await test('混合一轮先领取，再用更新库存赠送，最后补发求助',async()=>{
  const f=setup();
  Object.assign(f.s.guildMutual,{giftEnabled:true,claimEnabled:true,askEnabled:true,target:3,askTarget:3,askItems:['橡胶圈']});
@@ -62,9 +102,9 @@ await test('旧互助参数为两种模式的初始值，显式关闭自动动�
  assert.deepEqual(saved.guildMutualOnce.askItems,['橡胶圈']);assert.equal(saved.guildMutualOnce.target,5);
  assert.equal(saved.guildMutualOnce.itemId,'橡胶圈');
 });
-await test('物品候选按游戏互助表和赛季过滤，区分作物、种子和加工设施',()=>{
- const {config}=guildMutualFixture();
- config.tables.GuildHelpCfg.data.push({id:'小麦',season:1},{id:'小麦种子',season:1},{id:'珍珠胸针',season:3});
+await test('互助配置列出全赛季材料与解锁标记，执行仅使用已解锁材料',()=>{
+ const {config,player,friend}=guildMutualFixture();
+ config.tables.GuildHelpCfg.data.push({id:'小麦',season:1},{id:'小麦种子',season:1},{id:'珍珠胸针',season:3},{id:'灭火器',season:4});
  config.tables.FarmlandPlantCfg={data:[{id:'小麦',material:['小麦种子',1]}]};
  config.tables.BuildingProduceCfg={data:[{buildType:'工具房',itemId:'橡胶圈'}]};
  config.tables.ItemCfg={data:[{id:'钻石'}]};
@@ -72,7 +112,18 @@ await test('物品候选按游戏互助表和赛季过滤，区分作物、种�
  assert.equal(options.find(row=>row.value==='小麦').group,'农田作物');
  assert.equal(options.find(row=>row.value==='小麦种子').group,'种子');
  assert.equal(options.find(row=>row.value==='橡胶圈').group,'工具房');
- assert(!options.some(row=>['钻石','珍珠胸针'].includes(row.value)));
+ assert(!options.some(row=>row.value==='钻石'));
+ assert.equal(options.find(row=>row.value==='橡胶圈').label,'橡胶圈 · S1');
+ assert.equal(options.find(row=>row.value==='珍珠胸针').label,'珍珠胸针 · S3');
+ assert.equal(options.find(row=>row.value==='灭火器').label,'灭火器 · S4');
+ assert(!guildHelpMaterialChoice(config,player).materials.some(row=>['珍珠胸针','灭火器'].includes(row.id)));
+ const settings=defaultSettings();
+ Object.assign(settings.guildMutualOnce,{memberId:friend,itemId:'灭火器'});
+ settings.guildMutual.askItems=['灭火器'];
+ const saved=importAutomationSettings(exportAutomationSettings(settings));
+ assert.deepEqual(saved.guildMutual.askItems,['灭火器']);
+ assert.throws(()=>configuredSingleGuildMutual(config,player,saved.guildMutualOnce),/当前赛季不可求助/);
+ assert.equal(configuredSingleGuildMutual(config,{...player,worldId:'4002001'},saved.guildMutualOnce).askItemId,'灭火器');
 });
 await test('贡献模式赠送和求助均用赛季物品，自定义名单保留',async()=>{
  const f=setup();
@@ -187,6 +238,39 @@ await test('指定三位盟友的份额合计等于游戏求助上限，余数�
    const recipients=giftedTo();
    assert.deepEqual(members.map(id=>recipients.filter(member=>member===id).length).sort((a,b)=>a-b),expected);
    assert.equal((await f.preview()).actions.length,0);
+ }
+});
+await test('逐盟友赠送可独立设置，0 停送，留空仍按原份额',async()=>{
+ const f=setup(), giftedTo=prepareFairGifts(f,[[f.friend,4],[f.other,4]],{askLimit:2});
+ f.s.guildMutual.memberGiftLimits={[f.friend]:3,[f.other]:0};
+ for(let i=0;i<4;i++) await f.run();
+ assert.deepEqual(giftedTo(),[f.friend,f.friend,f.friend]);
+ assert.equal((await f.preview()).actions.length,0);
+ delete f.s.guildMutual.memberGiftLimits[f.other];
+ await f.run(f.reopen());await f.run(f.reopen());
+ assert.deepEqual(giftedTo(),[f.friend,f.friend,f.friend,f.other]);
+ assert.equal((await f.preview()).actions.length,0);
+});
+await test('单个盟友显式额度覆盖旧额度，留空恢复原额度',async()=>{
+ const f=setup(),giftedTo=prepareFairGifts(f,[[f.friend,3]],{target:2});
+ f.s.guildMutual.memberGiftLimits={[f.friend]:0};
+ await f.run();assert.deepEqual(giftedTo(),[]);
+ f.s.guildMutual.memberGiftLimits[f.friend]=1;
+ delete f.config.tables.GuildParamCfg;
+ await f.run();await f.run();assert.deepEqual(giftedTo(),[f.friend]);
+ delete f.s.guildMutual.memberGiftLimits[f.friend];
+ await f.run();await f.run();assert.deepEqual(giftedTo(),[f.friend,f.friend]);
+});
+await test('逐盟友额度可导入导出，旧配置留空，拒绝无效额度和角色 ID',()=>{
+ const f=setup(),s=f.s;
+ const backup=()=>({format:'crazywaterword-automation',version:1,settings:s});
+ delete s.guildMutual.memberGiftLimits;
+ assert.deepEqual(importAutomationSettings(backup()).guildMutual.memberGiftLimits,{});
+ s.guildMutual.memberGiftLimits={[f.friend]:0,[f.other]:8};
+ assert.deepEqual(exportAutomationSettings(importAutomationSettings(backup())).settings.guildMutual.memberGiftLimits,s.guildMutual.memberGiftLimits);
+ for(const limits of [{[f.friend]:-1},{[f.friend]:1.5},{'1e3':1},{'9223372036854775808':1},[]]){
+   s.guildMutual.memberGiftLimits=limits;
+   assert.throws(()=>importAutomationSettings(backup()),error=>!!error.fields?.['guildMutual.memberGiftLimits']);
  }
 });
 await test('今日手动赠送计入盟友份额，跨物品共用，跨日后恢复',async()=>{

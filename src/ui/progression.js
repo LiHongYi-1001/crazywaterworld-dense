@@ -943,9 +943,8 @@ function renderGuildMutual(box, state = {}, account, guild) {
   const resultLabel = el('dt', '', '本次结果');
   stats.append(el('dt', '', '今日累计'), today, resultLabel, result, el('dt', '', '待确认'), pending);
   status.append(stats, notice);
-  const start = smallButton('开始本次互助'), stop = smallButton('停止互助'), refresh = smallButton('刷新求助');
-  const cancelAll = smallButton('撤销全部求助');
-  start.setAttribute('aria-label', '开始本次联盟互助');
+  const start = smallButton('开启互助'), stop = smallButton('停止互助'), refresh = smallButton('刷新求助');
+  const cancelAll = smallButton('撤销全部');
   stop.setAttribute('aria-label', '停止本次联盟互助');
   const actions = el('div', 'bar guild-mutual-actions');
   actions.append(start, stop, refresh, cancelAll, menuAction('互助配置', '#config-group-guild-mutual'));
@@ -1092,6 +1091,44 @@ async function refreshGuildMutualState({force = false} = {}) {
   }
 }
 setInterval(refreshGuildMutualState, 3000);
+function guildAidAllyFilter(allies, ally, onSelect) {
+  const picker = el('details', 'config-multi'), summary = el('summary');
+  const panel = el('div', 'config-multi-panel'), search = el('input', 'config-input'), list = el('div', 'config-option-list');
+  search.type = 'search'; search.placeholder = '搜索盟友昵称'; search.setAttribute('aria-label', '搜索盟友昵称');
+  const optionCounts = new Map();
+  const options = [{text:'全部盟友'}, ...allies.map(member => {
+    const label = member.name + ' · ' + configPlayerPowerLabel(member.power);
+    const count = (optionCounts.get(label) ?? 0) + 1;
+    optionCounts.set(label, count);
+    return {member, text:label + (count > 1 ? ' · 第 ' + count + ' 位' : '')};
+  })];
+  const paintSummary = () => {
+    summary.textContent = '筛选盟友 · ' + (options.find(row => row.member?.id === ally?.id)?.text ?? '全部盟友');
+  };
+  const paintList = () => {
+    clear(list);
+    const query = search.value.trim().toLocaleLowerCase();
+    const matches = options.filter(row => !row.member || [row.member.name, ...(row.member.aliases ?? [])].some(name => name.toLocaleLowerCase().includes(query)));
+    for (const {member, text} of matches) {
+      const option = el('label', 'config-option'), radio = el('input');
+      radio.type = 'radio'; radio.name = 'guild-aid-member-filter'; radio.checked = member?.id === ally?.id;
+      radio.onclick = () => {
+        if (ally?.id !== member?.id) { ally = member; onSelect(member); }
+        paintSummary(); picker.open = false; summary.focus();
+      };
+      option.append(radio, el('span', '', text)); list.append(option);
+    }
+    if (matches.length === 1 && query) list.append(el('p', 'config-help', '没有匹配的盟友'));
+  };
+  search.oninput = paintList;
+  picker.ontoggle = () => {
+    if (picker.open) { search.value = ''; paintList(); focusConfigSearch(search); }
+  };
+  picker.onkeydown = event => {
+    if (event.key === 'Escape') { picker.open = false; summary.focus(); event.stopPropagation(); }
+  };
+  panel.append(search, list); picker.append(summary, panel); paintSummary(); return picker;
+}
 function renderGuild(box, data, account) {
   const welfareAction = clear($('guild-welfare-action'));
   welfareAction.hidden = data.state !== 'member' || !(data.welfareCount > 0);
@@ -1121,16 +1158,14 @@ function renderGuild(box, data, account) {
     const left = configPlayerPower(a.power) ?? -1n, right = configPlayerPower(b.power) ?? -1n;
     return left === right ? a.name.localeCompare(b.name,'zh-CN') : left > right ? -1 : 1;
   });
-  const optionCounts = new Map();
   const filterBar = el('div','bar'), rows = el('div');
-  const memberFilter = choice(filterBar,'筛选盟友',[{value:'',text:'全部盟友'}, ...allies.map(member=>{
-    const label = member.name + ' · ' + configPlayerPowerLabel(member.power);
-    const count = (optionCounts.get(label) ?? 0) + 1;
-    optionCounts.set(label,count);
-    return {value:member.id,text:label + (count > 1 ? ' · 第 ' + count + ' 位' : '')};
-  })]);
-  memberFilter.value = ally?.id ?? '';
-  memberFilter.disabled = !allies.length;
+  filterBar.append(guildAidAllyFilter(allies, ally, member => {
+    ally = member;
+    if (ally) guildAidFilters.set(filterKey, ally);
+    else guildAidFilters.delete(filterKey);
+    guildPages.delete(memberPage);
+    draw(0);
+  }));
   if (!members) filterBar.append(el('span','dim','盟友名单待同步'));
   panel.append(filterBar,rows);
   const buttons = [];
@@ -1169,13 +1204,6 @@ function renderGuild(box, data, account) {
     if (entries.length) rows.appendChild(table(['所需材料', '数量', '状态', '协助者'], visible.map(r => [r.material, fmt(r.quantity), r.status, r.helper || '—'])));
     else rows.appendChild(el('p', 'dim', '目前没有自己的求助记录'));
     pager();
-  };
-  memberFilter.onchange = () => {
-    ally = allies.find(member=>member.id===memberFilter.value);
-    if (ally) guildAidFilters.set(filterKey,ally);
-    else guildAidFilters.delete(filterKey);
-    guildPages.delete(memberPage);
-    draw(0);
   };
   ['成员求助', '我的求助'].forEach((label, index) => {
     const button = smallButton(label); button.id = 'guild-aid-tab-' + index;
