@@ -7,6 +7,7 @@ import { automationControls } from './automation-controls.mjs';
 import { consoleMenu, configMenu } from './menu-navigation.mjs';
 import { dispatchLabels } from './fleet-availability.mjs';
 import { ACTIVITY_DIRECTORY_CONTROLS } from './activity-automation.mjs';
+import { MERCHANT_PRESETS } from './merchant-presets.mjs';
 import { isRoutineJournalRecord, LOG_CATEGORIES, LOG_GROUPS, LOG_SECTIONS } from './log-categories.mjs';
 import { operationLabels } from './operation-labels.mjs';
 import { scheduledShops } from './shop-types.mjs';
@@ -69,7 +70,7 @@ export const PAGE = `<!doctype html>
   container:homeland / inline-size;
 }
 #homeland-content :is(h3,h4,p,dl,ul) { margin:0 }
-#homeland-content button { max-width:100%; height:auto; min-height:26px; white-space:normal }
+#homeland-content button { max-width:100%; height:auto; min-height:var(--control-height); white-space:normal }
 .homeland-overview, .homeland-section, .homeland-workshop-state, .homeland-orders {
   display:grid;
   gap:6px;
@@ -152,7 +153,7 @@ export const PAGE = `<!doctype html>
   .homeland-need-stock { grid-area:2 / 1 / auto / -1 }
 }
 @media (pointer:coarse) {
-  #homeland-content button, .homeland-floor summary, .homeland-growth-step summary { min-height:44px }
+  .homeland-floor summary, .homeland-growth-step summary { min-height:44px }
 }
 </style>
 </head>
@@ -181,7 +182,7 @@ ${chrome(mastIconUrl)}
   <section id="tab-stages" class="hidden">
     ${stagePanel()}
     <section id="challenge-expedition" class="expedition-workbench" aria-labelledby="challenge-expedition-title">
-      <div class="bar"><strong id="challenge-expedition-title">远征</strong><button type="button" id="expedition-work-refresh">刷新</button><button type="button" data-menu-route="#config-group-expedition">挂机设置</button></div>
+      <div class="bar expedition-work-actions"><strong id="challenge-expedition-title">远征</strong><button class="config-small-button" type="button" id="expedition-work-refresh">刷新</button><button class="config-small-button" type="button" data-menu-route="#config-group-expedition">挂机设置</button></div>
       <p id="expedition-work-status" class="dim" role="status">尚未读取远征</p>
       <div id="expedition-work-content"></div>
     </section>
@@ -273,8 +274,9 @@ async function call(path, options, { quiet = false } = {}) {
   opts.signal = opts.signal ? AbortSignal.any([opts.signal, consoleIdentity.signal]) : consoleIdentity.signal;
   opts.signal.throwIfAborted();
   let url = path;
-  const globalResourceRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update', '/api/resources/art-sync'].includes(path.split('?')[0]);
-  if (current && !globalResourceRoute && url.indexOf('/api/') === 0 && url.indexOf('account=') < 0) {
+  const globalRoute = ['/api/resources', '/api/resources/sync', '/api/resources/auto-update', '/api/resources/art-sync', '/api/resources/wxapkg',
+    '/api/logs', '/api/logs/detail', '/api/logs/clear'].includes(path.split('?')[0]);
+  if (current && !globalRoute && url.indexOf('/api/') === 0 && url.indexOf('account=') < 0) {
     url += (url.indexOf('?') < 0 ? '?' : '&') + 'account=' + encodeURIComponent(current);
   }
   if (consolePageVersion && opts.method && opts.method !== 'GET') {
@@ -468,7 +470,6 @@ function bindGameAction(id, action) {
 }
 
 // ---- 运行记录 --------------------------------------------------------------
-const seen = new Set();
 const logTime = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
@@ -480,28 +481,36 @@ const journalScopes = ${JSON.stringify(Object.fromEntries([
   ...Object.entries(LOG_SECTIONS).map(([name, keys]) => ['section:' + name, keys]),
 ]))};
 const journalCategories = ${JSON.stringify(LOG_CATEGORIES)};
+const journalPageSize = 50;
+const localJournal = [];
 let logSource = 'all';
 let onlyIssues = false;
 let logCategory = 'all';
 let logReturnFocus;
-let journalContext;
-let journalCursor = '';
+let journalContext = '', journalLatest = 0, journalTotal = 0, journalUpdate = 0;
+let journalPage = null, journalRequest = null, journalFailure = null;
+let journalDetails = new AbortController();
 let canClearSystemLogs = false;
 function openJournal() {
   if ($('journal-dialog').open) return;
   closeHelpTip(false); logReturnFocus = document.activeElement;
-  flushQueuedLogs();
   document.body.classList.add('has-log-dialog'); $('journal-dialog').showModal(); $('logs-close').focus({ preventScroll: true });
   syncJournalAccounts();
+  if (!journalRequest) void readJournalPage();
   void window.systemAuth?.check().then(state => { canClearSystemLogs = state.user?.role === 'admin'; updateLogSummary(); }).catch(()=>{});
 }
 $('logs-open').onclick = openJournal;
 $('logs-close').onclick = () => $('journal-dialog').close();
-$('journal-dialog').addEventListener('close', () => { document.body.classList.remove('has-log-dialog'); (logReturnFocus?.isConnected ? logReturnFocus : $('logs-open')).focus(); });
+$('journal-dialog').addEventListener('close', () => {
+  resetJournalPage();
+  document.body.classList.remove('has-log-dialog');
+  (logReturnFocus?.isConnected ? logReturnFocus : $('logs-open')).focus();
+});
 const sourceKey = account => account ? 'account:' + account : 'system';
 function selectJournalSource(source) {
+  if (source === logSource) return;
   logSource = source;
-  updateLogSummary();
+  reloadJournalPage();
   revealSelectedJournalSource();
 }
 function revealLogTag(button) {
@@ -515,6 +524,7 @@ function revealSelectedJournalSource() {
 }
 window.addEventListener('resize', revealSelectedJournalSource);
 function syncJournalAccounts() {
+  const previous = [...logLabels.keys()];
   const names = accounts.map(account => (account.label || account.lastSeen?.nickname || '未命名账号').trim() || '未命名账号');
   const totals = new Map(), ordinals = new Map();
   for (const name of names) totals.set(name, (totals.get(name) ?? 0) + 1);
@@ -524,6 +534,7 @@ function syncJournalAccounts() {
     ordinals.set(name, number);
     logLabels.set(sourceKey(account.id), totals.get(name) > 1 ? name + '（' + number + '）' : name);
   });
+  if (!$('journal-dialog').open) return;
   const bar = $('log-account-filters');
   const choices = [['all','全部'], ['system','系统'], ...logLabels];
   if (!choices.some(([key]) => key === logSource)) logSource = 'all';
@@ -537,10 +548,14 @@ function syncJournalAccounts() {
     existing.delete(key);
   });
   for (const button of existing.values()) button.remove();
+  if ((journalPage || journalRequest) && (previous.length !== logLabels.size || previous.some(key => !logLabels.has(key)))) {
+    reloadJournalPage();
+    return;
+  }
   for (const row of [...logEl.children]) {
     if (row.dataset.source === 'system') continue;
     const title = logLabels.get(row.dataset.source);
-    if (!title) { removeLogRow(row); continue; }
+    if (!title) { row.remove(); continue; }
     const tag = row.querySelector('.log-account-tag');
     if (tag) tag.textContent = tag.title = title;
   }
@@ -558,17 +573,12 @@ $('log-account-filters').onkeydown = event => {
 };
 function selectJournalCategory(key) {
   const select = $('log-category');
-  if (![...select.options].some(option => option.value === key)) return;
+  if (key === logCategory || ![...select.options].some(option => option.value === key)) return;
   select.value = logCategory = key;
-  updateLogSummary();
+  reloadJournalPage();
 }
 $('log-category').onchange = () => selectJournalCategory($('log-category').value);
 let guildRefreshTimer;
-function logRowVisible(row) {
-  return (!onlyIssues || row.classList.contains('error') || row.classList.contains('warn')) &&
-    (logSource === 'all' || row.dataset.source === logSource) &&
-    (logCategory === 'all' || row.dataset.category === logCategory || row.dataset.feature === logCategory || journalScopes[logCategory]?.includes(row.dataset.category));
-}
 const journalCategoryLabels = Object.fromEntries([...$('log-category').options].map(option => [option.value, option.textContent.trim()]));
 const journalFeatureLabels = {
   'feature:building:collect':'建筑收产',
@@ -578,12 +588,12 @@ const journalFeatureLabels = {
   'feature:gather:autoSalvage':'自动拾荒',
   'feature:gather:autoFish':'自动钓鱼',
 };
-function syncJournalFeatures() {
+function syncJournalFeatures(rows) {
   const select = $('log-category');
-  const features = new Map();
-  for (const row of logEl.children) {
-    const key = row.dataset.feature;
-    if (key) features.set(key, [row.dataset.category, row.dataset.featureLabel]);
+  const features = new Map(rows.map(([key, category, label]) => [key, [category, journalFeatureLabels[key] ?? label]]));
+  const selected = [...select.options].find(option => option.value === logCategory);
+  if (selected?.dataset.logFeature && !features.has(logCategory)) {
+    features.set(logCategory,[logCategory.split(':')[1],selected.textContent.trim()]);
   }
   const ordered = [...features].sort((a,b) => a[1][1].localeCompare(b[1][1], 'zh-CN'));
   const signature = JSON.stringify(ordered);
@@ -608,26 +618,26 @@ function syncJournalFeatures() {
 }
 
 function updateLogSummary() {
-  syncJournalFeatures();
-  let count = 0;
-  for (const row of logEl.children) {
-    row.hidden = !logRowVisible(row);
-    if (!row.hidden) count++;
-  }
-  $('log-top-count').textContent = logEl.children.length;
-  $('log-count').textContent = String(count);
-  $('log-empty').hidden = count > 0;
-  $('log-empty').textContent = logSource !== 'all' || logCategory !== 'all' || onlyIssues ? '暂无符合筛选条件的记录' : '暂无有效运行记录';
+  const total = String(journalTotal + localJournal.length);
+  if ($('log-top-count').textContent !== total) $('log-top-count').textContent = total;
+  if (!$('journal-dialog').open) return;
+  $('log-count').textContent = String((journalPage?.matching ?? 0) + localJournal.filter(matchesJournalFilter).length);
+  const empty = $('log-empty');
+  empty.hidden = !!logEl.children.length && !journalFailure;
+  empty.textContent = journalFailure?.message || (journalRequest ? '正在读取日志…'
+    : logSource !== 'all' || logCategory !== 'all' || onlyIssues ? '暂无符合筛选条件的记录' : '暂无有效运行记录');
+  const latest = $('log-latest'), older = $('log-older'), retry = $('log-retry');
+  latest.hidden = !journalPage || !journalPage.before && !journalHasUpdates();
+  older.hidden = !journalPage?.older;
+  retry.hidden = !journalFailure;
+  latest.disabled = older.disabled = retry.disabled = !!journalRequest;
+  $('log-pages').hidden = latest.hidden && older.hidden && retry.hidden;
   for (const button of $('log-account-filters').children) button.setAttribute('aria-pressed', String(button.dataset.logSource === logSource));
   const label = logSource === 'all' ? '我管理的全部账号' : logSource === 'system' && canClearSystemLogs ? '系统' : logLabels.get(logSource);
   $('log-clear').disabled = !label || logClearing.has(logSource);
   $('log-clear').title = label ? '清空「' + label + '」的运行日志' : '选择一个账号后可清空日志';
 }
 ${isRoutineJournalRecord.toString()}
-function removeLogRow(row) {
-  for (const item of row.logEntries) if (item.id) seen.delete(item.id);
-  row.remove();
-}
 function journalMessage(entry, category) {
   const label = entry.feature?.label ?? journalCategories[category];
   let message = entry.message;
@@ -639,58 +649,142 @@ function journalMessage(entry, category) {
   return message;
 }
 
-const queuedLogs = new Map();
-let logFlushTimer = 0;
-function appendLog(entry) {
-  const source = sourceKey(entry.account), cutoff = logClearances.get(source);
-  if (cutoff && (entry.id ? entry.id <= cutoff.before : entry.t <= cutoff.at)) return;
-  if (isRoutineJournalRecord(entry) || entry.id && seen.has(entry.id)) return;
-  if (!queuedLogs.has(source)) queuedLogs.set(source, new Map());
-  const bucket = queuedLogs.get(source);
-  bucket.set(entry.id || Symbol(), entry);
-  if (bucket.size > 400) bucket.delete(bucket.keys().next().value);
-  if (!document.hidden && !consoleSuspended && !logFlushTimer) logFlushTimer = setTimeout(flushQueuedLogs, 50);
-}
-function flushQueuedLogs() {
-  clearTimeout(logFlushTimer); logFlushTimer = 0;
-  if (document.hidden || consoleSuspended || !queuedLogs.size) return;
-  const sources = new Set(queuedLogs.keys());
-  const entries = [...queuedLogs.values()].flatMap(bucket => [...bucket.values()])
-    .sort((a,b) => a.t - b.t || (a.id || 0) - (b.id || 0));
-  queuedLogs.clear();
-  const atTop = logEl.scrollTop < 30;
-  const top = !atTop && $('journal-dialog').open ? logEl.getBoundingClientRect().top : null;
-  const anchor = top === null ? null : [...logEl.children].find(row => !row.hidden && row.getBoundingClientRect().bottom > top);
-  const anchorTop = anchor?.getBoundingClientRect().top;
-  for (const entry of entries) paintLogEntry(entry);
-  const counts = new Map();
-  for (const row of [...logEl.children]) {
-    if (!sources.has(row.dataset.source)) continue;
-    const count = (counts.get(row.dataset.source) || 0) + 1;
-    counts.set(row.dataset.source, count);
-    if (count > 400) removeLogRow(row);
-  }
-  updateLogSummary();
-  if (atTop) logEl.scrollTop = 0;
-  else if (anchor?.isConnected) logEl.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
-}
-function paintLogEntry(entry) {
-  const source = sourceKey(entry.account), cutoff = logClearances.get(source);
+function matchesJournalFilter(entry) {
   const category = Object.hasOwn(journalCategories, entry.category) ? entry.category : 'system';
-  if (cutoff && (entry.id ? entry.id <= cutoff.before : entry.t <= cutoff.at)) return;
-  if (isRoutineJournalRecord(entry)) return;
-  if (entry.id && seen.has(entry.id)) return;
-  if (entry.id) seen.add(entry.id);
-  const batch = entry.extra?.batch;
+  const feature = entry.feature?.label && entry.feature.label !== journalCategories[category]
+    ? 'feature:' + category + ':' + entry.feature.key : '';
+  return (!onlyIssues || entry.level === 'error' || entry.level === 'warn') &&
+    (logSource === 'all' || sourceKey(entry.account) === logSource) &&
+    (logCategory === 'all' || logCategory === category || logCategory === feature || journalScopes[logCategory]?.includes(category));
+}
+function appendLog(entry) {
+  if (entry.id || isRoutineJournalRecord(entry) || entry.t <= (logClearances.get(sourceKey(entry.account))?.at ?? 0)) return;
+  localJournal.push(entry);
+  if (localJournal.length > 16) localJournal.shift();
+  if ($('journal-dialog').open && !document.hidden && atJournalHead()) renderJournalPage();
+  updateLogSummary();
+}
+
+function cancelJournalRead() {
+  journalRequest?.abort();
+  journalRequest = null;
+}
+function clearJournalRows() {
+  journalDetails.abort();
+  journalDetails = new AbortController();
+  clear(logEl);
+}
+function resetJournalPage() {
+  cancelJournalRead();
+  journalPage = journalFailure = null;
+  clearJournalRows();
+}
+function resetJournalData() {
+  resetJournalPage();
+  journalContext = '';
+  journalLatest = journalTotal = 0;
+  journalUpdate++;
+  localJournal.length = 0;
+  logClearances.clear();
+  if (logCategory.startsWith('feature:')) logCategory = 'all';
+  syncJournalFeatures([]);
+  updateLogSummary();
+}
+function reloadJournalPage() {
+  resetJournalPage();
+  if ($('journal-dialog').open) void readJournalPage();
+}
+function journalQuery() {
+  return logSource.startsWith('account:') ? new URLSearchParams({account:logSource.slice('account:'.length)})
+    : new URLSearchParams({scope:logSource === 'system' ? 'system' : 'owned'});
+}
+function atJournalHead() {
+  return !journalPage?.before && logEl.scrollTop < 30 && !logEl.querySelector('details[open]');
+}
+function journalHasUpdates() {
+  return journalPage && (journalLatest !== journalPage.latest || journalTotal !== journalPage.total);
+}
+function maybeReadJournalUpdates() {
+  if (!$('journal-dialog').open || document.hidden || consoleSuspended || journalRequest || journalFailure ||
+    !journalContext || !atJournalHead() || !journalHasUpdates()) return;
+  void readJournalPage({after:journalContext+journalPage.latest});
+}
+async function readJournalPage({before = null, after = null} = {}) {
+  if (!$('journal-dialog').open || document.hidden || consoleSuspended) return;
+  cancelJournalRead();
+  const request = journalRequest = new AbortController();
+  const revision = journalUpdate;
+  journalFailure = null;
+  const query = journalQuery();
+  query.set('category',logCategory);
+  if (onlyIssues) query.set('issues','1');
+  if (before) query.set('before',before);
+  if (after) query.set('after',after);
+  updateLogSummary();
+  let follow = false;
+  try {
+    const data = await call('/api/logs?' + query, {signal:request.signal}, {quiet:true});
+    if (journalRequest !== request || !$('journal-dialog').open) return;
+    if (data.reset || journalContext && journalContext !== data.context) {
+      resetJournalData();
+      journalContext = data.context;
+      void readJournalPage();
+      return;
+    }
+    journalContext = data.context;
+    if (revision === journalUpdate || data.latest > journalLatest) {
+      journalTotal = data.total;
+      journalLatest = data.latest;
+    }
+    const previous = journalPage;
+    // 新日志到达时，已经滚动或展开详情的页面交给「返回最新」。
+    if (after && !atJournalHead()) return;
+    const floors = new Map(data.oldestBySource);
+    const retained = after ? previous.items.filter(entry => entry.id >= (floors.get(entry.account) ?? Infinity)) : [];
+    const items = [...data.items, ...retained].slice(0,journalPageSize);
+    if (after && items.length < Math.min(journalPageSize,data.matching)) return readJournalPage();
+    const nextBefore = after ? (items.length && data.matching > items.length ? data.context + items.at(-1).id : null) : data.nextBefore;
+    journalPage = { before, latest:data.latest, total:data.total, matching:data.matching, items, nextBefore,
+      older:previous?.older === previous?.nextBefore ? nextBefore : previous?.older ?? nextBefore };
+    syncJournalFeatures(data.features);
+    if (!after || items.length !== previous.items.length || items.some((row,index) => row !== previous.items[index])) renderJournalPage();
+    follow = revision !== journalUpdate && journalHasUpdates();
+  } catch (error) {
+    if (journalRequest === request && !request.signal.aborted)
+      journalFailure = {before, after, message:error.message || '日志读取失败'};
+  } finally {
+    if (journalRequest === request) {
+      journalRequest = null;
+      updateLogSummary();
+      if (follow) maybeReadJournalUpdates();
+    }
+  }
+}
+function renderJournalPage() {
+  clearJournalRows();
+  const local = journalPage?.before ? [] : localJournal.filter(matchesJournalFilter);
+  const available = journalPageSize - local.length;
+  const items = journalPage?.items?.slice(0,available) ?? [];
+  if (journalPage) journalPage.older = items.length < journalPage.items.length ? journalContext + items.at(-1).id : journalPage.nextBefore;
+  for (const entry of [...local.toReversed(), ...items].toReversed()) paintLogEntry(entry);
+  logEl.scrollTop = 0;
+}
+$('log-latest').onclick = () => void readJournalPage();
+$('log-older').onclick = () => { if (journalPage?.older) void readJournalPage({before:journalPage.older}); };
+$('log-retry').onclick = () => { if (journalFailure) void readJournalPage(journalFailure); };
+logEl.addEventListener('scroll', maybeReadJournalUpdates);
+function paintLogEntry(entry) {
+  const source = sourceKey(entry.account);
+  const category = Object.hasOwn(journalCategories, entry.category) ? entry.category : 'system';
+  const batch = entry.batch;
   const namedFeature = entry.feature?.label && entry.feature.label !== journalCategories[category] ? entry.feature : null;
   const featureKey = namedFeature ? 'feature:' + category + ':' + namedFeature.key : '';
   const featureLabel = namedFeature
     ? journalFeatureLabels[featureKey] ?? namedFeature.label
     : journalCategoryLabels[category] ?? journalCategories[category];
   const first = logEl.firstElementChild;
-  const newer = (a, b) => a.t > b.t || (a.t === b.t && (a.id || Infinity) > (b.id || 0));
-  if (batch && first?.dataset.batch === batch && first.dataset.source === source && first.dataset.category === category &&
-      first.dataset.feature === featureKey && first.classList.contains(entry.level) && first.logEntries.length < 32 && newer(entry, first.logEntries[0])) {
+  if (batch && first?.dataset.batch === String(batch) && first.dataset.source === source && first.dataset.category === category &&
+      first.dataset.feature === featureKey && first.classList.contains(entry.level) && first.logEntries.length < 32) {
     first.logEntries.unshift(entry);
     updateLogRow(first);
   } else {
@@ -712,53 +806,75 @@ function paintLogEntry(entry) {
     }
     const feature = el('button', 'log-function', featureLabel);
     feature.type = 'button'; feature.title = featureLabel;
-    feature.onclick = () => { if (featureKey) syncJournalFeatures(); selectJournalCategory(featureKey || category); };
+    feature.onclick = () => selectJournalCategory(featureKey || category);
     body.append(feature);
     const levelName = { error: '错误', warn: '提醒' }[entry.level];
     if (levelName) body.appendChild(el('span', 'log-level', levelName));
     body.appendChild(el('span', 'log-message', journalMessage(entry, category)));
-    if (entry.detail || batch) {
+    if (entry.hasDetail || entry.detail || batch) {
       const details = el('details', 'log-details');
-      details.hidden = !entry.detail;
+      details.hidden = !entry.hasDetail && !entry.detail;
       details.append(el('summary', null, batch ? '查看逐次排产' : '查看详情'),
-        el('div', 'log-detail-text', entry.detail || timestamp + ' ' + entry.message));
+        el('div', 'log-detail-text'));
+      details.ontoggle = () => {
+        if (details.open) void readJournalDetails(row, details);
+        else if (details.isConnected) maybeReadJournalUpdates();
+      };
       body.appendChild(details);
     }
     row.appendChild(body);
-    const next = !first || newer(entry, first.logEntries[0]) ? first : [...logEl.children].find(item => newer(entry, item.logEntries[0]));
-    row.hidden = !logRowVisible(row);
-    logEl.insertBefore(row, next || null);
+    logEl.insertBefore(row, first || null);
   }
 }
 function updateLogRow(row) {
   const entry = row.logEntries[0];
   row.querySelector('time').textContent = logTime.format(entry.t);
   row.querySelector('.log-message').textContent = row.logEntries.length > 1
-    ? entry.extra.factory + '：连续安排生产' + entry.extra.product + '，共 ' + row.logEntries.length + ' 次' : journalMessage(entry, row.dataset.category);
+    ? entry.factory + '：连续安排生产' + entry.product + '，共 ' + row.logEntries.length + ' 次' : journalMessage(entry, row.dataset.category);
   const details = row.querySelector('.log-details');
-  if (details) {
-    details.hidden = row.logEntries.length < 2 && !entry.detail;
-    row.querySelector('.log-detail-text').textContent = entry.detail || row.logEntries.map(item => logTime.format(item.t) + ' ' + item.message).join(String.fromCharCode(10));
-  }
+  if (details) details.hidden = row.logEntries.length < 2 && !entry.hasDetail && !entry.detail;
+}
+async function readJournalDetails(row, details) {
+  if (details.loaded || details.loading || !details.isConnected || document.hidden) return;
+  details.loading = true;
+  const signal = journalDetails.signal;
+  const out = row.querySelector('.log-detail-text');
+  const records = row.logEntries;
+  const query = journalQuery();
+  for (const entry of records) if (entry.id && entry.hasDetail) query.append('id', journalContext+entry.id);
+  try {
+    const requested = query.has('id');
+    if (requested) out.textContent = '正在读取详情…';
+    const data = requested ? await call('/api/logs/detail?' + query, {signal}, {quiet:true}) : {items:[]};
+    if (signal.aborted || !details.isConnected || requested && data.context !== journalContext) return;
+    const byId = new Map(data.items.map(item => [item.id,item]));
+    const full = records.map(entry => ({...entry,...byId.get(entry.id)}));
+    out.textContent = full.length === 1 ? full[0].detail || full[0].message : full.map(entry =>
+      logTime.format(entry.t) + ' ' + entry.message + (entry.detail ? String.fromCharCode(10) + entry.detail : '')).join(String.fromCharCode(10));
+    details.loaded = true;
+  } catch (error) {
+    if (!signal.aborted && details.isConnected) out.textContent = error.message || '日志详情读取失败';
+  } finally { details.loading = false; }
 }
 function clearLogBefore(data) {
   if (!Number.isFinite(data.before) || !Number.isFinite(data.at)) return;
   const sources = new Set(data.scope === 'system' ? ['system'] : (data.accounts ?? (data.account ? [data.account] : [])).map(sourceKey));
+  let changed = false;
   for (const source of sources) {
     const previous = logClearances.get(source);
+    if (previous && data.before <= previous.before && data.at <= previous.at) continue;
     logClearances.set(source,{before:Math.max(previous?.before ?? 0, data.before),at:Math.max(previous?.at ?? 0,data.at)});
+    changed = true;
   }
-  for (const row of [...logEl.children]) {
-    if (!sources.has(row.dataset.source)) continue;
-    const {before,at} = logClearances.get(row.dataset.source);
-    row.logEntries = row.logEntries.filter(entry => {
-      if (entry.id ? entry.id > before : entry.t > at) return true;
-      if (entry.id) seen.delete(entry.id);
-      return false;
-    });
-    if (row.logEntries.length) updateLogRow(row); else row.remove();
+  if (!changed) return;
+  for (let index = localJournal.length - 1; index >= 0; index--) {
+    const source = sourceKey(localJournal[index].account);
+    if (sources.has(source) && localJournal[index].t <= logClearances.get(source).at) localJournal.splice(index,1);
   }
-  updateLogSummary();
+  journalLatest = 0;
+  journalUpdate++;
+  if ($('journal-dialog').open && (logSource === 'all' || sources.has(logSource))) reloadJournalPage();
+  else updateLogSummary();
 }
 $('log-clear').onclick = () => {
   const source = logSource;
@@ -793,11 +909,12 @@ function reportError(error, context, { notify = true } = {}) {
 window.addEventListener('unhandledrejection', (event) => { reportError(event.reason); event.preventDefault(); });
 for (const [id, filtered] of [['log-all', false], ['log-issues', true]]) {
   $(id).onclick = () => {
+    if (onlyIssues === filtered) return;
     onlyIssues = filtered;
     $('journal').classList.toggle('issues', filtered);
     $('log-all').setAttribute('aria-pressed', String(!filtered));
     $('log-issues').setAttribute('aria-pressed', String(filtered));
-    updateLogSummary();
+    reloadJournalPage();
   };
 }
 let logReconnectTimer = 0;
@@ -815,35 +932,42 @@ function retryConsoleLogStream(account) {
     const state = await window.systemAuth.check().catch(() => null);
     if (!canRetry() || logReconnectTimer) return;
     if (!state) retryConsoleLogStream(account);
-    else if (state.authenticated || !state.enabled) subscribe();
+    else if (state.authenticated || !state.enabled) subscribe({ recheck:true });
   }, 3000);
 }
-function subscribe() {
+function subscribe({ recheck = false } = {}) {
   const account = current;
   stopConsoleLogStream(account);
   if (document.hidden || consoleSuspended || consoleIdentity.signal.aborted) return;
-  const query = new URLSearchParams({ scope: 'owned' });
+  const query = new URLSearchParams({ scope: 'owned', view:'live' });
   if (account) query.set('account', account);
-  if (journalCursor) query.set('cursor', journalCursor);
   const source = new EventSource('/api/events?' + query);
   stream = source;
+  let opened = false;
   source.addEventListener('log-context', event => {
     if (stream !== source) return;
-    if (journalContext && journalContext !== event.data) {
-      journalCursor = '';
-      queuedLogs.clear(); seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
-    }
-    journalContext = event.data;
+    const { context } = JSON.parse(event.data);
+    if (!context || journalContext === context) return;
+    if (journalContext) resetJournalData();
+    journalContext = context;
+    if ($('journal-dialog').open && !journalPage && !journalRequest) void readJournalPage();
+  });
+  source.addEventListener('log-summary', event => {
+    if (stream !== source) return;
+    const { latest, total } = JSON.parse(event.data);
+    if (!Number.isSafeInteger(latest) || latest < 0 || !Number.isSafeInteger(total) || total < 0) return;
+    journalLatest = latest; journalTotal = total; journalUpdate++;
+    updateLogSummary();
+    maybeReadJournalUpdates();
   });
   source.addEventListener('auth-required', () => {
     if (stream !== source) return;
     stopConsoleLogStream(account);
-    journalCursor = '';
     resetChatView();
-    queuedLogs.clear(); seen.clear(); logClearances.clear(); clear(logEl); updateLogSummary();
+    resetJournalData();
     void window.systemAuth.revalidate().then(state => {
       if (account === current && (state.authenticated || !state.enabled)) subscribe();
-    }).catch(() => window.systemAuth.expire());
+    }).catch(() => {});
   });
   source.onerror = () => {
     if (stream !== source) return;
@@ -855,12 +979,25 @@ function subscribe() {
     }
   };
   source.addEventListener('logs-cleared', event => { if (stream === source) clearLogBefore(JSON.parse(event.data)); });
+  source.addEventListener('account-status-changed', () => { if (stream === source) void refreshAccountStatuses(); });
   source.addEventListener('world-updated', () => { if (stream === source && account === current) queueManualWorldRefresh(); });
+  source.addEventListener('settings-changed', () => {
+    if (stream !== source || account !== current) return;
+    if (configVisible() && !configIsDirty()) void configLoad();
+    void refreshLoop();
+  });
   source.addEventListener('fleets-changed', () => { if (stream === source && account === current) worldMapRefreshRequested=true; });
   source.addEventListener('open', () => {
     if (stream !== source || account !== current) return;
     syncChatView(true);
     refreshVisibleGiftLibrary();
+    if (opened || recheck) {
+      void refreshAccountStatuses();
+      queueManualWorldRefresh();
+      if (configVisible() && !configIsDirty()) void configLoad();
+      void refreshLoop();
+    }
+    opened = true;
   });
   source.addEventListener('gift-library-synced', () => {
     if (stream === source && account === current) refreshVisibleGiftLibrary();
@@ -885,18 +1022,6 @@ function subscribe() {
       }
     }, 300);
   });
-  source.onmessage = (event) => {
-    if (stream !== source) return;
-    const entry = JSON.parse(event.data);
-    appendLog(entry);
-    if (event.lastEventId) journalCursor = event.lastEventId;
-    if (entry.extra?.pauseChanged && entry.account) void loadAccounts(false);
-    if (entry.extra?.worldUpdated && entry.account === current && Date.now() - entry.t < 10_000) queueManualWorldRefresh();
-    if ((entry.extra?.cityWarSettingsChanged || entry.extra?.settingsCopied) && entry.account === current && Date.now() - entry.t < 10_000) {
-      if (configVisible() && !configIsDirty()) void configLoad();
-      void refreshLoop();
-    }
-  };
 }
 
 // ---- 账号 ------------------------------------------------------------------
@@ -916,7 +1041,9 @@ function paintResourceVersionControls() {
   const disabled = resourceVersionBusy || !background || (!!background.blockedReason && !background.enabled);
   if (automatic.disabled !== disabled) automatic.disabled = disabled;
   const artDisabled = resourceVersionBusy || !resourceVersion?.art || !!resourceVersion.art.busy;
-  $('resource-art-sync').disabled = $('resource-art-fetch').disabled = artDisabled;
+  $('resource-art-sync').disabled = artDisabled || resourceVersion.art.cacheAvailable === false;
+  $('resource-art-fetch').disabled = artDisabled;
+  $('resource-wxapkg-upload').disabled = resourceVersionBusy;
 }
 function paintResourceArt(art) {
   const target = $('resource-art-status');
@@ -925,7 +1052,7 @@ function paintResourceArt(art) {
       + (art.missing ? ' · ' + art.missing + ' 项素材待补' : '') + ' · 同步于 ' + when(art.generatedAt)
     : '游戏图片 · 尚无素材索引']];
   if (art?.busy) rows.push(['dim', '正在同步图片…']);
-  if (art?.cacheAvailable === false) rows.push(['dim', '请先在运行控制台的电脑上用电脑版微信打开游戏。']);
+  if (art?.cacheAvailable === false) rows.push(['dim', '服务器暂无微信缓存，可直接从 CDN 补图。']);
   if (art?.needsConfig) rows.push(['dim', '缺少道具配置，请先同步配置与地图。']);
   const signature = JSON.stringify(rows);
   if (target.resourceVersionSignature === signature) return;
@@ -964,8 +1091,28 @@ function paintResourceVersion(data) {
   const background = data.background;
   const target = $('resource-version-status');
   const sources = { specified: '指定配置文件', managed: '成套同步', local: '项目同步副本', wechat: '微信缓存', unavailable: '未找到可用配置' };
-  const rows = [['', '当前配置 · ' + (sources[data.source] || '未同步')
-    + (data.source !== 'managed' && data.modifiedAt ? ' · 更新于 ' + when(data.modifiedAt) : '')]];
+  const rows = [];
+  const release = data.release;
+  if (release?.error) rows.push(['bad', '官方发布清单暂无法核对 · ' + release.error]);
+  else if (release?.version) {
+    const state = release.status === 'available' && release.packageBehind ? '待更新微信包'
+      : { available:'配置与地图待同步', current:'配置与地图已同步', older:'本机资源版本较新' }[release.status];
+    rows.push([release.status === 'available' ? 'bad' : '', '官方 CDN · ' + release.version + ' · ' + state]);
+  } else rows.push(['dim', '官方发布 · 尚未检查']);
+  if (data.clientUpdate || release?.packageBehind) {
+    const notice = data.clientUpdate;
+    rows.push(['bad', notice
+      ? '游戏服务器通知' + (notice.required ? '需要更新客户端' : '可更新客户端') + (notice.version ? ' · ' + notice.version : '')
+      : '官方已知客户端分支 ' + release.appVersion + ' 高于当前主包 ' + release.client.appVersion]);
+    rows.push(['dim', '请先上传新版微信的同版主包和协议分包，再同步相关资源。']);
+  } else if (release?.client?.source === 'portable') {
+    rows.push(['dim', '已读取手动放置的微信主包 · 客户端分支 ' + release.client.appVersion]);
+  } else if (release?.version && !release.client) {
+    rows.push(['dim', '尚未识别微信主包，仅检查 ' + release.appVersion + ' 分支。可上传同版两包，或将主包放到协议分包旁。']);
+  }
+  if (release?.checkedAt) rows.push(['dim', '发布清单检查于 ' + when(release.checkedAt)]);
+  rows.push(['', '当前配置 · ' + (sources[data.source] || '未同步')
+    + (data.source !== 'managed' && data.modifiedAt ? ' · 更新于 ' + when(data.modifiedAt) : '')]);
   const bundle = data.managed;
   rows.push(['', bundle
     ? (data.source === 'managed' ? '当前成套版本 ' : '已保存的成套版本 ') + bundle.version
@@ -976,6 +1123,8 @@ function paintResourceVersion(data) {
   if (protocol?.error) rows.push(['bad', '本机协议读取失败：' + protocol.error]);
   else if (protocol) rows.push(['', '协议 · ' + protocol.type + (protocol.version == null ? '' : ' v' + protocol.version)
     + ' · ' + protocol.types + ' 个类型' + (protocol.pendingConnections ? ' · ' + protocol.pendingConnections + ' 个连接待重连' : '')]);
+  if (data.uploadedWxapkg) rows.push(['dim', '微信包上传于 ' + when(data.uploadedWxapkg.installedAt)
+    + (protocol?.type === '指定协议包' ? ' · 当前优先使用指定协议' : '')]);
   const schedule = background.updating ? '正在检查资源版本' : background.blockedReason || (background.active
     ? '每 ' + background.intervalMinutes + ' 分钟检查' + (background.nextCheckAt ? ' · 下次 ' + when(background.nextCheckAt) : '') : '');
   if (schedule) rows.push(['dim', schedule]);
@@ -998,7 +1147,7 @@ function paintResourceVersion(data) {
   target.replaceChildren(...content);
 }
 
-async function refreshResourceVersion(action = 'read', quietly = false) {
+async function refreshResourceVersion(action = 'read', quietly = false, form) {
   const check = action === 'check' || action === 'read' && !resourceVersion && !$('general-resource-content').hidden;
   if ($('admin-resource-panel').hidden || resourceVersionBusy ||
       (quietly && resourceVersionRequest && (!check || resourceVersionRequest.check))) return;
@@ -1013,11 +1162,15 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
     resourceVersionBusy = true;
     refresh.disabled = update.disabled = true;
     paintResourceVersionControls();
-    const progress = { sync:'正在同步配置与地图…', art:'正在同步本机图片…', 'art-fetch':'正在从 CDN 补图…' };
+    const progress = { check:'正在检查官方发布版本…', sync:'正在同步配置与地图…',
+      art:'正在同步本机图片…', 'art-fetch':'正在从 CDN 补图…', package:'正在上传并校验微信包…' };
     showFeedback('resource-version', progress[action] || '');
   }
   try {
-    if (action === 'sync') {
+    if (action === 'package') {
+      paintResourceVersion(await call('/api/resources/wxapkg', { method:'POST', body:form }));
+      showFeedback('resource-version', '微信包已更新。刷新版本状态后可同步配置与地图。', 'success');
+    } else if (action === 'sync') {
       const { result, resources } = await call('/api/resources/sync', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true }),
       });
@@ -1041,10 +1194,11 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
       }));
       showFeedback('resource-version', resourceVersion.background.enabled ? '已开启资源自动更新' : '已关闭资源自动更新', 'success');
     } else {
-      const data = await call(check ? '/api/resources?check=1' : '/api/resources');
+      const data = await call(action === 'check' ? '/api/resources?check=1&release=1' : check ? '/api/resources?check=1' : '/api/resources');
       if (request !== resourceVersionRequest || $('admin-resource-panel').hidden) return;
       paintResourceVersion(data);
-      if (!quietly) showFeedback('resource-version', '版本状态已刷新', 'success');
+      if (!quietly) showFeedback('resource-version', data.release?.error
+        ? '本机状态已刷新，官方版本暂无法核对' : '版本状态已刷新', data.release?.error ? 'warning' : 'success');
     }
   } catch (error) {
     if (!quietly) showFeedback('resource-version', (action === 'sync' ? '同步失败，继续使用原资源。' : '') + error.message, 'error');
@@ -1058,6 +1212,24 @@ async function refreshResourceVersion(action = 'read', quietly = false) {
   }
 }
 $('resource-version-refresh').onclick = () => void refreshResourceVersion('check');
+$('resource-wxapkg-upload').onclick = () => {
+  const files = $('resource-wxapkg-files');
+  files.value = '';
+  files.click();
+};
+$('resource-wxapkg-files').onchange = event => {
+  const chosen = Array.from(event.target.files || []);
+  const main = chosen.find(file => file.name === '__APP__.wxapkg');
+  const protocol = chosen.find(file => file.name === '_src_chunks_.wxapkg');
+  if (chosen.length !== 2 || !main || !protocol) {
+    if (chosen.length) showFeedback('resource-version', '请选择同版主包和协议分包各一份。', 'error');
+    return;
+  }
+  const form = new FormData();
+  form.append('main', main);
+  form.append('protocol', protocol);
+  void refreshResourceVersion('package', false, form);
+};
 $('resource-version-sync').onclick = () => void refreshResourceVersion('sync');
 $('resource-auto-update').onclick = () => void refreshResourceVersion('toggle');
 $('resource-art-sync').onclick = () => void refreshResourceVersion('art');
@@ -2425,6 +2597,11 @@ async function chooseManualFactoryProduct(factory, beforeIndex = null, preferNat
         const mark = el('span','manual-factory-auto-mark','自动');
         mark.title = '当前游戏内自动生产目标';
         button.append(mark);
+      }
+      if (row.owned != null) {
+        const stock = el('span','dim manual-factory-card-stock',fmt(row.owned)+(row.stockCap ? '/'+fmt(row.stockCap) : ''));
+        stock.title = '成品库存';
+        button.append(stock);
       }
       button.onclick = () => { selection = row.id; paint(); };
       buttons.set(row.id,button);
@@ -4692,6 +4869,7 @@ const configMenu = ${JSON.stringify(configMenu)};
 const scheduledShops = ${JSON.stringify(scheduledShops)};
 const fleetDispatchLabels = ${JSON.stringify(dispatchLabels)};
 const activityAutomationDefinitions = ${JSON.stringify(ACTIVITY_DIRECTORY_CONTROLS)};
+const merchantPresetChoices = ${JSON.stringify(MERCHANT_PRESETS)};
 const menuControlTargets = ${JSON.stringify(Object.fromEntries(automationControls.filter(item => item.configTarget).map(item => [item.key, item.configTarget])))};
 ${appointmentsScript}
 ${settingsScript}
@@ -4975,7 +5153,10 @@ function syncChatView(refresh=false){
 ${quickSearchScript}
 ${homelandScript}
 
+let booted = false, booting = false;
 async function boot() {
+  if (booting || booted) return;
+  booting = true;
   try {
     // 旧格式只有角色编号，无法确认写入者，清理后从角色接口读取参数。
     try {
@@ -4986,7 +5167,10 @@ async function boot() {
   } catch (error) {
     reportError(error);
     return;
+  } finally {
+    booting = false;
   }
+  booted = true;
   handleConsoleRoute();
   pollCapture();
 }
@@ -4995,7 +5179,7 @@ setInterval(refreshOverview, 20000);
 function suspendConsolePage() {
   consoleSuspended = true;
   clearTimeout(consoleResumeTimer); consoleResumeTimer = 0;
-  clearTimeout(logFlushTimer); logFlushTimer = 0;
+  cancelJournalRead();
   stopConsoleLogStream();
 }
 function resumeConsolePage() {
@@ -5008,7 +5192,8 @@ function resumeConsolePage() {
     if (!state || consoleIdentity.signal.aborted || document.hidden) return;
     consoleSuspended = false; lastConsoleResume = Date.now();
     if (!stream || stream.readyState === EventSource.CLOSED) subscribe();
-    flushQueuedLogs();
+    if ($('journal-dialog').open && !journalPage && !journalRequest) void readJournalPage();
+    else maybeReadJournalUpdates();
     void refreshAccountStatuses(); refreshLoop(); refreshStages(); void refreshOverview();
     queueManualWorldRefresh();
     syncChatView(); refreshVisibleGiftLibrary();
@@ -5017,16 +5202,17 @@ function resumeConsolePage() {
 window.addEventListener('cw-system-identity-invalidated', () => {
   consoleIdentity.abort();
   suspendConsolePage();
-  journalCursor = '';
   resetChatView();
-  queuedLogs.clear();
-  seen.clear();
+  resetJournalData();
   logLabels.clear();
-  logClearances.clear();
-  clear(logEl);
   accounts = [];
   pendingAccounts = [];
   current = null;
+});
+window.addEventListener('cw-system-auth-recovered', () => {
+  if (!booted) { void boot(); return; }
+  consoleSuspended = true;
+  resumeConsolePage();
 });
 document.addEventListener('visibilitychange', () => { if (document.hidden) suspendConsolePage(); else resumeConsolePage(); });
 document.addEventListener('freeze', suspendConsolePage);

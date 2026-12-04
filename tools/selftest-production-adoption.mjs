@@ -743,7 +743,7 @@ test('工厂加速只占用已有在产能填补的缺口，待领成品优先�
   f.stock.set('加速器',100);
   const cloned = (index, finishTime) => ({...f.building,buildingId:index+'材料厂',
     factory:{factoryQ:[{idx:0,productId:'高级丙',finishTime}],finishedProducts:[]}});
-  f.survey.factories = [cloned(1,220),cloned(2,340),cloned(3,100)];
+  f.survey.factories = [cloned(2,340),cloned(1,220),cloned(3,100)];
   f.survey.buildings = f.survey.factories;
   const plan = () => planWorld(f.survey,{config:f.config,settings:f.settings,allowSpeedUp:true,enabled:kind=>kind==='speedUpProduce',
     extraDemand:[{source:'petAdvance',requirements:[{id:'高级丙',num:2}]}]}).actions.filter(step=>step.kind==='speedUpProduce');
@@ -751,6 +751,61 @@ test('工厂加速只占用已有在产能填补的缺口，待领成品优先�
   f.survey.factories[2].factory.finishedProducts = [{id:'高级丙',num:1}];
   assert.equal(plan().length,0);
 });
+
+{
+  const f = fixture(), time = Math.floor(Date.now()/1000), finishTime = time + 100;
+  f.config.tables.GuildOrderNumCfg = {data:[{season:2,playerLevel:1,maxNum:10}]};
+  Object.assign(f.settings.factory,{speedUp:false,speedUpSources:['guildRecruit'],demandPriority:['guildRecruit']});
+  const productId='高级丙', player={level:30,playerId:12,worldId:2002001001,guildId:1001};
+  f.stock.set('加速器',20);
+  f.building.factory={factoryQ:[{idx:0, productId, finishTime}],finishedProducts:[]};
+  Object.assign(f.survey,{now:time,serverNow:time,player,autoProduceForever:false});
+  const options={config:f.config,settings:f.settings,allowSpeedUp:true};
+  const actions = planWorld(f.survey,{...options,
+    extraDemand:[{source:'guildRecruit',speedUpOnly:true,requirements:[{id:productId,num:2}]}] }).actions;
+  const step=actions.find(row=>row.kind==='speedUpProduce');
+  assert.deepEqual(step.demandSources,['guildRecruit']);
+  const production = rows=>rows.filter(row=>row.kind==='startProduce');
+  assert.deepEqual(production(actions),production(planWorld(f.survey,options).actions),'仅加速需求不能增加排产');
+  const client = new EventEmitter(), writes=[];
+  client.connected=true;
+  let demand=1, filled=0, updateAfterVerify=false;
+  const replies={
+    OnWaterRequest:()=>({building:[f.building],workerOrder:[],orderOfTheDay:{orderNum:0}}),
+    AllItemRequest:()=>({items:[{itemId:'加速器',num:20},...(filled?[{itemId:productId,num:filled}]:[])]}),
+    AllResourceRequest:()=>({list:[]}),
+    GameEffectRequest:()=>({effects:[]}),
+    GuildOrderRequest:()=>({order:{requirements:[{id:productId,num:demand}],nextRefreshTime:time+1000}}),
+    CounterInfoRequest:()=>({counters:[]}),
+    WeekInfoRequest:()=>({activityTime:[]}),
+    WeekOrderInfoRequest:()=>({}),
+  };
+  const protocol=Object.fromEntries(Object.keys(replies).flatMap(name=>[[name,true],[name.replace('Request','Response'),true]]));
+  protocol.SpeedUpFactoryProduceRequest=true;
+  client.request=async name=>{assert(replies[name],name);return structuredClone(replies[name]());};
+  client.sendWatch=async(name,body,{beforeSend})=>{
+    if(!beforeSend())throw Object.assign(Error('核对后需求已变化'),{notSent:true});
+    writes.push(body);return true;
+  };
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'cw-factory-source-speed-'));
+  try {
+    const ledger=createUsageLedger('fixture',{file:path.join(directory,'usage.json')});
+    const run=()=>runWorld(client,protocol,{actions:[step]},{allowMutate:true,config:f.config,player,materialLedger:ledger,
+      settings:f.settings,enabled:kind=>kind==='speedUpProduce',beforeStep:async()=>{
+        if(updateAfterVerify)client.emit('message',{name:'SCGuildOrder',body:{order:{}}});
+      },afterStep:async()=>{},cancelStep:async()=>{}});
+    const valid=await run();
+    assert.equal(valid.results[0].ok,true,valid.results[0].error??valid.results[0].reason);
+    assert.equal(writes.length,1);
+    filled=1;
+    assert.equal((await run()).results[0].skipped,true);
+    filled=0;demand=2;updateAfterVerify=true;
+    assert.notEqual((await run()).results[0].ok,true);
+    assert.equal(writes.length,1);
+  } finally { fs.rmSync(directory,{recursive:true,force:true}); }
+  passed++;
+  console.log('通过：工厂按来源加速复用最新需求，现货已齐或发包前推送变化均停手');
+}
 
 {
   const f = fixture();
@@ -824,6 +879,8 @@ test('工厂加速只占用已有在产能填补的缺口，待领成品优先�
     const preview = () => readManualFactoryProducts(client,protocol,f.config,player,f.settings,ledger,f.building.buildingId,()=>true);
     const submit = quote => startManualFactoryProduct(client,protocol,f.config,player,f.settings,ledger,quote,'低级乙',()=>true);
     const quote = await preview();
+    assert.equal(quote.products.find(row=>row.id==='低级甲').owned,0);
+    assert.equal(quote.products.find(row=>row.id==='低级甲').stockCap,50);
     assert.match(quote.products.find(row => row.id==='低级甲').reason, /自动生产/);
     assert(!quote.products.some(row=>row.id==='四级丁'));
     changedInventory=true;

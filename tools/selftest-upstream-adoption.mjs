@@ -270,10 +270,19 @@ assert.equal(museumDropPreview(museumCfg,{exploreStages:[{stageId:1,progress:49}
 assert.equal(museumDropPreview(museumCfg,{exploreStages:[{stageId:1,progress:50}]},['文物碎片'])[0].current,true);
 
 const intelClient={}, intelPlayer={...player,guildId:'33'}, intelEvent={period:4,startTime:100};
-const intelCfg={tables:{TradeGoodsCfg:table([{goodsId:1,itemName:'甲'},{goodsId:2,itemName:'乙'}])}};
-assert.equal(comparePortIntel(intelClient,intelCfg,[{cityId:1,specGoodsId:1}],intelPlayer,intelEvent,300)[0].previous,null);
+const intelCfg={tables:{
+  TradeGoodsCfg:table([{goodsId:1,itemName:'甲'},{goodsId:2,itemName:'乙'}]),
+  '1_CityCfg':table([{id:1,name:'太阳岛'},{id:10,name:'铁锈湾'}]),
+  '2_CityCfg':table([{id:1,name:'净水城A0'}]),
+}};
+const ports=comparePortIntel(intelClient,intelCfg,[{cityId:10},{cityId:999},{cityId:1,specGoodsId:1}],intelPlayer,intelEvent,300);
+assert.deepEqual(ports.map(row=>row.name),['太阳岛','铁锈湾','港口 999']);
+assert.equal(ports[0].previous,null);
 assert.equal(comparePortIntel(intelClient,intelCfg,[{cityId:1,specGoodsId:2}],intelPlayer,intelEvent,400)[0].previous.specialty,'甲');
-assert.equal(comparePortIntel(intelClient,intelCfg,[{cityId:1,specGoodsId:2}],{...intelPlayer,playerId:'124'},intelEvent,500)[0].previous,null);
+assert.equal(comparePortIntel(intelClient,intelCfg,[{cityId:1,specGoodsId:1}],{...intelPlayer,playerId:'124'},intelEvent,500)[0].previous,null);
+const nextMap=comparePortIntel(intelClient,intelCfg,[{cityId:1,specGoodsId:2}],{...intelPlayer,playerId:'124',scenarioId:2},intelEvent,600)[0];
+assert.equal(nextMap.name,'净水城A0');
+assert.equal(nextMap.previous,null);
 
 const status=vm.runInNewContext(stageUi.slice(stageUi.indexOf('function compactChallengeStatus'),stageUi.indexOf('function paintTrialTask'))+'\ncompactChallengeStatus');
 assert.match(status({stopping:true}),/战报与阵容复核/);

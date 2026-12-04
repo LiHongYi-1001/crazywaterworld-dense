@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { createResourceUpdateController, syncResources } from '../src/resource-updater.mjs';
+import { createResourceUpdateController, readResourceRelease, syncResources } from '../src/resource-updater.mjs';
 import { activeResources } from '../src/resource-store.mjs';
 import { loadMapAsset } from '../src/world.mjs';
 import { APPID, SERVER, syncArt } from './sync-art.mjs';
@@ -76,10 +76,13 @@ const readPointer = () => fs.readFileSync(path.join(resources, 'active.json'), '
 const marker = config => config.tables.MarkerCfg.data[0].label;
 
 function writeMainPackage(file, revision) {
-  const name = Buffer.from('/src/settings.fixture.json');
-  const metadata = Buffer.from(JSON.stringify({ assets: { server: SERVER, bundleVers: {
+  writePackage(file, '/src/settings.fixture.json', Buffer.from(JSON.stringify({ assets: { server: SERVER, bundleVers: {
     resources: revision, config_cn: 'preinstalled-not-current', world_map: 'preinstalled-not-current',
-  } } }));
+  } } })));
+}
+
+function writePackage(file, entry, metadata) {
+  const name = Buffer.from(entry);
   const indexSize = 16 + name.length, bodyAt = 14 + indexSize;
   const packageBytes = Buffer.alloc(bodyAt + metadata.length);
   packageBytes[0] = 0xbe;
@@ -151,6 +154,58 @@ try {
     assert.equal(activeResources(target).appVersion, branch);
     assert.equal((await loadMapAsset(2, previous)).tileWidth, 100);
     assert.equal((await syncResources({ root: target, fetchImpl })).status, 'current');
+  });
+
+  await test('官方发布检查只下载清单，服务器通知可用于发现其他分支', async () => {
+    const target = path.join(root, 'version-read-only');
+    const appVersion = '1.17.0';
+    const calls = [];
+    const published = await readResourceRelease({ root:target, announcedAppVersion:appVersion, async fetchImpl(url) {
+      calls.push(url);
+      return new Response(JSON.stringify({version:appVersion+'.44', bundleVers:{config_cn:'c1',world_map:'m1',ui_herohead:'h1'}}));
+    } });
+    assert.deepEqual(calls, [SERVER + appVersion + '/version.manifest']);
+    assert.equal(published.version, appVersion + '.44');
+    assert.equal(published.bundleVersions.ui_herohead, 'h1');
+    assert.equal(fs.existsSync(target), false);
+  });
+
+  await test('手动放置的同目录微信主包可为协议分包找到官方资源分支', async () => {
+    const home = path.join(root, 'portable-home');
+    const folder = path.join(root, 'portable-server', 'protocol');
+    const protocol = path.join(folder, '_src_chunks_.wxapkg');
+    const target = path.join(root, 'portable-release');
+    const uuid = 'd2f7743d-f0aa-4d41-b5b1-f888fe23d3fd', newer = '1.16.0';
+    writePackage(protocol, '/src/chunks/game.js', Buffer.from('// portable fixture'));
+    const calls = [];
+    const check = () => readResourceRelease({ root:target, manualProtocols:[protocol], async fetchImpl(url, options) {
+      calls.push(url);
+      if (url === SERVER + 'remote/resources/config.portable.json') return new Response(JSON.stringify({
+        types:['cc.JsonAsset'], paths:{0:['appConfig', 0]}, uuids:[uuid], versions:{import:[0, 'v87']},
+      }));
+      if (url === SERVER + 'remote/resources/import/d2/' + uuid + '.v87.json') return new Response(JSON.stringify(
+        [[0, 'appConfig', { config:{version:newer}, bundle:{server:SERVER} }]]));
+      if (url === SERVER + newer + '/version.manifest') return new Response(JSON.stringify({
+        version:newer + '.120', bundleVers:{config_cn:'cfg1', world_map:'map1'},
+      }));
+      return fetchImpl(url, options);
+    } });
+    const originalHome = os.homedir;
+    os.homedir = () => home;
+    try {
+      const protocolOnly = await check();
+      assert.equal(protocolOnly.appVersion, branch);
+      assert.equal(protocolOnly.client, null);
+      assert.deepEqual(calls, [SERVER + branch + '/version.manifest']);
+
+      calls.length = 0;
+      writeMainPackage(path.join(folder, '__APP__.wxapkg'), 'portable');
+      const paired = await check();
+      assert.equal(paired.version, newer + '.120');
+      assert.deepEqual(paired.client, { appVersion:newer, source:'portable', cacheVersion:null });
+      assert.equal(calls.at(-1), SERVER + newer + '/version.manifest');
+      assert.equal(fs.existsSync(target), false);
+    } finally { os.homedir = originalHome; }
   });
 
   await test('最新主包指向新分支，按发布清单同步两套哈希，不使用旧缓存或出厂文件', async () => {
@@ -396,9 +451,15 @@ try {
     let currentArt = originalArt, failArt = false, startArt, releaseArt;
     const artStarted = new Promise(resolve => { startArt = resolve; });
     const artGate = new Promise(resolve => { releaseArt = resolve; });
-    const artCalls = [];
+    const artCalls = [], publishCalls = [];
+    const publishedBranch = '99.0.1', publishedVersion = publishedBranch + '.12';
     const app = createConsole({
       port: 0,
+      async resourceReleaseCheck(options) {
+        publishCalls.push(options);
+        return { appVersion:publishedBranch, version:publishedVersion,configVersion:'cfg12',mapVersion:'map12',
+          client:null,bundleVersions:{ui_herohead:'h12'} };
+      },
       async resourceSync() {
         calls++;
         starter();
@@ -407,8 +468,9 @@ try {
         return { status: 'current', version: releaseVersion(4), maps: 2 };
       },
       artStatus: () => ({ ...currentArt }),
-      async artSync({ fetchMissing, signal }) {
+      async artSync({ fetchMissing, signal, cdnVersions }) {
         assert(signal instanceof AbortSignal);
+        if (fetchMissing && !currentArt.cacheAvailable) assert.equal(cdnVersions.ui_herohead, 'h12');
         artCalls.push(fetchMissing);
         if (artCalls.length === 1) {
           startArt();
@@ -439,6 +501,8 @@ try {
       assert.match(general, /id="admin-resource-panel" hidden=""/);
       assert.match(general, /id="resource-version-sync"/);
       assert.match(general, /id="resource-auto-update"/);
+      const buttons = ['resource-version-refresh', 'resource-wxapkg-upload', 'resource-version-sync', 'resource-art-sync', 'resource-art-fetch'];
+      assert(buttons.every((id, i) => i === 0 || general.indexOf('id="' + buttons[i-1] + '"') < general.indexOf('id="' + id + '"')));
       assert.doesNotMatch(account, /id="(?:account-reconnect|resource-version-sync)"/);
       assert.match(account, /id="account-login-settings"/);
       assert.match(markup, /'#account-reconnect': \['account', '', 'accounts'\]/);
@@ -475,6 +539,14 @@ try {
       assert.equal(checkedResponse.status, 200);
       assert.equal((await checkedResponse.json()).readiness.runtime.fingerprint, initialVersion.readiness.runtime.fingerprint);
       assert.equal((await fetch(origin + '/api/resources?check=1', { headers:member })).status, 403);
+      assert.equal(publishCalls.length, 0);
+      const official = origin + '/api/resources?check=1&release=1';
+      assert.equal((await fetch(official, { headers:member })).status, 403);
+      const published = await (await fetch(official, {headers:admin})).json();
+      assert.equal(published.release.version, publishedVersion);
+      assert.equal(published.release.status, 'available');
+      assert.equal(publishCalls.length, 1);
+      assert.equal(calls, 0);
       const toggle = (headers, enabled = true) => fetch(origin + '/api/resources/auto-update', {
         method: 'POST', headers, body: JSON.stringify({ confirm: true, enabled }),
       });
@@ -557,6 +629,7 @@ try {
       assert.equal(localPayload.resources.art.busy, false);
       assert.deepEqual(localPayload.resources.managed, initialVersion.managed);
 
+      currentArt = { ...currentArt, cacheAvailable:false };
       const remoteResult = await postArt(remoteArt);
       assert.equal(remoteResult.status, 200);
       const remotePayload = await remoteResult.json();
@@ -571,6 +644,33 @@ try {
       assert.equal(afterArtFailure.art.busy, false);
       assert.deepEqual(afterArtFailure.managed, initialVersion.managed);
       assert.deepEqual(artCalls, [false, true, true]);
+      assert.equal(publishCalls.length, 2);
+      const main = path.join(root, '__APP__.wxapkg'), protocol = path.join(root, '_src_chunks_.wxapkg');
+      writeMainPackage(main, 'fixture-upload');
+      const required = ['LoginRequest','LoginResponse','PingRequest','PingResponse','Ack','Nack'];
+      const names = [...required, ...Array.from({length:94}, (_, i) => 'Fixture' + i)];
+      const declarations = names.map((name,i) => (i ? 'r' : '((r={})') + '.' + name +
+        '=function(){function t(){}return t.encode=function(e,t){return t},t.decode=function(t,r){return {}},t}()').join(',');
+      // 上传中的脚本即使包含可执行语句，控制台也只取声明数据。
+      writePackage(protocol, '/src/chunks/game.js', Buffer.from('throw new Error("should never run");' +
+        'System.register("chunks:///_virtual/proto-bundle.js",[],function(){e("protocol",s.protocol=' + declarations + ',r));});'));
+      const upload = (identity, mainContents) => {
+        const headers = new Headers(identity);
+        headers.delete('content-type');
+        const body = new FormData();
+        body.append('main', new Blob([mainContents]), '__APP__.wxapkg');
+        body.append('protocol', new Blob([fs.readFileSync(protocol)]), '_src_chunks_.wxapkg');
+        return fetch(origin + '/api/resources/wxapkg', { method:'POST', headers, body });
+      };
+      assert.equal((await upload(member, fs.readFileSync(main))).status, 403);
+      const installed = await upload(admin, fs.readFileSync(main));
+      assert.equal(installed.status, 200, installed.status === 200 ? '' : await installed.text());
+      const uploaded = await installed.json();
+      assert.equal(uploaded.protocol.type, '已上传的协议包');
+      assert.equal(uploaded.protocol.types, 100);
+      assert.equal(uploaded.release, null);
+      assert.equal((await upload(admin, Buffer.from('invalid'))).status, 400);
+      assert.deepEqual((await (await version(admin)).json()).uploadedWxapkg, uploaded.uploadedWxapkg);
       assert.equal(calls, 3);
       assert.equal(attemptedConnection, 0);
       assert.equal(app.sessions.size, 0);

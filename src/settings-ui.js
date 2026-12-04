@@ -3,6 +3,7 @@ const configEditor = { owner: null, data: null, draft: null, baseline: null, cat
 // 草稿只存在当前登录页面；切换系统用户会重载整个页面。
 const parkedConfigDrafts = new Map();
 const configDraftConflicts = new Map();
+let configFleetRead = null;
 const overviewConfigCategories = { base: '基地', world: '世界', heroes: '英雄', daily: '日常与活动' };
 const configCategories = Object.fromEntries(Object.entries(configMenu).map(([id,category]) => [id,category.title]));
 const activityConfigGroupIds = new Set(configMenu.activity.families.flatMap(family => family.groups));
@@ -16,6 +17,9 @@ const configScheduleDestinations = {
   '日常': ['rewards', '每日任务与福利'], '挑战': ['daily-challenges', '试炼扫荡'],
 };
 const ticketRecruitOptions = [[1,'单抽'], [10,'十连'], [50,'五十连']];
+const merchantCanSpend = draft => draft.merchant.enabled && draft.merchant.mode !== 'stable';
+const merchantPointerMode = draft => merchantCanSpend(draft) && draft.merchant.mode !== 'free' && draft.merchant.allowSpeed;
+const merchantUsesPreset = draft => merchantPresetChoices.some(preset => preset.rules.mode === draft.merchant.mode);
 const ticketRecruitHelp = '固定批次每轮执行一组，余券或每日额度不足整组时等待。按奖励档时，此设置为每轮最大批量，按剩余缺口选批次。';
 function recruitTargetOptions(group,catalog) {
   const rows=(configEditor.data?.catalog?.[catalog]??[]).map(row=>[Number(row.value),row.label]);
@@ -45,6 +49,8 @@ let menuActivityMessage = '';
 let menuActivityBoundaryTimer;
 let savedActivityWindows = null;
 const activityHubDefinitions = new Map(activityAutomationDefinitions.filter(row => row.directory !== false).map(row => [row.id, row]));
+const openRankSettings = ['open:3', 'open:4'];
+activityHubDefinitions.set('open-rank', {id:'open-rank', parent:'daily-events', category:'activity-limited', label:'开服冲榜'});
 const activitySettingsGroupIds = new Set([...activityHubDefinitions.values()].map(row => row.parent ?? row.id));
 
 function activityAccountScope() {
@@ -180,6 +186,89 @@ function refreshSelectedActivity() {
   if (activityHubContent(id)) void activityHubDetails[id]?.load();
 }
 
+const mineForecastClock = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+const mineForecastTime = seconds => mineForecastClock.format(seconds * 1000);
+const mineForecastPoints = points => fmt(Math.round(points * 10) / 10);
+
+function paintMineForecast(root, forecast) {
+  if (!forecast) return;
+  if (forecast.reason) { root.append(el('p','dim',forecast.reason)); return; }
+  const count = forecast.remaining ? '按已知时间预计再产奖 '+fmt(forecast.times)+' 次 · 需 '+fmt(forecast.remaining)+' 次挖满' : '本周期已挖满';
+  const points = forecast.points === null ? '折分待核对' : '预计可折 '+mineForecastPoints(forecast.points)+' 分';
+  const finish = forecast.finishAt ? '预计挖满 '+mineForecastTime(forecast.finishAt) : '';
+  const petrol = '拟派 '+fmt(forecast.plannedDispatches)+' 队 · 汽油 '+fmt(forecast.petrol);
+  root.append(el('p','dim',[count,points,finish,petrol].filter(Boolean).join(' · ')));
+  if (!forecast.rows.length) return;
+  const details=el('details','config-preview-more'), rows=el('ul','config-preview-list');
+  for (const row of forecast.rows) {
+    const mine = row.mineName ?? (row.grid ? '矿区 '+row.grid : '');
+    rows.append(el('li','',[row.fleetId,mine,row.status,
+      row.firstAt && '预计首奖 '+mineForecastTime(row.firstAt),
+      row.times > 0 && '预计 '+fmt(row.times)+' 次',
+      row.pointsPerReward !== null && '约 '+mineForecastPoints(row.pointsPerReward)+' 分/次',
+      row.latestArrivalAt && '最晚需 '+mineForecastTime(row.latestArrivalAt)+' 抵达',
+      row.reason].filter(Boolean).join(' · ')));
+  }
+  details.append(el('summary','','逐队产奖预计'),rows);
+  root.append(details);
+}
+
+function paintWeekChipActivity(panel, data, visible) {
+  clear(panel).append(el('p','','第 '+data.progress.round+' / '+data.roundLimit+' 轮 · 已加工 '+fmt(data.progress.score)+' / '+fmt(data.progress.target)+' 分'));
+  const tier=data.nextTier;
+  const next = tier && (tier.gap === 0 ? fmt(tier.amount)+' 分档已达标'
+    : fmt(tier.amount)+' 分档'+(tier.gapAfterInventory ? '计入库存还差 '+fmt(tier.gapAfterInventory)+' 分' : '库存折分已够'));
+  panel.append(el('p','dim',['库存可折 '+fmt(data.inventoryPoints)+' 分',next].filter(Boolean).join(' · ')));
+  if (data.inventory.length) panel.append(el('p','dim','库存 '+data.inventory.map(([id,count])=>id+' ×'+fmt(count)).join('、')));
+
+  const details=el('details','config-preview-more');
+  details.append(el('summary','','采矿收益预测'),el('p','dim','按已保存的硅矿设置估算。'));
+  if (data.mining) {
+    if (data.mining.cutoff) details.append(el('p','dim','预测截至 '+mineForecastTime(data.mining.cutoff)));
+    paintMineForecast(details,data.mining);
+    if (tier?.gapAfterInventory > 0 && data.mining.points > 0) {
+      const gap=tier.gapAfterInventory-data.mining.points;
+      details.append(el('p','dim',gap > 0 ? '计入预计产奖后还差约 '+mineForecastPoints(gap)+' 分' : '按期望可补到本档'));
+    }
+    details.open=true;
+  } else {
+    const status=el('p','dim'); status.setAttribute('role','status');
+    details.append(status);
+    let loading=false;
+    details.ontoggle=async()=>{
+      if (!details.open || loading || !visible()) return;
+      loading=true; status.textContent='正在核对矿位和舰队…';
+      try {
+        const result=await call('/api/week-chip?mining=1',undefined,{quiet:true});
+        if (visible() && details.isConnected && details.open) paintWeekChipActivity(panel,result,visible);
+      } catch(error) { if (visible() && details.isConnected) status.textContent=error.message; }
+      finally { loading=false; }
+    };
+  }
+  panel.append(details);
+  if (data.reason) panel.append(el('p','dim',data.reason));
+  if (!data.key) return;
+  const list=()=>{
+    const rows=el('ol','activity-plan-steps');
+    for (const step of data.steps) rows.append(el('li','',step.label));
+    return rows;
+  };
+  const result=el('p','dim'); result.setAttribute('role','status');
+  const apply=smallButton('按本轮方案加工与领奖');
+  apply.onclick=()=>openConfirm('确认硅晶达标方案',[el('p','','仅执行当前第 '+data.progress.round+' 轮的所列步骤。'),list()],async()=>{
+    if (!visible()) return;
+    apply.disabled=true; result.textContent='正在核对本轮步骤…';
+    try {
+      const done=await call('/api/week-chip/execute',{method:'POST',body:JSON.stringify({confirm:true,planKey:data.key})},{quiet:true});
+      if (!visible()) return;
+      result.textContent='已回读确认 '+done.results.filter(row=>row.status==='confirmed').length+' 项'
+        + (done.results.find(row=>row.reason)?.reason ? ' · '+done.results.find(row=>row.reason).reason : '')+'。可刷新查看新方案。';
+      void syncMenuActivities(true);
+    } catch(error) { if(visible()) result.textContent=error.message; }
+  });
+  panel.append(el('p','dim','方案预计达到 '+fmt(data.score)+' 分'),list(),apply,result);
+}
+
 let weekChipActivityRead = null;
 async function refreshWeekChipActivity() {
   const panel=activityHubContent('week:6'), account=current;
@@ -190,30 +279,7 @@ async function refreshWeekChipActivity() {
   panel.textContent='读取硅晶和本轮计划…';
   try {
     const data=await call('/api/week-chip',undefined,{quiet:true});
-    if (!visible()) return;
-    clear(panel).append(el('p','','第 '+data.progress.round+' / '+data.roundLimit+' 轮 · '+fmt(data.progress.score)+' / '+fmt(data.progress.target)+' 分'));
-    if (data.inventory.length) panel.append(el('p','dim','库存 '+data.inventory.map(([id,count])=>id+' ×'+fmt(count)).join('、')));
-    if (data.reason) panel.append(el('p','dim',data.reason));
-    if (!data.key) return;
-    const list=()=>{
-      const rows=el('ol','activity-plan-steps');
-      for (const step of data.steps) rows.append(el('li','',step.label));
-      return rows;
-    };
-    const result=el('p','dim'); result.setAttribute('role','status');
-    const apply=smallButton('按本轮方案加工与领奖');
-    apply.onclick=()=>openConfirm('确认硅晶达标方案',[el('p','','仅执行当前第 '+data.progress.round+' 轮的所列步骤。'),list()],async()=>{
-      if (!visible()) return;
-      apply.disabled=true; result.textContent='正在核对本轮步骤…';
-      try {
-        const done=await call('/api/week-chip/execute',{method:'POST',body:JSON.stringify({confirm:true,planKey:data.key})},{quiet:true});
-        if (!visible()) return;
-        result.textContent='已回读确认 '+done.results.filter(row=>row.status==='confirmed').length+' 项'
-          + (done.results.find(row=>row.reason)?.reason ? ' · '+done.results.find(row=>row.reason).reason : '')+'。可刷新查看新方案。';
-        void syncMenuActivities(true);
-      } catch(error) { if(visible()) result.textContent=error.message; }
-    });
-    panel.append(el('p','dim','方案预计达到 '+fmt(data.score)+' 分'),list(),apply,result);
+    if (visible()) paintWeekChipActivity(panel,data,visible);
   } catch(error) { if(visible()) panel.textContent=error.message; }
   finally { if(weekChipActivityRead===request) weekChipActivityRead=null; }
 }
@@ -234,7 +300,7 @@ async function refreshMerchantActivity() {
     const data = await call('/api/merchant');
     if (!currentView()) return;
     clear(box);
-    renderMerchantPreview(box, data.status);
+    renderMerchantPreview(box, data.status, { interactive:true });
     if (data.actions?.length) {
       const next = el('details', 'activity-hub-plan');
       const actions = el('ul');
@@ -269,7 +335,7 @@ function paintActivityHub() {
   const now = activityClockSeconds(data);
   const saved = savedActivityWindows?.scope === scope ? savedActivityWindows.rows : [];
   const entries = consoleMenu.daily.flatMap(family => [...activityHubDefinitions.values()]
-    .filter(definition => definition.category === family.id).map(definition => {
+    .filter(definition => definition.category === family.id && !openRankSettings.includes(definition.id)).map(definition => {
       const entry = menuActivityEntry(definition.id, data);
       const period = activityDirectoryPeriod(entry, now);
       const status = menuActivityPhase(definition.id, data);
@@ -439,7 +505,8 @@ function paintActivityHubDetail(selected) {
   activityDetailText('activity-hub-progress', active && entry?.progress && entry.progress !== '—' ? entry.progress
     : active && !view && !entry?.children?.length ? '任务进度待同步' : '');
   paintActivityRewardStatus(entry, active);
-  paintActivityChildStatus(entry?.children, now);
+  paintActivityChildStatus(id === 'open-rank' ? [] : entry?.children, now);
+  if (id === 'open-rank') paintOpenRankActivity(box, entry?.children ?? [], now, changed);
   paintActivitySettingsState();
   if (id === 'military-week') void $('activity-hub-military-ranking')?.loadRanking();
   if (changed && current && configEditor.owner !== current) void configLoad();
@@ -488,6 +555,80 @@ function paintActivityChildStatus(children = [], now) {
   }
 }
 
+async function renderActivityRankReadOnly(root, key) {
+  const scope = activityAccountScope();
+  const request = Symbol(key);
+  root.rankRequest = request;
+  const show = () => root.isConnected && root.rankRequest === request && activityAccountScope() === scope;
+  root.textContent = '正在读取榜单…';
+  try {
+    const data = await call('/api/activity-ranks/view?connectedOnly=1&key=' + encodeURIComponent(key));
+    if (!show()) return;
+    const score = value => value == null ? '—' : value.toLocaleString('zh-CN');
+    const {mine,rows} = data;
+    clear(root).append(el('p', 'config-help', mine ? '本人 ' + (mine.rank > 0 ? '第 ' + mine.rank + ' 名' : '未上榜') +
+      ' · ' + data.scoreLabel + ' ' + score(mine.score) : '暂无已确认的本人名次'));
+    if (rows.length) root.append(table(['名次','玩家',data.scoreLabel], rows.map(row => [
+      row.rank > 0 ? String(row.rank) : '—', row.name + (row.own ? '（我）' : ''), score(row.score),
+    ])));
+    if (data.reason) root.append(el('p', 'config-help', data.reason));
+  } catch (error) {
+    if (show()) root.textContent = '榜单读取失败 · ' + error.message;
+  }
+}
+
+function paintOpenRankActivity(root, children, now, changed) {
+  const live = children.filter(row => activityDirectoryPeriod(row,now) &&
+    activityCurrentPhase(row.status,activityDirectoryPeriod(row,now),now) === '进行中');
+  const signature = JSON.stringify(live);
+  if (!changed && root.openRankSignature === signature) return;
+  root.openRankSignature = signature;
+  const active = live.find(row => row.id === root.openRankId) ?? live[0];
+  clear(root);
+  if (!active) { root.textContent = '暂无进行中的子榜'; return; }
+  const nav = el('nav', 'segmented-tabs'), status = el('p', 'config-help');
+  nav.setAttribute('aria-label', '开服冲榜子榜');
+  nav.setAttribute('role', 'tablist');
+  const board = el('div');
+  board.id = 'open-rank-board';
+  board.setAttribute('role', 'tabpanel');
+  const select = row => {
+    root.openRankId = row.id;
+    for (const button of nav.children) {
+      const selected = button.dataset.rank === row.id;
+      button.setAttribute('aria-selected', String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      if (selected) board.setAttribute('aria-labelledby', button.id);
+    }
+    const period = activityDirectoryPeriod(row,now);
+    status.textContent = [row.progress, row.rewards, '结束 ' + activityDateFormat.format(period.endTime * 1000)]
+      .filter(value => value && value !== '—').join(' · ');
+    void renderActivityRankReadOnly(board, row.rankKey);
+  };
+  for (const row of live) {
+    const button = el('button', '', row.name);
+    button.type = 'button';
+    button.id = 'open-rank-subtab-' + row.rankKey;
+    button.dataset.rank = row.id;
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-controls', board.id);
+    button.onclick = () => select(row);
+    nav.append(button);
+  }
+  nav.onkeydown = event => {
+    const index = live.findIndex(row => row.id === root.openRankId);
+    const next = event.key === 'ArrowRight' ? (index + 1) % live.length
+      : event.key === 'ArrowLeft' ? (index + live.length - 1) % live.length
+      : event.key === 'Home' ? 0 : event.key === 'End' ? live.length - 1 : null;
+    if (next === null) return;
+    event.preventDefault();
+    select(live[next]);
+    nav.children[next].focus();
+  };
+  root.append(nav, status, board);
+  select(active);
+}
+
 let activitySettingsMount = null;
 
 function activitySettingsScope() {
@@ -502,6 +643,7 @@ const activityWeeklySettings = {
 };
 
 function activitySettingsFields(definition, group) {
+  if (definition.id === 'open-rank') return openRankSettings.flatMap(id => activitySettingsFields(activityHubDefinitions.get(id), group));
   const master = definition.setting ?? 'activityAutomation.' + definition.key;
   const fields = [...group.activityControls, ...group.fields];
   const keys = new Set([master, ...definition.tasks.map(task => task.includes('.') ? task : 'schedule.' + task),
@@ -758,7 +900,6 @@ const configFieldChildren = {
   'ads.noPrivilege': ['ads.waitSeconds'],
   'merchant.firstTrip': ['merchant.firstWaitMinutes'],
   'merchant.mode': ['merchant.arrivalWindowMinutes', 'merchant.eveningVoyage'],
-  'merchant.nightPrepare': ['merchant.nightStartMinute'],
   'merchant.allowSpeed': ['merchant.speedDailyLimit', 'merchant.keepSpeed', 'merchant.speedUpIntelPorts'],
   'merchant.buySpeed': ['merchant.buySpeedDailyLimit'],
   'merchant.upgrade': ['merchant.targetLevel'],
@@ -1133,7 +1274,10 @@ const configGroups = [
     configField('merchant.shareOnArrival','到港自动共享商情','switch',{help:'启用自动走商后，商船在交易时段停靠港口时可共享本港紧缺商情。同一角色和联盟每天每港检查一次有效上报，同日价格刷新不会重复提交。共享待确认时仍可买卖。'}),
     configField('schedule.merchantRewards','领取战令、利润和联盟奖励','switch',{help:'按本期利润、战令分数和联盟任务进度领奖。联盟商情礼包按游戏返回的联盟共享进度领取。'}),
     configField('merchant.enabled','使用自定义走商规则','switch',{help:'开启后使用下方自定义规则。关闭时按原单货方式买入、航行和盈利卖出。自动走商、首趟共享商情和领奖由上方各自开关控制。'}),
-    configField('merchant.mode','船怎么到港','choice',{options:[['stable','正常航行（省指针、省钻石）'],['window','赶在刷新后的窗口内到港'],['before','赶在刷新前到港'],['race','抢在同港同盟船前到港'],['full','在额度内尽快到港'],['finalCargo','最后一船收盘前到港']],help:[
+    configField('merchant.mode','旧版到港方式','choice',{when:d=>!merchantUsesPreset(d),options:[
+      ['stable','正常航行（省指针、省钻石）'],['window','赶在刷新后的窗口内到港'],['before','赶在刷新前到港'],['race','抢在同港同盟船前到港'],['full','在额度内尽快到港'],['finalCargo','最后一船收盘前到港'],
+      ...merchantPresetChoices.map(({label,rules})=>[rules.mode,label]),
+    ],help:[
       '正常航行：假设船正常 15:00 到港，就等到 15:00；此模式停用自动用指针、买指针和升船。',
       '赶在刷新后的窗口内到港：假设正常 15:00 到港，行情 14:00 刷新，窗口设 30 分钟，尝试用指针赶到 14:30 之前。',
       '赶在刷新前到港：同样正常 15:00 到港、行情 14:00 刷新，尝试用指针赶到 14:00 之前。',
@@ -1146,25 +1290,35 @@ const configGroups = [
     ].join('\n\n')}),
     configField('merchant.firstWaitMinutes','首趟等待','number',{unit:'分钟',when:d=>d.merchant.firstTrip==='delay',help:'从本期首次检查计时，重启不会重新等待。'}),
     configField('merchant.packing','一船怎么装货','choice',{options:[['single','原单货策略'],['reference','按参考价逐笔拼舱'],['optimized','按本港特产和紧缺商情走商'],['wholeCargo','按整船收益配货']],help:'整船配货按同一目的港逐批估算净利，同时检查资金、舱位、库存和收盘前可售批次。带风险折扣的估算优先，找不到可配路线时可考虑薄利参考方案。到港按实价复核。'}),
-    configField('merchant.nightPrepare','晚间空载选港（旧设置）','switch',{help:'用于读取旧配置。晚间同样按有货才发船的规则走商。'}),configField('merchant.nightStartMinute','晚间选港起始分钟（旧设置）','number',{help:'旧版设置中的北京时间起始分钟。当前交易时段按活动规则判断。'}),
     configField('merchant.minDiscountPercent','采购最低折价','number',{unit:'%',help:'相对配置参考价；参考价不代表异地确定卖价。0 沿用原折价条件。'}),
     configField('merchant.profitTarget','利润目标','number',{help:'0 不设目标，达到后不再采购或发船。'}),
     configField('merchant.targetPeriod','利润目标周期','choice',{options:[['event','本期累计利润'],['day','本日首次检查后的新增利润']],help:'日目标从保存的首次检查基线计，不冒充服务器全日利润。'}),
     configField('merchant.closeout','达标后持货处理','choice',{options:[['sell','只在当前港盈利时出售'],['hold','保留持货，人工处理']]}),
-    configField('merchant.allowSpeed','使用已有商会指针','switch'),
-    configField('merchant.speedDailyLimit','每天最多使用指针','number',{unit:'枚',help:'0 禁止。含未确认用量，没有夜间额外消费。'}),
-    configField('merchant.keepSpeed','保留商会指针','number',{unit:'枚'}),
-    configField('merchant.speedUpIntelPorts','用针所需紧缺港数','number',{unit:'个港',min:0,max:100,help:'0 表示不限制。游戏内手动共享的有效商情一并计入。港数不足时照常自然走商，暂缓用针。按实际收盘时间倒推 7 小时后解除门槛。'}),
-    configField('merchant.guardLastPointer','最后一根指针直接到港','switch',{parent:'merchant.allowSpeed',help:'默认关闭。剩余航程一根即可完成，并且到港后仍有可执行交易时才使用。服从保留量、单程和每日上限。'}),
-    configField('merchant.arrivalWindowMinutes','行情刷新后几分钟内到港','number',{unit:'分钟',when:d=>d.merchant.mode==='window'}),
-    configField('merchant.closeAndOvernight','收市与跨日接续','switch',{help:'当日最后一次刷新后，核对成交时间和销港。库存指针只用于能赶上收市的航次，另受用针总开关和额度限制。次日仍开市时可自然航行接续。'}),
-    configField('merchant.eveningVoyage','收盘前加速载货航次','switch',{when:d=>!['stable','finalCargo'].includes(d.merchant.mode),
+    configField('merchant.allowSpeed','使用商会指针','switch',{when:d=>merchantCanSpend(d)&&d.merchant.mode!=='free'}),
+    configField('merchant.speedDailyLimit','每天最多使用指针','number',{when:merchantPointerMode,unit:'枚',help:'0 禁止。含未确认用量，没有夜间额外消费。'}),
+    configField('merchant.speedPeriodLimit','整期用针上限','number',{when:d=>merchantPointerMode(d)&&merchantUsesPreset(d),unit:'枚',
+      help:'含本期已经使用和待确认的数量，跨日和切换方案继续累计。-1 仅受库存及日限约束，0 禁止用针。'}),
+    configField('merchant.speedUpMaxPerLeg','每程用针上限','number',{when:d=>merchantPointerMode(d)&&merchantUsesPreset(d),unit:'枚'}),
+    configField('merchant.keepSpeed','保留商会指针','number',{when:merchantPointerMode,unit:'枚'}),
+    configField('merchant.speedUpIntelPorts','用针所需紧缺港数','number',{when:merchantPointerMode,unit:'个港',min:0,max:100,help:'0 表示不限制。游戏内手动共享的有效商情一并计入。港数不足时照常自然走商，暂缓用针。按实际收盘时间倒推 7 小时后解除门槛。'}),
+    configField('merchant.guardLastPointer','最后一根指针直接到港','switch',{parent:'merchant.allowSpeed',
+      when:d=>merchantPointerMode(d)&&d.merchant.mode!=='finalCargo'&&!merchantUsesPreset(d),
+      help:'剩余航程一根即可完成，并且到港后仍有可执行交易时才使用。服从保留量、单程和每日上限。'}),
+    configField('merchant.arrivalWindowMinutes','行情刷新后几分钟内到港','number',{unit:'分钟',when:d=>merchantPointerMode(d)&&d.merchant.mode==='window'}),
+    configField('merchant.closeAndOvernight','收市与跨日接续','switch',{help:'当日最后一次刷新后核对销港和可成交时间。次日仍开市时按已确认的现货和销港自然航行接续。用针遵守所选方案和各项额度。'}),
+    configField('merchant.eveningVoyage','收盘前加速载货航次','switch',{when:d=>merchantPointerMode(d)&&d.merchant.mode!=='finalCargo'&&!merchantUsesPreset(d),
       help:'次日仍可交易时，已有持货且本港无可执行交易，才比较加速到港后能否逐批卖出。使用库存指针并遵守保留量和额度。船货、紧缺情报或时间变化时重新核对。'}),
-    configField('merchant.buySpeed','指针不足时允许购买','switch',{help:'另受钻石总开关、全局日限、余额保留和海商王钻石日限约束。'}),
-    configField('merchant.buySpeedDailyLimit','每天最多购买指针','number',{unit:'枚',help:'0 禁止；服务器已经购买的次数也计入。'}),
-    configField('merchant.upgrade','允许升级商船','switch'),
-    configField('merchant.targetLevel','商船目标等级','number',{unit:'级'}),
-    configField('merchant.dailyDiamondBudget','海商王每日钻石上限','number',{unit:'钻',help:'0 禁止新增购买和升船。与全局日限共同生效。'}),
+    configField('merchant.buySpeed','指针不足时允许购买','switch',{when:d=>merchantPointerMode(d)&&!merchantUsesPreset(d),help:'另受钻石总开关、全局日限、余额保留和海商王钻石日限约束。'}),
+    configField('merchant.buySpeedDailyLimit','每天最多购买指针','number',{when:d=>merchantPointerMode(d)&&!merchantUsesPreset(d),unit:'枚',help:'0 禁止购买，服务器已经购买的次数也计入。'}),
+    configField('merchant.upgrade','允许升级商船','switch',{when:merchantCanSpend,
+      help:'三个走商方案在贸易时段到港后，按累计利润解锁和钻石额度逐级升船。旧版自定义方案仍可使用回本评估。'}),
+    configField('merchant.targetLevel','商船目标等级','number',{when:merchantCanSpend,unit:'级'}),
+    configField('merchant.dailyDiamondBudget','海商王每日钻石上限','number',{when:d=>merchantCanSpend(d)&&
+      (d.merchant.upgrade || merchantPointerMode(d)&&!merchantUsesPreset(d)&&d.merchant.buySpeed),unit:'钻',help:'0 禁止新增购买和升船。与全局日限共同生效。'}),
+    configField('merchant.monitorSeconds','走商检查间隔','number',{when:merchantUsesPreset,unit:'秒'}),
+    configField('merchant.knownPortChains','优先可接续走商的港口','switch',{when:merchantUsesPreset}),
+    configField('merchant.estimateDiscountPercent','预计卖价风险折扣','number',{when:merchantUsesPreset,unit:'%'}),
+    configField('merchant.minPurchaseReturnPercent','预计采购最低回报率','number',{when:merchantUsesPreset,unit:'%'}),
   ]},
   {id:'beauty-contest',title:'海上风采大赛',category:'daily',fields:[
     configField('schedule.beautyVotes','每天投给当前最高票选手','switch',{help:'限时活动，每天投够3票即停；已投票数计入目标，同票按编号升序选择。'}),
@@ -2263,16 +2417,6 @@ function configRenderFields(host, fields) {
   for (const field of fields) if (!parents.has(field.key)) append(host, field, null);
 }
 
-const merchantPresetBase = {
-  enabled:true, packing:'optimized', firstTrip:'immediate', guardLastPointer:false,
-  closeAndOvernight:false, eveningVoyage:false, buySpeed:false, upgrade:false,
-};
-const merchantPresetChoices = [
-  { label:'自然走商', detail:'按本港报价和有效商情选货，自然到港。', rules:{...merchantPresetBase, mode:'stable', allowSpeed:false} },
-  { label:'库存指针加速', detail:'有盈利依据时，在每日上限和保留量内用库存指针。', rules:{...merchantPresetBase, mode:'full', allowSpeed:true} },
-  { label:'末日收官', detail:'平时自然航行，指针留到本期最后一个交易时段。', rules:{...merchantPresetBase, mode:'finalCargo', allowSpeed:true} },
-];
-
 function configRenderMerchantFields(host, fields) {
   const switches = fields.filter(field => field.key === 'activityAutomation.merchant' || field.key.startsWith('schedule.'));
   configRenderFields(host, switches);
@@ -2282,43 +2426,75 @@ function configRenderMerchantFields(host, fields) {
   const actions = el('div','bar config-merchant-preset-options');
   const status = el('p','config-help');
   status.setAttribute('role','status');
+  const diamondSettings = menuAction('修改全局钻石设置','#config-group-resources');
+  const sprintUpgradeCost = () => configEditor.data?.catalog?.merchantSprintUpgradeCost;
   const blocked = () => configEditor.busy || configEditor.loading || configEditor.owner !== current || !!configEditor.data?.recovery;
   const buttons = merchantPresetChoices.map(({label, detail, rules}) => {
     const button = configButton(label, () => {
       if (blocked()) return;
-      for (const [field, value] of Object.entries(rules)) {
+      const budget = sprintUpgradeCost();
+      const applied = rules.mode === 'targetFirst' && Number.isSafeInteger(budget) && budget > 0
+        ? { ...rules, dailyDiamondBudget:budget } : rules;
+      for (const [field, value] of Object.entries(applied)) {
         const key = 'merchant.' + field;
         if (configGet(key) === value) continue;
         const control = configEditor.widgets.get(key)?.control;
         if (control?.matches('select, input[type=number]')) control.value = String(value);
         configSet(key, value);
       }
+      for (const key of ['schedule.merchantTrade','schedule.merchantRewards']) if (!configGet(key)) configSet(key,true);
     });
     button.title = detail;
     return button;
   });
   actions.append(...buttons);
-  presets.append(actions, status, el('p','config-help','套用只修改草稿，保存后生效。方案关闭买指针和升船，可在高级设置单独开启。'));
+  presets.append(actions, status, diamondSettings,
+    el('p','config-help','套用后保存生效。三套方案都开启走商、领奖和升船。升船遵守账号的钻石权限及额度。'));
   presets.paint = () => {
     const draft = configEditor.draft?.merchant;
     if (!draft) return;
-    const active = merchantPresetChoices.findIndex(preset => Object.entries(preset.rules).every(([key,value]) => draft[key] === value));
+    const active = draft.enabled ? merchantPresetChoices.findIndex(preset => draft.mode === preset.rules.mode) : -1;
     buttons.forEach((button,index) => {
       button.disabled = blocked();
       button.setAttribute('aria-pressed', String(index === active));
     });
-    const text = active < 0 ? (draft.enabled ? '当前草稿使用自定义走商规则。' : '当前草稿使用原单货策略。')
+    const text = active < 0 ? (draft.enabled ? '按下方所选到港方式走商。' : '当前使用原单货策略。')
       : merchantPresetChoices[active].detail;
-    const budgetOff = draft.enabled && draft.mode !== 'stable' && draft.allowSpeed && draft.speedDailyLimit === 0;
-    const message = text + (budgetOff ? ' 每日上限为 0，暂不用针。' : '');
+    const notice = [text];
+    const sprint = draft.enabled && draft.mode === 'targetFirst';
+    diamondSettings.hidden = !sprint;
+    if (merchantCanSpend(configEditor.draft)) {
+      if (draft.mode !== 'free' && (!draft.allowSpeed || !draft.speedDailyLimit)) notice.push(draft.allowSpeed ? '每日上限为 0，暂不用针。' : '用针已关闭。');
+      const buying = active < 0 && draft.allowSpeed && draft.buySpeed && draft.buySpeedDailyLimit > 0 && draft.speedDailyLimit > 0;
+      if (buying || draft.upgrade) {
+        const options = [buying ? '缺针补购' : '', draft.upgrade ? '升船至 ' + draft.targetLevel + ' 级' : ''].filter(Boolean).join('、');
+        const {allowDiamonds,diamondDailyLimit}=configEditor.draft.resources;
+        notice.push(allowDiamonds && diamondDailyLimit > 0 && draft.dailyDiamondBudget > 0
+          ? '已授权' + options + '，受钻石额度限制。' : options + '等待钻石权限和额度。');
+      }
+    } else if (draft.enabled && (draft.buySpeed || draft.upgrade)) notice.push('正常航行暂停买针和升船。');
+    if (sprint) {
+      const budget = sprintUpgradeCost();
+      const {allowDiamonds,diamondDailyLimit} = configEditor.draft.resources;
+      if (!allowDiamonds) notice.push('请在全局设置开启「允许自动消耗钻石」。');
+      if (Number.isSafeInteger(budget) && budget > 0) {
+        const amount = fmt(budget);
+        notice.push(diamondDailyLimit < budget
+          ? '从 1 级当天升满需 '+amount+' 钻，请调高全局「每日钻石使用量」。'
+          : '从 1 级当天升满需预留 '+amount+' 钻全局额度。');
+      } else notice.push('升船费用待同步，请核对海商王每日钻石上限。');
+    }
+    const message = notice.join(' ');
     if (status.textContent !== message) status.textContent = message;
   };
   host.append(presets);
   const pointerLimit = fields.find(field => field.key === 'merchant.speedDailyLimit');
-  if (pointerLimit) configRenderFields(host, [{...pointerLimit, when:d=>d.merchant.enabled && d.merchant.mode !== 'stable' && d.merchant.allowSpeed}]);
+  if (pointerLimit) configRenderFields(host,[pointerLimit]);
   const advanced = el('details','config-dispatch-fold config-merchant-advanced');
   advanced.append(el('summary','config-label','高级设置'));
-  configRenderFields(advanced, fields.filter(field => field !== pointerLimit && !switches.includes(field)));
+  configRenderFields(advanced, fields.filter(field => field !== pointerLimit && !switches.includes(field)).map(field =>
+    ['merchant.enabled','merchant.shareFirstReport','merchant.shareOnArrival'].includes(field.key) ? field :
+      {...field,when:d=>d.merchant.enabled && (field.when?.(d) ?? true)}));
   host.append(advanced);
   presets.paint();
 }
@@ -2371,6 +2547,7 @@ function configMountGroup(group) {
     configEditor.widgets.get('cityWar.repairSpeedUp').row.before(notice);
   }
   group.mounted = true;
+  if (fields.some(field=>field.catalog==='expeditionFleets')) void configLoadFleets();
   return true;
 }
 
@@ -2846,20 +3023,21 @@ async function configLoad(force = false) {
   if (configEditor.busy || configEditor.loading) return;
   if (!force && configEditor.owner === current && configIsDirty()) return;
   const account = current, version = ++configEditor.serial;
+  let loaded = false;
   configEditor.loading = true; configBusy(true); configMessage(''); configUpdateState();
   try {
-    const [data,runtime]=await Promise.all([call('/api/settings'),readLoopStatus(account).catch(()=>null)]);
+    const data = await call('/api/settings');
     if (account !== current || version !== configEditor.serial) return;
+    loaded = true;
     if(!force&&configEditor.owner===account&&configEditor.draft&&
       (configIsDirty() || (data.revision===configEditor.data?.revision && data.baseRevision===configEditor.data?.baseRevision && JSON.stringify(data.settings)===JSON.stringify(configEditor.baseline) && JSON.stringify(data.catalog)===JSON.stringify(configEditor.data.catalog)))){
-      configEditor.runtime=runtime;configEditor.data.usage=data.usage;configEditor.data.pendingUsage=data.pendingUsage;
+      configEditor.data.usage=data.usage;configEditor.data.pendingUsage=data.pendingUsage;
       configRenderUsage();
-      if (runtime) paintMenuStatus(runtime);
       if (configVisible() && configEditor.selectedGroups[configEditor.category] === 'military-week')
         void $('config-military-ranking')?.loadRanking();
       return;
     }
-    configEditor.runtime=runtime;configEditor.previewSummary=null;
+    configEditor.previewSummary=null;
     const parked = parkedConfigDrafts.get(account);
     configEditor.owner = account; configEditor.data = data; configEditor.draft = restoreConfigDraft(data, parked); configEditor.baseline = structuredClone(data.settings); configEditor.errors = {};
     parkedConfigDrafts.delete(account);
@@ -2875,13 +3053,39 @@ async function configLoad(force = false) {
     }
   }
   finally {
-    if (version === configEditor.serial) { configEditor.loading = false; configBusy(false); configUpdateState(); }
+    if (version === configEditor.serial) {
+      configEditor.loading = false; configBusy(false); configUpdateState();
+      const data = configEditor.data;
+      if (loaded) void readLoopStatus(account).then(runtime=>{
+        if (!runtime || account !== current || configEditor.owner !== account || version !== configEditor.serial ||
+            data !== configEditor.data) return;
+        configEditor.runtime = runtime;
+        configRenderUsage();
+        paintMenuStatus(runtime);
+      }).catch(()=>{});
+    }
   }
+}
+
+async function configLoadFleets() {
+  const account = current, version = configEditor.serial, data = configEditor.data;
+  if (!account || configEditor.owner !== account || !data) return;
+  if (data.ownedFleets?.known && Date.now() - data.ownedFleets.checkedAt <= 30000) return;
+  if (configFleetRead?.account === account && configFleetRead.version === version) return;
+  const read = {account,version};
+  configFleetRead = read;
+  try {
+    const fleets = await call('/api/settings/fleets',{}, {quiet:true});
+    if (account !== current || configEditor.owner !== account || configEditor.serial !== version || configEditor.data !== data) return;
+    data.ownedFleets = {known:fleets.known===true && Array.isArray(fleets.ids), ids:fleets.ids, checkedAt:Date.now()};
+    for (const widget of configEditor.widgets.values()) widget.control?.refreshFleetLabels?.();
+  } catch { /* 保持草稿可编辑，待下次打开舰队选择时补读。 */ }
+  finally { if (configFleetRead === read) configFleetRead = null; }
 }
 
 function configMayChangeAccount(next) {
   if (next === current) return true;
-  if (configEditor.busy) { configMessage('当前配置正在处理，请完成后再切换账号。'); return false; }
+  if (configEditor.busy && !configEditor.loading) { configMessage('当前配置正在处理，请完成后再切换账号。'); return false; }
   return true;
 }
 function configAccountChanged() {
@@ -3287,12 +3491,14 @@ function configMultiselect(spec, id) {
   const petPicker = spec.catalog === 'ownedPetLevels';
   const rosterPicker = heroPicker || petPicker;
   const minePicker = spec.catalog === 'chipMineAreas';
+  const fleetPicker = spec.catalog === 'expeditionFleets';
   const livePicker = rosterPicker || minePicker;
   const account = current;
   let liveOptions = null, optionsStatus = '', optionsRequest;
   const status = el('p', 'config-help');
   status.hidden = true;
   status.setAttribute('role', 'status');
+  const fleetLabels = new Map();
   const all = () => {
     const catalog = configEditor.data.catalog[spec.catalog] ?? [];
     const options = [...(livePicker ? liveOptions ?? [] : catalog)];
@@ -3302,7 +3508,9 @@ function configMultiselect(spec, id) {
       const suffix = minePicker ? '（位置待同步）' : rosterPicker ? (liveOptions ? '（未拥有）' : '') : spec.single ? '（当前不可选）' : '（当前配置中未找到）';
       options.unshift({ value, label: label + suffix });
     }
-    return options;
+    const owned = fleetPicker && configEditor.data.ownedFleets;
+    return owned?.known ? options.map(item=>owned.ids.includes(item.value) ? item
+      : {...item,label:item.label+'（未建成）'}) : options;
   };
   function paintSummary() {
     const values = selectedValues(), options = all();
@@ -3322,6 +3530,7 @@ function configMultiselect(spec, id) {
   }
   function paintList() {
     const oldScroll = list.scrollTop; clear(list);
+    fleetLabels.clear();
     const query = search.value.trim().toLocaleLowerCase();
     const matches = all().filter(item => [item.label, item.value, item.group].join(' ').toLocaleLowerCase().includes(query));
     const selected = new Set(selectedValues());
@@ -3342,7 +3551,9 @@ function configMultiselect(spec, id) {
           paintSummary(); count.textContent = '已选 ' + selectedValues().length + ' 项 · 匹配 ' + matches.length + ' 项';
         };
       }
-      label.append(input, el('span', '', item.label)); list.append(label);
+      const text = el('span', '', item.label);
+      if (fleetPicker) fleetLabels.set(item.value,text);
+      label.append(input,text); list.append(label);
     }
     if (!matches.length && !optionsStatus) list.append(el('p', 'config-help',
       rosterPicker && !query ? '当前角色暂无' + (heroPicker ? '英雄' : '海兽') : '没有匹配项，试试其他名称。'));
@@ -3381,6 +3592,7 @@ function configMultiselect(spec, id) {
       if (spec.single) search.value = '';
       if (livePicker) void refreshOptions();
       else paintList();
+      if (fleetPicker) void configLoadFleets();
       focusConfigSearch(search);
     }
   };
@@ -3392,6 +3604,13 @@ function configMultiselect(spec, id) {
   if (orderBox) { panel.append(orderBox); paintOrder(); }
   panel.append(search);
   if (heroPicker || minePicker) panel.append(status);
+  if (fleetPicker) root.refreshFleetLabels = () => {
+    paintSummary();
+    for (const item of all()) {
+      const text = fleetLabels.get(item.value);
+      if (text) text.textContent = item.label;
+    }
+  };
   panel.append(list, more, foot); root.append(panel); paintSummary(); return root;
 }
 
@@ -4190,27 +4409,99 @@ function renderMerchantRewardTiers(root, { profit, tiers, next }) {
   });
 }
 
-function renderMerchantPreview(root, status) {
+function openMerchantTrades() {
+  const scope = activityAccountScope(), root = el('div'), toolbar = el('div','bar merchant-history-filters');
+  const period = el('select','config-select'), side = el('select','config-select');
+  period.setAttribute('aria-label','海商王期次');
+  side.setAttribute('aria-label','成交类型');
+  for (const [value,label] of [['','全部类型'],['buy','买入'],['sell','卖出']]) side.add(new Option(label,value));
+  const list = el('div'), pagination = el('div','bar'), count = el('span','dim');
+  const prev = smallButton('上一页'), next = smallButton('下一页');
+  let page = 1, serial = 0;
+  const money = value => value == null ? '—' : value.toLocaleString('zh-CN');
+  const labels = { confirmed:'已确认', unknown:'待确认', rejected:'被拒绝', notSent:'未发送' };
+  async function load() {
+    const token = ++serial;
+    const show = () => $('modal').open && root.isConnected && token === serial && activityAccountScope() === scope;
+    const params = new URLSearchParams({ view:'trades', page, kind:side.value });
+    if (period.value) {
+      const [start,id] = period.value.split(':'); params.set('period',id); params.set('start',start);
+    }
+    prev.disabled = next.disabled = true;
+    count.textContent = '正在读取…';
+    try {
+      const data = await call('/api/merchant/history?' + params);
+      if (!show()) return;
+      clear(period);
+      for (const row of data.periods) period.add(new Option('第 ' + row.period + ' 期 · ' + activityDateFormat.format(row.startTime*1000),
+        row.startTime + ':' + row.period));
+      if (data.selected) period.value = data.selected.startTime + ':' + data.selected.period;
+      else period.add(new Option('暂无期次',''));
+      page = data.page;
+      count.textContent = page + ' / ' + data.pages + ' 页 · ' + data.total + ' 笔';
+      prev.disabled = page <= 1; next.disabled = page >= data.pages;
+      clear(list);
+      if (!data.rows.length) list.append(el('p','config-help','本期暂无匹配的买卖记录'));
+      else list.append(table(['时间 / 港口','商品 / 数量','商会币','状态'], data.rows.map(row => {
+        const place = el('div','',activityDateFormat.format(row.time*1000));
+        place.append(el('div','dim',row.city));
+        const item = (row.kind === 'buy' ? '买 ' : '卖 ') + row.goods + (row.quantity == null ? '' : ' ×' + money(row.quantity));
+        const amount = el('div','',money(row.amount));
+        if (row.profit != null) amount.append(el('div','dim','利润 ' + money(row.profit)));
+        const state = el('span','',row.verified ? '已成交' : row.status === 'confirmed' ? '成交待核实' : labels[row.status] ?? '待确认');
+        if (row.reason) state.title = row.reason;
+        return [place,item,amount,state];
+      })));
+      if (data.selected?.archived > 0) list.append(el('p','config-help','本期已有 ' + data.selected.archived + ' 条旧操作归入累计统计。'));
+    } catch (error) {
+      if (show()) { list.textContent = '成交记录读取失败 · ' + error.message; count.textContent = ''; }
+    }
+  }
+  period.onchange = side.onchange = () => { page = 1; void load(); };
+  prev.onclick = () => { page--; void load(); };
+  next.onclick = () => { page++; void load(); };
+  toolbar.append(period,side); pagination.append(prev,count,next);
+  root.append(toolbar,list,pagination);
+  openConfirm('海商王成交记录',[root],null);
+  void load();
+}
+
+function renderMerchantPreview(root, status, { interactive = false } = {}) {
   const time = value => value ? new Date(value * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '未同步';
   const hour = value => new Date(value * 1000).toLocaleTimeString('zh-CN', { timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
   const number = value => value == null ? '—' : Number(value).toLocaleString('zh-CN');
-  const { phase, event, state, quote, radar, timing, evaluation, history, firstReport, arrivalReport, comparison } = status;
+  const { phase, event, state, shipPort, quote, radar, timing, evaluation, history, firstReport, arrivalReport, comparison } = status;
   const activity = ['活动状态 ' + phase];
   if (event) {
     if (event.period > 0) activity.push('第 ' + event.period + ' 期');
     activity.push(time(event.startTime) + ' 至 ' + time(event.endTime));
   }
   root.append(el('p', 'config-help', activity.join(' · ')));
+  if (interactive) {
+    const trades = smallButton('成交记录'), links = el('div','bar');
+    trades.onclick = openMerchantTrades;
+    links.append(trades); root.append(links);
+    if (status.active) {
+      const ranking = el('details'), result = el('div');
+      ranking.append(el('summary','','个人利润榜'),result);
+      ranking.ontoggle = () => {
+        if (ranking.open) void renderActivityRankReadOnly(result,'merchant');
+      };
+      root.append(ranking);
+    }
+  }
   if (status.rewardTiers) renderMerchantRewardTiers(root, status.rewardTiers);
   if (firstReport) root.append(el('p', 'config-help', '首趟自动共享商情 · ' + firstReport));
   if (arrivalReport) root.append(el('p', 'config-help', '到港自动共享商情 · ' + arrivalReport));
   if (state) {
-    const cargo = state.cargo;
-    const location = cargo.moveEndTime > status.checkedAt ? '前往港口 ' + cargo.moveToCityId + ' · 预计到港 ' + time(cargo.moveEndTime)
-      : cargo.moveToCityId && cargo.moveToCityId !== cargo.cityId ? '等待到港确认' : '港口 ' + cargo.cityId;
+    const portName = shipPort?.name;
+    const location = shipPort?.state === 'target'
+      ? (portName ? '前往' + portName : '目标城池待同步') + ' · ' +
+        (shipPort.arrivalAt ? '预计到港 ' + time(shipPort.arrivalAt) : '等待到港确认')
+      : shipPort?.state === 'docked' ? (portName ? '停靠 ' + portName : '停靠城池待同步') : '船况待同步';
     root.append(el('p', 'config-help', location + ' · 商会币 ' + number(state.coins) + ' · 游戏累计利润 ' + number(state.profit)));
     if (status.shipCargo) {
-      root.append(el('p', 'config-help', '当前船货 · ' + status.shipCargo.current));
+      if (!interactive) root.append(el('p', 'config-help', '当前船货 · ' + status.shipCargo.current));
       const last = status.shipCargo.last;
       if (last) root.append(el('p', 'config-help', '上次出港 · ' + time(last.time) + ' · ' + last.text));
     }
@@ -4227,6 +4518,13 @@ function renderMerchantPreview(root, status) {
       root.append(el('p','config-help',reason || '用针情报 · ' + (known ?? '待同步') + '/' + required + ' 港 · ' +
         (status.checkedAt >= releaseAt ? '已到门槛解除时间' : '已满足门槛')));
     }
+    if (status.pointerPlan) {
+      const {mode,used,limit,freeRemaining,stopped}=status.pointerPlan;
+      const summary=stopped?'已达 5,000 万 · 转自然走商'
+        : mode==='eventFree' ? '本期免费针可用 '+(freeRemaining==null?'待核对':number(freeRemaining))+' 枚'
+          : '本期用针 '+number(used)+(limit==null?'':' / '+number(limit))+' 枚';
+      root.append(el('p','config-help',summary));
+    }
     if (status.closing) {
       const {arrival,pointers,batches,deadline} = status.closing;
       root.append(el('p','config-help','收盘前加速航次 · ' + hour(deadline) + ' 收盘 · 预计 ' + hour(arrival) +
@@ -4235,13 +4533,15 @@ function renderMerchantPreview(root, status) {
     if (status.portIntel?.length) {
       const intel=el('details');
       intel.append(el('summary','','港口情报（只读）'),table(['港口','特产','紧缺','共享人'],status.portIntel.map(row=>{
-        const port=el('div','',row.name);
+        const portState = row.cityId === shipPort?.cityId ? shipPort.state : null;
+        const suffix = portState === 'target' ? '（目标）' : portState === 'docked' ? '（停靠）' : '';
+        const port=el('div','',row.name + suffix);
         if(row.previous) port.append(el('p','dim','上次 '+row.previous.specialty+' / '+row.previous.shortage+' · '+time(row.previous.at)));
         return [port,row.specialty,row.shortage,row.reportName || '—'];
       })));
       root.append(intel);
     }
-    if (evaluation?.text) root.append(el('p', 'config-help', '收益评估 · ' + evaluation.text));
+    if (evaluation?.text) root.append(el('p', 'config-help', evaluation.text));
     if (comparison?.length) {
       const trade = el('details');
       trade.append(el('summary', '', '配货策略对照'), table(['策略', '计划', '收益'], comparison.map(row => [
@@ -4263,8 +4563,7 @@ function renderMerchantPreview(root, status) {
     time(row.time), names[row.request] ?? row.request, row.goods + (row.pid != null ? ' · ' + row.pid : ''), states[row.status], number(row.net),
   ])));
   if (summary.snapshots > 0) {
-    const button = el('button', 'config-preview-button', '回放报价历史');
-    button.type = 'button';
+    const button = smallButton('回放报价历史');
     const view = el('div');
     button.onclick = async () => {
       button.disabled = true;
@@ -4500,12 +4799,13 @@ async function configPreview() {
       );
     }
     if (data.chipMine) {
-      const { reason, reward, fightTimes, maxFightTimes } = data.chipMine;
+      const { reason, reward, fightTimes, maxFightTimes, forecast } = data.chipMine;
       if (reason) root.append(el('p', 'config-help', reason));
       else if (reward) {
         const reset = new Date(reward.rewardResetTime * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
         root.append(el('p', 'config-help', '本周期采矿奖励 ' + reward.myRewardTimes + ' / ' + reward.maxRewardTimes + ' · 重置 ' + reset));
         root.append(el('p', 'config-help', maxFightTimes == null ? '服务器共享抢占次数待同步' : '服务器共享抢占 ' + fightTimes + ' / ' + maxFightTimes));
+        paintMineForecast(root,forecast);
       }
     }
     if (data.merchant) renderMerchantPreview(root, data.merchant);

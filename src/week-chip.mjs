@@ -2,7 +2,7 @@ import { clock, dayOf, digest, natural, positive, read, table } from './activity
 import { exactAutomationId } from './automation-policy.mjs';
 
 // 游戏芯片箱说明中的达标积分。特级硅晶不产生本轮积分。
-const crystalPoints = new Map([['紫芯片宝箱',50], ['蓝芯片宝箱',20], ['绿芯片宝箱',10], ['白芯片宝箱',1]]);
+export const crystalPoints = new Map([['紫芯片宝箱',50], ['蓝芯片宝箱',20], ['绿芯片宝箱',10], ['白芯片宝箱',1]]);
 const safeRewards = rows => (rows ?? []).filter(([id, count]) => crystalPoints.has(id) && positive(count));
 const addRewards = (stock, rewards) => {
   for (const [id, count] of rewards) stock.set(id, (stock.get(id) ?? 0) + count);
@@ -150,7 +150,12 @@ function preview(state, ledger) {
   });
   const plan = blocked ? {steps:[],score:state.progress.score,reason:'前一笔加工或领奖结果待确认'} : planWeekChipRound(state);
   const key = plan.steps.length ? digest([state.scope,state.day,state.event.endTime,state.progress,[...state.stock].sort(),plan.steps]) : null;
-  return { pending, view:{ ...plan, key, progress:state.progress, roundLimit:state.roundLimit, inventory:[...state.stock] } };
+  const inventory = [...state.stock], inventoryPoints = inventory.reduce((sum,[id,count])=>sum + crystalPoints.get(id) * count,0);
+  const tier = state.progress.round <= state.roundLimit && state.tiers.find(row=>!state.claimed.includes(row.rwdId));
+  const nextTier = tier ? { amount:tier.amount, gap:Math.max(0,tier.amount - state.progress.score),
+    gapAfterInventory:Math.max(0,tier.amount - state.progress.score - inventoryPoints) } : null;
+  return { pending, view:{ ...plan, key, progress:state.progress, roundLimit:state.roundLimit, inventory,
+    inventoryPoints, nextTier, eventEndAt:state.event.endTime } };
 }
 
 export async function readWeekChipPlan(client, config, player, ledger) {

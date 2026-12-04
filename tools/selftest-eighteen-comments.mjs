@@ -13,6 +13,9 @@ import {readWorldTarget} from '../src/world-target.mjs';
 import {adRecruitCounts,merchantOverview,runtimeProgress} from '../src/runtime-progress.mjs';
 import {PAGE} from '../src/page.mjs';
 import {createDailyResourceStats} from '../src/daily-resource-stats.mjs';
+import {createUsageLedger} from '../src/usage-ledger.mjs';
+import {prepareUsageLedgerSQLite,activateUsageLedgerSQLite} from '../src/usage-ledger-migration.mjs';
+import {closeSQLiteUsageStorage} from '../src/usage-ledger-sqlite.mjs';
 let count=0;const test=async(name,fn)=>{await fn();count++;console.log('通过：'+name);};
 const ledger={keyRecords:()=>({}),snapshot:()=>({counters:{}}),pendingCounters:()=>({})};
 await test('今日资源统计按账号角色记余额变化，首次、重连、跨日及升级不误算',async()=>{
@@ -61,6 +64,115 @@ await test('今日资源统计按账号角色记余额变化，首次、重连�
  update('SCUpdateResource',{list:[{res:3,amount:520}]},reconnected,tomorrow);
  assert.deepEqual(values('GOLD','a',player,tomorrow),{increase:0,decrease:0,balance:520});stats.flush();
 });
+await test('钻石流水从同角色的已确认实扣补齐来源，不采纳报价或不唯一的凭据',()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-diamond-spending-'));
+ const usageFile=path.join(dir,'automation-usage.json'),statsFile=path.join(dir,'daily-resource-stats.json');
+ const account='a',player={worldId:'31',playerId:'99'},client={};
+ const start=Date.parse('2026-12-04T00:00:00Z');let now=start,balance=2000;
+ fs.writeFileSync(usageFile,JSON.stringify({version:1,accounts:{}}));
+ prepareUsageLedgerSQLite(usageFile);activateUsageLedgerSQLite(usageFile);
+ const usage=createUsageLedger(account,{file:usageFile,now:()=>now});
+ const stats=createDailyResourceStats(statsFile,{now:()=>now});
+ const update=()=>stats.observe(account,player,client,'SCUpdateResource',{list:[{res:4,amount:balance}]},null,now);
+ const spend=(used)=>{now+=1000;balance-=used;update();};
+ const stamina=(count)=>({kind:'homeland',scope:'homeland:31:99:',...player,
+  request:'DualCombineBuyStaminaRequest',expected:{kind:'buyStamina',diamondsBefore:balance,diamondCost:count}});
+ const ruby=()=>stats.view(account,player,null,now,(first,last)=>usage.diamondDebits(first,last)).rows.find(row=>row.id==='RUBY').spending;
+ try {
+  update();
+  const home=stamina(200),key='homeland:31:99:paid',purchase=usage.reserve({diamonds:200},{},{},{uniqueKey:key,details:home});
+  assert.equal(usage.recentDiamondCost(home.request),200);
+  assert.equal(usage.recentDiamondCost('ClickGoldRequest'),null);
+  spend(200);assert.equal(ruby()[0].label,undefined);
+  now+=1000;usage.resolveKey(key,true,{...home,observedDiamondDebit:200},{expectedPendingId:purchase.id});
+  assert.equal(ruby()[0].label,'购买家园体力');
+
+  now+=20000;
+  const building={kind:'baseSpend',...player,evidence:{request:'SpeedUpUpgradeBuildingRequest'}};
+  const upgrade=usage.reserve({diamonds:300},{},{},{uniqueKey:'building-upgrade',details:building});
+  spend(300);now+=1000;usage.confirm(upgrade,{diamonds:300});
+  assert.equal(ruby().at(-1).label,'建筑加速');
+
+  now+=20000;
+  const quoted=usage.reserve({diamonds:100},{},{},{uniqueKey:'quote-only',details:building});
+  spend(100);now+=1000;usage.confirm(quoted);
+  assert.equal(ruby().at(-1).label,undefined);
+
+  now+=20000;
+  const otherRole=usage.reserve({diamonds:50},{},{},{uniqueKey:'other-role',details:{...building,playerId:'98'}});
+  const ambiguous=usage.reserve({diamonds:60},{},{},{uniqueKey:'ambiguous',details:building});
+  spend(50);spend(60);spend(60);now+=1000;
+  usage.confirm(otherRole,{diamonds:50});usage.confirm(ambiguous,{diamonds:60});
+  assert.deepEqual(ruby().slice(-3).map(row=>row.label),[undefined,undefined,undefined]);
+
+  now+=20000;
+  const prepaid=stamina(100),paid=usage.reserve({diamonds:100},{},{},{uniqueKey:'homeland:31:99:sent',details:prepaid});
+  const quote=name=>usage.recentDiamondCost(name);
+  stats.noteSent(account,player,client,prepaid.request,{isDailyFree:true},now,()=>assert.fail('免费体力无需钻石报价'));
+  stats.noteSent(account,player,client,prepaid.request,{isDailyFree:false},now,quote);
+  spend(100);assert.equal(ruby().at(-1).label,'购买家园体力');
+  usage.cancel(paid);
+ } finally {
+  stats.close();closeSQLiteUsageStorage(usageFile);fs.rmSync(dir,{recursive:true});
+ }
+});
+await test('历史精确结算和已确认回执按独立余额变动补齐钻石关联操作',()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-diamond-link-'));
+ const file=path.join(dir,'usage.json'),account='diamond-test',player={worldId:'31',playerId:'99'},client={};
+ let now=Date.parse('2026-12-04T00:00:00Z'),balance=5000;
+ fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));
+ prepareUsageLedgerSQLite(file);activateUsageLedgerSQLite(file);
+ const usage=createUsageLedger(account,{file,now:()=>now});
+ const stats=createDailyResourceStats(path.join(dir,'today.json'),{now:()=>now});
+ const observe=()=>stats.observe(account,player,client,'SCUpdateResource',{list:[{res:4,amount:balance}]},null,now);
+ const spend=count=>{now+=1000;balance-=count;observe();};
+ const rows=()=>stats.view(account,player,null,now,(first,last)=>usage.diamondDebits(first,last)).rows.find(row=>row.id==='RUBY').spending;
+ const reserve=(uniqueKey,details,count)=>{
+  now+=20000;
+  return usage.reserve({diamonds:count},{},{},{uniqueKey,details:{...player,...details}});
+ };
+ try{
+  observe();
+  const forge=reserve('forgeSpeed:31:1',{kind:'baseSpend',evidence:{request:'SpeedMakeEquipRequest'}},150);
+  spend(150);usage.confirm(forge);
+  const team=reserve('season-team-create:legacy',{kind:'seasonTeamCreate'},500);
+  spend(500);usage.confirm(team);
+
+  const shop=reserve('shop-receipt-exact',{kind:'shopTrade',role:'31:99',shop:'discount',operation:'buy',
+   request:'DiscountShopBuyRequest',label:'折扣商店 · 金币',price:{id:'RUBY',count:20},changes:{RUBY:-20},
+   balances:{RUBY:balance}},20);
+  spend(20);
+  usage.confirm(shop,null,{observation:'shop-receipt'});
+  const quoteOnly=reserve('shop-receipt-wrong-balance',{kind:'shopTrade',role:'31:99',shop:'discount',operation:'buy',
+   request:'DiscountShopBuyRequest',label:'折扣商店 · 未核对商品',price:{id:'RUBY',count:20},changes:{RUBY:-20},
+   balances:{RUBY:balance+50}},20);
+  spend(20);
+  usage.confirm(quoteOnly,null,{observation:'shop-receipt'});
+
+  const legacyReceipt={kind:'shopTrade',role:'31:99',shop:'discount',operation:'buy',request:'DiscountShopBuyRequest',
+   label:'折扣商店 · 超凡装备洗刷皂 ×5',price:{id:'RUBY',count:300},changes:{RUBY:-300}};
+  const purchase=reserve('shop-legacy-receipt',legacyReceipt,300);
+  const reservedAt=now;
+  now=reservedAt+57;balance-=300;observe();
+  now=reservedAt+60;usage.confirm(purchase,null,{observation:'shop-receipt'});
+  const duplicate=reserve('shop-legacy-ambiguous',legacyReceipt,300);
+  spend(300);spend(300);usage.confirm(duplicate,null,{observation:'shop-receipt'});
+
+  const snap=reserve('snap:31:99:match',{diamondBalanceBefore:balance,
+   expected:{request:'SnapStartMatchmakingRequest',label:'水世界牌 · 钻石匹配',diamonds:100}},100);
+  spend(100);spend(75);
+  usage.confirm(snap,null,{observation:'钻石匹配已生效'});
+  const boss=reserve('limited-speed:31:99:out',{kind:'limitedBossSpeed',request:'SpeedUpFleetRequest',
+   diamondBalanceBefore:balance,expected:{label:'1远征船 入侵首领去程加速',diamonds:30}},30);
+  spend(70);
+  usage.confirm(boss,null,{observation:'入侵首领行军加速已生效'});
+  assert.deepEqual(rows().map(row=>row.label),['装备锻造加速','赛季 · 创建战队','折扣商店 · 金币',
+   undefined,'折扣商店 · 超凡装备洗刷皂 ×5',undefined,undefined,'水世界牌 · 钻石匹配',undefined,undefined]);
+  assert.equal(rows().reduce((n,row)=>n+row.used,0),150+500+20+20+900+100+75+70);
+ }finally{
+  stats.close();closeSQLiteUsageStorage(file);fs.rmSync(dir,{recursive:true});
+ }
+});
 await test('实际协议活动统计使用当期游戏名称，周订单按真实档数和战令档位计算',async()=>{
  const f=await commentsEighteenFixture(),result=await readActivityStatistics(f.client,f.config,f.player);
  assert.deepEqual(result.notes,[]);const item=id=>result.items.find(r=>r.id===id);
@@ -68,6 +180,29 @@ await test('实际协议活动统计使用当期游戏名称，周订单按真�
  assert.match(item('week:1').rewards,/可领 1 档/);assert.equal(item('week:4').welfare,'免费礼包已领');assert.match(item('week:7').rewards,/可领 1 档/);
  assert(result.items.some(r=>r.id==='treasure'));assert(result.items.some(r=>r.id==='open:3'));assert(result.items.some(r=>r.name==='酆都法旨'));
  assert(!f.reads.some(r=>/Got|Claim|Send|Buy|Start|Challenge|Repair/.test(r.name)));
+});
+await test('海商王摘要显示真实指针库存和今日占额，库存未同步时仍显示船况',async()=>{
+ const f=await commentsEighteenFixture(),now=Math.floor(Date.now()/1000);
+ f.player.level=100;
+ f.client.tradeWindow={period:3001,startTime:now-600,endTime:now+3600};
+ f.responses.TradeInfoRequest={period:3001,player:{coins:12,profit:0,goods:[]},
+  cargo:{cityId:10,moveToCityId:1,moveEndTime:now+600}};
+ f.responses.AllItemRequest.items.push({itemId:'海商王加速',num:1200},{itemId:'海商王加速',num:34});
+ let counters={merchantSpeedUsed:2};
+ const usage={...ledger,todayCounters:()=>({counters})};
+ const settings={merchant:{speedDailyLimit:6}};
+ const read=async()=> (await readActivityStatistics(f.client,f.config,f.player,usage,{directory:true,settings})).directory['merchant-week'].progress;
+ const progress=await read();
+ assert.match(progress,/商会指针 1,234 枚（今日占额 2\/6 枚）/);
+ assert.match(progress,/商会币 12.*目标城池：太阳岛 · 航行中/);
+ assert.equal(f.reads.filter(row=>row.name==='AllItemRequest').length,1);
+ f.fail.add('AllItemRequest');
+ assert.match(await read(),/商会指针 未同步.*航行中/);
+ f.fail.delete('AllItemRequest');
+ f.responses.AllItemRequest.items=f.responses.AllItemRequest.items.filter(row=>row.itemId!=='海商王加速');
+ counters={};
+ assert.match(await read(),/商会指针 0 枚（今日占额 0\/6 枚）/);
+ assert(!f.reads.some(row=>/^Trade(Speed|Buy|Sell|Move|Report)/.test(row.name)));
 });
 await test('未达成不等于全部领取，付费奖励未激活不计可领，读取失败不伪造已领',async()=>{
  assert.equal(activityRewardState([{n:1},{n:2}],t=>t.n===1,t=>t.n===1),'已达成已领 · 1/2 档');

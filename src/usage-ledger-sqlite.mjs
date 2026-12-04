@@ -384,6 +384,18 @@ export function sqliteUsageStorage(db) {
         }, view.selectKeys, view.findKeyById);
       });
     },
+    diamondDebits(marker, account, firstAt, lastAt) {
+      return usageSQLiteTransaction(db,false,() => {
+        checked(marker);
+        return query(`SELECT payload FROM ledger_event WHERE account=? AND phase='confirmed' AND ${diamondLedgerEntry}
+          AND (json_extract(payload,'$.business.actualCost.id')='RUBY'
+            OR json_extract(payload,'$.kind') IN ('shopTrade','seasonTeamCreate','limitedBossSpeed')
+            OR json_extract(payload,'$.business.request') IN ('SpeedMakeEquipRequest','SnapStartMatchmakingRequest'))
+          AND CAST(json_extract(payload,'$.observedAt') AS INTEGER)>=?
+          AND CAST(json_extract(payload,'$.reservedAt') AS INTEGER)<=?`).all(account,firstAt,lastAt)
+          .map(row => data(row.payload));
+      });
+    },
     events(marker, account, limit, scope, after) {
       return usageSQLiteTransaction(db, false, () => {
         checked(marker);

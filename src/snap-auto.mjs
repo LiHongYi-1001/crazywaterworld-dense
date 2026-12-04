@@ -107,6 +107,13 @@ const confirmed=(e,plan)=>e.kind==='trustee'?plan.state?.pvpMatch?.matchId===e.m
  e.kind==='round'?false:
  e.kind==='start'?false:
  e.kind==='match'?!!plan.state?.pvpInfo&&plan.state.pvpInfo.matchId!=='0':false;
+async function diamondBalance(client){
+ const wallet=await read(client,'AllResource');
+ const rows=wallet.list?.filter(row=>row.res===4);
+ return rows?.length===1&&natural(rows[0].amount)?rows[0].amount:null;
+}
+const matchDebitEvidence='匹配状态与钻石余额回读';
+const matchStateEvidence='钻石匹配已生效';
 export async function serviceSnap(client,config,{player,getSettings,ledger,enabled,report}){
  const settings=getSettings(),options=settings.snap;if(!options?.enabled||!ledger||!enabled())return;
  const actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)];if(actor.some(v=>!v))return;
@@ -115,7 +122,16 @@ export async function serviceSnap(client,config,{player,getSettings,ledger,enabl
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().snap===options&&options.enabled&&dayOf(clock(client))===day&&digest(snapWindow(client))===digest(plan.event)&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':');
  for(const[key,r]of Object.entries(ledger.keyRecords())){if(r.confirmed||!r.details?.scope?.startsWith('snap:'+actor.join(':')+':'))continue;
   const e=r.details.expected;
-  if(r.details.scope===scope&&confirmed(e,plan)&&(!e.rate||await itemBalance(client,'活动26中秋_打牌券')<=e.stock-e.rate)){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次水世界牌操作');}
+  if(r.details.scope===scope&&confirmed(e,plan)&&(!e.rate||await itemBalance(client,'活动26中秋_打牌券')<=e.stock-e.rate)){
+   const ruby=e.diamonds?await diamondBalance(client).catch(()=>null):null;
+   if(!allowed()||e.diamonds&&(!natural(ruby)||!natural(e.rubyAfter)||ruby>e.rubyAfter))return waiting(ctx,'前次匹配的钻石扣减待确认');
+   const debit=positive(e.diamonds)&&ruby===e.rubyAfter;
+   const settled=e.diamonds?{...r.details,worldId:actor[0],playerId:actor[1],
+    diamondBalanceBefore:e.rubyAfter+e.diamonds,...(debit?{observedDiamondDebit:e.diamonds}:{})}:undefined;
+   ledger.resolveKey(key,true,settled,{expectedPendingId:r.id,
+    ...(e.diamonds?{observation:debit?matchDebitEvidence:matchStateEvidence}:{})});
+   return waiting(ctx,'已核实前次水世界牌操作');
+  }
   return waiting(ctx,'前次水世界牌操作结果待核实，暂停新开局和匹配');
  }
  const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'当前无可执行对局动作');
@@ -125,10 +141,12 @@ export async function serviceSnap(client,config,{player,getSettings,ledger,enabl
  if(action.kind==='match'&&!action.body.useDiamond){const quota=snapFreeAllowance(ledger,scope,day,plan.state.pvpInfo.remainFree,table(config,'CardGameParamCfg')[0]?.freeMatchCount);if(!quota.remaining)return waiting(ctx,quota.reason);}
  if(action.kind==='match'&&action.body.useDiamond){if(!options.dailyPaidMatches)return waiting(ctx,'每日钻石匹配次数上限为0');counters.snapPaidMatches=1;limits.snapPaidMatches=options.dailyPaidMatches;}
  if(action.rate){counters.snapCards=action.rate;limits.snapCards=options.dailyCards;}
- if(action.diamonds){if(!resources.allowDiamonds||!options.dailyDiamondBudget)return waiting(ctx,'钻石总授权或专项预算未开启');const wallet=await read(client,'AllResource'),ruby=wallet.list?.find(r=>r.res===4)?.amount;if(!natural(ruby)||ruby-(pending.diamonds??0)-action.diamonds<resources.diamondThreshold)return waiting(ctx,'钻石余额未确认或不足保留量');action.rubyAfter=ruby-action.diamonds;counters.diamonds=action.diamonds;counters.snapDiamonds=action.diamonds;limits.diamonds=resources.diamondDailyLimit;limits.snapDiamonds=options.dailyDiamondBudget;}
+ if(action.diamonds){if(!resources.allowDiamonds||!options.dailyDiamondBudget)return waiting(ctx,'钻石总授权或专项预算未开启');const ruby=await diamondBalance(client);if(!natural(ruby)||ruby-(pending.diamonds??0)-action.diamonds<resources.diamondThreshold)return waiting(ctx,'钻石余额未确认或不足保留量');action.rubyAfter=ruby-action.diamonds;counters.diamonds=action.diamonds;counters.snapDiamonds=action.diamonds;limits.diamonds=resources.diamondDailyLimit;limits.snapDiamonds=options.dailyDiamondBudget;}
  const fresh=await readSnapPlan(client,config,options),{rubyAfter,...comparison}=action;if(!allowed()||digest(fresh.actions[0])!==digest(comparison))return waiting(ctx,'棋盘、价格或开局条件已变化');
  const key=scope+':'+digest([day,action,ledger.snapshot().counters.snapActions??0]);let ticket;
- try{ticket=ledger.reserve(counters,limits,{},{uniqueKey:key,details:{scope,day,expected:action}});}catch(error){return waiting(ctx,error.message);}
+ const details={scope,day,expected:action,...(action.diamonds?{worldId:actor[0],playerId:actor[1],
+  diamondBalanceBefore:rubyAfter+action.diamonds}:{})};
+ try{ticket=ledger.reserve(counters,limits,{},{uniqueKey:key,details});}catch(error){return waiting(ctx,error.message);}
  const beforeSend=()=>{if(!allowed()||action.kind==='match'&&!matchTime(client,config))throw Object.assign(Error('水世界牌设置、活动或匹配窗口已变化'),{notSent:true});return true;};
  try{
   let reply;
@@ -138,7 +156,12 @@ export async function serviceSnap(client,config,{player,getSettings,ledger,enabl
   const after=await readSnapPlan(client,config,options);
   const done=action.kind==='round'?(!!reply?.settlement||positive(reply?.nextRound?.round)&&reply.nextRound.round>action.body.round):action.kind==='start'?(!!reply?.round&&reply.rate===action.rate):confirmed(action,after);
   if(!done||action.rate&&await itemBalance(client,'活动26中秋_打牌券')>action.stock-action.rate)throw Error('对局结果或实际耗卡未回读确认');
-  if(action.diamonds){const wallet=await read(client,'AllResource');const ruby=wallet.list?.find(r=>r.res===4)?.amount;if(!natural(ruby)||ruby>action.rubyAfter)throw Error('匹配钻石扣减未确认');}
-  ledger.confirm(ticket);report({label:action.label,ok:true,status:'confirmed'});
+  const ruby=action.diamonds?await diamondBalance(client):null;
+  if(action.diamonds&&(!allowed()||!natural(ruby)||ruby>action.rubyAfter))throw Error('匹配钻石扣减未确认');
+  if(action.diamonds){
+   const debit=ruby===action.rubyAfter;
+   ledger.confirm(ticket,debit?{diamonds:action.diamonds}:null,{observation:debit?matchDebitEvidence:matchStateEvidence});
+  }else ledger.confirm(ticket);
+  report({label:action.label,ok:true,status:'confirmed'});
  }catch(error){const rejected=error.notSent||(error.prompt&&error.request===action.request);if(rejected)ledger.cancel(ticket);report({label:action.label,ok:false,status:rejected?'rejected':'unknown',error:error.message});}
 }

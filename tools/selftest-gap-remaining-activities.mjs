@@ -3,6 +3,7 @@ import {loadProtocol} from '../src/proto.mjs';import {defaultSettings,createUsag
 import {prepareUsageLedgerSQLite,activateUsageLedgerSQLite} from '../src/usage-ledger-migration.mjs';
 import {closeSQLiteUsageStorage} from '../src/usage-ledger-sqlite.mjs';
 import {bindSceneVerification,sceneVerification,startSceneLedgers} from '../src/scene-verification.mjs';
+import {heroRaidRows,heroRaidStages,restoreHeroRaidProgress} from '../src/hero-raid.mjs';
 import {readWeekMerchant,serviceWeekMerchant} from '../src/week-merchant-auto.mjs';import {readHeroRaidAuto,serviceHeroRaidAuto} from '../src/hero-raid-auto.mjs';import {readWelfareExtras,serviceWelfareExtras,seasonCardSelection} from '../src/welfare-extras.mjs';
 const protocol=loadProtocol(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-remaining-'));let total=0;const test=async(name,fn)=>{await fn();console.log('通过：'+name);total++;};
 function fixture(group){
@@ -252,7 +253,33 @@ await test('SQLite 旧活动已结束须重读库存与新期才解占，原疑�
 });
 await test('英雄已有材料订单与累计订单奖励分步确认，不买材料',async()=>{const f=hero();f.settings.heroRaidAuto.orders=true;await f.run();await f.run();assert.deepEqual(f.writes.map(w=>w.name),['HeroRaidFinishOrderRequest','HeroRaidGotOrderRewardRequest']);assert.equal(f.raid.order.gotTimes,1);assert.equal(f.stock.木材,15);});
 await test('英雄耗券与累计招募奖励分别执行，日限和保留量阻止多抽',async()=>{const f=hero();Object.assign(f.settings.heroRaidAuto,{draw:true,dailyTickets:1});await f.run();await f.run();await f.run();assert.deepEqual(f.writes.map(w=>w.name),['HeroRaidPrizeRequest','HeroRaidGotRewardRequest']);assert.equal(f.stock.英雄副本抽卡券,4);const g=hero();Object.assign(g.settings.heroRaidAuto,{draw:true,dailyTickets:5,keepTickets:5});await g.run();assert.equal(g.writes.length,0);});
-await test('英雄已确认胜利但尚无进度推送时不重打同关',async()=>{const f=hero();Object.assign(f.settings.heroRaidAuto,{challenge:true,targetStage:2});await f.run();await f.run();assert.equal(f.writes.length,1);f.raid.passedStage=1001;await f.run();assert.equal(f.writes.length,2);});
+await test('英雄已确认胜利但尚无进度推送时直接继续下一关',async()=>{
+ const f=hero();Object.assign(f.settings.heroRaidAuto,{challenge:true,targetStage:2});
+ await f.run();assert.equal(f.raid.passedStage,1001);
+ f.raid.passedStage=0;
+ await f.run();await f.run();
+ assert.deepEqual(f.writes.map(row=>row.body.stageId),[1001,1002]);
+ assert.equal(heroRaidRows(f.config,f.client.heroRaids,Math.floor(Date.now()/1000))[0].passed,2);
+});
+await test('限时副本重连按账号、角色和期次恢复已通关关卡，跳过未通关和旧期记录',async()=>{
+ const f=hero(),stages=heroRaidStages(f.config,1001),dir2=fs.mkdtempSync(path.join(dir,'raid-progress-'));
+ const services=startSceneLedgers(dir2),period='1001:'+f.raid.startTime;
+ const bind=(client,player=f.player)=>bindSceneVerification(client,{account:'qa',player:()=>player,ledgers:services});
+ try {
+  bind(f.client);
+  const journal=sceneVerification(f.client,'heroRaid',period,'手动');
+  for(const stageId of [1001,1002]){
+   const ticket=await journal.prepare({raidId:1001,stageId},{guardKey:period+':'+stageId,guardUntil:f.raid.finishTime*1000});
+   await journal.transition(ticket,'confirmed',{result:stageId===1001?'已通关':'未通关',guard:stageId===1001});
+  }
+  for(const [player,startTime,passed] of [[f.player,f.raid.startTime,1001],[{...f.player,playerId:'2'},f.raid.startTime,0],[f.player,f.raid.startTime+1,0]]){
+   const snapshot={...f.raid,startTime},reconnected={heroRaids:[snapshot]};
+   bind(reconnected,player);
+   restoreHeroRaidProgress(reconnected,player,snapshot,stages,{ledger:f.ledger});
+   assert.equal(snapshot.passedStage,passed);
+  }
+ } finally {await services.close();}
+});
 await test('英雄副本重开托管后拦住第二轮挑战，材料订单仍可处理',async()=>{
  const f=hero(),runs=new Map();
  Object.assign(f.settings.heroRaidAuto,{challenge:true,targetStage:2,oncePerDay:true});

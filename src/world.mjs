@@ -28,6 +28,7 @@ import { factoryProductionSnapshot, readSpendState, usesNativeProduction } from 
 import { createProductionTiming, readProductionHeroes, watchProductionTimings } from './production-timing.mjs';
 import { activeFactoryRefills, factoryPriorityDeferral, factoryQueueDeferral, fastProduction, knownProductionTime, productionAdvice } from './production-dispatch.mjs';
 import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
+import { runBuildingFinishes } from './building-finish.mjs';
 import { createInventoryReservations, readInventoryReservations, readyStockFirst } from './inventory-reservations.mjs';
 import { resourceFieldFleetIdle } from './fleet-settlement.mjs';
 import { activityProductionEnabled } from './activity-automation.mjs';
@@ -151,6 +152,7 @@ function trackResidentOrders(client) {
   let session = residentSessions.get(client);
   if (session) return session;
   session = new Map();
+  session.refreshSending = new Map();
   residentSessions.set(client, session);
   client.on?.('message', ({ name, body }) => {
     if (name === 'SCWorkerOrder') rememberResidentOrders(session, normalize(body?.order ?? []));
@@ -173,7 +175,9 @@ function rememberResidentOrders(session, orders) {
     for (const item of order.requirements ?? []) quantities.set(item.id ?? '', (quantities.get(item.id ?? '') ?? 0) + Number(item.num ?? 0));
     const needs = [...quantities].sort(([a], [b]) => a.localeCompare(b));
     const signature = JSON.stringify([order.workerId ?? 0, order.textId ?? 0, !!order.isSpecial, order.refreshTime ?? 0, needs]);
-    if (session.get(index)?.signature !== signature) session.set(index, { key: randomUUID(), signature });
+    const complete = order.refreshTime > 0 || order.requirements?.length > 0 && order.requirements.every(item =>
+      item.id && Number.isSafeInteger(item.num) && item.num > 0);
+    if (session.get(index)?.signature !== signature) session.set(index, { key: randomUUID(), signature, complete });
     keys.set(index, session.get(index).key);
   }
   session.refreshPending=new Set();
@@ -181,7 +185,11 @@ function rememberResidentOrders(session, orders) {
     for(const[key,record]of Object.entries(ledger.keyRecords({kinds:['manualOrderRefresh'],details:{identity}}))){
       const detail=record.details;if(detail?.kind!=='manualOrderRefresh'||detail.identity!==identity)continue;
       const row=session.get(detail.index);if(!row||!keys.has(detail.index))continue;
-      if(row.signature!==detail.signature){if(!record.confirmed)ledger.resolveKey(key,true);ledger.releaseCompletedKey(key);}
+      const sending=session.refreshSending.get(detail.index);
+      if(row.complete&&row.signature!==detail.signature&&(!sending||sending.sent||sending.id!==record.id)){
+        if(!record.confirmed)ledger.resolveKey(key,true,undefined,{expectedPendingId:record.id});
+        ledger.releaseCompletedKey(key);
+      }
       else if(!record.confirmed){keys.set(detail.index,null);session.refreshPending.add(detail.index);}
     }
   }
@@ -628,6 +636,7 @@ export function planWorld(survey, {
         request: 'FinishUpgradeBuildingRequest',
         response: null,
         body: { buildingId: b.buildingId },
+        verify: { level:b.level+1, startAt:b.buildStartTime ?? 0, finishAt:b.buildFinishTime },
         label: `完成${buildingName(b)}的施工`,
       });
     }
@@ -900,7 +909,7 @@ export function planWorld(survey, {
     ...survey.orders.filter((order, i) => ['reserved', 'missing', 'disabled'].includes(orderDecisions[i]?.status))
       .map(order => ({ source: 'resident', order, requirements: order.requirements })),
     ...buildingSupplies,
-    ...extraDemand.filter(record=>!reservations?.skipped.some(item=>item.record===record)).map(record => {
+    ...extraDemand.filter(record=>!record.speedUpOnly && !reservations?.skipped.some(item=>item.record===record)).map(record => {
       if (record.source !== 'guildShip' || !record.protectStock) return record;
       return { ...record, requirements: record.requirements.map(({ id, num }) => {
         const modeled = (settings.factory.demandPriority.includes('merchant') ? weeklyHeld.get(id) ?? 0 : 0) +
@@ -1557,8 +1566,13 @@ export function planWorld(survey, {
         label: `使用 ${useNum} 个${name(SPEED_UP_ITEM)}加速${buildingName(b)}施工`,
       });
     }
-    const speedJobs = [];
+    const candidates = [], speedJobs = [];
     const priority = settings?.factory.demandPriority ?? [];
+    const onlySpeed = extraDemand.filter(row => row.speedUpOnly && settings?.factory.speedUpSources.includes(row.source)
+      && activityProductionEnabled(settings,row.source));
+    const speedNeeds = demandKnown && survey.stockKnown !== false
+      ? onlySpeed.length ? settingDemands(survey,config,[...productionRecords,...onlySpeed],priority,{canCollect})
+        : detailedNeeds : null;
     const serverNow = survey.serverNow ?? now;
     for (const b of survey.factories) {
       if (settings && (!enabled('speedUpProduce') || blockedFactory(b))) continue;
@@ -1573,17 +1587,24 @@ export function planWorld(survey, {
         const index = job.idx ?? 0;
         if (!job.productId || !Number.isSafeInteger(index) || index < 0 ||
             !Number.isSafeInteger(job.finishTime) || job.finishTime <= serverNow) continue;
-        const queued = demandKnown ? detailedNeeds?.get(job.productId)?.queuedBySource : null;
-        const source = queued && priority.find(id => queued[id] > 0 && settings.factory.speedUpSources.includes(id));
-        const specific = !settings || factoryItemSpeedEnabled(settings.factory, job.productId, militarySpeedUp);
         const refillProduct = refillSpeed && job.productId !== refillSpeed ? refillSpeed : null;
-        if (!specific && !source && !refillProduct) continue;
-        if (source) queued[source]--;
-        speedJobs.push({ building:b, job, index, source, specific, refillProduct,
-          priority:refillProduct ? -1 : source ? priority.indexOf(source) : Infinity });
+        candidates.push({building:b, job, index, refillProduct});
       }
     }
-    speedJobs.sort((a, b) => a.priority - b.priority);
+    candidates.sort((a,b) => a.job.finishTime - b.job.finishTime ||
+      a.building.buildingId.localeCompare(b.building.buildingId) || a.index - b.index);
+    const remainingByProduct = new Map();
+    for (const row of candidates) {
+      const {building,job,refillProduct} = row, product = job.productId;
+      if (!remainingByProduct.has(product)) remainingByProduct.set(product,{...speedNeeds?.get(product)?.queuedBySource});
+      const queued = remainingByProduct.get(product);
+      const source = canCollect(building) && priority.find(id => queued[id] > 0 && settings.factory.speedUpSources.includes(id));
+      const specific = !settings || factoryItemSpeedEnabled(settings.factory, product, militarySpeedUp);
+      if (!specific && !source && !refillProduct) continue;
+      if (source) queued[source]--;
+      speedJobs.push({...row, source, specific, priority:refillProduct ? -1 : source ? priority.indexOf(source) : Infinity});
+    }
+    speedJobs.sort((a,b) => a.priority - b.priority);
     for (const { building, job, index, source, specific, refillProduct } of speedJobs) {
       if (left <= 0 && rubyLeft <= 0) break;
       const payment = paymentFor(job.finishTime - serverNow, 'factory');
@@ -1598,7 +1619,7 @@ export function planWorld(survey, {
         ...(refillProduct ? { refillProduct } : {}),
         ...(scopedSpeedUp ? { militarySpeedUp:true } : {}),
         displayFactory,
-        demandSources: specific ? [] : [source],
+        demandSources: specific || refillProduct ? [] : [source],
         costs: [payment.cost],
         label: `使用 ${payment.amount}加速${displayFactory}生产` + (refillProduct ? ' · 为' + name(refillProduct) + '腾位' : ''),
       });
@@ -2043,19 +2064,29 @@ export async function rerollResidentOrder(client,protocol,{index,orderKey,config
  if(order.refreshTime>0)throw Error('订单正在刷新，等待新订单');
  if(!order.requirements?.length)throw Error('当前订单需求未同步');
  if(session.get(index)?.key!==orderKey)throw Error('这条订单已变化，请刷新后再选择');
- const signature=session.get(index)?.signature;
+ const slot=session.get(index),signature=slot.signature,epoch=client.connectionEpoch;
  const key='manual-order:'+identity+':'+index+':'+createHash('sha256').update(signature).digest('hex').slice(0,24);
  if(ledger.hasKey(key))throw Error('上次换单结果待确认，暂不重复提交');
  if(!enabled())throw Error('账号状态已变化，已取消换单');
  const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{kind:'manualOrderRefresh',identity,index,signature}});
  // 使其他持有旧页面标识的提交/换单失效，下一次读取由记录与服务器签名核对。
- session.delete(index);
+ slot.key=null;
+ const sending={id:ticket.id,sent:false};
+ session.refreshSending.set(index,sending);
  try{
-  await client.sendWatch('DenyOrderRequest',{index},{window:600,beforeSend:()=>enabled()&&!pendingDelivery()});
+  const beforeSend=()=>enabled()&&client.connectionEpoch===epoch&&session.get(index)===slot&&
+   ledger.keyRecord(key)?.id===ticket.id&&!pendingDelivery();
+  if(!beforeSend())throw Object.assign(Error('连接或订单已变化，已取消换单'),{notSent:true});
+  await client.sendWatch('DenyOrderRequest',{index},{window:600,beforeSend,onSent:()=>{sending.sent=true;}});
+  sending.sent=true;
   await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeWeekOrder:false});
-  if(session.get(index)?.signature&&session.get(index).signature!==signature){if(ledger.hasKey(key)){ledger.confirm(ticket);ledger.releaseCompletedKey(key);}return{index,label:'居民订单 #'+index+'已换单，等待新需求',status:'confirmed'};}
+  if(session.get(index)?.complete&&session.get(index).signature!==signature){if(ledger.hasKey(key)){ledger.confirm(ticket);ledger.releaseCompletedKey(key);}return{index,label:'居民订单 #'+index+'已换单，等待新需求',status:'confirmed'};}
   throw Error('换单请求已发送，结果待确认；请稍后刷新，暂不重复提交');
- }catch(error){if(error.notSent||(error.prompt&&error.request==='DenyOrderRequest'))ledger.cancel(ticket);throw error;}
+ }catch(error){if(error.notSent||(error.prompt&&error.request==='DenyOrderRequest')){
+  ledger.cancel(ticket);
+  if(session.get(index)===slot)session.delete(index);
+ }throw error;}
+ finally{if(session.refreshSending.get(index)===sending)session.refreshSending.delete(index);}
 }
 
 export async function submitResidentOrder(client, protocol, { index, orderKey, reservationKey = null, config, player, ledger, settings = null, getSettings, cargoEnabled = () => false, enabled = () => true }) {
@@ -2239,16 +2270,16 @@ function filterCollectionStep(step, collectionRule, config) {
     label: '收取建筑产物：' + ids.map(buildingId => displayBuilding(config, { buildingId, type: typeOf(buildingId) })).join('、') };
 }
 
-async function readCurrentProductionPlan(client, protocol, config, player, settings, ledger, enabled, farmReplies) {
+async function readCurrentProductionPlan(client, protocol, config, player, settings, ledger, enabled, replies, militarySpeedUp) {
   const survey = await surveyWorld(client,protocol,{config,player,includeCargo:needsCargoDemand(settings),
-    ...(farmReplies ? {view:'production', replies:farmReplies} : {})});
+    ...(replies ? {view:'production', replies} : {})});
   const { surveyBaseAutomation, baseDemands } = await import('./base-automation.mjs');
-  const base = await surveyBaseAutomation(client,protocol,config,player,settings,survey,{ledger,demandsOnly:!!farmReplies});
-  if (farmReplies && (survey.orderCheckError || !survey.productionInputsKnown || !base.demandKnown))
-    throw new AutomationSkip('农田生产需求尚未完整同步，等待重新检查');
+  const base = await surveyBaseAutomation(client,protocol,config,player,settings,survey,{ledger,demandsOnly:!!replies});
+  if (replies && (!survey.stockKnown || survey.orderCheckError || !survey.productionInputsKnown || !base.demandKnown))
+    throw new AutomationSkip('生产需求尚未完整同步，等待重新检查');
   return planWorld(survey, {
-    config, settings, usage:ledger?.snapshot(), enabled, allowSpeedUp:true, factoryDemandKnown:base.demandKnown,
-    ...(farmReplies ? {farmSpeedArchiveKeys:ledger?.keyRecords({kinds:['farmSpeedRebased']})} : {}),
+    config, settings, usage:ledger?.snapshot(), enabled, allowSpeedUp:true, militarySpeedUp, factoryDemandKnown:base.demandKnown,
+    ...(replies ? {farmSpeedArchiveKeys:ledger?.keyRecords({kinds:['farmSpeedRebased']})} : {}),
     extraDemand:baseDemands(base,config,settings),
   });
 }
@@ -2303,6 +2334,17 @@ export async function runWorld(client, protocol, plan, {
   for (let i = 0; i < plan.actions.length; i++) {
     const step = plan.actions[i];
     if (!enabled(step.kind)) continue;
+    if (step.kind === 'finishUpgrade' && step.request === 'FinishUpgradeBuildingRequest') {
+      const group = [step];
+      while (plan.actions[i+1]?.kind === 'finishUpgrade' && plan.actions[i+1].request === step.request)
+        group.push(plan.actions[++i]);
+      const finished = await runBuildingFinishes(client,protocol,group,{
+        player,enabled,getSettings:()=>getSettings?.() ?? settings,config,materialEnabled,timeout,window,rejected,
+      });
+      results.push(...finished);
+      for (const entry of finished) onStep?.(entry);
+      continue;
+    }
     if (recovered.length && step.kind === 'startProduce') {
       const entry = { step, ok: false, skipped: true, error: '已重新核对旧工厂记录（' + recovered.map(row => row.product).join('、') + '），丢弃旧排产计划，下一轮按实际库存和队列重算' };
       results.push(entry); onStep?.(entry); continue;
@@ -2353,7 +2395,7 @@ export async function runWorld(client, protocol, plan, {
       let ticket = null, prepared = false, dispatched = false;
       let actual = step;
       let nativeCheckStarted = false, nativeJournal, nativeTicket;
-      let slotAttempt, speedWater, speedItems, farmDemandVersion, farmStillNeeded, onFarmChange;
+      let slotAttempt, speedWater, speedItems, farmDemandVersion, farmStillNeeded, onFarmChange, factoryStillNeeded, onFactoryChange;
       const serverNow = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
       const activeGuard = step.manualCheck ? manualGuard : {
         before: beforeStep ?? guard.before, after: afterStep ?? guard.after, cancel: cancelStep ?? guard.cancel,
@@ -2503,6 +2545,7 @@ export async function runWorld(client, protocol, plan, {
           }
         }
         const farmSpeedUp = step.request === 'FarmSpeedUpRequest' && (step.militarySpeedUp || step.farmSpeedUpAll || step.farmDemandTarget != null);
+        const sourceSpeedUp = step.request === 'SpeedUpFactoryProduceRequest' && !step.manualCheck && step.demandSources?.length;
         if (step.kind === 'speedUpProduce' && step.verify?.productId || farmSpeedUp) {
           let customStockChanged = false;
           const epoch = client.connectionEpoch;
@@ -2521,9 +2564,20 @@ export async function runWorld(client, protocol, plan, {
             };
             client.on?.('message',onFarmChange);
           }
+          if (sourceSpeedUp) {
+            const version = materialVersion(client);
+            let changed = false;
+            onFactoryChange = ({name}) => {
+              if (/^SC(?:Counter|DailyWeeklyReset|Museum|Cargo|Week|Pet|Radar|Guild|HeroRaid|Player)/.test(name)) changed = true;
+            };
+            client.on?.('message',onFactoryChange);
+            factoryStillNeeded = () => !changed && materialVersion(client) === version && client.connectionEpoch === epoch
+              && (getSettings?.() ?? settings) === currentSettings;
+          }
           speedWater = await readSpendState(client, 'OnWater');
           const { productId, plantTime, finishTime } = step.verify;
           const remaining = finishTime - serverNow();
+          let freshSpeeders = Infinity;
           if (farmSpeedUp) {
             const matches = speedWater?.building?.filter(row => row.buildingId === step.body.buildingId) ?? [];
             const farm = matches.length === 1 && matches[0].level > 0 ? matches[0].farm : null;
@@ -2559,6 +2613,17 @@ export async function runWorld(client, protocol, plan, {
             const job = factory?.queue.find(row => row.idx === step.body.index);
             if (job?.productId !== productId || job.finishTime !== finishTime || remaining <= 0)
               throw new AutomationSkip('目标生产格已变化或完工，等待重新检查');
+            if (sourceSpeedUp) {
+              speedItems = await readSpendState(client,'AllItem');
+              const fresh = await readCurrentProductionPlan(client,protocol,config,player,currentSettings,settlement,enabled,
+                {OnWaterRequest:speedWater,AllItemRequest:speedItems},step.militarySpeedUp ? militarySpeedUp : undefined);
+              const candidate = fresh.actions.find(row => row.request === step.request && row.body.buildingId === step.body.buildingId
+                && row.body.index === step.body.index && row.verify?.productId === productId && row.verify.finishTime === finishTime
+                && row.demandSources?.some(source => step.demandSources.includes(source)));
+              if (!factoryStillNeeded() || candidate?.body.speedUp?.type !== step.body.speedUp.type)
+                throw new AutomationSkip('来源需求、队列或加速额度已变化，等待重新检查');
+              freshSpeeders = candidate.body.speedUp.useNum;
+            }
           }
           const field = farmSpeedUp ? 'param' : 'speedUp';
           const payment = step.body[field];
@@ -2566,7 +2631,7 @@ export async function runWorld(client, protocol, plan, {
             if (speedUpDiamondCost(config, farmSpeedUp ? 'common' : 'factory', remaining) !== step.costs[0]?.num)
               throw new AutomationSkip('钻石加速报价已变化，等待重新检查');
           } else {
-            const useNum = Math.min(payment.useNum, Math.ceil(remaining / 60));
+            const useNum = Math.min(payment.useNum, Math.ceil(remaining / 60), freshSpeeders);
             if (useNum !== payment.useNum) actual = { ...step,
               body:{ ...step.body, [field]:{ ...payment, useNum } }, costs:[{ id:SPEED_UP_ITEM, num:useNum }],
               label: farmSpeedUp ? `使用 ${useNum} 个加速器催熟${displayMaterial(config, productId)}`
@@ -2603,7 +2668,7 @@ export async function runWorld(client, protocol, plan, {
           && ((step.manualCheck && !step.militarySpeedUp) || worldActionAllowed(getSettings?.() ?? settings, actual, config, militarySpeedUp))
           && filterCollectionStep(actual, collectionRule, config) === actual
           && (step.farmDemandTarget == null || (getSettings?.() ?? settings) === currentSettings)
-          && priceStillValid() && (!farmStillNeeded || farmStillNeeded())
+          && priceStillValid() && (!farmStillNeeded || farmStillNeeded()) && (!factoryStillNeeded || factoryStillNeeded())
           && (!resident || !actual.orderKey || trackResidentOrders(client).get(step.body.index)?.key === actual.orderKey);
         if (step.request === 'FarmPlantRequest') {
           const result = await executeBaseMaterialSpend(client, protocol, actual, {
@@ -2660,6 +2725,7 @@ export async function runWorld(client, protocol, plan, {
         }
       } finally {
         if (onFarmChange) client.off?.('message',onFarmChange);
+        if (onFactoryChange) client.off?.('message',onFactoryChange);
         // 回包丢失也可能已经交付。更新后的订单标识继续有效。
         if (dispatched && resident && actual.orderKey && trackResidentOrders(client).get(step.body.index)?.key === actual.orderKey) {
           trackResidentOrders(client).delete(step.body.index);

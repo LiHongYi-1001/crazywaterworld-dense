@@ -18,12 +18,16 @@ const DEVICE_MODAL = '[class^="modalWrap-"], [class*=" modalWrap-"]';
 const DEVICE_ROWS = '[class^="list-"] > [class^="item-"]';
 const DEVICE_EXPIRED = '登录设备列表已失效，请重新扫码。';
 
-async function launchBrowser(findBrowser) {
+async function launchBrowser(findBrowser, signal) {
   const executablePath = findBrowser?.();
   const linux = process.platform === 'linux';
   if (!linux && !executablePath) throw new Error('请先安装 Microsoft Edge 或 Google Chrome，再生成支付宝登录二维码。');
   const { chromium } = await import('playwright-core');
-  if (linux) return launchLinuxBrowser(chromium, executablePath);
+  if (linux) return launchLinuxBrowser(chromium, executablePath, {
+    preferHeadlessShell:true, signal,
+    onBrowserMode: mode => console.info('[支付宝扫码] ' + (mode === 'headless-shell'
+      ? '使用 Chrome Headless Shell' : 'Chrome Headless Shell 启动失败，使用原扫码浏览器')),
+  });
   return chromium.launch({ executablePath, headless: true, timeout: 30_000 });
 }
 
@@ -75,7 +79,7 @@ function readDeviceRows({ modal, rows }) {
 export function createAlipayLogin({
   protocol,
   findBrowser,
-  launch = () => launchBrowser(findBrowser),
+  launch = signal => launchBrowser(findBrowser, signal),
   now = Date.now,
   setTimeout: schedule = globalThis.setTimeout,
   clearTimeout: unschedule = globalThis.clearTimeout,
@@ -128,6 +132,7 @@ export function createAlipayLogin({
   function finish(session, phase, error = null) {
     clearTimer(session);
     session.phase = phase;
+    session.launchAbort.abort();
     session.error = error;
     session.qrImage = null;
     session.devicePrompt = null;
@@ -335,6 +340,23 @@ export function createAlipayLogin({
     }
   }
 
+  async function openScanPage(session) {
+    const context = await session.browser.newContext({ viewport: { width: 1280, height: 900 } });
+    if (!live(session)) return;
+    session.context = context;
+    context.on('page', page => watchPage(session, page));
+    context.on('response', response => {
+      void readResponse(session, response).catch(() => {
+        if (live(session)) finish(session, 'error', '扫码登录页面处理失败，请重新生成二维码。');
+      });
+    });
+    const page = await context.newPage();
+    if (!live(session)) return;
+    watchPage(session, page);
+    await page.goto(GAME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await session.readyPromise;
+  }
+
   async function initialize(session, prior) {
     await prior;
     if (!live(session)) return snapshot(session);
@@ -343,7 +365,7 @@ export function createAlipayLogin({
         finish(session, 'error', '本机游戏协议缺少登录报文，请先更新游戏协议。');
         return snapshot(session);
       }
-      session.browser = await launch();
+      session.browser = await launch(session.launchAbort.signal);
       if (!live(session)) {
         await dispose(session);
         return snapshot(session);
@@ -351,25 +373,18 @@ export function createAlipayLogin({
       session.browser.on('disconnected', () => {
         if (live(session)) finish(session, 'error', '临时登录浏览器已断开，请重新生成二维码。');
       });
-      session.context = await session.browser.newContext({ viewport: { width: 1280, height: 900 } });
-      if (!live(session)) {
-        await dispose(session);
-        return snapshot(session);
-      }
-      session.context.on('page', page => watchPage(session, page));
-      session.context.on('response', response => {
-        void readResponse(session, response).catch(() => {
-          if (live(session)) finish(session, 'error', '扫码登录页面处理失败，请重新生成二维码。');
-        });
+      const { signal } = session.launchAbort;
+      let onAbort;
+      const cancelled = new Promise(resolve => {
+        onAbort = resolve;
+        signal.addEventListener('abort', onAbort, { once:true });
       });
-      const page = await session.context.newPage();
-      if (!live(session)) {
-        await dispose(session);
-        return snapshot(session);
+      try {
+        // 浏览器已关闭时，新建网页等未返回的操作不能阻塞下一次扫码。
+        await Promise.race([openScanPage(session), cancelled]);
+      } finally {
+        signal.removeEventListener('abort', onAbort);
       }
-      watchPage(session, page);
-      await page.goto(GAME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await session.readyPromise;
     } catch (error) {
       if (live(session)) {
         const message = error instanceof LinuxBrowserError ? error.message
@@ -395,6 +410,7 @@ export function createAlipayLogin({
     const session = {
       id: randomUUID(), phase: 'starting', qrImage: null, error: null,
       expiresAt: now() + START_TIMEOUT_MS, credential: null, timer: null,
+      launchAbort: new AbortController(),
       browser: null, context: null, disposing: null, pages: new Set(), qrVersion: 0,
     };
     session.readyPromise = new Promise(resolve => { session.ready = resolve; });

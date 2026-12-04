@@ -338,7 +338,11 @@ function reconcileForgeSpeeds(snapshot, config, ledger) {
       else if (start.details.finishTime !== outcome.finishTime)
         ledger.updateKeyDetails(startKey, { ...start.details, finishTime:outcome.finishTime });
     }
-    if (ledger.resolveKey(key, true, undefined, { expectedPendingId:record.id })) ledger.releaseCompletedKey(key);
+    const paid = speed.cost?.id === 'RUBY' && integer(speed.cost.num, 1) && integer(speed.beforeBalance, speed.cost.num);
+    const settled = paid ? { ...data, forgeSpeed:{ ...speed, outcome }, observedDiamondDebit:speed.cost.num,
+      diamondBalanceBefore:speed.beforeBalance } : undefined;
+    if (ledger.resolveKey(key, true, settled, { expectedPendingId:record.id,
+      ...(paid ? { observation:'锻造批次与钻石余额回读' } : {}) })) ledger.releaseCompletedKey(key);
   }
 }
 

@@ -1,10 +1,11 @@
-import { merchantExtras,merchantTargetReached,merchantFirstTrip,merchantShipmentKey,readMerchantEveningDeparture,readMerchantPointerAction } from './merchant-strategy.mjs';
+import { merchantExtras,merchantTargetReached,merchantFirstTrip,merchantShipmentKey,readMerchantEveningDeparture,readMerchantResourceAction } from './merchant-strategy.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { merchantActionSeconds, merchantClosingWindow, merchantFinalCargoWindow, merchantSettings, merchantTiming, planMerchant as optimizeMerchant } from './merchant-planner.mjs';
 import { merchantPointerIntel } from './merchant-speed.mjs';
 import { merchantJournalSummary, readMerchantJournal, recordMerchantSnapshot, recordMerchantTrade, replayMerchantJournal } from './merchant-journal.mjs';
-import { evaluateMerchantUpgrade } from './merchant-upgrade.mjs';
 import { merchantUsesMonitor, watchMerchant } from './merchant-monitor.mjs';
+import { merchantFreePointerSnapshot, merchantPointerBudget, observeMerchantFreePointers } from './merchant-free-pointers.mjs';
+import { isMerchantGoalMode, isMerchantPresetMode, MERCHANT_PROFIT_GOAL } from './merchant-presets.mjs';
 import { claimOnce } from './extra-free-rewards.mjs';
 import { merchantActivityWindow, merchantAvailabilityNote } from './activity-directory.mjs';
 import {activityTaskEnabled} from './activity-automation.mjs';
@@ -14,6 +15,7 @@ import {
   dayOf,
   digest,
   hasReward,
+  itemBalance,
   moduleOpen,
   natural,
   positive,
@@ -204,6 +206,14 @@ const inPort = (cargo, time) => positive(cargo?.cityId) && natural(cargo.moveEnd
   && (!cargo.moveToCityId || cargo.moveToCityId === cargo.cityId);
 const marketHistory = entries => entries.filter(entry => entry.type === 'snapshot').map(entry => entry.market);
 const radarReady = radar => Array.isArray(radar?.radar) && hasMerchantReport(radar);
+const merchantTradeBlocker = settings => !activityTaskEnabled(settings,'merchantTrade') ? '海商王总开关已关闭'
+  : settings?.schedule?.merchantTrade ? '' : '自动走商未启用';
+const prioritizeClosingSale = (plan, options, timing, time) => plan.kind === 'sell'
+  && (options?.eveningVoyage || options?.closeAndOvernight) && timing.tradeEndTime - time < timing.travelSeconds;
+const upgradeBeforeSale = settings => !!(settings.merchant.upgrade && isMerchantPresetMode(settings.merchant.mode)
+  && settings.resources.allowDiamonds && positive(settings.resources.diamondDailyLimit) && positive(settings.merchant.dailyDiamondBudget));
+const tradingCadence = (settings, client, everyMs) => merchantActionSeconds(settings,isMerchantPresetMode(settings?.merchant?.mode)
+  ? watchMerchant(client).cadenceSeconds : Math.floor(everyMs/1000));
 const REPORT_REQUEST = 'TradeCityReportRequest';
 const reportIdentity = player => [player?.worldId, player?.playerId, player?.guildId].map(exactAutomationId);
 const firstReportKey = (identity, event) => ['merchant-first-report', ...identity.slice(0, 2), event.startTime, event.period].join(':');
@@ -224,6 +234,7 @@ const rareGoods = (config, market) => table(config, 'TradeGoodsCfg')
 
 function firstReportStatus(config, settings, player, event, state, market, records, time) {
   if (settings?.merchant?.shareFirstReport !== true) return { text: '已关闭' };
+  if (!activityTaskEnabled(settings,'merchantTrade')) return {text:'海商王总开关已关闭'};
   if (!settings.schedule?.merchantTrade) return { text: '等待开启自动走商' };
   const identity = reportIdentity(player);
   if (!exactGuild(player?.guildId)) return { text: '当前没有可确认的联盟' };
@@ -260,6 +271,7 @@ function firstReportStatus(config, settings, player, event, state, market, recor
 
 function arrivalReportStatus(config, settings, player, event, state, market, records, time) {
   if (settings?.merchant?.shareOnArrival !== true) return { text: '已关闭' };
+  if (!activityTaskEnabled(settings,'merchantTrade')) return {text:'海商王总开关已关闭'};
   if (!settings.schedule?.merchantTrade) return { text: '等待开启自动走商' };
   const identity = reportIdentity(player);
   if (!exactGuild(player?.guildId) || identity.some(id => !id)) return { text: '等待确认角色、区服和联盟' };
@@ -366,7 +378,7 @@ async function shareReport(client, config, ctx, event, state, market, allowed, a
   } finally { client.off?.('message', onPush); }
 }
 
-function selectMerchantPlan(config, event, state, market, radar, time, visited, { settings, actionSeconds, hasGuild = true, markets = [], actor } = {}) {
+function selectMerchantPlan(config, event, state, market, radar, time, visited, { settings, actionSeconds, hasGuild = true, markets = [], actor, upgradeBeforeSale } = {}) {
   if (merchantFinalCargoWindow(config,event,time,settings)) {
     return optimizeMerchant(config,event,state,market,hasGuild?radar:null,time,visited,
       { settings, markets, actionSeconds, actor, allowExplore:false, limitKindsToWindow:true });
@@ -383,10 +395,11 @@ function selectMerchantPlan(config, event, state, market, radar, time, visited, 
   if (!optimized(settings)) return local;
   if (!wholePacking(settings)) return optimizeMerchant(config,event,state,market,radar,time,visited,
     { settings,markets,actionSeconds,actor,specialtyByDemand:true });
-  const options = { settings, markets, actionSeconds, actor, allowExplore:false, profitableOnly:true, limitKindsToWindow:true };
+  const options = { settings, markets, actionSeconds, actor, allowExplore:false, profitableOnly:true, limitKindsToWindow:true, upgradeBeforeSale };
   const wholeCargo = optimizeMerchant(config,event,state,market,radar,time,visited,options);
   const discount = merchantSettings(settings).estimateDiscountPercent;
-  if (wholeCargo.kind !== 'wait' || wholeCargo.mode !== 'TRADE' || discount === 0 || discount === 100) return wholeCargo;
+  if (isMerchantPresetMode(settings.mode) || wholeCargo.kind !== 'wait' || wholeCargo.mode !== 'TRADE' ||
+    discount === 0 || discount === 100) return wholeCargo;
   const thin = optimizeMerchant(config,event,state,market,radar,time,visited,
     { ...options, settings:{ ...settings, estimateDiscountPercent:0 } });
   return thin.estimated && thin.expectedProfit > 0 ? { ...thin, mode:'THIN_MARGIN', label:'薄利参考路线 · '+thin.label } : wholeCargo;
@@ -394,6 +407,7 @@ function selectMerchantPlan(config, event, state, market, radar, time, visited, 
 
 async function selectMerchantVoyage(client, config, event, state, market, radar, time, visited, context) {
   const plan = selectMerchantPlan(config,event,state,market,radar,time,visited,context);
+  if (!context.settings?.enabled) return plan;
   const shared = context.settings?.closeAndOvernight && merchantClosingWindow(config,event,time).active;
   if (plan.kind !== 'wait' || !context.hasGuild || !context.eveningAllowed || !(context.settings?.eveningVoyage || shared) ||
       !Array.isArray(market?.goods) || market.goods.some(good=>!positive(good?.goodsId) || !positive(good.price)) ||
@@ -401,6 +415,26 @@ async function selectMerchantVoyage(client, config, event, state, market, radar,
   try {
     const rush = await readMerchantEveningDeparture(client,config,event,state,context.settings,context.ledger,{...context,radar,visited});
     if (rush?.kind === 'move' || !shared) return rush ?? plan;
+    const {settings,ledger,actor,actionSeconds}=context;
+    if (isMerchantGoalMode(settings.mode) && ledger && settings.allowSpeed && !state.player.goods.length &&
+      natural(state.player.profit) && state.player.profit<MERCHANT_PROFIT_GOAL && Array.isArray(radar?.radar) &&
+      !merchantPointerIntel(config,event,radar,time,settings.speedUpIntelPorts)?.reason) {
+      const timing=merchantTiming(config,event,time), perPointer=Number(param(config,'海商王加速时长'))*60;
+      if (positive(perPointer) && positive(timing.travelSeconds) && time+timing.travelSeconds+3*actionSeconds>=timing.tradeEndTime) {
+        const stock=await itemBalance(client,'海商王加速');
+        const budget=merchantPointerBudget(ledger,event,settings,actor,time,stock);
+        const limit=Math.min(budget.remaining,Math.max(0,stock-settings.keepSpeed),settings.speedUpMaxPerLeg??4,
+          Math.floor(timing.travelSeconds/perPointer));
+        for(let pins=1;pins<=limit;pins++){
+          const travel=Math.max(actionSeconds,timing.travelSeconds-pins*perPointer);
+          const closing=optimizeMerchant(config,event,state,market,radar,time,visited,{
+            ...context,allowExplore:false,profitableOnly:true,limitKindsToWindow:true,closingTravelSeconds:travel,
+          });
+          if(closing.kind==='buy' && closing.expectedProfit>=pins*merchantSettings(settings).speedUpMinProfit)
+            return {...closing,label:'收盘前备货 · '+closing.label};
+        }
+      }
+    }
     const overnight = optimizeMerchant(config,event,state,market,radar,time,visited,
       { ...context, overnightOnly:true, limitKindsToWindow:true });
     return overnight.kind !== 'wait' ? overnight : rush ?? overnight;
@@ -495,11 +529,12 @@ const portIntelReads = new WeakMap();
 export function comparePortIntel(client, config, reports, player, event, time) {
   if (!Array.isArray(reports)) return [];
   const world=exactAutomationId(player?.worldId), role=exactAutomationId(player?.playerId), guild=exactAutomationId(player?.guildId);
-  const scope=JSON.stringify([world,role,guild,event?.period,event?.startTime,dayOf(time)]);
+  const scenario=player?.scenarioId || 1;
+  const scope=JSON.stringify([world,role,guild,scenario,event?.period,event?.startTime,dayOf(time)]);
   const before=portIntelReads.get(client);
   const previous=world && role && guild && before?.scope===scope ? before.ports : new Map();
   const goods=new Map(table(config,'TradeGoodsCfg').map(item=>[item.goodsId,item.itemName]));
-  const cities=new Map(table(config,'TradeCityCfg').map(row=>[row.cityId,row.cityName ?? row.name]));
+  const cities=new Map(table(config,scenario+'_CityCfg').map(row=>[row.id,row.name]));
   const ports=new Map();
   for (const row of reports) {
     if (!positive(row?.cityId) || reports.filter(item=>item?.cityId===row.cityId).length!==1) continue;
@@ -542,20 +577,22 @@ export async function readMerchantPreview(client, config, settings, ledger, play
   const hasGuild = !player || !!exactGuild(player.guildId);
   const { market, radar, quoteReason, radarReason } = await readMerchantMarket(config, event, state, time, ask,
     { options, hasGuild, diagnostics: true });
+  const tradeBlocker = merchantTradeBlocker(settings) || (timing.tradingOpen ? '' : '等待游戏规定的贸易时段');
   const firstReport = firstReportStatus(config, settings, player, event, state, market, records, time);
   const pendingTrade = Object.values(records).some(r => !r.confirmed && !r.details?.superseded && [scope, 'merchant-advance:' + scope].includes(r.details?.scope));
   status.firstReport = firstReport.ready && pendingTrade ? '等待前次海商王操作核实' : firstReport.text;
   const arrivalReport = arrivalReportStatus(config, settings, player, event, state, market, records, time);
   status.arrivalReport = arrivalReport.ready && pendingTrade ? '等待前次海商王操作核实' : arrivalReport.text;
   const trades = readMerchantJournal(ledger, event), markets = marketHistory(trades);
-  const actionSeconds = merchantActionSeconds(settings, Math.floor(everyMs / 1000));
+  const actionSeconds = tradingCadence(settings,client,everyMs);
   const visited = visitedPorts(records, scope, epoch);
   const dayTarget = options.enabled && options.targetPeriod === 'day' && positive(options.profitTarget);
   const baseline = records['merchant-baseline:' + scope + ':' + dayOf(time)]?.details?.profit;
   const profit = dayTarget ? natural(baseline) ? state.player.profit - baseline : null : state.player.profit;
   const targetReached = options.enabled && positive(options.profitTarget) && profit != null && profit >= options.profitTarget;
   const plan = await selectMerchantVoyage(client,config,event,state,market,radar,time,visited,
-    {settings:options,actionSeconds,hasGuild,markets,ledger,actor:player,eveningAllowed:settings.schedule.merchantTrade && !pendingTrade && !targetReached});
+    {settings:options,actionSeconds,hasGuild,markets,ledger,actor:player,upgradeBeforeSale:upgradeBeforeSale(settings),
+      eveningAllowed:!tradeBlocker && !pendingTrade && !targetReached});
   const comparisonOptions = { settings: options, markets, actionSeconds, allowExplore:false, profitableOnly:true, limitKindsToWindow:true };
   const wholeCargo = optimizeMerchant(config, event, state, market, radar, time, visited, comparisonOptions);
   const summarize = (name, result) => ({ name, plan: result.label ?? result.reason,
@@ -571,10 +608,11 @@ export async function readMerchantPreview(client, config, settings, ledger, play
     if (thinMargin.estimated && thinMargin.expectedProfit > 0) status.comparison.push(summarize('薄利候选（参考价）', thinMargin));
   }
   const blockers = [];
-  if (!settings.schedule.merchantTrade) blockers.push('自动走商未启用');
+  if (tradeBlocker) blockers.push(tradeBlocker);
   if (dayTarget && profit == null) notes.push('本日利润基线尚未建立');
   if (targetReached && (plan.kind !== 'sell' || options.closeout === 'hold')) blockers.push('已达利润目标，停止新增采购和发船');
-  if (options.enabled && options.firstTrip === 'delay' && !state.player.goods.length && inPort(state.cargo, time)
+  if (options.enabled && options.firstTrip === 'delay' && positive(options.firstWaitMinutes) &&
+    !state.player.goods.length && inPort(state.cargo, time)
     && !Object.values(records).some(r => r.details?.scope === scope && r.details.expected?.request === 'TradeMoveRequest')) {
     const first = records['merchant-first:' + scope]?.details?.start;
     if (first == null || time < first + options.firstWaitMinutes * 60) blockers.push('首趟等待尚未完成');
@@ -591,38 +629,52 @@ export async function readMerchantPreview(client, config, settings, ledger, play
   const quote = { source: 'TradeCityResponse 本港实价 / TradeGoodsCfg 参考价', collectedAt: market?.observedAt ?? null,
     epoch, city: state.cargo.cityId, goods: market?.goods ?? [] };
   const reports = radar?.radar ?? [];
-  const policy = merchantSettings(options);
   let evaluation = null;
-  if (market) {
-    evaluation = evaluateMerchantUpgrade(config, event, state, market, radar, time, {
-      settings: { ...policy, upgradeMaxLevel: options.targetLevel }, markets, actionSeconds,
-    });
-  } else if (state.cargo.moveEndTime > time && hasGuild && !pendingTrade && !blockers.length) {
+  const readyToShare = (!tradeBlocker && !pendingTrade) && (firstReport.ready ? firstReport : arrivalReport.ready ? arrivalReport : null);
+  if (!blockers.length && !readyToShare && !targetReached && hasGuild && !prioritizeClosingSale(plan,options,timing,time)) {
     try {
-      evaluation = await readMerchantPointerAction(client,config,event,state,scope,settings,ledger,
-        { radar,markets,trades,actionSeconds,metrics:history.summary,actor:player });
-    } catch { notes.push('商会指针库存尚未同步'); }
+      evaluation = await readMerchantResourceAction(client,config,event,state,scope,settings,ledger,
+        { market,radar,markets,trades,actionSeconds,metrics:history.summary,actor:player });
+    } catch { notes.push('商会指针或钻石余额尚未同步'); }
   }
   const goodsName = id => table(config, 'TradeGoodsCfg').find(good => good.goodsId === id)?.itemName ?? String(id);
   status.shipCargo = { current:merchantCargoText(config, state.player.goods), last:history.lastCargo };
+  const cargo = state.cargo;
+  const sailing = positive(cargo.moveEndTime) && cargo.moveEndTime > time;
+  const headingToPort = sailing || (positive(cargo.moveToCityId) && cargo.moveToCityId !== cargo.cityId);
+  const portId = headingToPort ? cargo.moveToCityId : inPort(cargo, time) ? cargo.cityId : null;
+  status.shipPort = {
+    cityId:positive(portId) ? portId : null,
+    name:positive(portId) ? table(config, (player?.scenarioId || 1) + '_CityCfg').find(city => city.id === portId)?.name ?? null : null,
+    state:headingToPort ? 'target' : positive(portId) ? 'docked' : 'unknown',
+    arrivalAt:sailing ? cargo.moveEndTime : null,
+  };
   status.state = { cargo: state.cargo, coins: state.player.coins, profit: state.player.profit,
     goods: state.player.goods.map(good => ({ ...good, name: goodsName(good.goodsId) })) };
   status.quote = { ...quote, goods: quote.goods.map(good => ({ ...good, name: goodsName(good.goodsId) })) };
   status.radar = { count: reports.length, valid: radar ? reports.filter(row => positive(row.rareGoodsId)).length : null, reason: radarReason };
   status.portIntel = comparePortIntel(client,config,radar?.radar,player,event,time);
   status.timing = timing;
-  if (options.enabled && options.allowSpeed && options.mode !== 'stable')
+  if (options.enabled && options.allowSpeed && !['stable','free'].includes(options.mode))
     status.pointerIntel = merchantPointerIntel(config,event,radar,time,options.speedUpIntelPorts);
+  if (options.enabled && isMerchantGoalMode(options.mode)) {
+    const stock = options.mode==='eventFree' ? await itemBalance(client,'海商王加速').catch(()=>null) : null;
+    const {used,limit,freeRemaining}=merchantPointerBudget(ledger,event,options,player,time,stock);
+    status.pointerPlan={mode:options.mode,used,limit,freeRemaining,stopped:natural(state.player.profit)&&state.player.profit>=MERCHANT_PROFIT_GOAL};
+  }
   status.closing = plan.closing ?? evaluation?.closing ?? null;
-  status.evaluation = evaluation ? { kind: evaluation.kind, text: evaluation.label ?? evaluation.reason } : null;
-  if (firstReport.ready && !pendingTrade) {
-    return { state, quote, status, actions: [{ kind: 'merchantFirstReport', label: '共享港口 ' + firstReport.cityId + ' 的商情', costs: [] }],
+  const evaluationText = evaluation?.label || evaluation?.reason;
+  status.evaluation = evaluationText ? {kind:evaluation.kind,text:evaluationText} : null;
+  if (readyToShare) {
+    return { state, quote, status, actions: [{ kind:readyToShare===firstReport ? 'merchantFirstReport' : 'merchantArrivalReport',
+      label:'共享港口 ' + readyToShare.cityId + ' 的商情', costs: [] }],
       notes: [...blockers, ...notes] };
   }
-  if (['speed','buy'].includes(evaluation?.kind)) return { state,quote,status,notes:[...blockers,...notes],
-    actions:[{ kind:'merchantPointer',label:evaluation.label,costs:evaluation.diamonds ? [{id:'RUBY',num:evaluation.diamonds}]
+  if (['speed','buy','upgrade'].includes(evaluation?.kind)) return { state,quote,status,notes:[...blockers,...notes],
+    actions:[{ kind:evaluation.kind==='upgrade'?'merchantUpgrade':'merchantPointer',label:evaluation.label,
+      costs:evaluation.diamonds ? [{id:'RUBY',num:evaluation.diamonds}]
       : [{id:'海商王加速',num:evaluation.body.useNum}] }] };
-  return { state, quote, status, actions: blockers.length || plan.kind === 'wait' ? []
+  return { state, quote, status, actions: blockers.length || plan.kind === 'wait' || evaluation?.kind === 'wait' ? []
     : [{ ...plan, costs: plan.kind === 'buy' ? [{ id: '商会币', num: plan.price * plan.count }] : [] }],
     notes: [...blockers, ...notes] };
 }
@@ -754,14 +806,17 @@ export function merchantTradeStage({ expected, before }, state, time) {
 }
 
 export async function merchantActivity(client, config, ctx) {
+  const roundStarted = Date.now();
   const event = client.tradeWindow && { ...client.tradeWindow };
   const settings = ctx.settings?.();
   const preferences = settings?.merchant;
   const guild = exactAutomationId(ctx.player.guildId);
   const hasGuild = exactGuild(guild);
   const role = [exactAutomationId(ctx.player.worldId), exactAutomationId(ctx.player.playerId)];
+  const settingsBlocker = () => ctx.key === 'merchantTrade' ? merchantTradeBlocker(ctx.settings?.())
+    : activityTaskEnabled(ctx.settings?.(),ctx.key) ? '' : '海商王总开关已关闭';
   const allowed = () =>
-    ctx.enabled() && activityTaskEnabled(ctx.settings?.(),ctx.key) && role[0] === exactAutomationId(ctx.player.worldId) && role[1] === exactAutomationId(ctx.player.playerId) &&
+    ctx.enabled() && !settingsBlocker() && role[0] === exactAutomationId(ctx.player.worldId) && role[1] === exactAutomationId(ctx.player.playerId) &&
     guild === exactAutomationId(ctx.player.guildId) &&
     (!preferences?.enabled || ctx.settings?.()?.merchant===preferences) &&
     moduleOpen(config, ctx.player, '海商王') &&
@@ -772,7 +827,7 @@ export async function merchantActivity(client, config, ctx) {
   const monitor = ctx.key === 'merchantTrade' && merchantUsesMonitor(preferences) ? watchMerchant(client) : null;
   if (!event?.period || !allowed()) {
     monitor?.observe({ event, time: currentTime, settings, config });
-    return waiting(ctx, '海商王本期尚未开放');
+    return waiting(ctx, settingsBlocker() || '海商王本期尚未开放');
   }
   const getState = () => read(client, 'TradeInfo');
   if (ctx.key === 'merchantTrade' && !tradingHours(config, currentTime)) {
@@ -783,8 +838,22 @@ export async function merchantActivity(client, config, ctx) {
   if (info.period !== event.period || !info.player || !info.cargo)
     return waiting(ctx, '海商王期数或商船状态未确认');
   const scope = 'merchant:' + event.startTime + ':' + event.period;
+  const freeMode = () => preferences?.enabled && preferences.mode==='eventFree' && allowed();
+  const observeFree = async state => {
+    try { await observeMerchantFreePointers(client,config,event,state,ctx.ledger,ctx.player,freeMode); }
+    catch { /* 证据未读全时使用上次已确认余额或自然航行。 */ }
+  };
+  if (freeMode()) {
+    const snapshot=merchantFreePointerSnapshot(ctx.ledger,event);
+    if (ctx.key==='merchantRewards' || snapshot?.day!==dayOf(clock(client)) ||
+      snapshot?.guild!==guild || snapshot?.role!==role[1] || snapshot?.world!==role[0]) await observeFree(info);
+  }
   if (ctx.key === 'merchantRewards') {
     await merchantRewards(client, config, ctx, event, info, allowed, getState);
+    if (freeMode()) {
+      const after=await getState().catch(()=>null);
+      if (after) await observeFree(after);
+    }
     return;
   }
   const stateNow = fingerprint(info);
@@ -793,7 +862,7 @@ export async function merchantActivity(client, config, ctx) {
     const record = recordMerchantTrade(ctx.ledger, { ...outcome, event, time });
     if (outcome.status === 'confirmed' && allowed() && inPort(outcome.after?.cargo,time) &&
       ['TradeBuyRequest','TradeSellRequest','TradeCargoUpgradeRequest'].includes(outcome.expected?.request)) {
-      monitor?.afterConfirmedTrade(time);
+      monitor?.afterConfirmedTrade(time,outcome.attemptedAt*1000>=roundStarted+(client.serverClockOffsetMs||0)-999 ? Date.now()-roundStarted : 0);
     }
     return record;
   };
@@ -824,7 +893,7 @@ export async function merchantActivity(client, config, ctx) {
   let initialRevision = monitorRevision();
   const currentVisited = () => visitedPorts(ctx.ledger?.keyRecords({ details:{ scope } }) ?? {}, scope, currentEpoch);
   const ask = (name, body) => read(client, name, body);
-  const actionSeconds = merchantActionSeconds(settings, Math.floor(ctx.everyMs / 1000));
+  const actionSeconds = tradingCadence(settings,client,ctx.everyMs);
   const pointerQuotes = preferences?.enabled && preferences.allowSpeed && (optimized(preferences)
     || ['race','full','finalCargo'].includes(preferences.mode) || preferences.guardLastPointer ||
     preferences.eveningVoyage || preferences.closeAndOvernight || positive(preferences.speedUpIntelPorts));
@@ -866,24 +935,16 @@ export async function merchantActivity(client, config, ctx) {
     }
   }
   const planContext = {settings:preferences,actionSeconds,hasGuild,markets,ledger:ctx.ledger,actor:ctx.player,
-    eveningAllowed:!targetReached && !firstWait};
+    upgradeBeforeSale:upgradeBeforeSale(settings),eveningAllowed:!targetReached && !firstWait};
   const plan = await selectMerchantVoyage(client,config,event,info,current?.market,current?.radar,currentTime,currentVisited(),planContext);
   if (monitorRevision() === initialRevision) {
     monitor?.observe({ config, event, state: info, time: currentTime, market: current?.market, radar: current?.radar, plan, settings, actor:ctx.player });
   }
   if (firstWait && !targetReached) return waiting(ctx, firstWait);
-  const evaluate = (kind, state) => {
-    const time = clock(client);
-    return evaluateMerchantUpgrade(config, event, state, current?.market, current?.radar, time, {
-      settings: { ...merchantSettings(preferences), upgradeMaxLevel: preferences.targetLevel },
-      markets, actionSeconds,
-    });
-  };
-  const closingTiming = (preferences?.eveningVoyage || preferences?.closeAndOvernight) && plan.kind === 'sell' ? merchantTiming(config,event,currentTime) : null;
-  const closingSale = closingTiming && closingTiming.tradeEndTime - currentTime < closingTiming.travelSeconds;
+  const closingSale = plan.kind === 'sell' && prioritizeClosingSale(plan,preferences,merchantTiming(config,event,currentTime),currentTime);
   if (await merchantExtras(client, config, ctx, event, info, scope, preferences, allowed, getState,
-    !targetReached && hasGuild && !closingSale, { evaluate: optimized(preferences) ? evaluate : null, onOutcome,
-      pointerContext:{radar:current?.radar,markets,trades,actionSeconds,metrics},
+    !targetReached && hasGuild && !closingSale, { onOutcome,
+      pointerContext:{market:current?.market,radar:current?.radar,markets,trades,actionSeconds,metrics},
       onPointerWait: pointerPlan => monitor?.observe({ config, event, state:info, time:clock(client),
         radar:current?.radar, plan:pointerPlan, settings, actor:ctx.player }),
       evidenceCurrent: () => epoch() === currentEpoch && monitorRevision() === initialRevision })) return;
@@ -911,7 +972,7 @@ export async function merchantActivity(client, config, ctx) {
     allowed: () => allowed() && tradingHours(config, clock(client)) && epoch() === currentEpoch
       && monitorRevision() === initialRevision
       && (!positive(plan.latestActionAt) || clock(client) <= plan.latestActionAt)
-      && (!verified.closing || clock(client) <= verified.latestActionAt),
+      && (!positive(verified.latestActionAt) || clock(client) <= verified.latestActionAt),
     onOutcome,
     now: () => Date.now() + (client.serverClockOffsetMs || 0),
     inspect: async () => {

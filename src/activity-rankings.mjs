@@ -2,6 +2,7 @@
 import {rewardData} from './missing-rewards.mjs';
 import {exactAutomationId,automationWireId} from './automation-policy.mjs';
 import { militaryScoreTiers } from './seasonal-activities.mjs';
+import { merchantActivityWindow } from './activity-directory.mjs';
 const now=client=>Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000);
 export function openRankWindows(client){
  const windows=client.openRankActivity?.activityTime;
@@ -15,11 +16,14 @@ const definitions=[
  {key:'week-cross',label:'军备竞赛',module:'周活动',kind:'cross',scoreLabel:'积分'},
  {key:'world-boss',label:'世界Boss个人榜',module:'世界',kind:'boss',scoreLabel:'伤害'},
  {key:'league',label:'积分赛',module:'跨服积分赛',kind:'league',scoreLabel:'积分'},
+ {key:'merchant',label:'海商王个人利润榜',module:'海商王',kind:'merchant',scoreLabel:'累计利润'},
 ];
 export function activityRankCatalog(client,config,player){
  const unlocked=module=>{const level=config?.tables?.ModuleOpenCfg?.data?.find(r=>r.moduleId===module)?.playerLevel;return Number.isSafeInteger(level)&&player?.level>=level;};
  const active=new Set(openRankWindows(client).map(row=>row.type));
- const result=definitions.filter(d=>unlocked(d.module)&&(d.kind!=='open'||active.has(d.type))).map(d=>({...d}));
+ const merchant=merchantActivityWindow(client,now(client),unlocked('海商王'));
+ const result=definitions.filter(d=>unlocked(d.module)&&(d.kind!=='open'||active.has(d.type)) &&
+  (d.kind!=='merchant'||merchant.status==='进行中'&&merchant.event?.period)).map(d=>({...d}));
  for(const event of client.festivals??[]){
   const id=exactAutomationId(event.activityId);if(!id||!(event.startTime<=now(client)&&now(client)<event.endTime))continue;
   for(const [subType,type,label]of [[27,6,'走江踏浪榜'],[28,7,'龙王罗盘榜']]){
@@ -43,6 +47,16 @@ export async function readActivityRanking(client,config,player,key,page=1){
   const board=state.leaderBoard;
   if(!board)throw Error('服务器未返回排行榜');list=board.item;mine=board.myItem;scoreKey='value';output.endTime=state.endTime;
   if(board.totalPage>1)output.reason='仅展示当前返回的前 '+(board.item?.length??0)+' 名及本人名次；后续分页暂不可用。';
+ }else if(tab.kind==='merchant'){
+  if(page!==1)throw Error('海商王个人利润榜暂只支持首屏及本人名次');
+  const {event}=merchantActivityWindow(client,now(client),true), epoch=client.connectionEpoch;
+  const state=await ask('TradeRank',{page:1});
+  const current=merchantActivityWindow(client,now(client),true);
+  if(client.connectionEpoch!==epoch||current.status!=='进行中'||event.period!==current.event?.period||event.startTime!==current.event?.startTime)
+   throw Error('海商王期次或连接已变化，请刷新后重试');
+  list=state.item;mine=state.myItem;scoreKey='score';
+  output.checkedAt=now(client);
+  if(state.totalPage>1)output.reason='仅展示榜单首屏及本人名次';
  }else if(tab.kind==='boss'){
   const info=(await ask('WorldBossInfo')).info;if(!info?.bossId)return {...output,reason:'当前没有开放的世界Boss'};
   if(page!==1)throw Error('世界Boss榜单没有分页');
@@ -82,7 +96,12 @@ export async function readActivityRanking(client,config,player,key,page=1){
  }
  if(!Array.isArray(list))throw Error('排行榜列表未完整返回');
  const own=exactAutomationId(player.playerId),row=item=>({rank:Number.isSafeInteger(item.rank)?item.rank:null,name:item.nickname||'未返回名称',playerId:exactAutomationId(item.playerId),score:Number.isSafeInteger(item[scoreKey])?item[scoreKey]:null,power:Number.isSafeInteger(item.power)?item.power:null,own:!!own&&exactAutomationId(item.playerId)===own});
- output.rows=list.map(row);output.mine=mine?row(mine):output.rows.find(r=>r.own)??null;
+ output.rows=list.filter(Boolean).map(row);
+ if(tab.kind==='merchant'){
+  output.rows.sort((a,b)=>(a.rank>0?a.rank:Infinity)-(b.rank>0?b.rank:Infinity));
+  const ownRows=output.rows.filter(r=>r.own), returnedMine=mine&&row(mine);
+  output.mine=returnedMine?.own?returnedMine:ownRows.length===1?ownRows[0]:null;
+ }else output.mine=mine?row(mine):output.rows.find(r=>r.own)??null;
  if(!output.rows.length)output.reason='当前榜单暂无玩家记录';
  return output;
 }

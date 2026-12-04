@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';import fs from 'node:fs';import os from 
 import {loadProtocol} from '../src/proto.mjs';import {defaultSettings,createUsageLedger,validateSettings} from '../src/automation-settings.mjs';
 import {serviceWorldExtra,readChipMine,readLimitedBoss} from '../src/world-extras.mjs';import {pendingPetrol} from '../src/dispatch-preview.mjs';import {fleetRecordReason} from '../src/fleet-availability.mjs';import {settleFleetSnapshot} from '../src/fleet-settlement.mjs';
 import {capMinePreview} from '../src/chip-mine-combat.mjs';
+import {forecastChipMine} from '../src/chip-mine-forecast.mjs';
 import {runLoop,formatLoopStep} from '../src/loop.mjs';
 import {rewardSchedule} from '../src/reward-schedule.mjs';
+import {prepareUsageLedgerSQLite,activateUsageLedgerSQLite} from '../src/usage-ledger-migration.mjs';
+import {closeSQLiteUsageStorage} from '../src/usage-ledger-sqlite.mjs';
 const protocol=loadProtocol(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-world-extras-'));let total=0;const test=async(name,fn)=>{await fn();console.log('通过：'+name);total++;};
-function setup(group='chipMine'){
+function setup(group='chipMine',sqlite=false){
  const settings=defaultSettings();Object.assign(settings[group],{enabled:true,fleetIds:['1远征船','2远征船'],dailyPetrolLimit:2000,dailyDispatchLimit:2});settings.chipMine.gridIds=['77'];
  const time=Math.floor(Date.now()/1000),player={playerId:'9007199254740993',worldId:group==='chipMine'?'2003001001':'2002001001',worldOpenTime:time-86400,guildId:'2002001001',scenarioId:1,level:50},table=data=>({data}),config={tables:{ModuleOpenCfg:table([{moduleId:'世界',playerLevel:18},{moduleId:'尾刀BOSS',playerLevel:18}]),GameplayOpenCfg:table([{gameplay:'芯片',openDays:[0,0,1,1]}]),WorldParamCfg:table([{paramName:'采集硅矿消耗汽油',paramValue:500},{paramName:'尾刀BOSS消耗汽油',paramValue:500},{paramName:'行军加速消耗',paramValue:30}]),'1_CityCfg':table([{id:1,guildIndex:1},{id:2,guildIndex:1},{id:3,guildIndex:2}]),'1_AttackCityConsumeCfg':table([{dist:0,cost:0.01}]),LimitedBossChallengeRewardCfg:table([{season:1,challengeTimes:1},{season:1,challengeTimes:3},{season:1,challengeTimes:5}])}};
  const fleets=[1,2].map(n=>({buildingId:n+'远征船',state:1,curGridIdx:0,targetGridIdx:0,treasureLootUid:0,durability:100,maxDura:100})),positions=[],reward={myRewardTimes:0,maxRewardTimes:3,rewardResetTime:time+3*86400},boss={bossId:1,gridIdx:88,todayStartTs:time-60,todayEndTs:time+3600,leftHp:'900719925474099300',maxHp:'9007199254740993000'},bossReward={myTroopsNum:0,myGotRewardLevel:0};
@@ -29,7 +32,9 @@ function setup(group='chipMine'){
   const moveStartTs=Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000);
   Object.assign(f,{startCityId:1,startGridIdx:11,moveStartTs,moveEndTs:moveStartTs+600});
  }}}};
- const ledger=createUsageLedger('qa',{file:path.join(dir,Math.random()+'.json')});return{settings,player,config,client,ledger,fleets,positions,reward,boss,bossReward,writes,reports,time,mode:v=>mode=v,hook:v=>hook=v,fuel:v=>fuel=v,run:()=>serviceWorldExtra(client,config,player,{group,mapLoader:async()=>map,getSettings:()=>settings,ledger,enabled:()=>true,report:r=>reports.push(r)}).finally(()=>{if(group==='chipMine')client.serverClockOffsetMs=(client.serverClockOffsetMs??0)+601000;})};
+ const file=path.join(dir,Math.random()+'.json');
+ if(sqlite){fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));prepareUsageLedgerSQLite(file);activateUsageLedgerSQLite(file);}
+ const ledger=createUsageLedger('qa',{file});return{settings,player,config,client,ledger,file,fleets,positions,reward,boss,bossReward,writes,reports,time,mode:v=>mode=v,hook:v=>hook=v,fuel:v=>fuel=v,run:()=>serviceWorldExtra(client,config,player,{group,mapLoader:async()=>map,getSettings:()=>settings,ledger,enabled:()=>true,report:r=>reports.push(r)}).finally(()=>{if(group==='chipMine')client.serverClockOffsetMs=(client.serverClockOffsetMs??0)+601000;})};
 }
 function zeroBasedMine() {
  const f = setup();
@@ -55,9 +60,43 @@ await test('硅矿预览按现有顺序累计草稿次数和汽油，已经满�
   assert(preview.notes.some(note=>note.includes('矿区 79 已满')));
   if(reason)assert(preview.notes.some(note=>note.includes(reason)));
   assert.equal(preview.actions.flatMap(action=>action.costs).reduce((sum,cost)=>sum+cost.num,0),reason?500:1000);
+  const forecast=forecastChipMine(preview,f.config,p,f.time);
+  assert.equal(forecast.plannedDispatches,reason?1:2);
+  assert.equal(forecast.petrol,reason?500:1000);
+  assert.equal(forecast.times,0,'未知行军时间不能折成可确认的产奖');
+  assert(forecast.rows.every(row=>row.reason==='行军时间待确认' && row.latestArrivalAt<f.reward.rewardResetTime));
  }
  assert.equal(f.writes.length,0);
  assert.deepEqual(f.ledger.keyRecords(),{});
+});
+await test('硅矿预测按回读和全账号次数截断，活动截止秒及撤回后不重复计奖',async()=>{
+ const f=setup(), p=f.settings.chipMine, now=f.time, request=f.client.request;
+ f.config.tables.ChipMineCfg={data:[
+  {qualityIndex:4,name:'中等硅矿',reward:[['白芯片宝箱',5],['绿芯片宝箱',1],['蓝芯片宝箱',1]],probability:[10000,5400,2200]},
+  {qualityIndex:5,name:'高等硅矿',reward:[['白芯片宝箱',5],['绿芯片宝箱',1],['蓝芯片宝箱',1],['紫芯片宝箱',1]],probability:[10000,6000,2700,300]},
+ ]};
+ f.reward.myRewardTimes=1;f.reward.rewardResetTime=now+1800;
+ Object.assign(f.fleets[0],{state:5,curGridIdx:77,chipWar:{rewardTs:now+600}});
+ f.positions.push({index:0,player:{fleetId:'1远征船',rewardTimes:0}});
+ Object.assign(f.fleets[1],{state:2,targetGridIdx:80,moveStartTs:now-120,moveEndTs:now+300});
+ f.client.request=async(name,body)=>{
+  const reply=await request(name,body);
+  if(name==='ChipMineListRequest')reply.chipMines.push({gridId:80,color:5,occupiedNum:0,positionNum:4});
+  return reply;
+ };
+ const forecast=async end=>forecastChipMine(await readChipMine(f.client,f.config,f.player,f.settings,f.ledger),f.config,p,now,end);
+ const full=await forecast();
+ assert.deepEqual([full.remaining,full.times,full.points,full.finishAt,full.petrol],[2,2,32.7,now+1200,0]);
+ assert.deepEqual(full.rows.map(row=>[row.status,row.firstAt,row.times]),[['在矿',now+600,1],['在途',now+1200,1]]);
+ const early=await forecast(now+1200);
+ assert.deepEqual([early.times,early.points,early.finishAt],[1,14.8,null]);
+ assert.equal(early.rows[1].reason,'截止前来不及产奖');
+ f.reward.myRewardTimes=0;p.recall=true;p.fleetReturnModes={'1远征船':'afterReward','2远征船':'never'};
+ assert.deepEqual((await forecast()).rows.map(row=>row.times),[1,1]);
+ f.positions[0].player.rewardTimes=1;
+ const recalling=await forecast();
+ assert.deepEqual([recalling.rows[0].status,recalling.rows[0].times,recalling.times,recalling.points],['拟撤回',0,1,17.9]);
+ assert.equal(f.writes.length,0);
 });
 await test('硅矿预览将返航预留转入已排额度，普通撤回不占用派遣额度',async()=>{
  const f=setup(), p=f.settings.chipMine;
@@ -176,7 +215,7 @@ await test('蛞蝓尚未进入预部署时段与活动结束不派遣',async()=>
 await test('关闭模块后通用舰队结算仍释放已观察返航占用',async()=>{const f=zeroBasedMine();await f.run();const key=Object.keys(f.ledger.keyRecords())[0];assert.equal(f.ledger.keyRecords()[key].details.observed,true);Object.assign(f.fleets[0],{state:1,targetGridIdx:0,curGridIdx:0});settleFleetSnapshot(f.ledger,{worldId:f.player.worldId,fleets:f.fleets,now:f.time});assert.equal(fleetRecordReason(f.ledger.keyRecords(),'1远征船',f.player.worldId),'');});
 await test('只读预览不写账本、不发送协议写请求',async()=>{const f=setup();const before=f.ledger.keyRecords();await readChipMine(f.client,f.config,f.player,f.settings,f.ledger);await readLimitedBoss(f.client,f.config,f.player,f.settings,f.ledger);assert.deepEqual(f.ledger.keyRecords(),before);assert.equal(f.writes.length,0);});
 await test('新增开关默认关闭，非法矿区和未选择舰队拒绝保存',async()=>{const s=defaultSettings();assert.equal(s.chipMine.enabled,false);assert.equal(s.limitedBoss.enabled,false);validateSettings(s);s.chipMine.enabled=true;assert.throws(()=>validateSettings(s));s.chipMine.fleetIds=['1远征船'];s.chipMine.gridIds=['昵称'];assert.throws(()=>validateSettings(s));});
-function readySpeed(){const f=setup('limitedBoss');Object.assign(f.settings.limitedBoss,{tailSpeed:true,lastHpPercent:10,speedDailyLimit:2,dailyDiamondBudget:60});f.settings.resources.allowDiamonds=true;f.settings.resources.diamondDailyLimit=100;Object.assign(f.fleets[0],{state:2,targetGridIdx:f.boss.gridIdx,moveEndTs:f.time+600});const key='limited-boss:'+f.player.worldId+':test';const t=f.ledger.reserve({limitedBossPetrol:500},{},{},{uniqueKey:key,details:{kind:'limitedBoss',world:f.player.worldId,player:f.player.playerId,buildingId:'1远征船',grid:f.boss.gridIdx,active:true,observed:true}});f.ledger.confirm(t);return f;}
+function readySpeed(sqlite=false){const f=setup('limitedBoss',sqlite);Object.assign(f.settings.limitedBoss,{tailSpeed:true,lastHpPercent:10,speedDailyLimit:2,dailyDiamondBudget:60});f.settings.resources.allowDiamonds=true;f.settings.resources.diamondDailyLimit=100;Object.assign(f.fleets[0],{state:2,targetGridIdx:f.boss.gridIdx,moveEndTs:f.time+600});const key='limited-boss:'+f.player.worldId+':test';const t=f.ledger.reserve({limitedBossPetrol:500},{},{},{uniqueKey:key,details:{kind:'limitedBoss',world:f.player.worldId,player:f.player.playerId,buildingId:'1远征船',grid:f.boss.gridIdx,active:true,observed:true}});f.ledger.confirm(t);return f;}
 await test('尾刀加速只处理本工具已确认派遣，钻石与行军时间双回读',async()=>{const f=readySpeed();await f.run();assert.equal(f.writes[0].name,'SpeedUpFleetRequest');assert.equal(f.ledger.snapshot().counters.diamonds,30);assert.equal(f.ledger.snapshot().counters.limitedBossSpeed,1);await f.run();await f.run();assert.equal(f.writes.filter(w=>w.name==='SpeedUpFleetRequest').length,2);});
 await test('入侵首领往返独立保留秒数，回程核对原路且可在本场结束后结算',async()=>{
  const f=setup('limitedBoss'), p=f.settings.limitedBoss, fleet=f.fleets[0];
@@ -230,7 +269,18 @@ await test('预部署窗口从硅矿只召回已获奖励的所选本人舰队',
 await test('蛞蝓反复模式每场及每舰上限独立，返航后方可再次派遣',async()=>{const f=setup('limitedBoss');Object.assign(f.settings.limitedBoss,{mode:'repeat',perSceneLimit:2,perFleetSceneLimit:1,dailyDispatchLimit:10,dailyPetrolLimit:5000,claimRewards:false});await f.run();await f.run();assert.equal(f.writes.length,2);for(const fleet of f.fleets)Object.assign(fleet,{state:1,curGridIdx:0,targetGridIdx:0});await f.run();await f.run();assert.equal(f.writes.length,2);const g=setup('limitedBoss');g.settings.limitedBoss.mode='repeat';g.settings.limitedBoss.claimRewards=false;await g.run();assert.equal(g.writes.length,0);});
 await test('预部署只选实时本盟最近城并核算行军，不提前攻打BOSS',async()=>{const f=setup('limitedBoss');f.boss.todayStartTs=f.time+120;Object.assign(f.settings.limitedBoss,{predeploy:true,claimRewards:false});await f.run();assert.equal(f.writes[0].name,'MoveFleetsToCityRequest');assert.equal(f.writes[0].body.cityId,2);assert.equal(f.ledger.snapshot().counters.limitedBossPetrol,76);const key=Object.keys(f.ledger.keyRecords()).find(k=>k.startsWith('limited-stage:'));assert.equal(f.ledger.keyRecords()[key].details.active,true);Object.assign(f.fleets[0],{state:1,cityId:2,curGridIdx:0,targetGridIdx:0,targetCityId:0});settleFleetSnapshot(f.ledger,{worldId:f.player.worldId,fleets:f.fleets});assert.equal(f.ledger.keyRecords()[key].details.active,false);const g=setup('limitedBoss');g.boss.todayStartTs=g.time+120;await g.run();assert.equal(g.writes.length,0);});
 await test('预部署读取门跨过开战时刻取消移动，未发送才释放预算',async()=>{const f=setup('limitedBoss');f.boss.todayStartTs=f.time+120;f.settings.limitedBoss.predeploy=true;f.hook(()=>{f.client.serverClockOffsetMs=180000;});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.limitedBossPetrol,0);});
-await test('已实际加速但回包丢失，后续核对目标时刻与扣钻后才核销',async()=>{const f=readySpeed();f.mode('lostSpeed');await f.run();assert.equal(f.ledger.pendingCounters().diamonds,30);f.mode('');await f.run();assert.equal(f.writes.length,1);assert.equal(f.ledger.pendingCounters().diamonds??0,0);});
+await test('已实际加速但回包丢失，后续核对目标时刻和钻石实扣再写入 SQLite',async()=>{
+ const f=readySpeed(true);
+ try{
+  f.mode('lostSpeed');await f.run();assert.equal(f.ledger.pendingCounters().diamonds,30);
+  f.mode('');await f.run();assert.equal(f.writes.length,1);assert.equal(f.ledger.pendingCounters().diamonds??0,0);
+  const [event]=f.ledger.consumptionEvents({scope:'diamond'}).filter(row=>row.phase==='confirmed');
+  assert.match(event.business.label,/入侵首领.*去程加速/);
+  assert.equal(event.playerId,f.player.playerId);
+  assert.deepEqual(event.business.actualCost,{id:'RUBY',count:30});
+  assert.equal(event.business.balanceAfter,970);
+ }finally{closeSQLiteUsageStorage(f.file);}
+});
 await test('硅矿快捷派遣只按预览的空位和队伍，自动开关保持关闭', async () => {
   const f = zeroBasedMine(), target = { action:'dispatch', grid:77, index:1, displayIndex:1 };
   Object.assign(f.settings.chipMine, { enabled:false, fleetIds:[] });

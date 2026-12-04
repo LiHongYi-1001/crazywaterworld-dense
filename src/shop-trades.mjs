@@ -473,13 +473,22 @@ export async function executeShopTrade(client, config, player, input, { getSetti
       await client.sendWatch(request,shop==='ad'?{id}:{type:view.shop.type,id,num:quantity},{window:600,beforeSend});
     }
     if (!current()) throw Error('连接或账号已变化，等待交易结果核对');
-    let after;
-    if (!(operation === 'buy' && shop === 'discount' && receiptMatches(reply,trade))) {
+    let after, settled;
+    if (operation === 'buy' && shop === 'discount' && receiptMatches(reply,trade)) {
+      if (diamonds && changes.RUBY === -diamonds) {
+        const wallet = await read(client,'AllResource').catch(()=>null);
+        const rows = wallet?.list?.filter(row=>row.res===4);
+        if (!current()) throw Error('连接或账号已变化，等待交易结果核对');
+        if (rows?.length === 1 && whole(rows[0].amount) && balances.RUBY-rows[0].amount === diamonds)
+          settled = { ...details, observedDiamondDebit:diamonds };
+      }
+    } else {
       after = await readShopCatalog(client,config,player,shop);
       if (!current() || !observed(details,after)) throw Error('服务器商品、奖励或扣款尚未同时确认');
     }
-    if (!ledger.resolveKey(quotaKey,true,undefined,{expectedPendingId:ticket.id,releaseCompleted:true,
-      observation:after ? 'shop-state' : 'shop-receipt'})) throw Error('交易凭据已变化，等待重新核对');
+    if (!ledger.resolveKey(quotaKey,true,settled,{expectedPendingId:ticket.id,releaseCompleted:true,
+      observation:after ? 'shop-state' : settled ? 'shop-receipt-balance' : 'shop-receipt'}))
+      throw Error('交易凭据已变化，等待重新核对');
     return sweeping ? { status:'confirmed',label,view:after } : { status:'confirmed',label };
   } catch (error) {
     if (!ticket) throw error;

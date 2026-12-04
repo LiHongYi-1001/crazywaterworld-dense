@@ -229,7 +229,11 @@ async function showWorldMapTarget(point,refresh=false){
  if(point.cluster?.length>1){const actions=el('div','bar');for(const fleet of point.cluster)actions.append(smallButton(fleet.name));[...actions.children].forEach((b,i)=>b.onclick=()=>showWorldMapTarget(point.cluster[i]));panel.append(actions);}
  if(point.fleetInfo){const f=point.fleetInfo;const facts=[['状态',f.state],['耐久',mapNumber(f.durability)+'/'+mapNumber(f.maxDura)],['任务',f.task]];if(f.dispatchNote)facts.push(['派遣限制',f.dispatchNote]);mapFacts(panel,facts);if(f.journey)panel.append(journeyNode(f.journey));finish();return;}
  if(point.layer==='traffic'){panel.append(journeyNode(point.motion),el('p','dim',point.motion?'箭头位置按行军时间推算。':'时间未同步，仅显示已知起点。'));finish();return;}
- panel.append(el('p','',point.detail));
+ if(point.layer==='radar'){
+  const brief=el('div','world-radar-brief');brief.dataset.radarBrief='';
+  mapRadarFacts(brief,point.radarInfo);
+  panel.append(brief);
+ }else panel.append(el('p','',point.detail));
  if(point.layer==='chipMine'){
   const actions=el('div','bar'),details=smallButton('查看矿位');
   details.onclick=()=>($('chip-mine-grid-'+point.grid)??$('chip-overview-body')).scrollIntoView({block:'start'});
@@ -243,17 +247,33 @@ async function showWorldMapTarget(point,refresh=false){
  if(await appendWorldMapTarget(point,panel,active))finish();
  }finally{if(worldMapDetailRequest===request)worldMapDetailRequest=null;}
 }
+function mapRadarFacts(brief,info){
+ clear(brief);
+ const rewards=info?.rewards;
+ mapFacts(brief,[['状态',info?.status ?? '状态未同步'],
+  [info?.rewardsFromConfig ? '配置奖励' : '奖励',
+   rewards ? rewards.map(row=>row.name+' ×'+fmt(row.count)).join('、') || '暂无奖励' : '奖励未同步']]);
+}
+
 async function appendWorldMapTarget(point,panel,active){
  const detail=el('div','world-target-detail','正在读取目标详情…');panel.append(detail);
  if(!point.cityInfo)panel.append(el('p','dim','地图只读，不会派遣舰队。'));
  try{
   const info=await call('/api/world/target?layer='+encodeURIComponent(point.layer)+'&key='+encodeURIComponent(point.key));if(!active())return false;clear(detail);
   if(point.cityInfo)paintWorldCityCommands(panel,point,info.cityActions);
+  if(point.layer==='radar' && info.radarInfo){
+   const title=panel.firstElementChild,brief=panel.querySelector('[data-radar-brief]');
+   if(title)title.textContent=info.radarInfo.name;
+   if(brief)mapRadarFacts(brief,info.radarInfo);
+  }
   if(info.participants)paintMapParticipants(detail,info.participants,point);
   if(info.fuel!==null&&info.fuel!==undefined)detail.append(el('p','','汽油库存 '+fmt(info.fuel)+(info.cost!==null&&info.cost!==undefined?' · 单队费用 '+fmt(info.cost):'')));
   for(const note of info.notes??[])if(note)detail.append(el('p','',note));
   if(info.fleets?.length)detail.append(table(['舰队','当前条件'],info.fleets.map(f=>[f.name||f.buildingId,f.reason||'基础条件符合，仍需核对目标与预算'])));
-  for(const action of info.actions??[])detail.append(el('p','',action.label+' · '+(action.costs??[]).map(c=>(c.name||c.id)+' '+c.num).join('、')));
+  for(const action of info.actions??[]){
+   const costs=(action.costs??[]).map(c=>(c.name||c.id)+' '+c.num).join('、');
+   detail.append(el('p','',[action.label,costs].filter(Boolean).join(' · ')));
+  }
   return true;
  }catch(error){
   if(!active())return false;

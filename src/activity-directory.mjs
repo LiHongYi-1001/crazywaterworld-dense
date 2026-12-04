@@ -120,12 +120,12 @@ function weeklyChildren(calendar, items, now) {
 
 function limitedChildren(client, now, complete, rankUnlocked, items) {
   const rankWindows = Array.isArray(client.openRankActivity?.activityTime) ? client.openRankActivity.activityTime : null;
-  const children = [[3, '剿匪榜'], [4, '杀敌榜']].flatMap(([type, name]) => {
+  const ranks = [[1, '订单榜', 'orders'], [2, '闯关榜', 'stages'], [3, '剿匪榜', 'pirate'], [4, '杀敌榜', 'war']].flatMap(([type, name, rankKey]) => {
     const id = 'open:' + type;
     if (rankUnlocked === false) return [{ id, name, status: '未开放' }];
     const matches = rankWindows?.filter(row => row.type === type);
     return matches?.length && rankUnlocked === true
-      ? matches.map(row => ({ id, name, status: windowStatus(row.startTime, row.endTime, now),
+      ? matches.map(row => ({ id, name, rankKey, status: windowStatus(row.startTime, row.endTime, now),
         periods:activityPeriods(row.startTime, row.endTime, row.rwdEndTime),
         ...activityDetails(items.find(item => item.id === id && item.startTime === row.startTime && item.status === '进行中')) }))
       : [{ id, name, status: rankUnlocked === true && complete && Array.isArray(rankWindows) ? '未开放' : '待同步' }];
@@ -138,10 +138,11 @@ function limitedChildren(client, now, complete, rankUnlocked, items) {
     status = windowStatus(newbie.startTime, end, now);
     periods = activityPeriods(newbie.startTime, end, newbie.rwdEndTime);
   } else if (client.newbiePushDay === dayOf(now) && (!newbie || newbie.startTime === 0)) status = '未开放';
-  children.push({ id: 'newbie', name: '新手七日登录', status, periods,
-    ...activityDetails(items.find(row => row.id === 'newbie' && row.status === '进行中')) });
+  const login = { id: 'newbie', name: '新手七日登录', status, periods,
+    ...activityDetails(items.find(row => row.id === 'newbie' && row.status === '进行中')) };
   // 走江踏浪已有独立入口，不参与“其他限时活动”的分组统计。
-  return summarizeChildren(children);
+  return { daily:summarizeChildren([...ranks.filter(row => ['open:3','open:4'].includes(row.id)), login]),
+    rank:{ ...summarizeChildren(ranks), claimable:ranks.some(row => row.status === '进行中' && row.claimable) } };
 }
 
 export function merchantActivityWindow(client, now, unlocked) {
@@ -250,6 +251,7 @@ export function buildActivityDirectory(client, { now, calendar, items = [], ultr
   const military = items.find(row => row.id === 'cross');
   const militaryStatus = militaryUnlocked === false ? '未开放'
     : ['进行中', '分组中', '已结束'].includes(military?.status) ? military.status : '待同步';
+  const limited = limitedChildren(client, now, complete, rankUnlocked, items);
   return {
     ...linkageDirectory(client, now, snowballEnded, items),
     'guild-ship': guildShipDirectory(client, now, guildShipUnlocked),
@@ -271,6 +273,7 @@ export function buildActivityDirectory(client, { now, calendar, items = [], ultr
       ...(bossName ? { name: bossName } : {}), ...(bossStatus === '进行中' && scene !== '待同步' ? { sceneStart: boss.todayStartTs, sceneEnd: boss.todayEndTs } : {}),
       ...(timestamp(bossOpen?.rewardInfo?.myTroopsNum) ? {progress:'本期参与 ' + bossOpen.rewardInfo.myTroopsNum + ' 次'} : {}) },
     'daily-weekly': summarizeChildren(weeklyChildren(calendar, items, now)),
-    'daily-events': limitedChildren(client, now, complete, rankUnlocked, items),
+    'daily-events': limited.daily,
+    'open-rank': limited.rank,
   };
 }

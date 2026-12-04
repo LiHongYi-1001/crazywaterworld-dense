@@ -4,7 +4,8 @@ import { decrypt, inspectArchive } from '../tools/wxapkg.mjs';
 import { wechatResourceUsers } from './wechat-resource-paths.mjs';
 
 export const PROTO_BUNDLE = path.resolve(import.meta.dirname, '../work/extracted/_src_chunks_/src/chunks/game.js');
-const DROP_IN_BUNDLES = ['../_src_chunks_.wxapkg', '../protocol/_src_chunks_.wxapkg'];
+export const DROP_IN_BUNDLES = ['../_src_chunks_.wxapkg', '../protocol/_src_chunks_.wxapkg']
+  .map(file => path.resolve(import.meta.dirname, file));
 const APPID = 'wx2ea52a972ea18e5e';
 
 function directories(root) {
@@ -74,8 +75,7 @@ export function readProtocolSource(bundlePath, reportSource, knownIdentity = nul
     }
   } catch (error) { cacheError = error; }
   let dropInError;
-  for (const relative of DROP_IN_BUNDLES) {
-    const file = path.resolve(import.meta.dirname, relative);
+  for (const file of DROP_IN_BUNDLES) {
     if (!fs.existsSync(file)) continue;
     try { return read(file, '手动放置的协议包'); }
     catch (error) { dropInError ??= error; }

@@ -17,6 +17,7 @@ import { getConfig } from '../src/config.mjs';
 import { wechatResourceUsers } from '../src/wechat-resource-paths.mjs';
 import { withFileLock } from '../src/json-store.mjs';
 import { decrypt, inspectArchive } from './wxapkg.mjs';
+import { resourceToken } from '../src/resource-store.mjs';
 
 export const APPID = 'wx2ea52a972ea18e5e';
 export const SERVER = 'https://dhyaoj-cdn.khlgamen.com/HotUpdateRes/wx/';
@@ -173,11 +174,12 @@ function resourceFile(name, url, ext) {
   return name + '.' + version + '.' + ext;
 }
 
-export async function syncArt({ fetchMissing = false, signal, cacheDir = findCacheDir(), artDir = ART_DIR } = {}) {
+export async function syncArt({ fetchMissing = false, signal, cacheDir = findCacheDir(), artDir = ART_DIR, cdnVersions } = {}) {
   signal?.throwIfAborted();
-  if (!cacheDir) throw new Error('没找到微信小游戏缓存，请在运行控制台的电脑上用电脑版微信打开一次游戏');
-  const byUrl = readCacheList(cacheDir);
-  const { versions, fallback } = bundleVersions(cacheDir);
+  if (!cacheDir && (!fetchMissing || !cdnVersions))
+    throw new Error('没找到微信小游戏缓存，请在运行控制台的电脑上用电脑版微信打开一次游戏');
+  const byUrl = cacheDir ? readCacheList(cacheDir) : new Map();
+  const { versions, fallback } = cacheDir ? bundleVersions(cacheDir) : { versions:cdnVersions, fallback:false };
   const indexPath = path.join(artDir, 'index.json');
   let itemNames;
   try { itemNames = new Set(getConfig().tables.ItemCfg.data.flatMap(r => r.pic ? [r.pic, r.pic + '_hw', r.pic + '_s_hw'] : [])); } catch {}
@@ -200,14 +202,14 @@ export async function syncArt({ fetchMissing = false, signal, cacheDir = findCac
     fs.mkdirSync(dir, { recursive: true });
     const version = versions[bundle];
     let cfg;
-    if (version) {
+    if (resourceToken(version)) {
       const name = 'config.' + version + '.json';
       const full = path.join(dir, name);
       if (await materialize(SERVER + 'remote/' + bundle + '/' + name, full, byUrl, fetchMissing, signal) > 0) cfg = parseBundleConfig(full);
     }
     if (!cfg) {
       incomplete.add(bundle);
-      cfg = readBundleConfig(cacheDir, bundle) ?? readBundleConfig(artDir, bundle);
+      cfg = (cacheDir ? readBundleConfig(cacheDir, bundle) : null) ?? readBundleConfig(artDir, bundle);
     }
     if (!cfg) {
       incomplete.add(bundle);

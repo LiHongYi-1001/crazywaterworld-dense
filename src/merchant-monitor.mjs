@@ -1,6 +1,7 @@
 // 海商王推送仅使快照失效并唤醒现有串行调度，不在监听器中发送任何协议。
 import { merchantTiming } from './merchant-planner.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
+import { isMerchantPresetMode } from './merchant-presets.mjs';
 
 const watchers = new WeakMap();
 const valid = value => Number.isSafeInteger(value) && value >= 0;
@@ -14,7 +15,7 @@ export function merchantMonitorSeconds(settings) {
 
 export function merchantUsesMonitor(options) {
   return options?.shareOnArrival === true || options?.enabled === true &&
-    (options.closeAndOvernight || ['optimized','wholeCargo'].includes(options.packing) || options.allowSpeed &&
+    (isMerchantPresetMode(options.mode) || options.closeAndOvernight || ['optimized','wholeCargo'].includes(options.packing) || options.allowSpeed &&
       (['race','full','finalCargo'].includes(options.mode) || options.mode !== 'stable' &&
         (options.guardLastPointer || options.eveningVoyage || positive(options.speedUpIntelPorts))));
 }
@@ -22,6 +23,7 @@ export function merchantUsesMonitor(options) {
 export function watchMerchant(client) {
   if (watchers.has(client)) return watchers.get(client);
   const listeners = new Set();
+  const tradeDurations=[];
   let nextAt = 0, continuationAt = 0, event = null, cityId = null, market = null, ports = new Set(), dirty = false, revision = 0;
   let attached = false;
   let race = null;
@@ -47,13 +49,15 @@ export function watchMerchant(client) {
       if (id === race.actor || before !== after) invalidate('同港航程已变化');
     } else if (name === 'SCTradeCityReport') {
       if (positive(body?.cityId) && (body.cityId === cityId || ports.has(body.cityId))) invalidate('已知港口商情已变化');
+    } else if (name === 'SCUpdateItem' && event && Array.isArray(body?.items) && body.items.some(row=>row?.itemId==='海商王加速')) {
+      invalidate('商会指针库存已变化');
     } else if (name === 'SCAllActivity' && eventKey(body?.trade) !== eventKey(event)) {
       event = body?.trade ? { period: body.trade.period, startTime: body.trade.startTime, endTime: body.trade.endTime } : null;
-      cityId = null; market = null; ports.clear(); race = null; continuationAt = 0;
+      cityId = null; market = null; ports.clear(); race = null; continuationAt = 0; tradeDurations.length=0;
       invalidate('海商王活动期次或时间已变化');
     }
   };
-  const onClose = () => { event = null; cityId = null; market = null; ports.clear(); race = null; continuationAt = 0; invalidate('连接已关闭'); };
+  const onClose = () => { event = null; cityId = null; market = null; ports.clear(); race = null; continuationAt = 0; tradeDurations.length=0; invalidate('连接已关闭'); };
   const attach = () => {
     if (attached) return;
     client.on?.('message', onMessage); client.on?.('close', onClose); attached = true;
@@ -71,6 +75,10 @@ export function watchMerchant(client) {
     },
     get nextCheckAt() { return nextAt; },
     get continuationAt() { return continuationAt; },
+    get cadenceSeconds() {
+      const sorted=[...tradeDurations].sort((a,b)=>a-b);
+      return sorted[Math.ceil(sorted.length*0.9)-1]??0;
+    },
     get revision() { return revision; },
     due(time = nowOf(client)) { return nextAt <= time; },
     defer(until) {
@@ -78,8 +86,12 @@ export function watchMerchant(client) {
       continuationAt = 0;
       dirty = false;
     },
-    afterConfirmedTrade(time) {
+    afterConfirmedTrade(time,elapsedMs) {
       if (!positive(time)) return;
+      if (positive(elapsedMs)) {
+        tradeDurations.push(Math.ceil(elapsedMs/1000));
+        if(tradeDurations.length>32)tradeDurations.shift();
+      }
       continuationAt = time + 1;
       nextAt = nextAt > time ? Math.min(nextAt,continuationAt) : continuationAt;
       notify('成交已回读确认');
@@ -87,7 +99,7 @@ export function watchMerchant(client) {
     invalidate,
     observe(input = {}) {
       const time = valid(input.time) ? input.time : nowOf(client);
-      if (eventKey(event) !== eventKey(input.event)) { market = null; ports.clear(); continuationAt = 0; }
+      if (eventKey(event) !== eventKey(input.event)) { market = null; ports.clear(); continuationAt = 0; tradeDurations.length=0; }
       event = input.event ? { period: input.event.period, startTime: input.event.startTime, endTime: input.event.endTime } : null;
       const cargo = input.state?.cargo;
       const options = input.settings?.merchant ?? input.settings;

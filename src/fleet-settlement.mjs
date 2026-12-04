@@ -136,6 +136,7 @@ export const radarKey = (e) => (e.fixed ? 'fixed-' + e.eventId + '-' + e.createT
 export const radarDispatchKey = (worldId, event) => 'radar-send:' + worldId + ':' + radarKey(event);
 const radarReturnedReason = '情报已退回待处理';
 const radarIdleWaitMs = 3 * 60_000;
+const radarIdleReadGapMs = 8_000;
 const radarIdleReleaseReason = `情报已等待${radarIdleWaitMs / 60_000}分钟，舰队在主城，汽油和材料继续待核对`;
 const radarIdleReleaseReasons = [radarIdleReleaseReason, '情报已等待15分钟，舰队在主城，汽油和材料继续待核对'];
 export function radarDispatchRetryable(event, record) {
@@ -343,7 +344,8 @@ function archiveIdleCityWar(ledger, key, row, fleet, { client, war, fuel, now, r
 // 对已有派遣做结算，不发出游戏动作。先按读回前的记录编号限定范围，防止迟到快照释放新占用。
 export function settleFleetSnapshot(
   ledger,
-  { worldId, playerId, guildId, scenarioId, fleets, events, reports, kills, cargoUids, diamonds, resourceFields, now, readStartedAt, kinds, baseline, warOver = false, releaseMineReturns = false, cityWarRead }
+  { worldId, playerId, guildId, scenarioId, fleets, events, reports, kills, cargoUids, diamonds, resourceFields, now, readStartedAt,
+    readCompletedAt = ledger?.reservationNow?.(), kinds, baseline, warOver = false, releaseMineReturns = false, cityWarRead }
 ) {
   if (!ledger?.keyRecords || !worldId || !Array.isArray(fleets)) return [];
   const records = readFleetSettlementRecords(ledger, worldId, kinds?.filter(kind => !isFleetSpeed(kind)));
@@ -412,6 +414,7 @@ export function settleFleetSnapshot(
         continue;
       if (d.playerId && d.playerId !== playerId || playerId && fleet.owner && exactAutomationId(fleet.owner.playerId) !== playerId)
         continue;
+      if (baseline && ['sentAtMs','idleCheckedAt','active'].some(field => baseline[key].details?.[field] !== d[field])) continue;
       const event = events.find((e) => radarKey(e) === d.eventKey);
       if (!r.confirmed && radarDispatchConfirmed({ fleets }, event, d.buildingId)) {
         const resumed = d.active === false && event.state === 2
@@ -423,12 +426,25 @@ export function settleFleetSnapshot(
         const reason = !event ? '事件已离开列表' : event.state === 4 ? '情报可领奖' : radarReturnedReason;
         ledger.updateKeyDetails(key, { ...d, active: false, releaseReason: reason });
         changes.push({ key, reason });
-      } else if (!r.confirmed && d.active !== false && playerId && home && zeroId(fleet.targetGridIdx) && zeroId(fleet.targetCityId) &&
-        !fleet.repairing && !fleet.autoFight?.isOn && (!event || event.state === 1 && zeroId(event.startTime))) {
-        // 等待时间采用账本预留的时钟。回读开始时尚未到期的快照不能释放舰队。
-        const reservedAt = ledger.reservationTime?.(key);
-        if (!baseline || !integer(readStartedAt) || !integer(reservedAt) || reservedAt <= 0 || readStartedAt - reservedAt < radarIdleWaitMs) continue;
-        if (ledger.updateKeyDetails(key, { ...d, active:false, releaseReason:radarIdleReleaseReason }, { expectedActivePendingId:r.id }) !== false)
+      } else if (!r.confirmed && d.active !== false && playerId && baseline) {
+        // 原生委任只是设置。主城位置及真实行军、维修与事件状态才是空闲证据。
+        const idle = home && zeroId(fleet.targetGridIdx) && zeroId(fleet.targetCityId) && !fleet.repairing &&
+          (zeroId(fleet.moveEndTs) || integer(now) && integer(fleet.moveEndTs) && fleet.moveEndTs <= now) &&
+          (!event || event.state === 1 && zeroId(event.startTime));
+        const guard = { expectedActivePendingId:r.id };
+        if (!idle) {
+          if (d.idleCheckedAt != null) ledger.updateKeyDetails(key, { ...d, idleCheckedAt:null }, guard);
+          continue;
+        }
+        const sentAt = d.sentAtMs ?? ledger.reservationTime?.(key);
+        if (!integer(readStartedAt) || !integer(readCompletedAt) || readCompletedAt < readStartedAt ||
+          !integer(sentAt) || sentAt <= 0 || readStartedAt - sentAt < radarIdleWaitMs) continue;
+        if (!integer(d.idleCheckedAt) || d.idleCheckedAt < sentAt) {
+          ledger.updateKeyDetails(key, { ...d, idleCheckedAt:readCompletedAt }, guard);
+          continue;
+        }
+        if (readStartedAt - d.idleCheckedAt < radarIdleReadGapMs) continue;
+        if (ledger.updateKeyDetails(key, { ...d, active:false, releaseReason:radarIdleReleaseReason }, guard) !== false)
           changes.push({ key, reason:radarIdleReleaseReason });
       }
       continue;

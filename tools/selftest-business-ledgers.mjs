@@ -100,6 +100,9 @@ try {
   }
   assert.equal(history.merchantJournal().length,8);
   assert.deepEqual(history.merchantJournal(undefined,{recent:6}).map(row=>row.event.startTime),[300,400,500,600,700,800]);
+  assert.deepEqual(history.merchantJournal(undefined,{periodKeys:true}).sort(),
+    [100,200,300,400,500,600,700,800].map(start=>start+':200'));
+  assert.deepEqual(ledger.merchantJournal(undefined,{periodKeys:true}),[period]);
   assert.equal(history.merchantJournal('100:200').event.startTime,100);
   assert.deepEqual(fs.readFileSync(configSentinel),Buffer.from('[]\n'));
   const archived = archiveBusinessLedgers(directory,archive);

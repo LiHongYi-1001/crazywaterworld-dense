@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readMapParticipants } from '../src/world-map-participants.mjs';
 import { readWorldOverview } from '../src/world-overview.mjs';
+import { readWorldTarget } from '../src/world-target.mjs';
 import { commentsEighteenFixture } from './fixtures/comments-eighteen.mjs';
 let passed=0;
 const test=async(label,work)=>{await work();passed++;console.log('通过：'+label);};
@@ -38,5 +39,33 @@ await test('地图货轮奖励使用金币、钻石中文名称',async()=>{
  const ledger={keyRecords:()=>({}),snapshot:()=>({counters:{}}),pendingCounters:()=>({})};
  const result=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map});
  const point=result.points.find(p=>p.layer==='treasure');assert.match(point.detail,/金币 ×100/);assert.match(point.detail,/钻石 ×20/);assert(!/GOLD|RUBY/.test(point.detail));
+});
+await test('随机和固定情报各用游戏名称，地图与只读执行预览共用名称',async()=>{
+ const f=await commentsEighteenFixture(),now=Math.floor(Date.now()/1000);
+ const grid=f.responses.TreasureLootListRequest.treasure[0].gridIdx;
+ f.player.level=200;f.player.guildId='2002';
+ Object.assign(f.settings.radar,{enabled:true,fleetIds:['1远征船'],types:['pirate','fixed'],petrolReserve:0});
+ f.responses.UniteWorldsPlanRequest={worldIds:[],matchMaking:false,executeTs:0};
+ f.responses.RadarInfoRequest={radarInfo:{events:[{uid:'1',eventId:10001,createTime:now-10,state:1,gridIdx:grid,
+  pirate:{},reward:{asset:[{id:'GOLD',num:100}]}}],
+  fixedEvent:{eventId:1,createTime:now-10,state:4,gridIdx:grid,reward:{asset:[{id:'RUBY',num:10}]}}}};
+ const fleet=f.responses.MyFleetsRequest.fleets.find(row=>row.buildingId==='1远征船');
+ Object.assign(fleet,{state:1,curGridIdx:0,treasureLootUid:0,durability:100,maxDura:100});
+ const port=f.responses.OnWaterRequest.building.find(row=>row.buildingId==='1远征船');
+ port.fleet.formation.heroPositions=[{heroId:'兰博',pos:{x:1,y:1}}];
+ const ledger={keyRecords:()=>({}),snapshot:()=>({counters:{}}),pendingCounters:()=>({})};
+ const map=await readWorldOverview(f.client,f.config,f.player,f.settings,ledger,{mapLoader:async()=>f.map});
+ const points=map.points.filter(row=>row.layer==='radar');
+ assert.deepEqual(points.map(row=>[row.key,row.name]),[['radar-1','击退海盗'],['radar-fixed-1','路易斯的行踪·1']]);
+ const target=key=>readWorldTarget(f.client,f.protocol,f.config,f.player,f.settings,ledger,{layer:'radar',key});
+ const random=await target('radar-1'), fixed=await target('radar-fixed-1');
+ assert.equal(random.radarInfo.name,points[0].name);
+ assert.equal(random.radarInfo.rewards[0].name,'金币');
+ assert.match(random.actions[0].label,/击退海盗/);
+ assert.equal(fixed.radarInfo.name,points[1].name);
+ assert.equal(fixed.radarInfo.status,'可领奖');
+ assert.equal(fixed.radarInfo.rewardsFromConfig,true);
+ assert(fixed.radarInfo.rewards.some(row=>row.id==='波雅碎片' && row.count===3));
+ assert(!f.reads.some(row=>/Send|Move|Buy|Upgrade|Claim/.test(row.name)));
 });
 console.log('地图点位详情专项 '+passed+'/'+passed+' 通过；仅查询协议');

@@ -220,6 +220,27 @@ try {
       await assert.rejects(f.act(input),/报价已失效/);
     }
   });
+  await test('折扣店购买回执补读钻石，只按对应余额记录实扣', async()=>{
+    for (const readBalance of [true,false]) {
+      const f=fixture(), file=f.ledgerFile;
+      fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));
+      prepareUsageLedgerSQLite(file);activateUsageLedgerSQLite(file);
+      try {
+        const item=(await f.view('discount')).products[0], request=f.client.request;
+        f.client.request=async(name,...args)=>{
+          if(!readBalance&&f.state.discountBuy&&name==='AllResourceRequest')throw Error('模拟余额回读超时');
+          return request(name,...args);
+        };
+        assert.equal((await f.act({shop:'discount',operation:'buy',id:item.id,quantity:1,quote:item.quote})).status,'confirmed');
+        assert.deepEqual(f.state.writes,['DiscountShopBuyRequest']);
+        const [event]=f.ledger.consumptionEvents({scope:'shop'}).filter(row=>row.phase==='confirmed');
+        assert.equal(event.business.balanceBefore,200);
+        assert.match(event.business.label,/折扣.*金币/);
+        assert.deepEqual(event.business.actualCost,readBalance?{id:'RUBY',count:20}:null);
+        assert.equal(event.business.balanceAfter,readBalance?180:undefined);
+      }finally{closeSQLiteUsageStorage(file);}
+    }
+  });
   await test('旧报价、额度和角色校验失败均不购买', async()=>{
     const f=fixture(), item=(await f.view('discount')).products[0];
     f.state.changed=true;

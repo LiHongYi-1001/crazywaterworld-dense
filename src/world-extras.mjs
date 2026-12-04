@@ -302,6 +302,8 @@ function limitedBossSpeedObserved(fleet, action, time) {
   if (!action.returning) return [3,5].includes(fleet.state) && fleet.curGridIdx === action.grid;
   return positive(action.targetCityId) && fleetAtHome(fleet) && fleet.cityId === action.targetCityId && time < action.beforeEnd;
 }
+const bossDebitEvidence = '行军状态与钻石余额回读';
+const bossSpeedEvidence = '入侵首领行军加速已生效';
 
 export async function readLimitedBoss(client,config,player,settings,ledger,{mapLoader=loadMapAsset}={}){
  if(!moduleOpen(config,player,'尾刀BOSS')){
@@ -426,8 +428,19 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
  if(group==='limitedBoss')for(const[key,r]of Object.entries(ledger.keyRecords())){const d=r.details,e=d?.expected;if(r.confirmed||d?.world!==state.world||d.player!==actor[1]||!['limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(d.kind))continue;const f=state.fleets.find(f=>f.buildingId===d.buildingId);let done=false;
   if(d.kind==='limitedBossStage')done=!!f&&(f.state===2&&f.targetCityId===e.cityId||fleetAtHome(f)&&f.cityId===e.cityId);
   else if(d.kind==='limitedBossRecall')done=!!f&&(fleetAtHome(f)||f.state===2&&f.targetGridIdx!==e.grid);
-  else if(e&&(e.returning||state.boss?.todayStartTs===e.start)&&limitedBossSpeedObserved(f,e,state.time)){const wallet=await read(client,'AllResource'),ruby=wallet.list?.find(x=>x.res===4)?.amount;done=natural(ruby)&&ruby<=e.rubyAfter;}
-  if(done){ledger.resolveKey(key,true,{...d,...(d.kind==='limitedBossStage'?{observed:true,active:!fleetAtHome(f)}:{})});return waiting(ctx,'已回读确认前次预部署、召回或行军加速');}
+  let debit;
+  if(d.kind==='limitedBossSpeed'&&e&&(e.returning||state.boss?.todayStartTs===e.start)&&limitedBossSpeedObserved(f,e,state.time)){
+   const wallet=await read(client,'AllResource'),rows=wallet.list?.filter(x=>x.res===4);
+   const ruby=rows?.length===1?rows[0].amount:null;
+   done=allowed()&&natural(ruby)&&natural(e.rubyAfter)&&ruby<=e.rubyAfter;
+   if(done&&positive(e.diamonds))debit={request:'SpeedUpFleetRequest',diamondBalanceBefore:e.rubyAfter+e.diamonds,
+    ...(ruby===e.rubyAfter?{observedDiamondDebit:e.diamonds}:{})};
+  }
+  if(done){
+   ledger.resolveKey(key,true,{...d,...debit,...(d.kind==='limitedBossStage'?{observed:true,active:!fleetAtHome(f)}:{})},
+    debit?{expectedPendingId:r.id,observation:debit.observedDiamondDebit?bossDebitEvidence:bossSpeedEvidence}:undefined);
+   return waiting(ctx,'已回读确认前次预部署、召回或行军加速');
+  }
  }
  if(group==='chipMine'){
   if (!allowed()) return;
@@ -461,7 +474,9 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
  const dispatch=action.kind===kind||action.kind==='limitedBossStage',counters=dispatch?{[group+'Dispatches']:1,[group+'Petrol']:action.petrol??fresh.cost}:{},limits=dispatch?{[group+'Dispatches']:p.dailyDispatchLimit,[group+'Petrol']:p.dailyPetrolLimit}:{};
  if(action.kind==='limitedBossSpeed'){Object.assign(counters,{diamonds:action.diamonds,limitedBossDiamonds:action.diamonds,limitedBossSpeed:1});Object.assign(limits,{diamonds:settings.resources.diamondDailyLimit,limitedBossDiamonds:p.dailyDiamondBudget,limitedBossSpeed:p.speedDailyLimit});}
  let ticket;try{ticket=ledger.reserve(counters,limits,{},{uniqueKey:key,details:{kind:action.kind==='limitedBossStage'?'limitedBossStage':dispatch?kind:action.kind,cityId:action.cityId,world:state.world,player:actor[1],buildingId:action.buildingId,grid:action.grid,active:dispatch||action.kind==='chipMineRecall',observed:false,expected:action,
-   ...(action.kind==='limitedBoss'?{sentAt:clock(client)}:{}),...(action.intent?{intent:action.intent,guildId}:{})}});}catch(error){return waiting(ctx,error.message);}
+   ...(action.kind==='limitedBoss'?{sentAt:clock(client)}:{}),...(action.intent?{intent:action.intent,guildId}:{}),
+   ...(action.kind==='limitedBossSpeed'?{request:'SpeedUpFleetRequest',origin:manual?'手动':'挂机',
+     diamondBalanceBefore:action.rubyAfter+action.diamonds}:{})}});}catch(error){return waiting(ctx,error.message);}
  const actionDay=dayOf(state.time),resources=settings.resources;
  const beforeSend=()=>{if(!allowed()||dayOf(clock(client))!==actionDay||
     (action.kind === 'chipMine' && mergeDispatchReason(fresh.mergePlan, clock(client)))||
@@ -497,7 +512,15 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
    ledger.confirm(ticket);
   }
   else if(action.kind==='limitedBossRecall'){const own=await read(client,'MyFleets'),f=own.fleets?.find(f=>f.buildingId===action.buildingId);if(!f||!(fleetAtHome(f)||f.state===2&&f.targetGridIdx!==action.grid))throw Error('本人采矿舰队尚未确认撤离');ledger.confirm(ticket);}
-  else if(action.kind==='limitedBossSpeed'){const own=await read(client,'MyFleets'),wallet=await read(client,'AllResource'),f=own.fleets?.find(f=>f.buildingId===action.buildingId),ruby=wallet.list?.find(r=>r.res===4)?.amount;if(!limitedBossSpeedObserved(f,action,clock(client))||!natural(ruby)||ruby>action.rubyAfter)throw Error('行军时刻与钻石扣减尚未同时回读确认');ledger.confirm(ticket);}
+  else if(action.kind==='limitedBossSpeed'){
+   const own=await read(client,'MyFleets'),wallet=await read(client,'AllResource');
+   const f=own.fleets?.find(f=>f.buildingId===action.buildingId),rows=wallet.list?.filter(r=>r.res===4);
+   const ruby=rows?.length===1?rows[0].amount:null;
+   if(!allowed()||!limitedBossSpeedObserved(f,action,clock(client))||!natural(ruby)||ruby>action.rubyAfter)
+    throw Error('行军时刻与钻石扣减尚未同时回读确认');
+   const debit=ruby===action.rubyAfter;
+   ledger.confirm(ticket,debit?{diamonds:action.diamonds}:null,{observation:debit?bossDebitEvidence:bossSpeedEvidence});
+  }
   else{const open=await client.request('LimitedBossOpenRequest',{},'LimitedBossOpenResponse');if(open.activityStartTs!==state.open.activityStartTs||!natural(open.rewardInfo?.myGotRewardLevel)||open.rewardInfo.myGotRewardLevel<action.target)throw Error('首领参与奖励档位尚未确认');ledger.confirm(ticket);}
   report({label:action.label,ok:true,status:'confirmed'});
  }catch(error){const rejected=(error.notSent && (!error.request || error.request === request))||(error.prompt&&error.request===request);if(rejected)ledger.cancel(ticket);report({label:action.label,ok:false,status:rejected?'rejected':'unknown',error:error.message});}

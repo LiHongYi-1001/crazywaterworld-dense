@@ -10,6 +10,7 @@ import {readWorldBoss} from './world-boss.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {readMapParticipants} from './world-map-participants.mjs';
 import {worldCityCommands} from './world-city-actions.mjs';
+import {radarEventDisplay,radarMapKey} from './radar-display.mjs';
 
 // 目标详情仅使用已保存设置和局部快照；不写预留、设置或用量。
 export async function readWorldTarget(client,protocol,config,player,settings,ledger,{layer,key,pirateSpent=0}){
@@ -41,9 +42,11 @@ export async function readWorldTarget(client,protocol,config,player,settings,led
   return view;
  }
  if(layer==='radar'){
-  const state=await readAllianceRadar(client,config,player,{settings,ledger,protocol});state.events=state.events.filter(e=>'radar-'+String(e.uid??e.eventId)===key);
+  const state=await readAllianceRadar(client,config,player,{settings,ledger,protocol});state.events=state.events.filter(event=>radarMapKey(event)===key);
   if(!state.events.length){view.notes.push('目标情报已变化或不在当前列表');return view;}
-  const plan=planRadarPreview(state,settings,ledger,client,{cityReservedFleetIds:reserved});Object.assign(view,{...plan,fuel:state.fuel,cost:state.cost,fleets:plan.fleets.map(f=>({...f,name:f.buildingId}))});return view;
+  const plan=planRadarPreview(state,settings,ledger,client,{cityReservedFleetIds:reserved});
+  Object.assign(view,{...plan,radarInfo:radarEventDisplay(config,state.events[0]),fuel:state.fuel,cost:state.cost,
+   fleets:plan.fleets.map(f=>({...f,name:f.buildingId}))});return view;
  }
  if(layer==='treasure'){
   const uidText=key.replace(/^treasure-/,'');const uid=Number(uidText);if(!/^[1-9]\d*$/.test(uidText)||!Number.isSafeInteger(uid)||uid>2147483647)throw Error('巨轮标识无效');

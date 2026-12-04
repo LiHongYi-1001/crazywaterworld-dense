@@ -25,7 +25,7 @@ function fixture(existing){
   else if(name==='AllItemRequest')reply={items:[{itemId:'木材',num:100}]};else if(name==='AllResourceRequest')reply={list:[]};else if(name==='WeekInfoRequest')reply={activityTime:[]};else if(name==='MyResFieldsRequest')reply={info:{fields:[],maxNum:15}};else if(name==='MyFleetsRequest')reply={fleets:[]};else throw Error('未允许请求 '+name);
   return protocol[response].decode(protocol[response].encode(reply).finish());
  };
- client.sendWatch=async(name,body)=>{assert.equal(name,'DenyOrderRequest');protocol[name].decode(protocol[name].encode(body).finish());state.writes.push(body);if(state.mode==='reject')throw Object.assign(Error('明确拒绝'),{prompt:{prompt:5},request:name});if(state.mode==='unknown')throw Error('结果未知');if(state.mode==='silent')return;state.orders[0].refreshTime=Math.floor(Date.now()/1000)+60;client.emit('message',{name:'SCWorkerOrder',body:{order:state.orders}});};
+ client.sendWatch=async(name,body,{beforeSend,onSent})=>{assert.equal(name,'DenyOrderRequest');await state.beforeSend?.();if(!beforeSend())throw Object.assign(Error('发送前订单已变化'),{notSent:true});protocol[name].decode(protocol[name].encode(body).finish());state.writes.push(body);onSent();if(state.mode==='reject')throw Object.assign(Error('明确拒绝'),{prompt:{prompt:5},request:name});if(state.mode==='unknown')throw Error('结果未知');if(state.mode==='silent')return;state.orders[0].refreshTime=Math.floor(Date.now()/1000)+60;client.emit('message',{name:'SCWorkerOrder',body:{order:state.orders}});};
  const file=existing||path.join(folder,++seq+'.json'),ledger=createUsageLedger('fixture',{file});watchResidentRefreshes(client,ledger,player);
  const read=()=>surveyWorld(client,protocol,{config,player,ordersOnly:true,includeWeekOrder:false});
  const refresh=key=>rerollResidentOrder(client,protocol,{index:1,orderKey:key,config,player,ledger,enabled:()=>true});
@@ -33,6 +33,17 @@ function fixture(existing){
 }
 await test('当前订单手动换单，真实协议推送刷新时间后才确认',async()=>{const f=fixture(),s=await f.read(),r=await f.refresh(s.orders[0].orderKey);assert.equal(r.status,'confirmed');assert.equal(f.state.writes.length,1);assert((await f.read()).orders[0].refreshTime>0);await assert.rejects(f.refresh(s.orders[0].orderKey),/变化|刷新/);assert.equal(f.state.writes.length,1);});
 await test('预检期间订单变化、角色等级不足、暂停均不发送',async()=>{const a=fixture(),s=await a.read();a.state.beforeRead=()=>a.state.orders[0].textId=123;await assert.rejects(a.refresh(s.orders[0].orderKey),/刷新|变化/);assert.equal(a.state.writes.length,0);const b=fixture(),t=await b.read();b.player.level=11;await assert.rejects(b.refresh(t.orders[0].orderKey),/12级/);b.player.level=37;await assert.rejects(rerollResidentOrder(b.client,protocol,{index:1,orderKey:t.orders[0].orderKey,config,player:b.player,ledger:b.ledger,enabled:()=>false}),/取消/);assert.equal(b.state.writes.length,0);});
+await test('居民换单排队后推送替换同一槽位时不发包，支付凭据不留在待核对',async()=>{
+ const f=fixture(), previous=(await f.read()).orders[0];
+ f.state.beforeSend=()=>{
+  f.state.orders[0]={...f.state.orders[0],textId:44};
+  f.client.emit('message',{name:'SCWorkerOrder',body:{order:f.state.orders}});
+ };
+ await assert.rejects(f.refresh(previous.orderKey),/发送前订单已变化/);
+ assert.equal(f.state.writes.length,0);
+ assert.equal(Object.keys(f.ledger.keyRecords()).length,0);
+ assert((await f.read()).orders[0].orderKey);
+});
 await test('静默未更新不能报成功，未知结果阻断自动与手动，跨重启保持',async()=>{const f=fixture();f.state.mode='silent';const s=await f.read();await assert.rejects(f.refresh(s.orders[0].orderKey),/待确认/);const after=await f.read();assert.equal(after.orders[0].refreshPending,true);assert.equal(after.orders[0].orderKey,null);const plan=planWorld(after,{config,allowReroll:true,enabled:()=>true});assert(!plan.actions.some(a=>['finishOrder','denyOrder'].includes(a.kind)));const g=fixture(f.file),resumed=await g.read();assert.equal(resumed.orders[0].orderKey,null);g.state.orders[0].refreshTime=Math.floor(Date.now()/1000)+60;const updated=await g.read();assert.equal(updated.orders[0].refreshPending,false);assert.equal(Object.keys(g.ledger.keyRecords()).length,0);assert.equal(g.state.writes.length,0);});
 await test('明确拒绝允许重新读取，未知错误保持待确认',async()=>{for(const mode of ['reject','unknown']){const f=fixture();f.state.mode=mode;const s=await f.read();await assert.rejects(f.refresh(s.orders[0].orderKey));const r=await f.read();assert.equal(r.orders[0].refreshPending,mode==='unknown');assert.equal(f.state.writes.length,1);}});
 await test('并发换同一单最多发送一次',async()=>{const f=fixture(),s=await f.read();await Promise.allSettled([f.refresh(s.orders[0].orderKey),f.refresh(s.orders[0].orderKey)]);assert.equal(f.state.writes.length,1);});

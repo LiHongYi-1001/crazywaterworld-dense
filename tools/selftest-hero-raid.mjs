@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 
-const { heroRaidRows, runHeroRaidStages, challengeHeroRaidOnce, createHeroRaidTask } = await import('../src/hero-raid.mjs');
+const { heroRaidRows, runHeroRaidStages, challengeHeroRaidOnce, createHeroRaidTask, rememberHeroRaidPush } = await import('../src/hero-raid.mjs');
 
 const now = () => Math.floor(Date.now() / 1000);
 const HOUR = 3600;
@@ -162,6 +162,24 @@ await test('手动单次：进度变化拒绝、未开放拒绝、通关消息�
   assert.equal(f.sent.length, 1);
   await assert.rejects(challengeHeroRaidOnce(f.client, config, 2001, readState, null, () => false), /取消挑战/);
   assert.equal(f.sent.length, 1);
+});
+
+await test('单次通关立即更新下一关，同期活动旧推送不回退，新期次重新开始', async () => {
+  const t = now(), period = { start:t-300, finish:t+HOUR };
+  const f = fixture({ challenges:{202:{win:true},203:{win:true}} });
+  const readState = () => f.client.heroRaids[0];
+  rememberHeroRaidPush(f.client,'SCAllActivity',{raid:[state(2001,201,period)]});
+  await challengeHeroRaidOnce(f.client,config,2001,readState,202);
+  assert.equal(heroRaidRows(config,f.client.heroRaids,t)[0].passed,2);
+  rememberHeroRaidPush(f.client,'SCHeroRaidOpen',{raid:state(2001,0,period)});
+  rememberHeroRaidPush(f.client,'SCAllActivity',{raid:[state(2001,201,period)]});
+  const row = heroRaidRows(config,f.client.heroRaids,t)[0];
+  assert.equal(row.next.id,203);
+  await assert.rejects(challengeHeroRaidOnce(f.client,config,2001,readState,202),/进度已变化/);
+  await challengeHeroRaidOnce(f.client,config,2001,readState,203);
+  assert.deepEqual(f.sent.map(call=>call.body.stageId),[202,203]);
+  rememberHeroRaidPush(f.client,'SCHeroRaidOpen',{raid:state(2001,0,{...period,start:t-1})});
+  assert.equal(heroRaidRows(config,f.client.heroRaids,t)[0].passed,0);
 });
 
 await test('任务控制器：开始/查看/停止与失败标记', async () => {

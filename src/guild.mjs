@@ -47,7 +47,7 @@ async function guildStatus(client, config, player) {
     welfareCount: pending?.length ?? null, pending };
 }
 
-export async function readGuild(client, config, player, { includeOnline = false } = {}) {
+export async function readGuild(client, config, player, { includeOnline = false, includeMyAid = true } = {}) {
   const { pending, ...status } = await guildStatus(client, config, player);
   const view = { ...status, requests: [], myRequests: [], myAidCount: null };
   if (status.state !== 'member') return view;
@@ -67,14 +67,7 @@ export async function readGuild(client, config, player, { includeOnline = false 
     if (isNoGuild(client, error)) return { ...notJoined(), requests: [] };
     view.aidError = error.message;
   }
-  try {
-    view.myRequests = await readMyGuildAid(client, config, player, status.id);
-    view.myAidCount = view.myRequests.filter(row => row.ready).length;
-    const { pending } = guildAidClaims(client, player, status.id);
-    view.myAidPending = view.myRequests.some(row => row.ready && pending.has(row.id));
-  } catch (error) {
-    view.myAidError = error.message;
-  }
+  if (includeMyAid) Object.assign(view, await readMyGuildAidView(client, config, player, status.id));
   if (includeOnline) {
     try {
       const roster = await readGuildMembers(client, config, player, { status });
@@ -138,6 +131,17 @@ function guildAidClaims(client, player, guildId) {
     aidClaims.set(client, state);
   }
   return state;
+}
+
+export async function readMyGuildAidView(client, config, player, guildId) {
+  try {
+    const myRequests = await readMyGuildAid(client, config, player, guildId);
+    const ready = myRequests.filter(row => row.ready);
+    const { pending } = guildAidClaims(client, player, guildId);
+    return { myRequests, myAidCount:ready.length, myAidPending:ready.some(row => pending.has(row.id)) };
+  } catch (error) {
+    return { myRequests:[], myAidCount:null, myAidPending:false, myAidError:error.message };
+  }
 }
 
 export async function readMyGuildAid(client, config, player, guildId) {

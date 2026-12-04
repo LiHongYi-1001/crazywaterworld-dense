@@ -245,7 +245,10 @@ export async function runWeekOrder(client,config,settings,ledger,enabled,action,
   const scope=!buy&&player?merchantOrderScope(player,snapshot.event):null;
   const key=scope?scope+':manual:'+view.orderKey:legacyKey;
   if(ledger.hasKey(legacyKey)||(scope&&ledger.hasKey(key)))throw Error('该操作已提交，请核对订单记录');
-  const details=scope?{...orderSpendDetails(exactAutomationId(player.worldId),exactAutomationId(player.playerId),view.materials.map(r=>({id:r.id,num:r.required}))),
+  const details=buy ? {kind:'weekMaterialBuy',worldId:exactAutomationId(player?.worldId),playerId:exactAutomationId(player?.playerId),
+    origin:'手动',request:'CommonBuyGoodsRequest',label:'不差钱商人 · 补购 '+item.name+' ×'+item.missing,
+    productId:item.id,diamondBalanceBefore:rubyBefore}
+    : scope?{...orderSpendDetails(exactAutomationId(player.worldId),exactAutomationId(player.playerId),view.materials.map(r=>({id:r.id,num:r.required}))),
     scope,endTime:snapshot.event.endTime,origin:'手动',label:'提交不差钱商人当前整单',request:'FinishWeekOrderRequest',expected:{kind:'submit',got:snapshot.got}}:null;
   const ticket=ledger.reserve(buy?{diamonds:cost}:{},usageLimits(settings),{},{uniqueKey:key,details});
   const name=buy?'CommonBuyGoods':'FinishWeekOrder';
@@ -267,7 +270,8 @@ export async function runWeekOrder(client,config,settings,ledger,enabled,action,
       if(!result.randomRwdId||!after.gotRwdId?.includes(result.randomRwdId)||scope&&(!open(snapshot.event,serverNow(client))
           ||merchantOrderScope(player,snapshot.event)!==scope||snapshot.got.includes(result.randomRwdId)||!merchantOrderAdvanced({got:snapshot.got},after.gotRwdId)))throw Error('提交结果未确认');
     }
-    ledger.confirm(ticket);
+    if(buy)ledger.confirm(ticket,{diamonds:cost},{observation:'材料与钻石余额回读'});
+    else ledger.confirm(ticket);
     return {message:buy?'已购买 '+item.name+' ×'+item.missing+'，花费 '+cost+' 钻石':'整单已提交'};
   }catch(error){
     if(error.notSent||error.prompt&&error.request===name+'Request')ledger.cancel(ticket);

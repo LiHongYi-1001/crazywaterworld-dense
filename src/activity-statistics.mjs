@@ -98,7 +98,8 @@ export async function readActivityStatistics(client,config,player,ledger,{direct
    }else if(event.type===3){
     const s=await ask('WeekHeroStarInfo'),heroes=(await ask('AllHero')).heroes,period=rows(config,'WeekHeroStarPeriodCfg').find(t=>t.periodId===event.period);
     if(!valid(s.gotStage)||!Array.isArray(heroes)||!period)throw Error('升星活动进度未完整返回');
-    const star=id=>heroes.find(h=>h.heroId===id)?.star,first=star(period.showHero1),second=star(period.showHero2);
+    const star=id=>{const hero=heroes.find(h=>h.heroId===id);return hero ? hero.star??0 : null;};
+    const first=star(period.showHero1),second=star(period.showHero2);
     row.progress=period.showHero1+' '+(first==null?'未拥有':text(first)+'星')+' · '+period.showHero2+' '+(second==null?'未拥有':text(second)+'星');
     recordRewards(row,rows(config,'WeekHeroStarRwdCfg').filter(t=>t.periodId===event.period),t=>valid(first)&&valid(second)&&first>=t.hero1Star&&second>=t.hero2Star,t=>t.rwdId<=s.gotStage);
    }else if(event.type===4){
@@ -254,7 +255,19 @@ export async function readActivityStatistics(client,config,player,ledger,{direct
   const row=add('merchant','海商王',trade.startTime,trade.endTime);
   if(row.status==='进行中')await capture(row,async()=>{const st=await ask('TradeInfo');if(st.period!==trade.period||!st.player||!st.cargo)throw Error('本期商船数据未同步');
    row.merchantGoal=merchantRewardProgress(config,trade,st,checkedAt);
-   row.progress='商会币 '+text(st.player.coins)+' · 累计利润 '+text(st.player.profit)+' · '+await merchantProgress(config,trade,st,player,checkedAt,ask,ledger,settings);
+   const [pointers,journey]=await Promise.all([
+    balance('海商王加速').catch(()=>null),merchantProgress(config,trade,st,player,checkedAt,ask,ledger,settings),
+   ]);
+   let pointerUsage='';
+   try{
+    const counters=ledger?.todayCounters?.()?.counters;
+    if(counters){
+     const used=counters.merchantSpeedUsed??0,limit=settings?.merchant?.speedDailyLimit;
+     if(valid(used))pointerUsage='（今日占额 '+text(used)+(valid(limit)&&limit>0?'/'+text(limit):'')+' 枚）';
+    }
+   }catch{ /* 账本读取失败时保留已同步的库存和船况。 */ }
+   row.progress=['商会币 '+text(st.player.coins),'累计利润 '+text(st.player.profit),
+    '商会指针 '+text(pointers)+(pointers===null?'':' 枚')+pointerUsage,journey].join(' · ');
    if(valid(st.player.profit)&&valid(st.gotAchieveRwdId))recordRewards(row,rows(config,'TradeAchieveRewardCfg').filter(t=>t.id===st.period),t=>t.target<=st.player.profit,t=>t.rewardId<=st.gotAchieveRwdId);
    else row.rewards='未同步';
    const pass=await ask('BattlePass',{type:3});row.welfare='战令 '+text(pass.score)+' 分';});

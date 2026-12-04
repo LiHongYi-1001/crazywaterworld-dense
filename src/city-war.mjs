@@ -38,17 +38,22 @@ export const eligibleWarFleets = p => (p?.fleetIds ?? []).filter(id => {
   return canAttack(fleet, id) || canDefend(fleet, id);
 });
 
-function defenceStateVersion(client) {
+function defenceStateVersion(client, cityId) {
   if (!defenceStateVersions.has(client)) {
-    const state = { version: 0 };
+    const state = { version: 0, cities: new Map() };
     client.on?.('message', ({ name, body }) => {
-      if (['SCWarDeclaration', 'SCRemoveDeclaration', 'SCCityWarTime'].includes(name)
-        || (name === 'SCity' && body?.cities?.some(city => Object.hasOwn(city, 'guildIdx')))) state.version++;
+      if (['SCWarDeclaration', 'SCRemoveDeclaration', 'SCCityWarTime'].includes(name)) state.version++;
+      if (name !== 'SCity' || !Array.isArray(body?.cities)) return;
+      for (const city of body.cities) {
+        if (Object.hasOwn(city, 'guildIdx')) state.version++;
+        if (integer(city.id, 1)) state.cities.set(city.id, (state.cities.get(city.id) ?? 0) + 1);
+      }
     });
-    client.on?.('close', () => state.version++);
+    client.on?.('close', () => { state.version++; state.cities.clear(); });
     defenceStateVersions.set(client, state);
   }
-  return defenceStateVersions.get(client).version;
+  const state = defenceStateVersions.get(client);
+  return cityId === undefined ? state.version : state.cities.get(cityId) ?? 0;
 }
 
 function cityDistance(map, sourceCityId, targetCityId) {
@@ -682,10 +687,11 @@ export async function runCityWar(client, protocol, config, player, {
       if (!enabled() || !cityWarEnabled(getSettings()) || !client.connected || !withinBudget()) break;
       const settings = getSettings(), version = defenceStateVersion(client), epoch = client.connectionEpoch;
       const fleetVersion = fleetObserver.fleetVersion(proposed.buildingId);
+      const cityVersion = defenceStateVersion(client, proposed.cityId);
       const preferences = JSON.stringify(settings.cityWar);
       const fresh = await read(); fresh.attackDura = snapshot.attackDura;
       if (fresh.timedOut && fresh.reason) break;
-      fresh.fuel = Math.min(fresh.fuel, remainingFuel);
+      if (integer(fresh.fuel)) fresh.fuel = Math.min(fresh.fuel, remainingFuel);
       const reviewedSettings = cityWarSettingsForWindow(settings, fresh);
       const reviewed = makePlan(fresh, reviewedSettings);
       const step = reviewed.actions.find(row => row.uniqueKey === proposed.uniqueKey && row.kind === proposed.kind && row.cityId === proposed.cityId
@@ -710,6 +716,8 @@ export async function runCityWar(client, protocol, config, player, {
       }
       if (!withinBudget()) break;
       const sameConnection = () => client.connected && client.connectionEpoch === epoch && cityWarActorMatches(player, fresh);
+      // 只有排队和交战的跟随依赖目标城队列与交战信息。去程按舰队状态核对。
+      const followUsesCity = step.follow && step.follow.trip.state !== '行军中';
       const canSend = () => {
         const now = nowOf(client);
         return sameConnection() && enabled() && settings === getSettings() &&
@@ -717,6 +725,7 @@ export async function runCityWar(client, protocol, config, player, {
           cityWarSettingsForWindow(settings, fresh, now) === reviewedSettings &&
           (step.follow || cityWarTargetSelected(reviewedSettings.cityWar, { ref: fresh.scenarioId + ':' + step.cityId, defence: step.defence }, step.buildingId))
           && now >= fresh.startTime && now < fresh.endTime && Date.now() < deadline && defenceStateVersion(client) === version
+          && (!followUsesCity || defenceStateVersion(client, step.cityId) === cityVersion)
           && fleetObserver.fleetVersion(step.buildingId) === fleetVersion && fleetAvailable(step.buildingId) && stillFollowing(fresh, step);
       };
       if (!canSend()) continue;

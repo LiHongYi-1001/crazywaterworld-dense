@@ -66,7 +66,7 @@ export function createInventoryReservations(survey, settings, { extraDemand = []
     ...(survey.cargoOrders ?? [{requirements:[...(survey.cargoOrder ?? [])].map(([id,num])=>({id,num}))}])
       .map(row=>({...row,source:'cargo'})),
     ...constructionNeeds(survey,config,settings),
-    ...extraDemand.filter(row => row.source !== 'factory' && priority.includes(row.source)),
+    ...extraDemand.filter(row => !row.speedUpOnly && row.source !== 'factory' && priority.includes(row.source)),
   ].filter(row=>activityProductionEnabled(settings,row.source)).sort((a,b) => rank(a.source)-rank(b.source));
   const bySource = new Map(), held = new Map(), needs = new Map(), spent = new Map();
   const inputHolds = new Map();

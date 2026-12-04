@@ -15,6 +15,8 @@ import { planWorld, runWorld, surveyWorld } from '../src/world.mjs';
 import { watchBasePushes } from '../src/base-automation.mjs';
 import { worldActionAllowed } from '../src/automation-policy.mjs';
 import { watchFleetMaintenance } from '../src/fleet-maintenance.mjs';
+import { prepareUsageLedgerSQLite,activateUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { closeSQLiteUsageStorage } from '../src/usage-ledger-sqlite.mjs';
 
 import { createTestArtifactDirectory } from './test-artifacts.mjs';
 const parent = createTestArtifactDirectory('war-forge-test-runs');
@@ -119,6 +121,44 @@ await check('军备装备加速按主题授权，更正已确认批次的完工�
   assert.equal(f.state.materials.加速器, 0);
   assert.equal(usage.keyRecords()[key].details.finishTime, finishTime - 120);
   assert.equal(settings.forge.enabled, false);
+});
+
+await check('锻造钻石加速确认批次和余额后保存实扣流水', async()=>{
+  const {f,settings}=militaryForgeFixture();
+  const file=path.join(directory,'forge-diamond-usage.json'), worldId=String(f.player.worldId);
+  const playerId=String(f.player.playerId), buildingId='1装备厂', key='forge:'+worldId+':1';
+  const finishTime=Math.floor(Date.now()/1000)+550;
+  fs.writeFileSync(file,JSON.stringify({version:1,accounts:{}}));
+  prepareUsageLedgerSQLite(file);activateUsageLedgerSQLite(file);
+  const usage=ledger({file});
+  try{
+    settings.military.forgeAllowDiamonds=true;
+    Object.assign(settings.resources,{allowDiamonds:true,diamondThreshold:0,diamondDailyLimit:20});
+    f.config.tables.SpeedUpRubyCfg={data:[{minute:0,equip:1}]};
+    f.state.factory.equipMaking={makeId:1001,finishTime,equipId:'测试武器',star:2};
+    const ticket=usage.reserve({},{},{},{uniqueKey:key,details:{kind:'forgeStart',worldId,playerId,buildingId,
+      makeId:1001,finishTime,beforeFinishTime:0,beforeUids:[]}});
+    usage.confirm(ticket);
+    let ruby=1000;
+    const request=f.client.request;
+    f.client.request=async(name,body,response,timeout,options)=>{
+      if(name==='AllResourceRequest')return {list:[{res:3,amount:f.state.gold},{res:4,amount:ruby}]};
+      if(name!=='SpeedMakeEquipRequest')return request(name,body,response,timeout,options);
+      assert(options.beforeSend());
+      assert.equal(body.speedUp.type,1);
+      f.state.factory.equipMaking.finishTime-=120;
+      ruby-=10;
+      return {};
+    };
+    await runMilitaryScoring(f.client,f.protocol,f.config,f.player,{
+      getSettings:()=>settings,ledger:usage,enabled:()=>true,report:()=>{},
+    });
+    const [debit]=usage.consumptionEvents({scope:'diamond'}).filter(row=>row.phase==='confirmed');
+    assert.equal(debit.business.action,'装备锻造加速');
+    assert.equal(debit.playerId,playerId);
+    assert.deepEqual(debit.business.actualCost,{id:'RUBY',count:10});
+    assert.equal(debit.business.balanceAfter,990);
+  }finally{closeSQLiteUsageStorage(file);}
 });
 
 await check('普通农田催熟选低费用地块，预计收成覆盖缺口就停止，执行前核对库存', async () => {

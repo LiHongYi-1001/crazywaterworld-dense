@@ -106,16 +106,18 @@ await test('普通情报可领奖、已移除、失败复位均释放；未知�
   assert(l.keyRecords()[key].details.active);
   assert.equal(l.pendingCounters().radarPetrol, 500);
 });
-await test('未知情报等满3分钟且原队确实空闲才解除占用，迟到的同队行军可核销', () => {
+await test('未知情报从发包计时，两次空闲回读才释放原舰队，迟到的同队行军仍可核销', () => {
   let clock = Date.parse('2026-11-19T21:00:00+08:00');
   const l = createUsageLedger('sample', { file:path.join(dir, ++seq + '.json'), now:() => clock });
   const key = 'radar-send:' + world + ':' + fk, id = '2远征船', playerId = '9007199254740993';
-  add(l, key, { kind:'radarSend', buildingId:id, eventKey:fk, playerId, active:true }, false, { radarPetrol:500 });
+  add(l, key, { kind:'radarSend', buildingId:id, eventKey:fk, playerId, active:true, sentAtMs:clock+30000 }, false, { radarPetrol:500 });
   const events = radarEvents({ events:[], fixedEvent:radar });
   const read = (fleet = home(id), opts = {}) => settle(l, [fleet], {
     playerId, events, readStartedAt:clock, baseline:l.keyRecords(), ...opts,
   });
   clock += 3 * 60_000 - 1;
+  assert.deepEqual(read(), []);
+  clock += 30000;
   assert.deepEqual(read(), []);
   clock++;
   assert.deepEqual(read(home(id), { readStartedAt:clock - 1 }), []);
@@ -126,10 +128,20 @@ await test('未知情报等满3分钟且原队确实空闲才解除占用，迟�
   assert.deepEqual(read(home(id), { events:[{ ...events[0], state:2 }] }), []);
   for (const busy of [
     { state:5 }, { targetCityId:7 }, { targetGridIdx:100 },
-    { repairing:{ endTs:now+100 } }, { autoFight:{ isOn:true } },
+    { repairing:{ endTs:now+100 } }, { moveEndTs:now+100 },
     { owner:{ playerId:'9007199254740994' } },
   ]) assert.deepEqual(read({ ...home(id), ...busy }), []);
-  assert.equal(read().length, 1);
+  const idleWithAssignment = { ...home(id), autoFight:{ isOn:true } };
+  assert.deepEqual(read(idleWithAssignment), []);
+  assert.equal(l.keyRecord(key).details.idleCheckedAt,clock);
+  clock += 8_000;
+  assert.deepEqual(read({ ...home(id), moveEndTs:now+100 }), []);
+  assert.equal(l.keyRecord(key).details.idleCheckedAt,null);
+  assert.deepEqual(read(idleWithAssignment), []);
+  clock += 7_999;
+  assert.deepEqual(read(idleWithAssignment), []);
+  clock++;
+  assert.equal(read(idleWithAssignment).length, 1);
   const released = l.keyRecords()[key];
   assert.equal(released.confirmed, false);
   assert.equal(released.details.active, false);
@@ -192,6 +204,11 @@ await test('跨日释放的情报舰队可接新任务，原情报、材料和�
     getSettings:() => f.settings, enabled:() => true, ledger:l, report:() => {},
   });
   clock += 3 * 60_000;
+  l = openLedger();
+  await run();
+  assert.equal(l.keyRecords()[key].details.active, true);
+  assert.equal(l.keyRecords()[key].details.idleCheckedAt,clock);
+  clock += 8_000;
   l = openLedger();
   await run();
   assert.equal(l.keyRecords()[key].details.active, false);

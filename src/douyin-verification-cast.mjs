@@ -1,6 +1,8 @@
-const captureTimeout = 1500;
+const captureTimeout = 3500;
 const closeTimeout = 600;
-const frameAckInterval = 80;
+const frameAckInterval = 150;
+const streamFrameAckInterval = 70;
+const idleFrameAckInterval = 600;
 const maxFrameLength = 1_500_000;
 const base64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const pages = new WeakMap();
@@ -23,7 +25,7 @@ function waitForClose(commands) {
   return Promise.race([Promise.allSettled(commands), deadline]).finally(() => clearTimeout(timer));
 }
 
-export function startVerificationCast(context, page, { viewport, isCurrent }) {
+export function startVerificationCast(context, page, { viewport, isCurrent, isInteracting = () => false, isStreaming = () => false }) {
   if (typeof context?.newCDPSession !== 'function') return unavailable;
 
   const surface = pages.get(page) ?? {};
@@ -33,6 +35,9 @@ export function startVerificationCast(context, page, { viewport, isCurrent }) {
 
   let cdp, closing, ackTimer, latest = null, stopped = false, lastAckAt = -Infinity;
   const pendingAcks = [];
+  const waiting = new Set();
+  let finishFirstFrame;
+  const firstFrame = new Promise(resolve => { finishFirstFrame = resolve; });
   const previousClose = surface.closing;
   const timer = setTimeout(() => { void stop(); }, captureTimeout);
   timer.unref?.();
@@ -41,9 +46,31 @@ export function startVerificationCast(context, page, { viewport, isCurrent }) {
     return !stopped && surface.active === controller && isCurrent();
   }
 
+  function wakeReaders() {
+    for (const done of waiting) done();
+  }
+
+  function waitForUpdate(previous, signal, timeout) {
+    if (!current() || latest !== previous || signal.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(deadline);
+        waiting.delete(done);
+        signal.removeEventListener('abort',done);
+        resolve();
+      };
+      const deadline = setTimeout(done,timeout);
+      deadline.unref?.();
+      waiting.add(done);
+      signal.addEventListener('abort',done,{once:true});
+    });
+  }
+
   function flushAck() {
     if (!current() || ackTimer || !pendingAcks.length) return;
-    const wait = frameAckInterval - (performance.now() - lastAckAt);
+    const activeInterval = isStreaming() ? streamFrameAckInterval : frameAckInterval;
+    const interval = isInteracting() ? activeInterval : idleFrameAckInterval;
+    const wait = interval - (performance.now() - lastAckAt);
     if (wait > 0) {
       ackTimer = setTimeout(() => { ackTimer = null; flushAck(); }, Math.ceil(wait));
       ackTimer.unref?.();
@@ -65,8 +92,11 @@ export function startVerificationCast(context, page, { viewport, isCurrent }) {
       void stop();
       return;
     }
+    const changed = latest !== data;
     latest = data;
+    if (changed) wakeReaders();
     clearTimeout(timer);
+    finishFirstFrame();
     pendingAcks.push(sessionId);
     flushAck();
   }
@@ -83,6 +113,8 @@ export function startVerificationCast(context, page, { viewport, isCurrent }) {
     if (stopped) return closing ?? Promise.resolve();
     stopped = true;
     latest = null;
+    wakeReaders();
+    finishFirstFrame();
     clearTimeout(timer);
     clearTimeout(ackTimer);
     pendingAcks.length = 0;
@@ -108,9 +140,17 @@ export function startVerificationCast(context, page, { viewport, isCurrent }) {
   }
 
   const controller = {
+    firstFrame,
+    waitForUpdate,
     snapshot() {
       if (!current()) void stop();
       return { state:stopped ? 'unavailable' : latest ? 'ready' : 'starting', data:latest };
+    },
+    wake() {
+      wakeReaders();
+      clearTimeout(ackTimer);
+      ackTimer = null;
+      flushAck();
     },
     stop,
   };

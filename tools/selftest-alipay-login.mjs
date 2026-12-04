@@ -200,6 +200,36 @@ async function testDevicePrompt(mode) {
 await testScanner();
 for (const mode of ['normal','full','uncertain']) await testDevicePrompt(mode);
 console.log('通过：常规扫码自动确认，满额时只接受同一会话明确勾选的设备，选择陈旧或授权撤销时不提交，结果不明时不重发');
+
+{
+  const browser = new EventEmitter(), context = new EventEmitter();
+  let pageRequested, finishPage, launches = 0, closes = 0;
+  const requested = new Promise(resolve => { pageRequested = resolve; });
+  const stalledPage = new Promise((resolve, reject) => { finishPage = reject; });
+  context.newPage = () => { pageRequested(); return stalledPage; };
+  context.close = async () => {};
+  browser.newContext = async () => context;
+  browser.close = async () => { closes++; };
+  const login = createAlipayLogin({ protocol:scannerProtocol, launch:async () => {
+    if (++launches > 1) throw Error('测试在启动第二个浏览器时结束');
+    return browser;
+  } });
+  try {
+    const first = login.start();
+    await requested;
+    const { id } = login.status();
+    await login.cancel(id);
+    assert.equal(closes,1);
+    const next = await Promise.race([login.start(), delay(1000, null)]);
+    assert.equal(launches,2);
+    assert(next && next.id !== id);
+    assert.equal((await first).phase,'cancelled');
+  } finally {
+    finishPage(Error('测试结束'));
+    await login.close();
+  }
+  console.log('通过：取消扫码时未返回的新建网页请求不会阻塞后续扫码');
+}
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-alipay-login-'));
 process.env.CW_DATA_DIR = directory;
 const password = 'Local-fixture-only-2026';
@@ -583,6 +613,24 @@ try {
   }
   assert.deepEqual(loadStore(),beforePhoneRevocation);
   console.log('通过：APP 登录按发起会话保存，重复保存幂等，撤销会话后的回包无法保存');
+
+  for (const source of ['alipay','douyin']) {
+    const pageActor = await login('alpha');
+    const pageRequest = '1'.repeat(32), nextRequest = '2'.repeat(32);
+    const pagePrefix = '/api/accounts/'+source+'-login/';
+    const openScan = scanRequestId => request(pageActor,pagePrefix+'start',{confirm:true,scanRequestId});
+    const leaveScan = (actor,scanRequestId) => request(actor,pagePrefix+'cancel',{scanRequestId});
+    assert.equal((await openScan(pageRequest)).status,200);
+    const nextScan = await openScan(nextRequest);
+    assert.equal(nextScan.status,200);
+    assert.equal((await leaveScan(pageActor,pageRequest)).status,200);
+    assert.equal((await leaveScan(beta,nextRequest)).status,200);
+    const readPageScan = async () => (await request(pageActor,pagePrefix+'status?id='+nextScan.data.id+'&scanRequestId='+nextRequest)).data.phase;
+    assert.equal(await readPageScan(),'waiting');
+    assert.equal((await leaveScan(pageActor,nextRequest)).status,200);
+    assert.equal(await readPageScan(),'cancelled');
+  }
+  console.log('通过：支付宝和抖音离页只取消原登录会话的本次扫码，旧请求与其他用户的请求不会误关新扫码');
 } finally {
   await app.close();
   const target = fs.realpathSync(directory), root = fs.realpathSync(os.tmpdir());

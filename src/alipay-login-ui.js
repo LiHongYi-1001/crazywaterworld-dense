@@ -28,7 +28,7 @@ function loginRolePayload(roles) {
   return roles.length === 1 ? { role:roles[0].id } : { roles:roles.map(role => role.id) };
 }
 
-function createDouyinVerificationPanel(post, trigger) {
+function createDouyinVerificationPanel(post, trigger, openFrameStream) {
   const dialog = el('dialog','douyin-verification-dialog');
   const heading = el('strong','','抖音安全验证');
   heading.id = 'douyin-inline-verification-title';
@@ -49,15 +49,21 @@ function createDouyinVerificationPanel(post, trigger) {
   document.body.append(dialog);
   const allowedKeys = new Set(['Tab','Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown']);
   const frameInterval = 150;
-  const pushedFrameInterval = 110;
-  let viewer;
+  const idleFrameInterval = 850;
+  const frameInteractionWindow = 1500;
+  const requestSignal = (active, timeout = 6500) => AbortSignal.any([active.controller.signal, AbortSignal.timeout(timeout)]);
+  let viewer, qrProgress;
 
   const isOpen = active => viewer === active && dialog.open && dialog.isConnected;
 
   function paintNotice(active) {
     const message = active.inputError || active.frameError || (active.key
-      ? '点击或拖动抖音页面完成验证。' : '正在等待抖音验证页面…');
-    if (notice.textContent !== message) notice.textContent = message;
+      ? (active.manualViewKey ? '可在抖音页面继续扫码登录。' : '点击或拖动抖音页面完成验证。')
+      : performance.now() - active.waitStartedAt >= 6000
+        ? '尚未收到抖音验证画面，正在重试。可返回扫码后重新打开验证。'
+        : '正在等待抖音验证页面…');
+    const hint = qrProgress ? message + ' ' + qrProgress : message;
+    if (notice.textContent !== hint) notice.textContent = hint;
   }
 
   function releasePointer(active) {
@@ -66,14 +72,20 @@ function createDouyinVerificationPanel(post, trigger) {
     if (pointer != null && image.hasPointerCapture(pointer)) image.releasePointerCapture(pointer);
   }
 
-  function clearTarget(active) {
-    active.revision++;
-    active.key = active.frameId = null;
-    active.pushed = false;
-    active.input.length = 0;
-    releasePointer(active);
+  function clearImage(active) {
+    if (active.frameUrl) URL.revokeObjectURL(active.frameUrl);
+    active.frameUrl = null;
     image.hidden = true;
     image.removeAttribute('src');
+  }
+
+  function clearTarget(active) {
+    active.revision++;
+    if (active.key) active.waitStartedAt = performance.now();
+    active.key = active.frameId = null;
+    active.input.length = 0;
+    releasePointer(active);
+    clearImage(active);
   }
 
   function scheduleInput(active, wait) {
@@ -99,6 +111,7 @@ function createDouyinVerificationPanel(post, trigger) {
       if (active.input.length + active.sending >= (terminal ? 72 : 71)) return false;
       active.input.push(event);
     }
+    if (event.type !== 'release') active.lastInputAt = performance.now();
     scheduleInput(active,event.type === 'move' ? 16 : 0);
     return true;
   }
@@ -150,8 +163,8 @@ function createDouyinVerificationPanel(post, trigger) {
     let wait = 0;
     try {
       const result = await post('verification',{
-        id:active.id,viewerId:active.viewerId,key,input,frame:false,
-      },{ quiet:true, signal:active.controller.signal });
+        id:active.id,viewerId:active.viewerId,manualViewKey:active.manualViewKey,key,input,frame:false,
+      },{ quiet:true, signal:requestSignal(active) });
       if (!isOpen(active) || active.revision !== revision) return;
       if (!result.active) clearTarget(active);
       else if (result.busy) {
@@ -159,17 +172,13 @@ function createDouyinVerificationPanel(post, trigger) {
         wait = 45;
       } else if (input.some(event => event.type !== 'release')) {
         active.inputError = '';
-        if (active.frameTimer != null && !active.frameFailures && !document.hidden) {
-          clearTimeout(active.frameTimer);
-          const interval = active.pushed ? pushedFrameInterval : frameInterval;
-          const waitForFrame = Math.max(0,interval - (performance.now()-active.frameStarted));
-          active.frameTimer = setTimeout(() => refresh(active),waitForFrame);
-        }
+        if (active.frameTimer != null && !active.frameFailures)
+          scheduleFrame(active,Math.max(0,frameInterval-(performance.now()-active.frameStarted)));
       }
       paintNotice(active);
     } catch (error) {
       if (isOpen(active) && active.revision === revision && !active.controller.signal.aborted) {
-        active.inputError = error.message;
+        active.inputError = error.name === 'TimeoutError' ? '验证操作响应超时，请等待画面更新后重试。' : error.message;
         const release = active.pointer != null || input.some(event => ['down','move','up'].includes(event.type));
         active.input.length = 0;
         releasePointer(active);
@@ -182,61 +191,152 @@ function createDouyinVerificationPanel(post, trigger) {
     }
   }
 
-  async function refresh(active) {
-    if (!isOpen(active)) return;
+  function scheduleFrame(active, wait) {
+    clearTimeout(active.frameTimer);
     active.frameTimer = null;
-    let revision = active.revision;
+    if (isOpen(active) && !document.hidden && !active.viewerClosed && !active.refreshing && !active.stream)
+      active.frameTimer = setTimeout(() => refresh(active),wait);
+  }
+
+  async function displayFrame(active, result) {
+    if (result.viewerClosed) {
+      clearTarget(active);
+      active.viewerClosed = true;
+      active.inputError = '';
+      active.frameError = '当前验证窗口已断开，请返回扫码后重新打开验证。';
+      paintNotice(active);
+      return;
+    }
+    if (result.framePending) {
+      clearTarget(active);
+      active.frameError = '抖音验证画面暂未就绪，正在重试。';
+      active.frameFailures++;
+      paintNotice(active);
+      return;
+    }
+    if (!result.active) clearTarget(active);
+    else if (result.frame) {
+      const binary = result.frame instanceof Uint8Array;
+      if (typeof result.key !== 'string' || !result.key ||
+          !Number.isSafeInteger(result.width) || result.width <= 0 ||
+          !Number.isSafeInteger(result.height) || result.height <= 0 ||
+          !binary && !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(result.frame))
+        throw Error('抖音验证画面格式无效。');
+      const changed = active.key !== result.key;
+      if (changed) clearTarget(active);
+      const revision = active.revision;
+      const oldUrl = active.frameUrl;
+      active.frameUrl = binary ? URL.createObjectURL(new Blob([result.frame],{type:'image/jpeg'})) : null;
+      const src = active.frameUrl ?? result.frame;
+      if (image.getAttribute('src') !== src) image.src = src;
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
+      if (changed && image.decode) await image.decode();
+      if (!isOpen(active) || active.revision !== revision) return;
+      active.key = result.key;
+      active.width = result.width;
+      active.height = result.height;
+      active.frameId = Number.isSafeInteger(result.frameId) && result.frameId > 0 ? result.frameId : null;
+      if (changed) active.inputError = '';
+      image.hidden = false;
+    }
+    active.frameError = '';
+    active.frameFailures = 0;
+    paintNotice(active);
+  }
+
+  async function refresh(active) {
+    if (!isOpen(active) || document.hidden || active.viewerClosed || active.refreshing) return;
+    active.frameTimer = null;
+    active.refreshing = true;
+    const revision = active.revision;
     const started = active.frameStarted = performance.now();
-    let interval = frameInterval;
     try {
       const result = await post('verification',{
-        id:active.id,viewerId:active.viewerId,key:active.key,input:[],frame:true,frameId:active.frameId,
-      },{ quiet:true, signal:active.controller.signal });
+        id:active.id,viewerId:active.viewerId,manualViewKey:active.manualViewKey,key:active.key,input:[],frame:true,frameId:active.frameId,
+      },{ quiet:true, signal:requestSignal(active,8500) });
       if (!isOpen(active) || active.revision !== revision) return;
-      if (!result.active) clearTarget(active);
-      else if (result.frame) {
-        if (typeof result.key !== 'string' || !result.key ||
-            !Number.isSafeInteger(result.width) || result.width <= 0 ||
-            !Number.isSafeInteger(result.height) || result.height <= 0 ||
-            !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(result.frame))
-          throw Error('抖音验证画面格式无效。');
-        const changed = active.key !== result.key;
-        if (changed) {
-          clearTarget(active);
-          revision = active.revision;
-        }
-        if (image.getAttribute('src') !== result.frame) image.src = result.frame;
-        if (changed && image.decode) await image.decode();
-        if (!isOpen(active) || active.revision !== revision) return;
-        active.key = result.key;
-        active.width = result.width;
-        active.height = result.height;
-        active.frameId = Number.isSafeInteger(result.frameId) && result.frameId > 0 ? result.frameId : null;
-        if (changed) active.inputError = '';
-        image.hidden = false;
-      }
-      active.pushed = result.active && result.pushed === true;
-      interval = active.pushed ? pushedFrameInterval : frameInterval;
-      if (result.active && !result.frame && !active.sending && active.pointer == null) interval = 240;
-      active.frameError = '';
-      active.frameFailures = 0;
-      paintNotice(active);
+      await displayFrame(active,result);
     } catch (error) {
       if (isOpen(active) && active.revision === revision && !active.controller.signal.aborted) {
-        active.frameError = error.message;
+        active.frameError = error.name === 'TimeoutError' ? '验证画面加载超时，正在重试。' : error.message;
         active.frameFailures++;
         paintNotice(active);
       }
     } finally {
-      if (isOpen(active)) {
-        const wait = active.frameFailures ? Math.min(1600,200 * 2 ** Math.min(3,active.frameFailures))
-          : Math.max(45,interval - (performance.now()-started));
-        active.frameTimer = setTimeout(() => refresh(active), document.hidden ? Math.max(wait,600) : wait);
-      }
+      active.refreshing = false;
+      const interacting = active.pointer != null || active.sending || performance.now()-active.lastInputAt < frameInteractionWindow;
+      const interval = interacting ? frameInterval : idleFrameInterval;
+      const wait = active.frameFailures ? Math.min(1600,200 * 2 ** Math.min(3,active.frameFailures))
+        : Math.max(45,interval-(performance.now()-started));
+      scheduleFrame(active,wait);
     }
   }
 
-  function dispose() {
+  async function readFrameStream(active, signal, onPacket) {
+    const response = await openFrameStream({id:active.id,viewerId:active.viewerId,manualViewKey:active.manualViewKey},signal);
+    if (!response.ok || !response.body || response.headers.get('content-type') !== 'application/vnd.cw.verification-frames')
+      throw Error('二进制验证画面暂不可用');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let remainder = new Uint8Array(0);
+    try {
+      while (isOpen(active) && !signal.aborted && !active.viewerClosed) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        const data = remainder.length ? new Uint8Array(remainder.length + value.length) : value;
+        if (remainder.length) {
+          data.set(remainder);
+          data.set(value,remainder.length);
+        }
+        const header = new DataView(data.buffer,data.byteOffset,data.byteLength);
+        let offset = 0, latest;
+        while (data.length - offset >= 8) {
+          const metaLength = header.getUint32(offset);
+          const frameLength = header.getUint32(offset+4);
+          if (!metaLength || metaLength > 4096 || frameLength > 2_000_000) throw Error('验证画面数据格式无效');
+          const start = offset + 8 + metaLength, end = start + frameLength;
+          if (end > data.length) break;
+          const metadata = JSON.parse(decoder.decode(data.subarray(offset+8,start)));
+          if (!metadata || typeof metadata.active !== 'boolean') throw Error('验证画面状态无效');
+          if (frameLength || !metadata.active || metadata.framePending || metadata.viewerClosed)
+            latest = { ...metadata, frame:frameLength ? data.subarray(start,end) : undefined };
+          offset = end;
+        }
+        remainder = data.slice(offset);
+        if (offset && isOpen(active) && !signal.aborted) {
+          onPacket();
+          if (latest) await displayFrame(active,latest);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
+  function startFrameFeed(active) {
+    if (!isOpen(active) || document.hidden || active.viewerClosed || active.stream) return;
+    if (!openFrameStream || active.usePolling) { scheduleFrame(active,0); return; }
+    const stream = active.stream = new AbortController();
+    const signal = AbortSignal.any([stream.signal,active.controller.signal]);
+    const onTimeout = () => {
+      active.usePolling = true;
+      stream.abort();
+    };
+    let deadline = setTimeout(onTimeout,10000);
+    void readFrameStream(active,signal,() => {
+      clearTimeout(deadline);
+      deadline = setTimeout(onTimeout,15000);
+    }).catch(() => {}).finally(() => {
+      clearTimeout(deadline);
+      active.stream = null;
+      if (!signal.aborted) active.usePolling = true;
+      stream.abort();
+      startFrameFeed(active);
+    });
+  }
+
+  function dispose(notify = true) {
     const active = viewer;
     viewer = null;
     if (!active) return;
@@ -244,34 +344,52 @@ function createDouyinVerificationPanel(post, trigger) {
     clearTimeout(active.frameTimer);
     clearTimeout(active.inputTimer);
     releasePointer(active);
-    image.hidden = true;
-    image.removeAttribute('src');
+    clearImage(active);
+    if (!notify) return;
     void post('verification',{
-      id:active.id,viewerId:active.viewerId,key:active.key ?? undefined,
+      id:active.id,viewerId:active.viewerId,manualViewKey:active.manualViewKey,key:active.key ?? undefined,
       input:active.key ? [{ type:'release' }] : [],frame:false,viewClosed:true,
     },{ quiet:true }).catch(() => {});
   }
   dialog.addEventListener('close',() => { if (!dialog.open) dispose(); });
+  document.addEventListener('visibilitychange',() => {
+    const active = viewer;
+    if (!active || !isOpen(active)) return;
+    if (document.hidden && active.pointer != null) {
+      releasePointer(active);
+      enqueue({type:'release'});
+    }
+    if (document.hidden) active.stream?.abort();
+    else startFrameFeed(active);
+  });
   return {
-    open(id) {
+    open(id, manualViewKey) {
       if (dialog.open) return;
       dispose();
       const viewerId = Array.from(crypto.getRandomValues(new Uint8Array(8)),n=>n.toString(16).padStart(2,'0')).join('');
-      viewer = { id, viewerId, key:null, frameId:null, pushed:false, pointer:null, input:[], sending:0, revision:0,
-        inputError:'', frameError:'', frameFailures:0, controller:new AbortController() };
-      notice.textContent = '正在加载抖音验证页面…';
+      viewer = { id, viewerId, manualViewKey, key:null, frameId:null, pointer:null, input:[], sending:0, revision:0, lastInputAt:-Infinity,
+        inputError:'', frameError:'', frameFailures:0, waitStartedAt:performance.now(), controller:new AbortController() };
+      notice.textContent = manualViewKey ? '正在加载抖音页面…' : '正在加载抖音验证页面…';
       image.hidden = true;
       dialog.showModal();
-      void refresh(viewer);
+      startFrameFeed(viewer);
     },
     update(state,busy) {
-      if (dialog.open && (busy || state.id !== viewer?.id || state.phase !== 'verifying' || state.qrImage)) dialog.close();
+      if (dialog.open && (busy || state.id !== viewer?.id || state.phase !== 'verifying' || state.qrImage
+        || (state.manualViewKey ?? null) !== viewer?.manualViewKey)) dialog.close();
+      qrProgress = state.qrProgress;
+      if (dialog.open && viewer) paintNotice(viewer);
+    },
+    closeOnPageExit() {
+      dispose(false);
+      if (dialog.open) dialog.close();
     },
   };
 }
 
 function createScanLoginUi(source, label) {
   const root = '/api/accounts/' + source + '-login';
+  const usesBrowser = source === 'alipay' || source === 'douyin';
   const retryStatus = source !== 'alipay';
   const node = suffix => $(source + '-' + suffix);
   const messages = {
@@ -289,15 +407,17 @@ function createScanLoginUi(source, label) {
     error:'扫码登录失败，请刷新二维码重试。',
   };
   let state = { phase:'idle' }, busy = false, generation = 0, timer, expiryTimer;
-  let pollFailures = 0;
+  let pollFailures = 0, scanRequestId;
   const selectedRoles = new Set();
   const selectedDevices = new Set();
   let roleListKey = '';
   const post = (action, payload = {}, { quiet = false, signal } = {}) => call(root + '/' + action, {
     method:'POST', signal, body:JSON.stringify({ ...payload, confirm:true }),
   },{ quiet });
+  const statusUrl = id => root + '/status?id=' + encodeURIComponent(id)
+    + (scanRequestId ? '&scanRequestId=' + scanRequestId : '');
   const needsBrowserVerification = () => state.phase === 'verifying' && state.needsBrowserVerification === true;
-  let inlineTrigger, verificationPanel;
+  let inlineTrigger, verificationPanel, openedVerificationId;
   if (source === 'douyin') {
     const serverTrigger = node('open-verification');
     inlineTrigger = serverTrigger.cloneNode(false);
@@ -306,9 +426,18 @@ function createScanLoginUi(source, label) {
     inlineTrigger.textContent = '在控制台验证';
     serverTrigger.before(inlineTrigger);
     serverTrigger.textContent = '打开服务器验证窗口';
-    verificationPanel = createDouyinVerificationPanel(post,inlineTrigger);
+    const openFrameStream = (payload, signal) => {
+      const headers = { 'content-type':'application/json' };
+      const version = document.querySelector('meta[name="cw-console-version"]')?.content;
+      if (version) headers['x-cw-console-version'] = version;
+      return fetch(root + '/verification/frames',{method:'POST',headers,signal,body:JSON.stringify({...payload,confirm:true})});
+    };
+    verificationPanel = createDouyinVerificationPanel(post,inlineTrigger,openFrameStream);
     inlineTrigger.onclick = () => {
-      if (state.inlineVerification && !busy && state.expiresAt > Date.now()) verificationPanel.open(state.id);
+      if (state.inlineVerification && !busy && state.expiresAt > Date.now()) {
+        openedVerificationId = state.id;
+        verificationPanel.open(state.id,state.manualViewKey ?? null);
+      }
     };
   }
 
@@ -319,8 +448,11 @@ function createScanLoginUi(source, label) {
     if (roleListKey !== key && roles.length === 1) selectedRoles.add(roles[0].id);
     roleListKey = key;
     const hint = node('hint');
-    hint.textContent = state.error || state.roleError || state.message || state.verification ||
-      (ready && !roles.length ? '这个' + label + '账号暂无可保存的游戏角色。' : messages[state.phase]);
+    const qrHint = source === 'douyin' ? state.qrProgress : null;
+    const waitingForQr = qrHint && ['starting','verifying'].includes(state.phase);
+    const phaseHint = state.error || state.roleError || state.message || state.verification ||
+      (ready && !roles.length ? '这个' + label + '账号暂无可保存的游戏角色。' : waitingForQr ? null : messages[state.phase]);
+    hint.textContent = [phaseHint,qrHint].filter(Boolean).join(' ');
     hint.className = state.error || state.roleError ? 'warn' : 'dim';
     const image = node('qr');
     image.hidden = !['waiting','scanned','verifying'].includes(state.phase)
@@ -344,10 +476,14 @@ function createScanLoginUi(source, label) {
       const server = needsBrowserVerification();
       node('browser-verification').hidden = !inline && !server;
       inlineTrigger.hidden = !inline;
+      inlineTrigger.textContent = state.manualViewKey ? '打开抖音画面' : '在控制台验证';
       node('open-verification').hidden = !server;
       node('open-verification-help').hidden = !server;
       inlineTrigger.disabled = node('open-verification').disabled = busy || state.expiresAt <= Date.now();
       verificationPanel.update(state,busy);
+      if (state.phase !== 'verifying') openedVerificationId = null;
+      if (inline && !state.manualViewKey && openedVerificationId !== state.id && !document.hidden && node('start').getClientRects().length)
+        inlineTrigger.click();
     }
     if (source === 'alipay') {
       const choosing = state.phase === 'devices';
@@ -369,13 +505,14 @@ function createScanLoginUi(source, label) {
     clearSchedule();
     const { id, phase, expiresAt } = state;
     if (!id) return;
-    const polling = ['starting','waiting','scanned','verifying','authorizing','reading-roles'].includes(phase);
+    const polling = ['starting','waiting','scanned','verifying','authorizing','reading-roles'].includes(phase)
+      || phase === 'devices' && Boolean(scanRequestId);
     if ((phase === 'captured' || phase === 'devices' || retryStatus && polling) && Number.isFinite(expiresAt)) {
       expiryTimer = setTimeout(() => {
         if (token !== generation) return;
         ++generation;
         clearSchedule();
-        state = { id, phase:'expired' };
+        state = { id, phase:'expired', qrProgress:state.qrProgress };
         paint();
       }, Math.max(0, expiresAt - Date.now()));
     }
@@ -383,9 +520,10 @@ function createScanLoginUi(source, label) {
     timer = setTimeout(async () => {
       if (token !== generation) return;
       try {
-        const result = await call(root + '/status?id=' + encodeURIComponent(id), undefined, { quiet:retryStatus });
+        const result = await call(statusUrl(id), undefined, { quiet:retryStatus });
         if (token !== generation) return;
         pollFailures = 0;
+        if (phase === 'devices' && result.phase === 'devices') { schedule(token); return; }
         state = result;
       } catch (error) {
         if (token !== generation) return;
@@ -406,19 +544,27 @@ function createScanLoginUi(source, label) {
     const token = ++generation;
     clearSchedule();
     paint();
-    try { state = await work(); }
-    catch (error) { state = { ...state, error:error.message }; }
+    try {
+      const next = await work(token);
+      if (token === generation) state = next;
+    } catch (error) {
+      if (token === generation) state = { ...state, error:error.message };
+    }
     finally {
-      busy = false;
-      paint();
-      schedule(token);
+      if (token === generation) {
+        busy = false;
+        paint();
+        schedule(token);
+      }
     }
   }
 
   async function cancelCurrent() {
     if (!state.id || state.phase === 'expired') return;
+    const cancelling = scanRequestId;
     try { await post('cancel', { id:state.id }); }
     catch (error) { if (!/不存在|已过期|已失效/.test(error.message)) throw error; }
+    if (scanRequestId === cancelling) scanRequestId = undefined;
   }
 
   async function reset() {
@@ -432,11 +578,16 @@ function createScanLoginUi(source, label) {
   }
 
   function startScan(payload) {
-    return change(async () => {
+    return change(async token => {
       await cancelCurrent();
+      if (token !== generation) return state;
       pollFailures = 0;
       state = { phase:'starting' };
       paint();
+      if (usesBrowser) {
+        scanRequestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), word => word.toString(16).padStart(8, '0')).join('');
+        payload = { ...payload, scanRequestId };
+      }
       return post('start', payload);
     });
   }
@@ -453,6 +604,24 @@ function createScanLoginUi(source, label) {
       return startScan({ showBrowser:true });
     };
   }
+  if (usesBrowser) {
+    window.addEventListener('pagehide', () => {
+      if (!busy && !scanRequestId) return;
+      const ownsBrowser = !['captured','reading-roles','saved','cancelled','expired'].includes(state.phase);
+      if (ownsBrowser && scanRequestId) window.systemAuth.postOnPageExit(root + '/cancel', { scanRequestId });
+      verificationPanel?.closeOnPageExit();
+      scanRequestId = undefined;
+      ++generation;
+      clearSchedule();
+      busy = false;
+      if (ownsBrowser) state = { phase:'cancelled' };
+    });
+    window.addEventListener('pageshow', event => {
+      if (!event.persisted) return;
+      paint();
+      schedule(generation);
+    });
+  }
   if (source === 'alipay') {
     node('remove-devices').onclick = () => {
       if (busy || state.phase !== 'devices' || state.expiresAt <= Date.now() || !selectedDevices.size) return;
@@ -462,7 +631,7 @@ function createScanLoginUi(source, label) {
         try { return await post('devices', { id, deviceIds }); }
         catch (error) {
           let status;
-          try { status = await call(root + '/status?id=' + encodeURIComponent(id), undefined, { quiet:true }); }
+          try { status = await call(statusUrl(id), undefined, { quiet:true }); }
           catch { return { id, phase:'error', error:'无法确认设备处理结果，请刷新二维码核对。' }; }
           return status.phase === 'devices' ? { ...status, error:error.message } : status;
         }

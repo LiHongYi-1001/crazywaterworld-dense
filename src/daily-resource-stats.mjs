@@ -27,6 +27,8 @@ const accelerationNames = new Map([
   ['SpeedUpRepairRequest', '舰队维修加速'], ['SpeedUpFleetRequest', '舰队行军加速'],
 ]);
 const spendHintMs = 15000;
+const homeStaminaRequest = 'DualCombineBuyStaminaRequest';
+const homeStaminaLabel = '购买家园体力';
 
 export function dailyResourceCatalog(config) {
   const result = base.map(([id, name, category, group]) => ({id, name, category, group}));
@@ -49,6 +51,60 @@ function amount(value) {
 function roleKey(account, player) {
   const world = exactAutomationId(player?.worldId), id = exactAutomationId(player?.playerId);
   return world && id ? digest(account) + ':' + digest(world + ':' + id) : null;
+}
+
+function labelDiamondSpending(entries, player, readDebits) {
+  const times = entries.filter(entry => !entry.label).map(entry => entry.at);
+  const world = exactAutomationId(player?.worldId), actor = exactAutomationId(player?.playerId);
+  if (!times.length || !readDebits || !world || !actor) return entries;
+  let debits;
+  try { debits = readDebits(Math.min(...times),Math.max(...times)); }
+  catch { return entries; }
+  const matches = new Map();
+  for (const debit of debits) {
+    const { phase, business, reservedAt, observedAt, worldId, playerId } = debit;
+    if (phase !== 'confirmed' || !business || exactAutomationId(worldId) !== world ||
+        exactAutomationId(playerId) !== actor || !validAmount(reservedAt) || !validAmount(observedAt)) continue;
+    const proof = diamondSpendProof(debit);
+    if (!proof) continue;
+    const candidates = entries.filter(entry => entry.used === proof.used && entry.at >= reservedAt &&
+      entry.at <= observedAt && entry.at - reservedAt <= spendHintMs &&
+      (proof.balanceAfter == null || proof.balanceAfter === entry.balance));
+    for (const entry of candidates) {
+      // 一条凭据只关联一笔余额变动。同额的多笔扣款无法唯一对应时保留待核对。
+      const unique = candidates.length === 1 && !matches.has(entry);
+      matches.set(entry, unique ? proof.label : null);
+    }
+  }
+  return entries.map(entry => !entry.label && matches.get(entry) ? {...entry,label:matches.get(entry)} : entry);
+}
+
+function diamondSpendProof({business,kind,uniqueKey,reservedCounters,settledCounters,reservedAt,observedAt}) {
+  const label = business.request === homeStaminaRequest ? homeStaminaLabel : business.label ?? business.action;
+  const actual = business.actualCost;
+  if (actual?.id === 'RUBY' && validAmount(actual.count) && actual.count > 0)
+    return {used:actual.count,balanceAfter:business.balanceAfter,label};
+  const quoted = business.quotedCost;
+  if (actual || quoted?.id !== 'RUBY' || !validAmount(quoted.count) || quoted.count === 0) return null;
+  const used = quoted.count;
+  const shopReceipt = kind === 'shopTrade' && business.shop === 'discount' && business.action === '购买' &&
+    business.request === 'DiscountShopBuyRequest' && business.evidence === '服务器购买回执';
+  const confirmedAction = shopReceipt ||
+    business.request === 'SnapStartMatchmakingRequest' && business.evidence === '钻石匹配已生效' ||
+    kind === 'limitedBossSpeed' && business.request === 'SpeedUpFleetRequest' && business.evidence === '入侵首领行军加速已生效';
+  if (confirmedAction && validAmount(business.balanceBefore) && business.balanceBefore >= used)
+    return {used,balanceAfter:business.balanceBefore-used,label};
+
+  if (reservedCounters?.diamonds !== used || settledCounters?.diamonds !== used) return null;
+  // 旧折扣店流水只保存了成功收据。用收据完成前的唯一一笔等额真实扣款核对。
+  if (shopReceipt && business.balanceBefore == null && observedAt-reservedAt <= spendHintMs)
+    return {used,label};
+  // 旧锻造和建队入口在精确核对扣款后才结案。
+  if (kind === 'baseSpend' && business.request === 'SpeedMakeEquipRequest' && uniqueKey?.startsWith('forgeSpeed:'))
+    return {used,label:'装备锻造加速'};
+  if (kind === 'seasonTeamCreate' && business.action === 'seasonTeamCreate' && uniqueKey?.startsWith('season-team-create:'))
+    return {used,label:'赛季 · 创建战队'};
+  return null;
 }
 
 export function createDailyResourceStats(file, { now = Date.now } = {}) {
@@ -134,10 +190,11 @@ function resourceStats(file, now) {
     const speed = body?.param ?? body?.speedUp;
     const paidTrial = name === 'TrialRaidBuySweepRequest' && body?.useAdvCard === false;
     const paidGold = name === 'ClickGoldRequest' && body?.free === false;
-    const label = acceleration ?? (paidTrial ? '试炼钻石扫荡' : paidGold ? '付费点金' : null);
+    const paidStamina = name === homeStaminaRequest && body?.isDailyFree === false;
+    const label = acceleration ?? (paidTrial ? '试炼钻石扫荡' : paidGold ? '付费点金' : paidStamina ? homeStaminaLabel : null);
     if (!label || (acceleration && ![1, 2].includes(speed?.type))) return;
     const id = speed?.type === 2 ? '加速器' : 'RUBY';
-    const used = id === '加速器' ? speed.useNum : diamondCost?.();
+    const used = id === '加速器' ? speed.useNum : diamondCost?.(paidStamina ? name : undefined);
     if (!validAmount(used) || used === 0) return;
     const state = connectionState(account, player, connection, at);
     if (!state) return;
@@ -213,13 +270,15 @@ function resourceStats(file, now) {
     if(updated){record.updatedAt=now;changed();}
   }
 
-  function view(account, player, config, now) {
+  function view(account, player, config, now, readDiamondDebits) {
     const day=dayOf(now),scope=roleKey(account,player);
     const record=scope ? data[scope] : Object.entries(data).filter(([key,r])=>key.startsWith(digest(account)+':')&&r.day===day).map(([,r])=>r).sort((a,b)=>b.updatedAt-a.updatedAt)[0];
     const today=record?.day===day?record:null;
+    const spending = id => Array.isArray(today?.spending?.[id]) ? today.spending[id] : [];
     return {day,startedAt:today?.startedAt??null,updatedAt:today?.updatedAt??null,segments:today?.segments??0,experienceGap:today?.experienceGap??false,warning,
       rows:dailyResourceCatalog(config).map(row=>({...row,values:today&&Object.hasOwn(today.rows,row.id)?today.rows[row.id]:null,
-        ...(spendResources.has(row.id) ? { spending:Array.isArray(today?.spending?.[row.id]) ? today.spending[row.id] : [] } : {})}))};
+        ...(spendResources.has(row.id) ? { spending:row.id === 'RUBY'
+          ? labelDiamondSpending(spending(row.id),player,readDiamondDebits) : spending(row.id) } : {})}))};
   }
   return {observe,noteSent,view,flush,close() { clearTimeout(expiryTimer); expiryTimer = null; flush(); }};
 }

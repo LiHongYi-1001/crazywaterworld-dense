@@ -2,6 +2,9 @@ import { readProtocolSource } from './protocol-source.mjs';
 export { PROTO_BUNDLE } from './protocol-source.mjs';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { installedWechatPackage } from './wechat-package-store.mjs';
+import { protocolFromWxapkgSchema } from './wxapkg-protocol-schema.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -39,8 +42,21 @@ function moduleRequire(name) {
 }
 
 let cachedProtocol;
+let uploadedProtocol;
 
 export function loadProtocol(bundlePath, reportSource, previous) {
+  if (!bundlePath && !process.env.CW_PROTO_BUNDLE) {
+    const installed = installedWechatPackage();
+    if (installed) {
+      const source = { type:'已上传的协议包', version:null, signature:'wxapkg:' + installed.id };
+      if (uploadedProtocol?.source.signature !== source.signature) {
+        const schema = JSON.parse(fs.readFileSync(installed.descriptor, 'utf8'));
+        uploadedProtocol = { source, protocol:protocolFromWxapkgSchema(schema) };
+      }
+      reportSource?.({ ...source });
+      return previous?.source?.signature === source.signature ? previous.protocol : uploadedProtocol.protocol;
+    }
+  }
   const cached = cachedProtocol;
   let source, identity;
   const src = readProtocolSource(bundlePath, (info, stamp) => { source = info; identity = stamp; }, cached?.identity);

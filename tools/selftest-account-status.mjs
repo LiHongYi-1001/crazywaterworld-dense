@@ -311,15 +311,49 @@ assert.equal(editor.draft.resources.diamondThreshold,35);
 assert.deepEqual([...inDraft('configDraftConflicts.keys()')],['resources.diamondThreshold']);
 console.log('通过：其他页面抢先保存时，合并最新版本并保留当前角色的草稿，等待用户核对');
 
+const baseSettingsCall = draftContext.call;
+const previousReadLoop = draftContext.readLoopStatus;
+let oldLoopReply, oldFleetsReply, fleetLabelsRefreshed = 0;
+const oldRuntime = new Promise(resolve=>{oldLoopReply=resolve;});
+draftContext.readLoopStatus = account => account==='alpha' ? oldRuntime : Promise.resolve({account});
+draftContext.call = async (route,options) => {
+  if (route !== '/api/settings/fleets') return baseSettingsCall(route,options);
+  if (draftContext.current==='alpha') return new Promise(resolve=>{oldFleetsReply=resolve;});
+  return {known:true,ids:['1远征船']};
+};
+await selectRole('alpha');
+assert.equal(editor.loading,false,'运行状态未返回时已保存配置应可编辑');
+editor.draft.resources.diamondThreshold=57;
+const lateFleets=inDraft('configLoadFleets()');
+await selectRole('beta');
+editor.widgets.set('radar.fleetIds',{control:{refreshFleetLabels(){fleetLabelsRefreshed++;}}});
+await inDraft('configLoadFleets()');
+oldLoopReply({account:'alpha'});oldFleetsReply({known:true,ids:['2远征船']});
+await lateFleets;
+assert.equal(editor.runtime.account,'beta');
+assert.deepEqual(editor.data.ownedFleets.ids,['1远征船']);
+assert.equal(fleetLabelsRefreshed,1);
+await selectRole('alpha');
+assert.equal(editor.draft.resources.diamondThreshold,57,'迟到的补充数据不能覆盖按角色恢复的草稿');
+draftContext.call=baseSettingsCall;
+draftContext.readLoopStatus=previousReadLoop;
+console.log('通过：先显示保存值，切号迟到的运行状态和舰队名单不会覆盖当前草稿');
+
 const authWindow = new EventTarget(), authDocument = new EventTarget();
-const authReads = [], resumeJobs = [];
-let display = '', blanked = false, invalidations = 0, reloads = 0, refreshedAccounts = 0;
+const authReads = [], authDeadlines = [], resumeJobs = [];
+let display = '', blanked = false, invalidations = 0, recoveryEvents = 0, reloads = 0, refreshedAccounts = 0, authWait;
 let clock = 10000;
 authDocument.hidden = false;
 authDocument.body = {
   style: { getPropertyValue: () => display, getPropertyPriority: () => '', setProperty(_name, value) { display = value; } },
   replaceChildren() { blanked = true; },
 };
+authDocument.documentElement = {append(element) { authWait = element; }};
+authDocument.createElement = () => ({
+  style:{}, children:[], setAttribute(){}, addEventListener(){}, showModal(){}, close(){},
+  append(...elements) { this.children.push(...elements); },
+  remove() { if (authWait === this) authWait = null; },
+});
 authWindow.fetch = (route, {signal}) => {
   assert.equal(route, '/api/auth/status');
   return new Promise((resolve, reject) => {
@@ -328,14 +362,21 @@ authWindow.fetch = (route, {signal}) => {
   });
 };
 authWindow.addEventListener('cw-system-identity-invalidated', () => { invalidations++; });
+authWindow.addEventListener('cw-system-auth-recovered', () => { recoveryEvents++; });
 const resumeContext = vm.createContext({
   window:authWindow, document:authDocument, AbortController, Event, Date:{now:() => clock},
+  AbortSignal:{ any:signals => AbortSignal.any(signals), timeout(ms) {
+    assert.equal(ms,6000);
+    const deadline = new AbortController();
+    authDeadlines.push(deadline);
+    return deadline.signal;
+  } },
   location:{ reload() { reloads++; } }, history:{replaceState(){}},
   setInterval:noOp, setTimeout(job) { return resumeJobs.push(job); },
   consoleSuspended:false, consoleResumeTimer:0, lastConsoleResume:0,
   consoleIdentity:new AbortController(), consoleReadRequests:{abortStale:noOp},
   stream:{readyState:1}, EventSource:{CLOSED:2},
-  subscribe:noOp, flushQueuedLogs:noOp, refreshAccountStatuses() { refreshedAccounts++; },
+  $:() => ({open:false}), subscribe:noOp, maybeReadJournalUpdates:noOp, refreshAccountStatuses() { refreshedAccounts++; },
   refreshLoop:noOp, refreshStages:noOp, refreshOverview:noOp,
   queueManualWorldRefresh:noOp, syncChatView:noOp, refreshVisibleGiftLibrary:noOp,
 });
@@ -360,6 +401,26 @@ await Promise.all([pollingAuth, resumed]);
 assert.equal(display, '');
 assert.equal(refreshedAccounts, 1);
 assert.equal(reloads, 0);
+const waiting = authWindow.systemAuth.revalidate();
+const lateAuth = authReads.shift();
+assert.equal(display,'none');
+assert.equal(authWait.children[0].children[0].textContent,'正在核对系统登录…');
+assert.equal(authWait.children[0].children[1].hidden,true);
+authDeadlines.at(-1).abort(new DOMException('fixture deadline','TimeoutError'));
+await assert.rejects(waiting,/超时/);
+lateAuth({...signedIn,user:{id:'stale-fixture'}});
+assert.equal(display,'none','认证超时仍应隐藏旧身份的业务内容');
+assert.equal(authWait.children[0].children[1].hidden,false);
+await assert.rejects(authWindow.systemAuth.check(),/超时/);
+assert.equal(authReads.length,0,'超时后业务读取不会反复挤占认证接口');
+authWait.children[0].children[1].onclick();
+const retryAuth = authWindow.systemAuth.check();
+authReads.shift()(signedIn);
+await retryAuth;
+assert.equal(display,'');
+assert.equal(authWait,null);
+assert.equal(recoveryEvents,1);
+console.log('通过：认证超时显示可重试的提示，迟到响应仍隔离，原身份确认后恢复当前页面');
 clock += 2000;
 authWindow.dispatchEvent(new Event('focus'));
 const switched = resumeJobs.shift()();
@@ -372,8 +433,8 @@ assert.equal(invalidations, 1);
 assert.equal(reloads, 1);
 console.log('通过：闲置后聚焦与认证轮询共用回读，页面保持可见，身份变化仍清空并重载');
 
-const logRetries = new Map(), receivedLogs = [];
-let logTimerId = 0, failLogAuthRead = false;
+const logRetries = new Map(), logSummaries = [];
+let logTimerId = 0, failLogAuthRead = false, journalResets = 0, accountStatusEvents = 0, worldEvents = 0;
 class TestLogSource {
   static CONNECTING = 0;
   static CLOSED = 2;
@@ -382,14 +443,16 @@ class TestLogSource {
   constructor(url) { this.query = new URL(url, 'http://localhost').searchParams; }
   addEventListener(name, handler) { this.handlers.set(name, handler); }
   close() { this.readyState = TestLogSource.CLOSED; }
-  context(data) { this.handlers.get('log-context')({data}); }
-  log(id, cursor) { this.onmessage({data:JSON.stringify({id}), lastEventId:cursor}); }
+  send(name, data) { this.handlers.get(name)({data:JSON.stringify(data)}); }
 }
 const logContext = vm.createContext({
-  EventSource:TestLogSource, URLSearchParams, current:'alpha', stream:null, journalContext:undefined, journalCursor:'',
+  EventSource:TestLogSource, URLSearchParams, current:'alpha', stream:null,
+  journalContext:'', journalLatest:0, journalTotal:0, journalUpdate:0,
   document:{hidden:false}, consoleSuspended:false, consoleIdentity:new AbortController(),
-  configGuildShipPreviewSyncLost:noOp, appendLog:entry => receivedLogs.push(entry.id),
-  queuedLogs:new Map(), seen:new Set(), logClearances:new Map(), logEl:{}, clear:noOp, updateLogSummary:noOp,
+  $:() => ({open:false}), configGuildShipPreviewSyncLost:noOp,
+  resetJournalData() { journalResets++; logContext.journalLatest = logContext.journalTotal = 0; },
+  updateLogSummary() { logSummaries.push([logContext.journalLatest,logContext.journalTotal]); },
+  maybeReadJournalUpdates:noOp, refreshAccountStatuses() { accountStatusEvents++; }, queueManualWorldRefresh() { worldEvents++; },
   window:{systemAuth:{async check() { if (failLogAuthRead) throw Error('临时断线'); return signedIn; }}},
   setTimeout(job) { const id = ++logTimerId; logRetries.set(id, job); return id; },
   clearTimeout:id => logRetries.delete(id),
@@ -397,11 +460,15 @@ const logContext = vm.createContext({
 vm.runInContext(part('let logReconnectTimer = 0;', '// ---- 账号'), logContext);
 logContext.subscribe();
 const firstLogSource = logContext.stream;
-firstLogSource.context('current-run');
-firstLogSource.log(41, 'current-run:41');
+assert.equal(firstLogSource.query.get('view'), 'live');
+firstLogSource.send('log-context',{context:'current-run:'});
+firstLogSource.send('log-summary',{latest:41,total:17});
+firstLogSource.send('account-status-changed',{});
+assert.equal(accountStatusEvents,1);
+assert.deepEqual(logSummaries,[[41,17]]);
 firstLogSource.readyState = TestLogSource.CONNECTING;
 firstLogSource.onerror();
-assert.equal(logContext.stream, firstLogSource, '原生 EventSource 重连时不能清掉浏览器的游标');
+assert.equal(logContext.stream, firstLogSource, '原生 EventSource 自动重连，继续复用当前事件连接');
 assert.equal(logRetries.size, 0);
 
 firstLogSource.readyState = TestLogSource.CLOSED;
@@ -417,15 +484,48 @@ await runLogRetry();
 assert.equal(logContext.stream, null);
 failLogAuthRead = false;
 await runLogRetry();
-assert.equal(logContext.stream.query.get('cursor'), 'current-run:41');
-firstLogSource.log(42, 'current-run:42');
-assert.deepEqual(receivedLogs, [41], '已关闭订阅的迟到消息不能推进游标');
-logContext.stream.context('new-run');
-assert.equal(logContext.journalCursor, '', '日志上下文变化后清掉旧服务的游标');
-logContext.stream.log(1, 'new-run:1');
+assert.equal(logContext.stream.query.has('cursor'), false, '事件连接重建只取摘要');
+firstLogSource.send('log-summary',{latest:42,total:18});
+firstLogSource.send('world-updated',{});
+assert.deepEqual(logSummaries,[[41,17]],'旧连接不能改角标');
+assert.equal(worldEvents,0,'旧账号连接的通知不得刷新地图');
+logContext.stream.send('log-context',{context:'current-run:'});
+assert.equal(journalResets,0);
+logContext.stream.send('log-context',{context:'new-run:'});
+assert.equal(journalResets,1,'服务上下文改变时清除旧分页');
+logContext.stream.send('log-summary',{latest:1,total:1});
 logContext.current = 'beta';
 logContext.subscribe();
 assert.equal(logContext.stream.query.get('account'), 'beta');
-assert.equal(logContext.stream.query.get('cursor'), 'new-run:1');
-assert.deepEqual(receivedLogs, [41,1]);
-console.log('通过：日志断线保留已收游标，临时核对失败会重试，切号和服务上下文变化正确处理');
+assert.equal(logContext.stream.query.get('view'), 'live');
+logContext.stream.send('log-context',{context:'new-run:'});
+assert.equal(journalResets,1,'同一用户内切号保留日志分页上下文');
+assert.deepEqual(logSummaries, [[41,17],[1,1]]);
+console.log('通过：轻量事件重连只收摘要，旧连接的通知丢弃，换用户或重启重新读取历史');
+
+const journalFetches = [], journalResponses = [];
+const deltaScope = vm.createContext({
+  $:()=>({open:true}), document:{hidden:false}, consoleSuspended:false, AbortController, URLSearchParams,
+  journalPageSize:50, journalContext:'test-run:', journalRequest:null, journalFailure:null, journalUpdate:1,
+  journalLatest:50, journalTotal:50, logCategory:'all', onlyIssues:false,
+  journalPage:{items:Array.from({length:49},(_,i)=>({id:49-i,account:'alpha'})),latest:49,total:49},
+  cancelJournalRead:noOp, updateLogSummary:noOp, journalQuery:()=>new URLSearchParams({scope:'owned'}),
+  atJournalHead:()=>true, resetJournalData:noOp, syncJournalFeatures:noOp, renderJournalPage:noOp,
+  journalHasUpdates:()=>false, maybeReadJournalUpdates:noOp,
+  async call(route) { journalFetches.push(new URL(route,'http://localhost').searchParams); return journalResponses.shift(); },
+});
+vm.runInContext(part('async function readJournalPage', 'function renderJournalPage'),deltaScope);
+journalResponses.push({context:'test-run:',latest:50,total:50,matching:50,items:[{id:50,account:'alpha'}],
+  nextBefore:'test-run:50',oldestBySource:[['alpha',1]],features:[]});
+await deltaScope.readJournalPage({after:'test-run:49'});
+assert.equal(deltaScope.journalPage.items.length,50);
+assert.equal(deltaScope.journalPage.nextBefore,null,'合并后的日志已全部在一页，应隐藏更早页');
+
+journalResponses.push({context:'test-run:',latest:90,total:2,matching:2,items:[{id:90,account:'alpha'}],
+  nextBefore:'test-run:90',oldestBySource:[['alpha',90],['beta',3]],features:[]});
+journalResponses.push({context:'test-run:',latest:90,total:2,matching:2,items:[{id:90,account:'alpha'},{id:3,account:'beta'}],
+  nextBefore:null,oldestBySource:[['alpha',90],['beta',3]],features:[]});
+await deltaScope.readJournalPage({after:'test-run:50'});
+assert.deepEqual(journalFetches.map(query=>query.get('after')),['test-run:49','test-run:50',null]);
+assert.deepEqual(Array.from(deltaScope.journalPage.items,row=>row.id),[90,3]);
+console.log('通过：增量补齐仍保持 50 条上限，轮转后补回本页应出现的其他账号记录');

@@ -48,7 +48,7 @@ let library={
     {code:'历史码',manual:false,syncedAt:'2026-11-18T01:00:00Z',state:'历史'},
     ...Array.from({length:9},(_,i)=>({code:'普通码'+(i+1),manual:false,syncedAt:'2026-11-18T01:00:00Z'})),
   ],
-  sources:[{name:'小米游戏中心',url:'https://example.test/catalog',lastSuccessAt:'2026-11-20T01:00:00Z'}],
+  sources:[{name:'疯狂水世界 Wiki',url:'https://example.test/catalog',lastSuccessAt:'2026-11-20T01:00:00Z'}],
   syncHistory:[
     {at:'2026-11-20T01:00:00Z',daily:false,addedCodes:[],archivedCodes:[],failedSources:[]},
     {at:'2026-11-20T00:00:00Z',daily:true,addedCodes:['今日新码'],archivedCodes:['历史码'],failedSources:[]},

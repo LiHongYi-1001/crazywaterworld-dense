@@ -145,6 +145,12 @@ if(process.argv.includes('--serve')) {
   assert.equal(result.data.data.team.id,newTeam);
   assert.equal(state.ruby,1000);
   assert.equal(createUsageLedger(account).confirmedCounters().diamonds,500);
+  const debits=(await api('/api/usage-ledger?scope=diamond')).data.events.filter(row=>row.phase==='confirmed');
+  assert.equal(debits.length,1);
+  assert.equal(debits[0].business.action,'赛季 · 创建战队');
+  assert.equal(debits[0].playerId,role);
+  assert.deepEqual(debits[0].business.actualCost,{id:'RUBY',count:500});
+  assert.equal(debits[0].business.balanceAfter,1000);
   assert.equal((await api(teamRoute,{...create,confirmedRubyCost:500})).status,400);
   assert.match((await api(teamRoute,{...control,confirm:true,action:'approve',teamId:otherTeam,memberId:other})).data.error,/战队已变化/);
   const initialWrites = state.writes.slice();
