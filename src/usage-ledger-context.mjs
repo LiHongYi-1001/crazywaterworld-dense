@@ -12,7 +12,11 @@ const fleetActions = {
   limitedBoss:'入侵首领出征',limitedBossStage:'入侵预部署',limitedBossSpeed:'入侵行军加速',limitedBossRecall:'入侵舰队撤回',
 };
 const namedRequests = {ClickGoldRequest:'付费点金',FinishWorkerOrderRequest:'居民订单交付',
-  FarmSpeedUpRequest:'农田催熟',SpeedUpUpgradeBuildingRequest:'建筑加速',FillCargoShipRequest:'贸易港装货'};
+  FarmSpeedUpRequest:'农田催熟',SpeedUpUpgradeBuildingRequest:'建筑加速',FillCargoShipRequest:'贸易港装货',
+  SpeedMakeEquipRequest:'装备锻造加速',CommonBuyGoodsRequest:'不差钱商人补料',
+  MatchMakingCreateTeamRequest:'赛季 · 创建战队',TradeBuySpeedItemRequest:'海商王 · 购买商会指针',
+  TradeCargoUpgradeRequest:'海商王 · 升级商船',
+  DualCombineBuyStaminaRequest:'购买家园体力'};
 const journeyName = {outbound:'去程出发',arrived:'抵达',returning:'返航出发',returned:'归队'};
 
 export const usageLedgerScopes = ['cityWar','shop','production','fleet','diamond','activity','verification','usage'];
@@ -64,13 +68,18 @@ export function usageLedgerContext(details, { phase, reserved, actual, observati
   if (kind === 'shopTrade') {
     const [worldId, playerId] = /^\d+:\d+$/.test(details.role ?? '') ? details.role.split(':') : [];
     const quotedCost = price(details.price), confirmed = phase === 'confirmed';
-    const matchedDebit = observation === 'shop-state' && quotedCost &&
-      (quotedCost.count === 0 || details.changes?.[quotedCost.id] === -quotedCost.count);
+    const matchedDebit = quotedCost && ((observation === 'shop-state' &&
+      (quotedCost.count === 0 || details.changes?.[quotedCost.id] === -quotedCost.count)) ||
+      (observation === 'shop-receipt-balance' && quotedCost.id === 'RUBY' && details.observedDiamondDebit === quotedCost.count));
+    const balanceBefore = quotedCost?.id === 'RUBY' && details.changes?.RUBY === -quotedCost.count &&
+      Number.isSafeInteger(details.balances?.RUBY) && details.balances.RUBY >= quotedCost.count ? details.balances.RUBY : undefined;
     return {
       scope:'shop', action:details.operation === 'refresh' ? '刷新货架' : details.shop === 'ad' ? '领取' : '购买',
       source,request:details.request,label:details.label, shop:details.shop, cycle:details.cycle, productId:details.productId, quantity:details.quantity,
-      worldId, playerId, quotedCost, actualCost:confirmed && matchedDebit ? quotedCost : null,
-      evidence:confirmed ? ({ 'shop-state':'货架与库存回读', 'shop-receipt':'服务器购买回执' })[observation] ?? null : null,
+      worldId, playerId, quotedCost, actualCost:confirmed && matchedDebit ? quotedCost : null, balanceBefore,
+      balanceAfter:confirmed && matchedDebit && balanceBefore !== undefined ? balanceBefore-quotedCost.count : undefined,
+      evidence:confirmed ? ({ 'shop-state':'货架与库存回读', 'shop-receipt':'服务器购买回执',
+        'shop-receipt-balance':'服务器购买回执与钻石余额回读' })[observation] ?? null : null,
     };
   }
   if (kind === 'manualFactoryBatch') {
@@ -83,6 +92,10 @@ export function usageLedgerContext(details, { phase, reserved, actual, observati
     (kind==='treasureSpeed' ? details.cost : expected.diamonds);
   const rubyQuote = estimatedDiamonds>0 ? price({id:'RUBY',count:estimatedDiamonds}) : null;
   const rubyActual = phase==='confirmed' ? price({id:'RUBY',count:actual?.diamonds??details.observedDiamondDebit}) : null;
+  const balanceBefore = details.diamondBalanceBefore ?? (kind === 'homeland' && expected.kind === 'buyStamina'
+    ? expected.diamondsBefore : undefined);
+  const balanceAfter = rubyActual && Number.isSafeInteger(balanceBefore) && balanceBefore >= rubyActual.count
+    ? balanceBefore - rubyActual.count : undefined;
   if (kind === 'baseSpend' && Object.hasOwn(factoryActions, request)) {
     return { scope:'production', action:factoryActions[request],source,request, buildingId:body?.buildingId,
       productId:body?.productId ?? verify?.productId, slot:body?.index, batchId:details.factoryBatchId,
@@ -97,15 +110,15 @@ export function usageLedgerContext(details, { phase, reserved, actual, observati
       buildingId:details.buildingId,...location,originId:details.originId,uid:details.uid,
       worldId:details.worldId??details.world,playerId:details.playerId??details.player,
       flightAt:route.at??details.moveStartTs,quotedCost:rubyQuote??price({id:'PETROL',count:details.quotedPetrol??expected.petrol}),
-      actualCost:rubyActual,evidence:journey?'舰队航程回读':phase==='confirmed' ? observation??(kind==='manualFleetSpeed'?'舰队与余额回读':null) : null};
+      actualCost:rubyActual,balanceBefore,balanceAfter,evidence:journey?'舰队航程回读':phase==='confirmed' ? observation??(kind==='manualFleetSpeed'?'舰队与余额回读':null) : null};
   }
   const debit = rubyQuote || rubyActual;
   return { scope:debit?'diamond':'activity', action:namedRequests[name] ?? (kind==='trialSweep' ?
     (details.mode==='paid'?'试炼钻石扫荡':'试炼免广告扫荡') : details.label??expected.label??kind??name??'业务动作'),
-    source,request:name,originId:details.originId,activity:typeof details.scope==='string'?details.scope.split(':')[0]:undefined,
+    source,request:name,label:details.label??expected.label,originId:details.originId,activity:typeof details.scope==='string'?details.scope.split(':')[0]:undefined,
     buildingId:details.buildingId??body?.buildingId,productId:details.productId,
     target:typeof details.target==='string'||typeof details.target==='number' ? details.target : expected.raidId??details.raidId,
     worldId:details.worldId??details.world,playerId:details.playerId??details.player,
-    quotedCost:rubyQuote,actualCost:rubyActual,quotedItems:details.quotedItems,
+    quotedCost:rubyQuote,actualCost:rubyActual,balanceBefore,balanceAfter,quotedItems:details.quotedItems,
     evidence:phase==='confirmed'?observation??(details.observed?'业务状态回读':null):null };
 }

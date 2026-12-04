@@ -538,19 +538,21 @@ export function generalPage() {
     <Panel title="资源版本" collapseId="general-resource-content" help="配置与地图全部校验通过后一起启用，失败时继续使用旧资源。指定配置文件仍优先。">
       <div id="resource-version">
         <div className="bar">
-          <Button id="resource-version-sync" type="button" size="sm">手动同步配置与地图</Button>
-          <Button id="resource-version-refresh" type="button" size="sm" variant="outline">刷新版本状态</Button>
+          <Button id="resource-version-refresh" type="button" size="sm">刷新版本状态</Button>
+          <Button id="resource-wxapkg-upload" type="button" size="sm" variant="outline"
+            aria-describedby="resource-wxapkg-help">上传 wxapkg</Button>
+          <Button id="resource-version-sync" type="button" size="sm" variant="outline">手动同步配置与地图</Button>
+          <Button id="resource-art-sync" type="button" size="sm" variant="outline" disabled>同步本机图片</Button>
+          <Button id="resource-art-fetch" type="button" size="sm" variant="outline" disabled>从 CDN 补图</Button>
         </div>
+        <input id="resource-wxapkg-files" type="file" accept=".wxapkg" multiple hidden />
+        <p id="resource-wxapkg-help" className="dim">上传时同时选择同版 <code>__APP__.wxapkg</code> 和 <code>_src_chunks_.wxapkg</code>。</p>
+        <div id="resource-version-status" role="status">等待读取</div>
+        <div id="resource-art-status" role="status">等待读取图片状态</div>
         <div className="config-row" data-kind="switch">
           <label className="config-label" htmlFor="resource-auto-update">配置与地图自动更新</label>
           <div className="config-control"><Switch id="resource-auto-update" className="p-0" disabled /></div>
         </div>
-        <div id="resource-version-status" role="status">等待读取</div>
-        <div className="bar">
-          <Button id="resource-art-sync" type="button" size="sm" variant="outline" disabled>同步本机图片</Button>
-          <Button id="resource-art-fetch" type="button" size="sm" variant="outline" disabled>从 CDN 补图</Button>
-        </div>
-        <div id="resource-art-status" role="status">等待读取图片状态</div>
         <p className="dim">也可在控制台项目目录运行 <code>npm run sync-resources</code></p>
       </div>
     </Panel>

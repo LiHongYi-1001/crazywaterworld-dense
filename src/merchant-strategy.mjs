@@ -2,14 +2,18 @@ import {clock,dayOf,table,read,natural,positive,itemBalance,waiting,windowOpen} 
 import {createHash} from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { merchantPointerIntel, merchantSpeedMatches, planMerchantSpeed } from './merchant-speed.mjs';
-import { merchantClosingWindow, merchantFinalCargoWindow, merchantFinalTradingCutoff, merchantSettings, merchantTiming } from './merchant-planner.mjs';
+import { merchantActionSeconds, merchantClosingWindow, merchantFinalCargoWindow, merchantFinalTradingCutoff, merchantSettings, merchantTiming } from './merchant-planner.mjs';
 import { readMerchantJournal } from './merchant-journal.mjs';
+import { evaluateMerchantUpgrade } from './merchant-upgrade.mjs';
+import { merchantPointerBudget } from './merchant-free-pointers.mjs';
+import { isMerchantGoalMode, isMerchantPresetMode, MERCHANT_PROFIT_GOAL } from './merchant-presets.mjs';
 const param=(config,key)=>table(config,'ActivityTradeCfg').find(r=>r.key===key)?.value;
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 const pointer = '海商王加速';
 const actorKeys = ['worldId','playerId','guildId'];
-const enabledEvening = options => options?.enabled && options.allowSpeed && positive(options.speedDailyLimit)
-  && (options.closeAndOvernight || options.eveningVoyage && !['stable','finalCargo'].includes(options.mode));
+const regularAcceleration = options => options?.enabled && options.allowSpeed && positive(options.speedDailyLimit)
+  && !['stable','free','finalCargo'].includes(options.mode);
+const enabledEvening = options => regularAcceleration(options) && (options.closeAndOvernight || options.eveningVoyage);
 
 export function merchantShipmentKey(goods) {
   return Array.isArray(goods) && goods.every(row=>natural(row?.pid) && positive(row.goodsId) && positive(row.cityId) && positive(row.buyPrice) && positive(row.num))
@@ -23,11 +27,13 @@ function closingDetails(plan) {
 // Only plans a move for cargo already in the hold. A pointer purchase or a new load is a separate decision.
 export async function readMerchantEveningDeparture(client, config, event, info, options, ledger, { radar, markets, actionSeconds, visited, actor } = {}) {
   if (!enabledEvening(options) || !ledger || !actorKeys.every(key=>exactAutomationId(actor?.[key]))) return null;
+  if (isMerchantGoalMode(options.mode) && (!natural(info.player?.profit) || info.player.profit>=MERCHANT_PROFIT_GOAL)) return null;
   const time = clock(client), timing = merchantTiming(config,event,time), cargo = info?.cargo;
-  if (!windowOpen(event,time) || info?.period !== event.period || !timing.tradingOpen || merchantFinalTradingCutoff(timing,event) !== null ||
+  if (!windowOpen(event,time) || info?.period !== event.period || !timing.tradingOpen ||
+       merchantFinalTradingCutoff(timing,event) !== null && !isMerchantGoalMode(options.mode) ||
       !positive(timing.travelSeconds) || !positive(cargo?.cityId) || !natural(cargo.moveEndTime) || cargo.moveEndTime > time ||
       cargo.moveToCityId && cargo.moveToCityId !== cargo.cityId || !merchantShipmentKey(info.player?.goods) || !info.player.goods.length) return null;
-  const cadence = Math.max(60, actionSeconds || 0), departAt = time + cadence;
+  const cadence = merchantActionSeconds(options,actionSeconds), departAt = time + cadence;
   if (time + timing.travelSeconds + info.player.goods.length * cadence < timing.tradeEndTime || departAt + cadence >= timing.tradeEndTime) return null;
   const intel = merchantPointerIntel(config,event,radar,time,options.speedUpIntelPorts);
   if (intel?.reason) return {kind:'wait',reason:intel.reason,nextCheckAt:intel.releaseAt};
@@ -35,15 +41,16 @@ export async function readMerchantEveningDeparture(client, config, event, info, 
     !(visited ?? []).includes(port.cityId) && positive(port.rareGoodsId) &&
     info.player.goods.some(good=>good.goodsId===port.rareGoodsId && good.cityId!==port.cityId)) : [];
   if (!ports.length) return {kind:'wait',reason:'暂未确认有紧缺货可售的收盘航次'};
-  const dailyRemaining = Math.max(0,options.speedDailyLimit-(ledger.snapshot().counters.merchantSpeedUsed??0));
-  if (!dailyRemaining) return {kind:'wait',reason:'商会指针每日使用额度已用完'};
   const have = await itemBalance(client,pointer);
   if (!natural(have)) return {kind:'wait',reason:'商会指针库存未同步'};
-  const price = {...merchantSettings(options),autoSpeedUp:true,speedUpMode:'deadline',keepPointers:options.keepSpeed};
+  const budget = merchantPointerBudget(ledger,event,options,actor,time,have);
+  if (!budget.remaining) return {kind:'wait',reason:'当日、整期或免费针额度不足，按自然航行核对跨日接续'};
+  const price = {...merchantSettings(options),mode:options.mode,autoSpeedUp:true,speedUpMode:'deadline',keepPointers:options.keepSpeed};
   const stock = new Map([[pointer,have]]);
   const candidates = ports.flatMap(port => {
     const moving = { ...info, cargo:{ ...cargo, moveToCityId:port.cityId, moveStartTime:time, moveEndTime:time + timing.travelSeconds } };
-    const plan = planMerchantSpeed(config,event,moving,radar,stock,price,departAt,{actionSeconds:cadence,markets,dailyRemaining,evening:true});
+    const plan = planMerchantSpeed(config,event,moving,radar,stock,price,departAt,{
+      actionSeconds:cadence,markets,dailyRemaining:budget.remaining,evening:true});
     if (plan.kind !== 'speed') return [];
     const latestActionAt = plan.evidenceExpiresAt - (plan.afterEndTime - time);
     if (latestActionAt < time) return [];
@@ -82,13 +89,17 @@ export function merchantArrivalPlan(config,cargo,time,options){
 }
 export async function readMerchantPointerAction(client, config, event, info, scope, settings, ledger, context = {}) {
   const options = settings?.merchant, time = clock(client);
-  const dailyClose = options?.closeAndOvernight === true && merchantClosingWindow(config,event,time).active;
+  const goalMode = isMerchantGoalMode(options?.mode);
+  const dailyClose = regularAcceleration(options) && options.closeAndOvernight === true
+    && merchantClosingWindow(config,event,time).active;
   const skip = reason => ({ kind:'none',reason });
-  if (!options?.enabled || !options.allowSpeed || options.mode === 'stable' && !dailyClose || !positive(options.speedDailyLimit))
+  if (!options?.enabled || !options.allowSpeed || ['stable','free'].includes(options.mode) || !positive(options.speedDailyLimit))
     return skip('当前规则未允许使用商会指针');
+  if (goalMode && !natural(info?.player?.profit)) return skip('本期累计利润未同步');
+  if (goalMode && info.player.profit>=MERCHANT_PROFIT_GOAL) return skip('已达 5,000 万，停止用针并继续自然走商');
   if (!info?.cargo || !(info.cargo.moveEndTime > time)) return skip('商船当前未在航行');
   const intel = merchantPointerIntel(config,event,context.radar,time,options.speedUpIntelPorts);
-  if (intel?.reason) return {kind:'wait',reason:intel.reason,nextCheckAt:intel.releaseAt,waitFor:'intel'};
+  if (intel?.reason && !goalMode) return {kind:'wait',reason:intel.reason,nextCheckAt:intel.releaseAt,waitFor:'intel'};
   const records = Object.values(ledger?.keyRecords?.({ details:{ scope:[scope, 'merchant-advance:' + scope] } }) ?? {}), cargo = info.cargo;
   const overnight = records.some(({confirmed,details:d}) => {
     const move = d?.expected;
@@ -115,7 +126,7 @@ export async function readMerchantPointerAction(client, config, event, info, sco
     } catch { return wait('收盘航次出航回执待核对'); }
   }
   const used = ledger?.snapshot()?.counters ?? {};
-  const dailyRemaining = Math.max(0,options.speedDailyLimit-(used.merchantSpeedUsed??0));
+  let dailyRemaining = Math.max(0,options.speedDailyLimit-(used.merchantSpeedUsed??0));
   if (!dailyRemaining) return skip('商会指针每日使用额度已用完');
   const priceOptions = merchantSettings(options);
   const perPointer = Number(param(config,'海商王加速时长'))*60;
@@ -125,15 +136,34 @@ export async function readMerchantPointerAction(client, config, event, info, sco
     d.expected.destination === info.cargo.moveToCityId).reduce((sum,{details:d})=>sum+(d.expected.useNum??0),0);
   const stock = await itemBalance(client,pointer);
   if (!natural(stock)) return skip('商会指针余额未同步');
-  const model = ['optimized','wholeCargo'].includes(options.packing) || ['race','full','finalCargo'].includes(options.mode)
-    || options.guardLastPointer && info.cargo.moveEndTime - time <= perPointer;
+  const budget = goalMode ? merchantPointerBudget(ledger,event,options,context.actor,time,stock) : null;
+  if (budget) {
+    if (!budget.periodRemaining) return skip('本期总针数已用完，继续自然走商');
+    if (options.mode==='eventFree' && !budget.freeRemaining) return skip('暂无已核实的本期免费针，继续自然走商');
+    dailyRemaining = budget.remaining;
+  }
+  const timedArrival = !evening && !dailyClose && ['window','before'].includes(options.mode);
+  const arrival = timedArrival ? merchantArrivalPlan(config,cargo,time,options) : null;
+  const lastPointer = options.guardLastPointer && positive(perPointer) && info.cargo.moveEndTime - time <= perPointer;
+  const model = goalMode || ['optimized','wholeCargo'].includes(options.packing) || ['race','full','finalCargo'].includes(options.mode)
+    || lastPointer;
+  if (timedArrival && !arrival && !lastPointer) {
+    const timing = merchantTiming(config,event,time);
+    const saleSeconds = (info.player.goods?.length ?? 0) * merchantActionSeconds(settings,context.actionSeconds);
+    // 最后一次刷新后仍可保住来不及自然到港的成交。
+    if (!model || !timing.tradingOpen || !saleSeconds || cargo.moveEndTime + saleSeconds < timing.tradeEndTime)
+      return skip('自然到港可满足所选时段，或本日已无相应刷新窗口');
+  }
   const estimate = count => {
     if (model || evening || dailyClose) return planMerchantSpeed(config,event,info,context.radar,new Map([[pointer,count]]),
-      { ...priceOptions,autoSpeedUp:true,keepPointers:options.keepSpeed,
+       { ...priceOptions,mode:options.mode,targetLevel:options.targetLevel,
+         minPurchaseReturnPercent:options.minPurchaseReturnPercent,autoSpeedUp:true,keepPointers:options.keepSpeed,
         speedUpMode:evening || dailyClose ? 'deadline' : ['race','full','finalCargo'].includes(options.mode)?options.mode:priceOptions.speedUpMode,
-        guardLastPointer:options.guardLastPointer },time,{ ...context,usedPointers,evening:!!evening,dailyClose,
+         guardLastPointer:options.guardLastPointer },time,{ ...context,usedPointers,evening:!!evening,dailyClose,intel,
+         arrival:arrival ? { deadline:arrival.target, mode:options.mode } : null,
+         dailyLimit:options.speedDailyLimit,inventory:budget&&Math.max(0,Math.min(stock-options.keepSpeed,budget.periodRemaining,budget.freeRemaining??Infinity)),
         dailyRemaining:evening ? Math.min(dailyRemaining,Math.max(0,evening.useNum-usedPointers)) : dailyRemaining });
-    const plan = merchantArrivalPlan(config,info.cargo,time,options);
+    const plan = arrival;
     if (!plan || plan.count > dailyRemaining) return skip('正常到港或每日指针额度已不足');
     if (count-options.keepSpeed < plan.count) return skip('可用指针不足');
     return { kind:'speed',useNum:plan.count,label:'商船加速 '+plan.count+' 枚指针',evidenceExpiresAt:plan.target };
@@ -148,7 +178,7 @@ export async function readMerchantPointerAction(client, config, event, info, sco
       label, expiresAt:evidenceExpiresAt, ...((evening || dailyClose) && {closing:closingDetails(candidate)}) };
   }
   if (evening) return {...candidate,waitFor:'evening'};
-  if (dailyClose) return candidate;
+  if (dailyClose || isMerchantPresetMode(options.mode)) return candidate;
   if (!options.buySpeed || !positive(options.buySpeedDailyLimit) || !positive(options.dailyDiamondBudget)
     || !settings.resources?.allowDiamonds) return candidate;
   const price = table(config,'ItemPriceCfg').find(row=>row.itemId==='海商王加速')?.rubyPrice;
@@ -218,8 +248,52 @@ async function resourcesMatch(client,expected){
   if(expected.diamondAfter!=null){const wallet=await read(client,'AllResource'),ruby=wallet.list?.find(r=>r.res===4)?.amount;if(!natural(ruby)||ruby!==expected.diamondAfter)return false;}
   return true;
 }
+
+export async function readMerchantResourceAction(client, config, event, info, scope, settings, ledger, context = {}) {
+  const options = settings?.merchant, time = clock(client);
+  const none = reason => ({kind:'none',reason});
+  if (!ledger || !options?.enabled) return none('');
+  if (options.mode === 'stable') return none(options.upgrade ? '正常航行方案暂停商船升级' : '');
+  const pointer = await readMerchantPointerAction(client,config,event,info,scope,settings,ledger,context);
+  if (pointer.kind === 'speed' || pointer.kind === 'buy') return pointer;
+  const sailing = info.cargo.moveEndTime > time;
+  if (pointer.waitFor || options.mode === 'finalCargo' && options.allowSpeed && sailing) return {...pointer,kind:'wait'};
+  if (sailing || !options.upgrade) return none(sailing && options.allowSpeed ? pointer.reason : '');
+  if (merchantFinalCargoWindow(config,event,time,options)) return none('本期收官时段优先完成买卖，暂缓升船');
+  const {cargo,player} = info;
+  if (!positive(cargo.cargoLv) || !positive(cargo.cityId) || !natural(cargo.moveEndTime) ||
+    cargo.moveToCityId && cargo.moveToCityId !== cargo.cityId) return none('到港状态待确认，暂缓升船');
+  if (cargo.cargoLv >= options.targetLevel) return none('商船已达到目标等级');
+  const next = table(config,'TradeShipCfg').find(row=>row.lv === cargo.cargoLv + 1);
+  const diamonds = next?.upCost?.[1];
+  if (!natural(next?.upMoney) || next.upCost?.length !== 2 || next.upCost[0] !== 'RUBY' || !positive(diamonds))
+    return none('下一船级或钻石费用待确认');
+  if (!natural(player.profit) || player.profit < next.upMoney) return none('累计利润尚未达到下一船级解锁门槛');
+  const resources = settings.resources;
+  if (!resources?.allowDiamonds) return none('全局钻石权限已关闭');
+  if (!positive(options.dailyDiamondBudget)) return none('海商王每日钻石上限为 0');
+  if (!positive(resources.diamondDailyLimit)) return none('全局钻石每日上限为 0');
+  const used = ledger.snapshot({includeFactoryTasks:false}).counters;
+  if ((used.diamonds ?? 0) + diamonds > resources.diamondDailyLimit ||
+    (used.merchantDiamonds ?? 0) + diamonds > options.dailyDiamondBudget) return none('升船将超过全局或海商王钻石额度');
+  const assessment = !isMerchantPresetMode(options.mode) && ['optimized','wholeCargo'].includes(options.packing)
+    ? evaluateMerchantUpgrade(config,event,info,context.market,context.radar,time,{
+      settings:{...options, upgradeMaxLevel:options.targetLevel,upgradeDailyDiamondLimit:options.dailyDiamondBudget},
+      markets:context.markets, actionSeconds:context.actionSeconds,
+    }) : null;
+  if (assessment && assessment.kind !== 'upgrade') return none(assessment.reason);
+  const wallet = await read(client,'AllResource'), ruby = wallet.list?.find(row=>row.res === 4)?.amount;
+  if (!natural(ruby) || ruby - (ledger.pendingCounters().diamonds ?? 0) - diamonds < resources.diamondThreshold)
+    return none('钻石余额待同步或升船后低于保留量');
+  return {kind:'upgrade',request:'TradeCargoUpgradeRequest',response:'TradeCargoUpgradeResponse',body:{},diamonds,
+    counters:{diamonds,merchantDiamonds:diamonds},limits:{diamonds:resources.diamondDailyLimit,merchantDiamonds:options.dailyDiamondBudget},
+    expected:{kind:'upgrade',level:next.lv,fromLevel:cargo.cargoLv,toLevel:next.lv,diamonds,diamondAfter:ruby-diamonds,
+      incrementalProfit:assessment?.incrementalProfit},
+    label:assessment?.label ?? '商船升级至 ' + next.lv + ' 级 · ' + diamonds + ' 钻石',expiresAt:assessment?.latestActionAt};
+}
+
 // 返回true表示本轮已经执行或必须等待核实；不会在费用不明时猜测发送。
-export async function merchantExtras(client,config,ctx,event,info,scope,options,allowed,getState,maySpend=true,{evaluate,onOutcome,evidenceCurrent,pointerContext,onPointerWait}={}){
+export async function merchantExtras(client,config,ctx,event,info,scope,options,allowed,getState,maySpend=true,{onOutcome,evidenceCurrent,pointerContext,onPointerWait}={}){
   if(!ctx.ledger)return false;
   const actionScope='merchant-advance:'+scope;
   const journalOutcome = async (details, actionKey, status, after, reason) => {
@@ -233,45 +307,30 @@ export async function merchantExtras(client,config,ctx,event,info,scope,options,
     if(record.confirmed||record.details?.scope!==actionScope)continue;
     if(advanceMatch(record.details.expected,info,clock(client)) && await resourcesMatch(client,record.details.expected) && allowed()){
       await journalOutcome(record.details, key, 'confirmed', info);
-      ctx.ledger.resolveKey(key,true);
+      const { diamondCost, expected } = record.details;
+      const debit = positive(diamondCost) && natural(expected.diamondAfter);
+      const settled = debit ? { ...record.details, worldId:exactAutomationId(ctx.player?.worldId),
+        playerId:exactAutomationId(ctx.player?.playerId), observedDiamondDebit:diamondCost,
+        diamondBalanceBefore:expected.diamondAfter+diamondCost } : undefined;
+      ctx.ledger.resolveKey(key,true,settled,{expectedPendingId:record.id,
+        ...(debit ? {observation:'商船状态与钻石余额回读'} : {})});
       ctx.report({label:ctx.label,ok:true,status:'confirmed',reason:'已核实前次海商王资源操作'});
     }
     else waiting(ctx,'前次海商王资源操作结果待确认，暂停新交易');
     return true;
   }
-  if(!options?.enabled || !maySpend || options.mode==='stable')return false;
+  if(!maySpend)return false;
   const time=clock(client), day=dayOf(time);
+  const settings=ctx.settings?.(),resources=settings?.resources;
   const pointerAction = (state, radar = pointerContext?.radar) => readMerchantPointerAction(client,config,event,state,scope,ctx.settings?.(),ctx.ledger,
     { ...pointerContext,radar,actor:ctx.player });
-  const pointer = await pointerAction(info);
-  let action = ['speed','buy'].includes(pointer.kind) ? pointer : null;
-  if (!action && (pointer.waitFor || options.mode === 'finalCargo' && options.allowSpeed && info.cargo.moveEndTime > time)) {
-    if (positive(pointer.nextCheckAt)) onPointerWait?.(pointer);
-    waiting(ctx, pointer.reason);
+  let action = await readMerchantResourceAction(client,config,event,info,scope,settings,ctx.ledger,{...pointerContext,actor:ctx.player});
+  if (action.kind === 'wait') {
+    if (positive(action.nextCheckAt)) onPointerWait?.(action);
+    waiting(ctx, action.reason);
     return true;
   }
-  if(!action && options.upgrade && !merchantFinalCargoWindow(config,event,time,options)
-    && info.cargo.moveEndTime<=time && info.cargo.cargoLv<options.targetLevel){
-    const next=table(config,'TradeShipCfg').find(r=>r.lv===info.cargo.cargoLv+1);
-    const assessment = evaluate ? await evaluate('upgrade', info) : null;
-    if(next && natural(next.upMoney) && info.player.profit>=next.upMoney && next.upCost?.length===2 && next.upCost[0]==='RUBY'
-      && positive(next.upCost[1]) && (!evaluate || assessment?.kind === 'upgrade')) {
-      action={kind:'upgrade',request:'TradeCargoUpgradeRequest',response:'TradeCargoUpgradeResponse',body:{},
-        counters:{diamonds:next.upCost[1],merchantDiamonds:next.upCost[1]},limits:{},
-        expected:{kind:'upgrade',level:next.lv,fromLevel:info.cargo.cargoLv,toLevel:next.lv,diamonds:next.upCost[1],
-          incrementalProfit:assessment?.incrementalProfit},
-        label:assessment?.label ?? '商船升级至 '+next.lv+' 级',diamonds:next.upCost[1],expiresAt:assessment?.latestActionAt};
-    }
-  }
-  if(!action)return false;
-  const settings=ctx.settings?.(),resources=settings?.resources;
-  if(action.diamonds){
-    if(!resources?.allowDiamonds || !positive(options.dailyDiamondBudget))return false;
-    const wallet=await read(client,'AllResource');const ruby=wallet.list?.find(r=>r.res===4)?.amount;
-    if(!natural(ruby)||ruby-(ctx.ledger.pendingCounters().diamonds??0)-action.diamonds<resources.diamondThreshold)return false;
-    action.expected.diamondAfter=ruby-action.diamonds;
-    action.limits={...action.limits,diamonds:resources.diamondDailyLimit,merchantDiamonds:options.dailyDiamondBudget};
-  }
+  if(action.kind==='none')return false;
   const fresh=await getState();
   if(!allowed() || ctx.settings?.()?.merchant!==options || dayOf(clock(client))!==day || hash([info.player,info.cargo])!==hash([fresh.player,fresh.cargo]))return true;
   if (action.kind !== 'upgrade') {
@@ -292,11 +351,21 @@ export async function merchantExtras(client,config,ctx,event,info,scope,options,
   if(ctx.ledger.hasKey(key)){waiting(ctx,'海商王本次资源状态已处理，等待刷新');return true;}
   let ticket;
   const details = {scope:actionScope,expected:action.expected,request:action.request,
-    before:{ player: info.player, cargo: info.cargo },attemptedAt:time,diamondCost:action.diamonds};
+    before:{ player: info.player, cargo: info.cargo },attemptedAt:time,diamondCost:action.diamonds,
+    ...(action.diamonds ? {worldId:exactAutomationId(ctx.player?.worldId),playerId:exactAutomationId(ctx.player?.playerId),
+      diamondBalanceBefore:action.expected.diamondAfter+action.diamonds} : {})};
   try{ticket=ctx.ledger.reserve(action.counters,action.limits,action.minimums??{},{uniqueKey:key,details});}catch(error){waiting(ctx,error.message);return false;}
+  const pointerBudgetCurrent = () => {
+    if (action.kind!=='speed' || !isMerchantGoalMode(options.mode)) return true;
+    const budget=merchantPointerBudget(ctx.ledger,event,options,ctx.player,clock(client),
+      action.expected.stockAfter+action.body.useNum);
+    return (budget.limit===null || budget.used<=budget.limit) &&
+      budget.todayUsed<=options.speedDailyLimit && (options.mode!=='eventFree'||budget.freeFunded);
+  };
   const beforeSend=()=>{if(!allowed()||ctx.settings?.()?.merchant!==options||dayOf(clock(client))!==day
     || (evidenceCurrent && !evidenceCurrent())
     || (positive(action.expiresAt) && clock(client) > action.expiresAt)
+    || !pointerBudgetCurrent()
     ||(action.diamonds&&(!ctx.settings()?.resources?.allowDiamonds||ctx.settings()?.resources!==resources)))throw Object.assign(new Error('海商王设置、日期或估算有效期已变化，未发送'),{notSent:true,released:true});return true;};
   try{
     const reply=await client.request(action.request,action.body,action.response,8000,{beforeSend});
@@ -304,7 +373,8 @@ export async function merchantExtras(client,config,ctx,event,info,scope,options,
     const responseOk=action.kind==='speed'?natural(reply.moveEndTime)&&reply.moveEndTime<=action.expected.end:action.kind==='buy'?reply.buySpeedTimes>=action.expected.bought:reply.cargo?.cargoLv>=action.expected.level;
     if(!responseOk||after.period!==event.period||!advanceMatch(action.expected,after,clock(client))||!await resourcesMatch(client,action.expected))throw new Error('资源操作后状态未确认');
     await journalOutcome(details, key, 'confirmed', after);
-    ctx.ledger.confirm(ticket);
+    if(action.diamonds)ctx.ledger.confirm(ticket,{diamonds:action.diamonds},{observation:'商船状态与钻石余额回读'});
+    else ctx.ledger.confirm(ticket);
     ctx.report({label:action.label,ok:true,status:'confirmed'});
   }catch(error){
     const rejected=error.notSent||(error.prompt&&error.request===action.request);

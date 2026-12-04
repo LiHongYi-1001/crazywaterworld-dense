@@ -8,6 +8,7 @@ import { fleetRecordReason, dispatchReservationReason, fleetDispatchView, readFl
 import { worldGuildNames } from './world-guild-names.mjs';
 import { clock, dayOf } from './activity-actions.mjs';
 import { mineOpeningReason } from './world-extras.mjs';
+import { radarEventDisplay, radarMapKey } from './radar-display.mjs';
 
 const mapBases = new WeakMap();
 function overviewMapBase(map, config, worldId, scenario, cityCfg) {
@@ -225,7 +226,11 @@ async function readOverview(client,config,player,settings,ledger,{mapLoader=load
  layers.pirates=Array.isArray(pirates?.pirates)?'已同步':'未同步';
  for(const p of pirates?.pirates??[])add('pirates','pirate-'+String(p.uid),'海盗 '+p.level+'级',p.gridIdx,'类型 '+p.type+' · 所在城 '+p.cityId+' · 首杀资格请到独立预览核对');
  layers.radar=Array.isArray(radar?.radarInfo?.events)?'已同步':'未同步';
- for(const e of [...(radar?.radarInfo?.events??[]),...(radar?.radarInfo?.fixedEvent?.eventId?[radar.radarInfo.fixedEvent]:[])])add('radar','radar-'+String(e.uid??e.eventId),'情报 '+e.eventId,e.gridIdx,'状态 '+({1:'待处理',2:'已派遣',3:'处理中',4:'可领奖'}[e.state]||'未同步')+' · 奖励 '+(e.reward?.asset??[]).map(r=>r.id+' ×'+r.num).join('、'));
+ for(const event of [...(radar?.radarInfo?.events??[]),
+   ...(radar?.radarInfo?.fixedEvent?.eventId?[{...radar.radarInfo.fixedEvent,fixed:true}]:[])]){
+  const radarInfo=radarEventDisplay(config,event);
+  add('radar',radarMapKey(event),radarInfo.name,event.gridIdx,radarInfo.status,{radarInfo});
+ }
  layers.boss=boss?.info?'已同步':'未同步';if(boss?.info?.bossId>0)add('boss','boss-'+boss.info.bossId,'世界Boss '+boss.info.bossId,boss.info.gridIdx,'伤害达标奖励与每日首战独立检查');
  const inventory=bag?normalize(bag).items:null;
  const resources=['汽油','种子','公会科技点'].map(id=>({id,name:id==='公会科技点'?'科技点':id,value:Array.isArray(inventory)&&inventory.filter(i=>i.itemId===id).every(i=>Number.isSafeInteger(i.num)&&i.num>=0)?inventory.filter(i=>i.itemId===id).reduce((n,i)=>n+i.num,0):null}));

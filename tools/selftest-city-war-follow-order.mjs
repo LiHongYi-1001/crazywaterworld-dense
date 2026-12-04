@@ -23,7 +23,7 @@ try {
     const client = Object.assign(new EventEmitter(), { connected:true, connectionEpoch:1 });
     return {
       begin: () => beginCityWarFollowRead(client, allyId),
-      read: (fleet, token) => readCityWarFollow(client, [fleet], [home, city, other], snapshot, allyId, token),
+      read: (fleet, token) => readCityWarFollow(client, fleet ? [fleet] : [], [home, city, other], snapshot, allyId, token),
       push: fleet => client.emit('message', { name:'SCFleet', body:{ fleets:[fleet] } }),
       current: plan => cityWarFollowCurrent(client, plan, plan.trips[0]),
     };
@@ -45,13 +45,29 @@ try {
   assert.deepEqual(confirmedTarget.trips.map(trip => trip.cityId), [other.id]);
   assert(inFlight.current(confirmedTarget));
 
+  const missing = fixture();
+  const remembered = missing.read(outbound);
+  const earlier = missing.begin();
+  assert.deepEqual(missing.read(null).trips, []);
+  assert(!missing.current(remembered));
+  assert.deepEqual(missing.read(outbound, earlier).trips, []);
+  assert(missing.current(missing.read(outbound)));
+
+  const afterMissingPush = fixture();
+  assert(afterMissingPush.current(afterMissingPush.read(outbound)));
+  const missingRequest = afterMissingPush.begin();
+  afterMissingPush.push(moved);
+  const newest = afterMissingPush.read(null, missingRequest);
+  assert.deepEqual(newest.trips.map(trip => trip.cityId), [other.id]);
+  assert(afterMissingPush.current(newest));
+
   const firstRead = fixture();
   const firstRequest = firstRead.begin();
   firstRead.push(returned);
   assert.deepEqual(firstRead.read(outbound, firstRequest).trips, []);
   assert(!firstRead.current(firstRead.read(returned, firstRead.begin())));
 
-  console.log('通过：同秒先推送后回读、回读期间收到推送及首次同步的城战行程排序');
+  console.log('通过：城战行程的回读与推送排序、漏报阻断和恢复');
 } finally {
   Date.now = originalNow;
 }

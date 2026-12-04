@@ -272,14 +272,16 @@ export function guildShipFreeStock(world, settings, ledger, player) {
   return { stock, blocked };
 }
 
-export function redShipSupplyDemand(reply, config, player, settings, world, ledger, now) {
+export function redShipSupplyDemand(reply, config, player, settings, world, ledger, now, { forSpeedUp = false } = {}) {
   const p = settings.guildShip, self = exactAutomationId(player?.playerId ?? player?.id);
   const guild = exactAutomationId(player?.guildId);
-  if (!redShipSupplyEnabled(settings) || !self ||
+  const produce = redShipSupplyEnabled(settings);
+  if (!(produce || forSpeedUp && p?.enabled && p.autoCrew && p.mode !== 'small-medium') || !self ||
       !guild || BigInt(guild) % 1000n === 0n || !moduleOpen(config, player, '联盟商船')) return null;
   if (!positive(reply?.period) || !Array.isArray(reply.ship) || !Array.isArray(reply.ownRun) ||
       new Set(reply.ship.map(ship => ship?.shipId)).size !== reply.ship.length ||
-      Object.entries(ledger?.keyRecords() ?? {}).some(([key, row]) => key.startsWith('guild-ship:') && !row.confirmed && !row.expired))
+      Object.entries(ledger?.keyRecords({prefixes:['guild-ship:'],unconfirmedOnly:true}) ?? {})
+        .some(([key, row]) => key.startsWith('guild-ship:') && !row.confirmed && !row.expired))
     return null;
   const balance = guildShipFreeStock(world, settings, ledger, player);
   const red = table(config, 'GuildShipCfg').filter(row => row.quality === 'RED');
@@ -297,7 +299,8 @@ export function redShipSupplyDemand(reply, config, player, settings, world, ledg
   const selected = choices.sort((a,b) => a.ship.prepareLeft - b.ship.prepareLeft ||
     a.ship.shipId - b.ship.shipId || a.cabin.crewId - b.cabin.crewId)[0];
   // 交给工厂完整订单，实仓和在途数量由原需求计算统一扣除。
-  return selected ? { source: 'guildShip', requirements: selected.cabin.order, protectStock: true } : null;
+  return selected ? { source: 'guildShip', requirements: selected.cabin.order, protectStock: true,
+    ...(!produce ? {speedUpOnly:true} : {}) } : null;
 }
 
 const BOARD_MODES = {

@@ -33,7 +33,7 @@ function renderDailyResourceStats(data) {
    details.append(el('summary','',row.name+'使用记录 · '+row.spending.length+' 笔'));
    if(row.spending.length){
     details.append(table(['时间','用量','余额','关联操作'],[...row.spending].reverse().map(entry=>[
-     dailySpendTime.format(new Date(entry.at)),fmt(entry.used),fmt(entry.balance),entry.label??'—',
+     dailySpendTime.format(new Date(entry.at)),fmt(entry.used),fmt(entry.balance),entry.label??'来源未确认',
     ])));
    }else details.append(el('p','dim','今日暂无逐笔记录'));
    const detailRow=el('tr','daily-resource-spending-row'),cell=el('td','');cell.colSpan=4;

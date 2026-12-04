@@ -17,6 +17,9 @@ import { initialiseUsageHistoryIndex, trimUsageHistory, trimVerificationHistory 
 import { rebuildVerificationHistory } from '../src/verification-history-migration.mjs';
 import { claimMail } from '../src/mail.mjs';
 import { settleFleetSnapshot } from '../src/fleet-settlement.mjs';
+import { runWorld } from '../src/world.mjs';
+import { reconcileBuildingFinishes } from '../src/building-finish.mjs';
+import { formatLoopStep } from '../src/loop.mjs';
 
 const parent = fs.realpathSync(os.tmpdir());
 const directory = fs.mkdtempSync(path.join(parent,'cw-scene-verification-'));
@@ -325,6 +328,49 @@ try {
   assert.equal(rebuilt.legacyUsageEvents,1);
   assert.deepEqual(projected(),beforeRebuild);
   assert.equal(read(historyFile,db=>db.prepare('PRAGMA foreign_key_check').get()),undefined);
+  {
+  ledgers = open();
+  const finishRequest='FinishUpgradeBuildingRequest';
+  const finishProtocol={[finishRequest]:{},OnWaterRequest:{},OnWaterResponse:{}};
+  const finishTime=Math.floor(clock/1000)-100;
+  const finishStep=(buildingId,level)=>({kind:'finishUpgrade',request:finishRequest,response:null,
+    body:{buildingId},label:buildingId+'竣工',verify:{level,startAt:finishTime-60,finishAt:finishTime}});
+  const first=finishStep('1食品厂',1), second=finishStep('2食品厂',7);
+  const sent=[];
+  let readbacks=0;
+  const connected=()=>{
+    const client={connected:true,connectionEpoch:1,
+      async sendWatch(name,body,options){
+        assert.equal(name,finishRequest);assert.equal(options.beforeSend(),true);sent.push(body.buildingId);
+        if(body.buildingId===second.body.buildingId)throw Error('模拟竣工已发送后丢回包');
+      },
+      async request(name){
+        assert.equal(name,'OnWaterRequest');readbacks++;
+        return {building:[{...first.body,level:1},{...second.body,level:7,buildFinishTime:finishTime}]};
+      },
+    };
+    bindSceneVerification(client,{account:newAccount,player:()=>role,ledgers});
+    return client;
+  };
+  const finishOptions={allowMutate:true,player:role,materialLedger:{keyRecords:()=>({})}};
+  const initial=await runWorld(connected(),finishProtocol,{actions:[first,second]},finishOptions);
+  assert.deepEqual(initial.results.map(row=>row.status),['confirmed','unknown']);
+  assert.match(formatLoopStep({...initial.results[0],phase:'world',round:1}),/已确认/);
+  assert.match(formatLoopStep({...initial.results[1],phase:'world',round:1}),/等待确认.*计时/);
+  assert.equal(readbacks,1,'同一组竣工只读一次建筑快照');
+  assert.deepEqual(sent,[first.body.buildingId,second.body.buildingId]);
+  const reconnected=connected();
+  const retry=await runWorld(reconnected,finishProtocol,{actions:[first,second]},finishOptions);
+  assert.equal(retry.results[0].skipped,true);
+  assert.equal(retry.results[1].status,'unknown');
+  assert.equal(sent.length,2,'重连不能重复发送同一施工');
+  const confirmed=await reconcileBuildingFinishes(reconnected,role,[{...second.body,level:7}],()=>true);
+  assert.equal(confirmed[0].status,'confirmed');
+  assert.equal(confirmed[0].step.label,second.label);
+  assert.equal(sceneVerification(reconnected,'buildingFinish',undefined,'挂机',{readOnly:true}).pending().length,0);
+  assert.equal(sent.length,2);
+  console.log('通过：建筑竣工合并回读、保留施工计时待确认、跨连接核销且不重发');
+  }
   console.log('12 类核验分流、专用写线程、读快照、跨日续接、角色隔离、48 小时留存、邮件丢包与舰队航程专项通过');
   console.log('账号分库核验路由、旧流水续接、新账号游标、重启恢复及离线重建专项通过');
 } finally {

@@ -55,12 +55,12 @@ function renderExpeditionWorkbench(root, account, data) {
   root.append(layout);
   const busy = data.task.running;
   const locked = busy || data.pending;
-  const pick = el('select'); pick.setAttribute('aria-label','远征副本');
+  const pick = el('select','config-select'); pick.setAttribute('aria-label','远征副本');
   for (const row of data.raids) {
     const option=el('option','',row.name + (row.available?'':' · 未解锁'));
     option.value=String(row.id); option.disabled=!row.available && row.id!==data.raidId; pick.append(option);
   }
-  const stage = el('input'); stage.type='number'; stage.min='1'; stage.required=true;
+  const stage = el('input','config-input'); stage.type='number'; stage.min='1'; stage.required=true;
   stage.setAttribute('aria-label','目标关数');
   const firstAvailable = data.raids.find(row=>row.available);
   const chooseRaid = () => {
@@ -80,7 +80,7 @@ function renderExpeditionWorkbench(root, account, data) {
   pick.disabled=locked||data.active; stage.disabled=locked;
 
   for (const [index,label] of ['主力阵容','后备阵容'].entries()) {
-    const field=el('label','expedition-work-preset',label), select=el('select');
+    const field=el('label','expedition-work-preset',label), select=el('select','config-select');
     select.setAttribute('aria-label',label);
     const blank=el('option','',index===0?'当前游戏阵容':'未选择'); blank.value=''; select.append(blank);
     for (const row of data.presets) { const option=el('option','',row.name); option.value=row.id; select.append(option); }
@@ -99,7 +99,7 @@ function renderExpeditionWorkbench(root, account, data) {
   }
 
   const buffPanel=el('details','expedition-work-detail'); buffPanel.append(el('summary','','增益优先级'));
-  const buffPick=el('select'); buffPick.setAttribute('aria-label','添加增益优先级');
+  const buffPick=el('select','config-select'); buffPick.setAttribute('aria-label','添加增益优先级');
   const buffList=el('ol','expedition-buff-list');
   const paintBuffs=()=>{
     const names=new Map(data.buffs.map(row=>[row.id,row.name]));
@@ -139,7 +139,7 @@ function renderExpeditionWorkbench(root, account, data) {
     };
     return button;
   };
-  const actions=el('div','bar');
+  const actions=el('div','bar expedition-work-actions');
   actions.append(start('push',data.active?'继续推关':'开始推关'),start('claim','领取奖励'));
   if(data.raids.find(raid=>raid.id===chosen.raidId)?.cleared&&!data.active)actions.append(start('sweep','扫荡'));
   const stop=smallButton(data.task.stopping?'暂停中…':'暂停手动远征');

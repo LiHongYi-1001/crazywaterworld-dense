@@ -1,6 +1,8 @@
 import { dayOf, natural, positive, table, windowOpen } from './activity-actions.mjs';
-import { merchantClosingWindow, merchantFinalTradingCutoff, merchantTiming } from './merchant-planner.mjs';
-import { visibleMerchantArrivals } from './merchant-competition.mjs';
+import { merchantActionSeconds, merchantClosingWindow, merchantFinalTradingCutoff, merchantTiming } from './merchant-planner.mjs';
+import { merchantPortPressure, visibleMerchantArrivals } from './merchant-competition.mjs';
+import { isMerchantGoalMode, MERCHANT_PROFIT_GOAL } from './merchant-presets.mjs';
+import { merchantGoalAcceleration } from './merchant-goal.mjs';
 
 const pointer = '海商王加速';
 const clockLabel = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
@@ -63,27 +65,77 @@ function targetMarket(config, event, cityId, time, maxAge, options) {
   ).sort((a, b) => b.observedAt - a.observedAt)[0];
 }
 
+function estimateStockRace(config,event,state,radar,market,definitions,ship,time,
+  {available,actionSeconds,perPointer,deadline,options,settings}) {
+  if (!market || !natural(state.player.coins)) return null;
+  const {cargo}=state, city=cargo.moveToCityId;
+  const timing=merchantTiming(config,event,time);
+  const expiresAt=Math.min(market.observedAt+(settings.quoteMaxAgeSeconds??300),timing.nextRefreshAt??Infinity,
+    deadline-timing.travelSeconds-3*actionSeconds-1);
+  const prices=new Map(market.goods.map(quote=>[quote.goodsId,quote]));
+  const sold=state.player.goods.filter(batch=>batch.cityId!==city && prices.get(batch.goodsId)?.price>batch.buyPrice);
+  const normal=cargo.moveEndTime+(sold.length+1)*actionSeconds;
+  if(normal>=expiresAt) return null;
+  const arrivals=visibleMerchantArrivals(state,options.actor,time);
+  const later=merchantPortPressure(config,arrivals,city,normal);
+  if(!positive(later)) return null;
+  const soldIds=new Set(sold.map(batch=>batch.pid));
+  const space=ship.capacity-state.player.goods.filter(batch=>!soldIds.has(batch.pid))
+    .reduce((sum,batch)=>sum+batch.num*definitions.get(batch.goodsId).capacity,0);
+  const cash=state.player.coins+sold.reduce((sum,batch)=>sum+batch.num*prices.get(batch.goodsId).price,0);
+  const offers=market.goods.flatMap(quote=>{
+    const item=definitions.get(quote.goodsId);
+    if(!positive(item?.capacity)||!positive(item.maxCount)||!natural(quote.stock)||quote.stock>=item.maxCount ||
+      !radar.radar.some(port=>port.cityId!==city && port.rareGoodsId===quote.goodsId && port.specGoodsId!==quote.goodsId))return [];
+    const sale=Math.floor(item.unitPrice*(100-(settings.estimateDiscountPercent??10))/100);
+    const margin=sale-quote.price;
+    const limit=Math.min(Math.floor(space/item.capacity),Math.floor(cash/quote.price));
+    return margin>0 && limit>0 && margin*100>=quote.price*(settings.minPurchaseReturnPercent??5)
+      ? [{item,quote,margin,limit}] : [];
+  });
+  let best=null;
+  for(let useNum=1;useNum<=available;useNum++){
+    const arrival=Math.max(time+actionSeconds,cargo.moveEndTime-useNum*perPointer);
+    const earlier=merchantPortPressure(config,arrivals,city,arrival+(sold.length+1)*actionSeconds);
+    if(earlier>=later) continue;
+    const gain=Math.max(0,...offers.map(({item,quote,margin,limit})=>{
+      const count=pressure=>Math.min(limit,Math.max(0,item.maxCount-quote.stock-Math.floor(pressure/item.capacity)));
+      return (count(earlier)-count(later))*margin;
+    }));
+    if(gain>0 && (!best||gain/useNum>best.gain/best.useNum))best={gain,useNum,arrival,expiresAt};
+  }
+  return best;
+}
+
 // 周转收益只来自同一期近期确认成交；未知未来库存、刷新后报价不能产生额外收益。
 export function planMerchantSpeed(config, event, state, radar, stock, settings, time, options = {}) {
   const none = reason => ({ kind: 'none', reason });
   const wait = reason => ({ kind: 'wait', reason });
   if (settings?.autoSpeedUp !== true) return none('未开启商会指针加速');
   if (!windowOpen(event, time) || state?.period !== event.period) return none('海商王本期未开放');
+  const goalMode = isMerchantGoalMode(settings.mode);
+  if (settings.mode==='free') return none('免费跑船，全程自然航行');
+  if (goalMode && !natural(state.player?.profit)) return wait('本期累计利润待核对，保留指针');
+  if (goalMode && state.player.profit>=MERCHANT_PROFIT_GOAL) return none('已达 5,000 万，停止用针并继续自然走商');
   const cargo = state.cargo;
   if (!cargo || !positive(cargo.cityId) || !positive(cargo.moveToCityId) || cargo.cityId === cargo.moveToCityId
     || !positive(cargo.moveStartTime) || !positive(cargo.moveEndTime) || cargo.moveStartTime > time
     || cargo.moveEndTime <= time) return none('商船当前不在可确认的航程中');
   const deadline = tradeDeadline(config, event, time);
   if (deadline === null) return none('不在开放交易时段');
-  const actionSeconds = Math.max(60, Number.isFinite(options.actionSeconds) ? Math.ceil(options.actionSeconds) : 60);
+  const actionSeconds = merchantActionSeconds(settings,Math.ceil(options.actionSeconds??0));
   const mode = settings.speedUpMode ?? 'profit';
-  const finalCargo = mode === 'finalCargo';
+  const timing = merchantTiming(config, event, time);
+  const lastDay = merchantFinalTradingCutoff(timing,event) !== null;
+  const finalCargo = mode === 'finalCargo' || goalMode && lastDay && time>=deadline-timing.travelSeconds;
+  const priorityCargo = settings.mode==='targetFirst' && (lastDay || table(config,'TradeShipCfg')
+    .some(row=>row.lv>cargo.cargoLv && row.lv<=settings.targetLevel && row.upMoney>state.player.profit));
   const evening = options.evening === true;
   if (options.dailyClose && !merchantClosingWindow(config,event,time).active) return none('尚未进入当日收市窗口');
-  const closing = evening || options.dailyClose === true;
-  const timing = merchantTiming(config, event, time);
+  const closing = evening || options.dailyClose===true && (!goalMode ||
+    !finalCargo && cargo.moveEndTime+(state.player.goods?.length??0)*actionSeconds>=deadline);
   if (finalCargo && merchantFinalTradingCutoff(timing, event) === null) return none('指针留到本期最后一个交易时段');
-  if (evening && merchantFinalTradingCutoff(timing, event) !== null) return none('本期最后交易日按结束时段核对航次');
+  if (evening && lastDay && !goalMode) return none('本期最后交易日按结束时段核对航次');
   const discount = settings.estimateDiscountPercent ?? 10;
   const threshold = settings.speedUpMinProfit ?? 1000;
   const keep = settings.keepPointers ?? 0;
@@ -92,7 +144,10 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
   const usedPointers = options.usedPointers ?? 0;
   const perPointer = Number(param(config, '海商王加速时长')) * 60;
   const guard = settings.guardLastPointer === true && positive(perPointer) && cargo.moveEndTime - time <= perPointer;
-  const arrivalMode = closing ? 'evening' : finalCargo ? 'finalCargo' : guard ? 'guard' : ['race','full'].includes(mode) ? mode : null;
+  const arrivalDeadline = ['window','before'].includes(options.arrival?.mode) && positive(options.arrival.deadline)
+    ? options.arrival.deadline : null;
+  const arrivalMode = closing ? 'evening' : finalCargo ? 'finalCargo' : arrivalDeadline ? options.arrival.mode
+    : guard ? 'guard' : priorityCargo ? 'full' : ['race','full'].includes(mode) ? mode : null;
   const dailyRemaining = options.dailyRemaining ?? Number.MAX_SAFE_INTEGER;
   if (!['deadline', 'profit', 'race', 'full', 'finalCargo'].includes(mode) || !natural(discount) || discount >= 100 || !positive(threshold)
     || !natural(dailyRemaining)
@@ -107,7 +162,7 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
   const totalBatches = Array.isArray(state.player?.goods) ? Math.max(1, state.player.goods.length) : null;
   const refreshPossible = mode === 'profit' && knownMarket && positive(nextRefreshAt)
     && cargo.moveEndTime + (totalBatches ?? 1) * actionSeconds >= nextRefreshAt;
-  if (!arrivalMode && totalBatches !== null && cargo.moveEndTime <= deadline - totalBatches * actionSeconds && !metrics && !refreshPossible)
+  if (!goalMode && !arrivalMode && totalBatches !== null && cargo.moveEndTime <= deadline - totalBatches * actionSeconds && !metrics && !refreshPossible)
     return none('正常到港后仍有逐批成交时间，无需加速');
   if (deadline - time < actionSeconds) return wait('剩余时间不足以预留一轮 ' + actionSeconds + ' 秒成交，不使用指针');
   if (!positive(perPointer) || !positive(fullVoyage)) return wait('指针时长或航程配置未确认');
@@ -157,12 +212,21 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
     return wait('风险折扣后的目的港估值没有可盈利出售的批次');
   const saleSeconds = saleCount * actionSeconds;
   const normalCanSell = positive(saleCount) && cargo.moveEndTime <= deadline - saleSeconds;
-  if (!arrivalMode && normalCanSell && !metrics && !refreshPossible)
+  if (!goalMode && !arrivalMode && normalCanSell && !metrics && !refreshPossible)
     return none('正常到港后足够完成可盈利批次出售，无需加速');
   const have = stock instanceof Map ? stock.get(pointer) ?? 0 : null;
   if (!natural(have)) return wait('商会指针库存未同步');
   const available = Math.min(limit, Math.max(0, have - keep));
   if (!available) return wait('留足保留量或本航程用量上限后的商会指针不足');
+  if (goalMode) {
+    const urgent = (finalCargo || evening) && profitableShortage && !normalCanSell;
+    const race = !urgent && estimateStockRace(config,event,state,radar,knownMarket,definitions,ship,time,
+      {available,actionSeconds,perPointer,deadline,options,settings});
+    if (race) return merchantGoalSpeed(state,event,race.useNum,race.arrival,deadline,saleCount,actionSeconds,estimatedProfit,
+      'stockRace',race.gain,'抢先采购预计增加利润 '+race.gain,race.expiresAt);
+    if (options.intel?.reason && !urgent)
+      return {kind:'wait',waitFor:'intel',reason:options.intel.reason,nextCheckAt:options.intel.releaseAt};
+  }
   if (closing) {
     if (!profitableShortage) return wait('目的港紧缺货尚无盈利依据，保留指针');
     const latestArrival = deadline - saleSeconds - 1;
@@ -191,19 +255,34 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
     const rival = arrivalMode === 'race' ? firstAllyArrival(state,options.actor,time) : null;
     if (arrivalMode === 'race' && (!rival || rival > cargo.moveEndTime))
       return none(rival ? '自然到港已领先同港同盟船，保留指针' : '暂无可确认的同港同盟船，保留指针');
-    const useNum = arrivalMode === 'race' ? Math.floor((cargo.moveEndTime-rival)/perPointer)+1
+    const latestArrival = arrivalDeadline && Math.min(arrivalDeadline, deadline - saleSeconds - 1);
+    if (latestArrival && cargo.moveEndTime <= latestArrival) return none('自然到港可满足所选时段');
+    const useNum = latestArrival ? Math.ceil((cargo.moveEndTime - latestArrival) / perPointer)
+      : arrivalMode === 'race' ? Math.floor((cargo.moveEndTime-rival)/perPointer)+1
       : arrivalMode === 'guard' ? 1 : available;
-    if (useNum > available) return wait('剩余指针额度无法抢先到港');
+    if (useNum > available || latestArrival && time > latestArrival)
+      return wait(latestArrival ? '指针额度或剩余时间不足以赶上所选到港时段' : '剩余指针额度无法抢先到港');
     const afterEndTime = Math.max(time,cargo.moveEndTime-useNum*perPointer);
     if (!positive(saleCount) || afterEndTime + saleSeconds > deadline) return wait('加速后仍没有足够时间完成预计盈利的批次');
     const label = finalCargo ? '最后一船一次到港，预留 ' + saleSeconds + ' 秒按实价卖出 ' + saleCount + ' 批货'
       : arrivalMode === 'race' ? '比最早同港同盟船提前 '+(rival-afterEndTime)+' 秒'
+      : latestArrival ? '赶在 ' + clockLabel.format(latestArrival * 1000) + ' 前到港'
+      : priorityCargo ? (lastDay?'末日优先完成载货成交':'提前到港回款，尽早解锁升船')
       : arrivalMode === 'guard' ? '一枚指针直接到港' : '在额度内尽快到港';
     return { kind:'speed',useNum,afterEndTime,have,deadline,saleCount,saleSeconds,estimatedProfit,
-      evidenceExpiresAt:Math.min(deadline-saleSeconds-(finalCargo?1:0),cargo.moveEndTime-1,rival ? rival-1 : Infinity),
+      evidenceExpiresAt:Math.min(deadline-saleSeconds-(finalCargo?1:0),cargo.moveEndTime-1,rival ? rival-1 : Infinity,
+        latestArrival ?? Infinity),
       expected:{request:'TradeSpeedRequest',period:event.period,city:cargo.cityId,destination:cargo.moveToCityId,
         moveStartTime:cargo.moveStartTime,beforeEndTime:cargo.moveEndTime,afterEndTime,useNum,accelerationReason:arrivalMode},
       label:'海商王 · 使用商会指针 ×'+useNum+'，'+label };
+  }
+  if (goalMode) {
+    const result = merchantGoalAcceleration({config,event,state,time,deadline,gains:estimatedBatches,actionSeconds,available,
+      perPointer,voyageSeconds:fullVoyage,maxPerLeg,dailyRemaining,dailyLimit:options.dailyLimit,
+      inventory:options.inventory,liquidationMinutes:settings.liquidationMinutes});
+    if (!result?.amount) return result ?? none('暂无可比较的整期交易收益');
+    return merchantGoalSpeed(state,event,result.amount,result.arrival,deadline,result.sale.todayCount,actionSeconds,estimatedProfit,
+      'goalCatchUp',result.gain,'预计可多完成成交或航次，利润增量 '+result.gain);
   }
   estimatedBatches.sort((a,b)=>b-a);
   quotedBatches.sort((a,b)=>b-a);
@@ -255,6 +334,16 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
       + reasonLabel + '，提前 ' + savedSeconds + ' 秒，估算增益 ' + estimatedIncrementalProfit + '；'
       + (knownMarket ? '结合到访低价的' : '基准价') + '折扣估算利润 '
       + best.estimatedProfit + '（非目的港实时报价）' };
+}
+
+function merchantGoalSpeed(state,event,useNum,afterEndTime,deadline,saleCount,step,estimatedProfit,reason,gain,description,expires=Infinity) {
+  const {cargo}=state, savedSeconds=cargo.moveEndTime-afterEndTime, saleSeconds=saleCount*step;
+  return {kind:'speed',useNum,afterEndTime,deadline,saleCount,saleSeconds,estimatedProfit,savedSeconds,
+    evidenceExpiresAt:Math.min(expires,deadline-saleSeconds-1,cargo.moveEndTime-1),
+    expected:{request:'TradeSpeedRequest',period:event.period,city:cargo.cityId,destination:cargo.moveToCityId,
+      moveStartTime:cargo.moveStartTime,beforeEndTime:cargo.moveEndTime,afterEndTime,useNum,
+      accelerationReason:reason,estimatedIncrementalProfit:gain,savedSeconds},
+    label:'海商王 · 使用商会指针 ×'+useNum+'，'+description};
 }
 
 // 自然到港不能作为未知加速请求的成功证据，必须确认同一航程被提前。

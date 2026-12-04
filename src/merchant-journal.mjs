@@ -122,6 +122,12 @@ export function recordMerchantSnapshot(ledger, { event, state, market, radar, ti
   return { recorded: true, id };
 }
 
+function purchasedQuantity(expected, beforeGoods, afterGoods) {
+  return afterGoods.filter(row => row.goodsId === expected.goodsId && row.cityId === expected.city
+    && (expected.price == null || row.buyPrice === expected.price))
+    .reduce((sum,row) => sum + row.num - (beforeGoods.find(old => old.pid === row.pid)?.num ?? 0), 0);
+}
+
 function confirmedMetrics(entry) {
   const result = totals();
   if (entry.status !== 'confirmed') return result;
@@ -130,8 +136,7 @@ function confirmedMetrics(entry) {
   if (!before || !after) { result.unverifiedConfirmations = 1; return result; }
   const b = before.player, a = after.player, request = expected.request;
   if (request === 'TradeBuyRequest') {
-    const added = a.goods.filter(g => g.goodsId === expected.goodsId && g.cityId === expected.city && (expected.price == null || g.buyPrice === expected.price))
-      .reduce((sum, g) => sum + g.num - (b.goods.find(old => old.pid === g.pid)?.num ?? 0), 0);
+    const added = purchasedQuantity(expected, b.goods, a.goods);
     const cost = b.coins - a.coins;
     if (!positive(added) || !positive(cost) || !signed(cost)
       || (positive(expected.count) && added !== expected.count)
@@ -215,6 +220,45 @@ export function readMerchantJournal(ledger, event) {
     entries.push(...journal.snapshots, ...journal.trades);
   }
   return entries.sort((a, b) => a.time - b.time || (a.type === b.type ? a.id.localeCompare(b.id) : a.type === 'snapshot' ? -1 : 1));
+}
+
+export function readMerchantTrades(config, ledger, { event, period = 0, startTime = 0, kind = '', page = 1, scenario = 1 } = {}) {
+  if (!['', 'buy', 'sell'].includes(kind) || !positive(page) ||
+    (!(period === 0 && startTime === 0) && !(positive(period) && positive(startTime)))) throw Error('成交记录筛选参数无效');
+  const periods = (ledger?.merchantJournal?.(undefined,{periodKeys:true}) ?? []).flatMap(key => {
+    if (typeof key !== 'string' || !/^\d+:\d+$/.test(key)) return [];
+    const [startTime, period] = key.split(':').map(Number);
+    return positive(startTime) && positive(period) ? [{startTime, period}] : [];
+  });
+  if (event?.period && !periods.some(row => eventId(row) === eventId(event))) periods.push(event);
+  periods.sort((a,b) => b.startTime - a.startTime || b.period - a.period);
+  const selected = period ? periods.find(row => row.period === period && row.startTime === startTime) : periods[0];
+  if (period && !selected) throw Error('未找到所选海商王期次');
+  const saved = selected ? ledger?.merchantJournal?.(eventId(selected)) : null;
+  const journal = saved ? validateJournal(saved, selected) : null;
+  const kinds = { TradeBuyRequest:'buy', TradeSellRequest:'sell' };
+  const matches = (journal?.trades ?? []).filter(row => kinds[row.expected?.request]
+    && (!kind || kinds[row.expected.request] === kind))
+    .sort((a,b) => (b.attemptedAt ?? b.time) - (a.attemptedAt ?? a.time) || b.id.localeCompare(a.id));
+  const pageSize = 20, pages = Math.max(1, Math.ceil(matches.length / pageSize));
+  page = Math.min(page, pages);
+  const names = new Map((config?.tables?.TradeGoodsCfg?.data ?? []).map(row => [row.goodsId, row.itemName]));
+  const cities = new Map((config?.tables?.[scenario + '_CityCfg']?.data ?? []).map(row => [row.id, row.name]));
+  const rows = matches.slice((page - 1) * pageSize, page * pageSize).map(entry => {
+    const { expected, before, after, metrics = {}, status } = entry;
+    const side = kinds[expected.request], bought = status === 'confirmed' && metrics.buys > 0,
+      sold = status === 'confirmed' && metrics.sells > 0;
+    const batch = before?.player.goods.find(row => row.pid === expected.pid);
+    const quantity = bought ? purchasedQuantity(expected,before.player.goods,after.player.goods)
+      : sold ? batch.num - (after.player.goods.find(row => row.pid === expected.pid)?.num ?? 0) : null;
+    const city = before?.cargo.cityId || expected.city, goodId = batch?.goodsId ?? expected.goodsId;
+    return {time:entry.attemptedAt ?? entry.time, kind:side, status, verified:bought || sold,
+      city:cities.get(city) || (city ? '港口 ' + city : '—'), goods:names.get(goodId) || (goodId ? '商品 ' + goodId : '—'),
+      quantity, amount:bought ? metrics.buyCost : sold ? metrics.sellProceeds : null,
+      profit:sold ? metrics.realizedProfit : null, reason:entry.reason};
+  });
+  return {periods, selected:selected ? {...selected, archived:journal?.archivedTrades ?? 0} : null,
+    page, pages, total:matches.length, rows};
 }
 
 export function merchantJournalSummary(ledger, event, { time = Math.floor(Date.now() / 1000), recent } = {}) {

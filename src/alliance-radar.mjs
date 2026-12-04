@@ -5,6 +5,7 @@ import { runRadarRewards } from './radar-rewards.mjs';
 import { normalize } from './worlds.mjs';
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
 import { pendingRadarMaterials, radarMaterialDecision, radarStockVersion, readRadarMaterialHolds } from './radar-materials.mjs';
+import { radarEventName } from './radar-display.mjs';
 const nowOf=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
 const valid=(n,min=0)=>Number.isSafeInteger(n)&&n>=min;
 const busy=new WeakSet();
@@ -33,7 +34,7 @@ export async function readAllianceRadar(client,config,player,{settings,ledger,pr
  const materialState=checkMaterials ? await readRadarMaterialHolds(client,config,player,settings,ledger,protocol,events,{OnWaterRequest:water,AllItemRequest:rawBag}) : {};
  if(exactAutomationId(player.worldId)!==world||exactAutomationId(player.guildId)!==guild||
   exactAutomationId(player.playerId)!==playerId||client.connectionEpoch!==epoch)throw Error('角色、连接或联盟身份已变化');
- return {world,guild,playerId,events,nextRefreshAt:reply.radarInfo.nextRefreshTime,fleets:own.fleets.map(f=>normalize({...f,state:f.state,durability:f.durability,maxDura:f.maxDura,curGridIdx:f.curGridIdx})),buildings:water.building,stock,fuel,cost,...materialState,
+ return {world,guild,playerId,events:events.map(event=>({...event,name:radarEventName(config,event)})),nextRefreshAt:reply.radarInfo.nextRefreshTime,fleets:own.fleets.map(f=>normalize({...f,state:f.state,durability:f.durability,maxDura:f.maxDura,curGridIdx:f.curGridIdx})),buildings:water.building,stock,fuel,cost,...materialState,
   materialCurrent:()=>version!==null && version===radarStockVersion(client) && client.connectionEpoch===epoch &&
    exactAutomationId(player.playerId)===playerId && exactAutomationId(player.worldId)===world && exactAutomationId(player.guildId)===guild};
 }
@@ -45,7 +46,8 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
   const baseline=ledger.keyRecords({ kinds:['radarSend', 'radarBatchClaim'] });
   const readStartedAt=ledger.reservationNow?.();
   let s=await readAllianceRadar(client,config,player);
-  const changes=settleFleetSnapshot(ledger,{worldId:s.world,playerId:s.playerId,fleets:s.fleets,events:s.events,readStartedAt,baseline,kinds:['radarSend']});
+  const changes=settleFleetSnapshot(ledger,{worldId:s.world,playerId:s.playerId,fleets:s.fleets,events:s.events,
+   now:nowOf(client),readStartedAt,readCompletedAt:ledger.reservationNow?.(),baseline,kinds:['radarSend']});
   for(const change of changes)report({label:change.reason==='确认情报派遣'?'已确认前次联盟情报派遣':'已释放返航舰队的情报占用',ok:true,reason:change.reason});
   await runRadarRewards(client,protocol,player,s,{baseline,ledger,enabled:()=>enabled()&&getSettings()?.radar.enabled===true,report});
   const settings=getSettings(),p=settings.radar;
@@ -89,13 +91,22 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
   usedFleets.add(fleet.buildingId);attempted.add(chosen.key);
   let charged=false;const charge=()=>{if(charged)return;charged=true;fuelCeiling=s.fuel-s.cost;sentCosts.set(chosen.key,s.cost);for(const item of chosen.requirements)stockCeiling.set(item.id,(s.stock.get(item.id)??0)-item.num);};
   const fleetNote='远征舰队 '+fleet.buildingId.replace('远征船','')+' 队';
+  const epoch=client.connectionEpoch;
   const beforeSend=()=>{
-   if(!enabled()||settings!==getSettings()||!canUseFleet(fleet.buildingId))return false;
+   const current=ledger.keyRecord(chosen.key);
+   if(!enabled()||settings!==getSettings()||!canUseFleet(fleet.buildingId)||client.connectionEpoch!==epoch||
+    exactAutomationId(player.worldId)!==s.world||exactAutomationId(player.playerId)!==s.playerId||
+    exactAutomationId(player.guildId)!==s.guild||current?.id!==ticket.id||current.confirmed||current.expired||current.details?.active!==true)return false;
    if(!chosen.requirements.length)return true;
    const pending=pendingRadarMaterials(ledger,player);
    return s.materialCurrent() && chosen.requirements.every(item=>!pending.has(item.id));
   };
-  try{await client.sendWatch('RadarSendFleetsRequest',body,{window:600,beforeSend});charge();const after=await readAllianceRadar(client,config,player);
+  const onSent=()=>{
+   const record=ledger.keyRecord(chosen.key),sentAtMs=ledger.reservationNow?.();
+   if(record?.id===ticket.id&&valid(sentAtMs,1))ledger.updateKeyDetails(chosen.key,{...record.details,sentAtMs,idleCheckedAt:null},
+    {expectedActivePendingId:ticket.id});
+  };
+  try{await client.sendWatch('RadarSendFleetsRequest',body,{window:600,beforeSend,onSent});charge();const after=await readAllianceRadar(client,config,player);
    const fresh=after.events.find(e=>radarKey(e)===radarKey(chosen.e));
    if(!radarDispatchConfirmed(after,fresh,fleet.buildingId)){report({label:'联盟情报派遣',note:fleetNote,status:'pending',reason:'请求已提交，等待服务器确认；暂保留汽油与舰队记录，不重复派遣'});continue;}
    ledger.confirm(ticket);report({label:'已派遣舰队处理联盟情报',note:fleetNote,ok:true});

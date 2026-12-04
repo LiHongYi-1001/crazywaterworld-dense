@@ -466,7 +466,70 @@ try {
     snapshot.fleets[0].autoFight.todayTimes = 0;
     assert.equal(planCityWar(snapshot, s).actions.length, 0);
   });
-  await check('防守跟随可由同一行程的排队或交战确认，普通调动及未定批次继续等待', async () => {
+  await check('全局默认跟随和逐队跟随都能在盟友防守去程派遣', async () => {
+    for (const fleetMode of ['inherit', 'follow']) {
+      const f = warFixture(), s = warForgeSettings(), usage = ledger();
+      addDefenceCity(f);
+      configureWarFollow(s, {
+        fleetIds: ['1远征船'], mode: fleetMode === 'inherit' ? 'follow' : 'off',
+        fleetModes: { '1远征船': fleetMode },
+      });
+      const outbound = allyMarch(f, { targetCityId: 4 });
+      addAllyFleetsToWorld(f, () => [outbound]);
+      const plan = await warPlan(f, s);
+      assert.deepEqual(plan.actions.map(step => [step.cityId, step.defence, step.follow.trip.state]), [[4, true, '行军中']]);
+      const sent = await runCityWar(f.client, f.protocol, f.config, f.player, {
+        getSettings: () => s, ledger: usage, mapLoader: f.mapLoader,
+      });
+      assert.equal(sent.results[0]?.status, 'confirmed');
+      assert.deepEqual(f.client.writes, [{ name: 'MoveFleetsToCityRequest', body: { buildingId: ['1远征船'], cityId: 4 } }]);
+    }
+  });
+  await check('派遣前回读缺少跟随舰队时不发送，重新看到同一行程后可以跟随', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    addDefenceCity(f);
+    configureWarFollow(s, { fleetIds: ['1远征船'], mode: 'follow' });
+    const outbound = allyMarch(f, { targetCityId: 4 });
+    let reads = 0;
+    addAllyFleetsToWorld(f, () => ++reads === 2 ? [] : [outbound]);
+    const run = () => runCityWar(f.client, f.protocol, f.config, f.player, {
+      getSettings: () => s, ledger: usage, mapLoader: f.mapLoader,
+    });
+
+    const interrupted = await run();
+    assert.equal(interrupted.actions[0]?.follow.trip.cityId, 4);
+    assert.deepEqual(interrupted.results, []);
+    assert.deepEqual(f.client.writes, []);
+    assert.deepEqual(usage.pendingCounters(), {});
+
+    const resumed = await run();
+    assert.equal(resumed.results[0]?.status, 'confirmed');
+    assert.equal(f.client.writes.length, 1);
+  });
+  await check('防守跟随发送前区分汽油库存不明和已确认的零库存', async () => {
+    const f = warFixture(), s = warForgeSettings(), usage = ledger();
+    addDefenceCity(f);
+    configureWarFollow(s, { fleetIds: ['1远征船'], mode: 'follow', petrolReserve: 0 });
+    addAllyFleetsToWorld(f, () => [allyMarch(f, { targetCityId: 4 })]);
+    let reads = 0;
+    f.beforeRead = name => {
+      if (name === 'AllItemRequest' && ++reads === 2) f.state.materials['汽油'] = f.state.fuel;
+    };
+    const run = () => runCityWar(f.client, f.protocol, f.config, f.player, {
+      getSettings: () => s, ledger: usage, mapLoader: f.mapLoader,
+    });
+
+    const blocked = await run();
+    assert.equal(blocked.actions[0]?.cost, 0);
+    assert.deepEqual(blocked.results, []);
+    assert.deepEqual(f.client.writes, []);
+
+    delete f.state.materials['汽油'];
+    f.state.fuel = 0;
+    assert.equal((await run()).results[0]?.status, 'confirmed');
+    assert.equal(f.client.writes.length, 1);
+  });
+  await check('防守跟随可沿同一行程识别去程、排队和交战，返航或缺少行程证据时等待', async () => {
     const f = warFixture(), s = warForgeSettings();
     configureWarFollow(s, { fleetIds: ['1远征船'], enabled: false, defenceEnabled: false });
     f.config.tables['1_CityCfg'].data.push({ id: 4, name: '我盟受攻城', guildIndex: 0 });
@@ -475,9 +538,12 @@ try {
     f.state.war.declarations.push({ cityId: 4, attackGuildIdx: 8, defenceGuildIdx: 7 });
     let fleet = allyMarch(f, { targetCityId: 4 });
     addAllyFleetsToWorld(f, () => [fleet]);
-    assert.equal((await warPlan(f, s)).actions.length, 0);
-    fleet = { ...fleet, state: 5, cityId: 4, startCityId: 0, targetCityId: 0, moveStartTs: 0, moveEndTs: 0 };
     let step = (await warPlan(f, s)).actions[0];
+    assert.equal(step?.cityId, 4);
+    assert.equal(step.defence, true);
+    assert.equal(step.follow.trip.state, '行军中');
+    fleet = { ...fleet, state: 5, cityId: 4, startCityId: 0, targetCityId: 0, moveStartTs: 0, moveEndTs: 0 };
+    step = (await warPlan(f, s)).actions[0];
     assert.equal(step?.cityId, 4);
     assert.equal(step.defence, true);
     fleet = { ...fleet, state: 3 };
@@ -489,6 +555,11 @@ try {
     assert.equal(step?.cityId, 4);
     assert.equal(step.defence, true);
     assert.equal(step.follow.trip.state, '交战中');
+    const inBattle = fleet;
+    f.state.war.declarations.push({ cityId: 1, attackGuildIdx: 8, defenceGuildIdx: 7 });
+    fleet = allyMarch(f, { cityId: 4, startCityId: 4, targetCityId: 1, moveStartTs: f.state.war.startTime + 40 });
+    assert.deepEqual((await readWar(f, s)).follow.trips, []);
+    fleet = inBattle;
     f.client.emit('close');
     f.client.connectionEpoch = 1;
     assert.equal((await warPlan(f, s)).actions.length, 0);
@@ -517,6 +588,34 @@ try {
     assert.equal(f.client.writes.length, 0);
     assert.equal(usage.snapshot().uncertain, 0);
     assert.equal(usage.pendingCounters().cityWarPetrol ?? 0, 0);
+  });
+  await check('盟友排队时，发包前收到目标城队列变化要重新核对', async () => {
+    for (const [state, changedCity, permitted] of [[5, 4, false], [5, 2, true], [2, 4, true]]) {
+      const f = warFixture(), s = warForgeSettings(), usage = ledger();
+      addDefenceCity(f);
+      Object.assign(f.state.cities.at(-1), { defenceFleetNum: 1, priorityDefFleetNum: 0 });
+      configureWarFollow(s, { fleetIds: ['1远征船'], mode: 'follow' });
+      let fleet = allyMarch(f, { targetCityId: 4 });
+      addAllyFleetsToWorld(f, () => [fleet]);
+      assert.equal((await warPlan(f, s)).actions.length, 1);
+      if (state === 5) fleet = { ...fleet, state, cityId: 4, startCityId: 0, targetCityId: 0, moveStartTs: 0, moveEndTs: 0 };
+      const send = f.client.sendWatch;
+      let gateReached = false;
+      f.client.sendWatch = async (name, ...args) => {
+        if (name === 'MoveFleetsToCityRequest') {
+          gateReached = true;
+          const type = f.protocol.SCity;
+          const cities = [{ id: changedCity, defenceFleetNum: 0, priorityDefFleetNum: 0 }];
+          f.client.emit('message', { name: 'SCity', body: type.decode(type.encode({ cities }).finish()) });
+        }
+        return send(name, ...args);
+      };
+
+      await runCityWar(f.client, f.protocol, f.config, f.player, { getSettings: () => s, ledger: usage, mapLoader: f.mapLoader });
+      assert.equal(gateReached, true);
+      assert.equal(f.client.writes.length, permitted ? 1 : 0, `状态 ${state}，更新城 ${changedCity}`);
+      assert.equal(usage.pendingCounters().cityWarDispatches ?? 0, 0);
+    }
   });
   await check('过早回读到空闲和派遣结果未知都不触发重发', async () => {
     for (const unknown of [false, true]) {

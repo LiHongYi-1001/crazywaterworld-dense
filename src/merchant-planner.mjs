@@ -1,4 +1,5 @@
 import { merchantPortPressure, visibleMerchantArrivals } from './merchant-competition.mjs';
+import { isMerchantPresetMode } from './merchant-presets.mjs';
 
 // 海商王的纯决策层。不查询异地港口；远端价格永远是带风险折扣的估算。
 const natural = value => Number.isSafeInteger(value) && value >= 0;
@@ -39,6 +40,9 @@ export function merchantSettings(input = {}) {
 
 // 周期动作每轮只执行一笔，使用配置与实际轮询间隔中较慢者，并保留最低一分钟余量。
 export function merchantActionSeconds(settings = {}, intervalSeconds = 0) {
+  const merchant = settings.merchant ?? settings;
+  if (isMerchantPresetMode(merchant.mode)) return Math.max(10,
+    positive(merchant.monitorSeconds) ? merchant.monitorSeconds : 10, positive(intervalSeconds) ? intervalSeconds : 0);
   const configured = settings?.loop?.everySeconds;
   return Math.max(60, positive(configured) ? configured : 0, positive(intervalSeconds) ? intervalSeconds : 0);
 }
@@ -80,7 +84,7 @@ export function merchantClosingWindow(config, event, time) {
 }
 
 export function merchantFinalCargoWindow(config, event, time, settings) {
-  if (!settings?.enabled || settings.mode !== 'finalCargo') return false;
+  if (!settings?.enabled || settings.mode !== 'finalCargo' && !isMerchantPresetMode(settings.mode)) return false;
   const timing = merchantTiming(config, event, time), cutoff = merchantFinalTradingCutoff(timing, event);
   return cutoff !== null && time >= cutoff - Math.max(timing.travelSeconds ?? 0, merchantSettings(settings).liquidationMinutes * 60);
 }
@@ -213,9 +217,11 @@ const profit = (price, batch, ship) => {
 
 export function planMerchant(config, event, state, market, radar, time, visited = [], options = {}) {
   const settings = merchantSettings(options.settings), timing = merchantTiming(config, event, time);
-  const actionSeconds = merchantActionSeconds({}, options.actionSeconds);
-  const liquidation = merchantFinalCargoWindow(config,event,time,options.settings)
-    || positive(event?.endTime) && event.endTime - time <= settings.liquidationMinutes * 60;
+  const actionSeconds = merchantActionSeconds(options.settings ?? {},options.actionSeconds);
+  const supportedClosing = positive(options.closingTravelSeconds) && options.closingTravelSeconds<timing.travelSeconds;
+  const travel = supportedClosing ? options.closingTravelSeconds : timing.travelSeconds;
+  const liquidation = !supportedClosing && (merchantFinalCargoWindow(config,event,time,options.settings)
+    || positive(event?.endTime) && event.endTime - time <= settings.liquidationMinutes * 60);
   const mode = liquidation ? 'FINAL_LIQUIDATION' : 'TRADE';
   const wait = (reason, extra = {}) => ({ kind: 'wait', mode, reason, ...extra });
   if (!positive(event?.startTime) || !positive(event.endTime) || event.startTime > time || event.endTime <= time ||
@@ -242,9 +248,9 @@ export function planMerchant(config, event, state, market, radar, time, visited 
     options.specialtyByDemand ? undefined : options.markets, time, settings, timing.marketEpoch);
   const closing = options.overnightOnly ? merchantClosingWindow(config,event,time) : null;
   if (closing && (!closing.active || !closing.nextOpen)) return wait('下一交易日尚未确认开放');
-  const arrival = time + (timing.travelSeconds ?? Infinity);
+  const arrival = time + (travel ?? Infinity);
   const quoteArrival = closing ? Math.max(arrival,closing.nextOpen) : arrival;
-  const canArrive = count => positive(timing.travelSeconds) && arrival + Math.max(1, count) * actionSeconds < timing.tradeEndTime;
+  const canArrive = count => positive(travel) && arrival + Math.max(1,count)*actionSeconds < timing.tradeEndTime;
   const rivals = visibleMerchantArrivals(state,options.actor,time);
   const pressure = port => merchantPortPressure(config,rivals,port.cityId,quoteArrival);
   const destinations = ports.filter(port => port.cityId !== cargo.cityId
@@ -368,8 +374,11 @@ export function planMerchant(config, event, state, market, radar, time, visited 
     const definition = definitions.get(quote.goodsId), target = definition && estimate(definition, port);
     if (!definition || quote.goodsId === port.specGoodsId || !positive(quote.price) || !natural(quote.stock) || !positive(definition.capacity) || !natural(definition.maxCount) ||
       quote.stock > definition.maxCount || !target || target.price <= quote.price) return [];
+    if (supportedClosing && port.rareGoodsId!==quote.goodsId) return [];
     if (positive(options.settings?.minDiscountPercent)
       && (definition.unitPrice - quote.price) * 100 / definition.unitPrice < options.settings.minDiscountPercent) return [];
+    if (positive(options.settings?.minPurchaseReturnPercent) &&
+      (target.price-quote.price)*100 < quote.price*options.settings.minPurchaseReturnPercent) return [];
     const count = reset ? definition.maxCount : definition.maxCount - quote.stock;
     if (!positive(count)) return [];
     return [{ goodsId: quote.goodsId, price: quote.price, capacity: definition.capacity, count,
@@ -471,7 +480,11 @@ export function planMerchant(config, event, state, market, radar, time, visited 
   }
   sales.sort((a, b) => b.gain - a.gain || a.batch.pid - b.batch.pid);
   if (sales.length) {
-    const sale = sales[0], batch = sale.batch;
+    const nextShip = !liquidation && options.upgradeBeforeSale && cargo.cargoLv < options.settings?.targetLevel
+      ? rows(config,'TradeShipCfg').find(row=>row.lv===cargo.cargoLv+1) : null;
+    const unlock = nextShip && player.profit < nextShip.upMoney && time+3*actionSeconds < timing.tradeEndTime
+      ? sales.filter(row=>player.profit+row.gain>=nextShip.upMoney) : [];
+    const sale = unlock.length>1 ? unlock.at(-1) : sales[0], batch = sale.batch;
     return { kind: 'sell', mode, city: cargo.cityId, pid: batch.pid, goodsId: batch.goodsId, count: batch.num,
       price: sale.price, gain: sale.gain, expectedProfit: sale.gain, estimated: false,
       label: (sale.gain < 0 ? '清仓出售' : '出售') + definitions.get(batch.goodsId).itemName + ' ×' + batch.num +
@@ -480,12 +493,25 @@ export function planMerchant(config, event, state, market, radar, time, visited 
   }
   // 一程未必出售全部持货；具体路线已按可出售批次数检查，不能用无关滞销批次阻塞它。
   if (!canArrive(1)) return wait('本时段剩余时间不足以航行并完成出售', { mode: 'FINAL_LIQUIDATION' });
+  const continuation = new Map();
+  if (options.settings?.knownPortChains && !liquidation &&
+    time+2*timing.travelSeconds+5*actionSeconds < timing.tradeEndTime) for (const origin of destinations) {
+    const item = definitions.get(origin.specGoodsId);
+    const quote = history.get(origin.cityId)?.goods.find(row=>row.goodsId===item?.goodsId);
+    if (!positive(quote?.price) || !natural(quote.stock) || !positive(item?.maxCount) ||
+      !positive(item.capacity) || quote.stock>=item.maxCount) continue;
+    const margin = Math.max(0,...ports.filter(port=>port.cityId!==origin.cityId && port.rareGoodsId===item.goodsId)
+      .map(port=>(estimate(item,port)?.price ?? 0)-quote.price));
+    if (margin > 0 && margin*100 >= quote.price*(options.settings.minPurchaseReturnPercent ?? 0))
+      continuation.set(origin.cityId,margin*Math.min(item.maxCount-quote.stock,Math.floor(ship.capacity/item.capacity)));
+  }
   const buildRoutes = (reset = false) => cargoRoutes.map(route => {
     const purchase = liquidation ? { purchases: [], profit: 0, approximate: false }
       : optimize(route.port,free,player.coins,reset,saleSlots-route.batches.length-1);
     const purchases = canArrive(route.batches.length + purchase.purchases.length * 2 + 1) ? purchase : { purchases: [], profit: 0, approximate: false };
-    return { ...route, ...purchases, totalProfit: route.cargoProfit + purchases.profit };
-  }).sort((a, b) => b.totalProfit - a.totalProfit || pressure(a.port) - pressure(b.port)
+    const totalProfit = route.cargoProfit+purchases.profit;
+    return {...route,...purchases,totalProfit,score:totalProfit+Math.min(totalProfit*0.05,continuation.get(route.port.cityId)??0)};
+  }).sort((a, b) => b.score-a.score || b.totalProfit-a.totalProfit || pressure(a.port) - pressure(b.port)
     || b.released - a.released || b.matched - a.matched || a.port.cityId - b.port.cityId);
   const routes = buildRoutes(), best = routes[0];
 
@@ -508,7 +534,7 @@ export function planMerchant(config, event, state, market, radar, time, visited 
     return { kind: 'buy', mode, city: cargo.cityId, destination: best.port.cityId, goodsId: purchase.goodsId,
       count: purchase.count, price: purchase.price, expectedProfit: best.totalProfit, estimated: true, purchases: best.purchases,
       approximate: best.approximate, arrival,
-      latestActionAt: timing.tradeEndTime - timing.travelSeconds - (best.batches.length + best.purchases.length * 2 + 1) * actionSeconds,
+      latestActionAt: timing.tradeEndTime - travel - (best.batches.length+best.purchases.length*2+1)*actionSeconds,
       label: '买入' + definitions.get(purchase.goodsId).itemName + ' ×' + purchase.count + '，单价 ' + purchase.price +
         '；目标港 ' + best.port.cityId + '，整船风险折扣估算收益 ' + best.totalProfit +
         (best.purchases.length > 1 ? '（组合 ' + best.purchases.length + ' 种，逐笔复查）' : '') + (best.approximate ? '（有界组合搜索）' : '') };

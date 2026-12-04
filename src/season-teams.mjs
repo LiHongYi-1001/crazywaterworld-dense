@@ -5,6 +5,8 @@ import { automationWireId, exactAutomationId, resourceReserve } from './automati
 import { readMergeDispatchPlan } from './world-strategy.mjs';
 
 const fee = 500;
+const createRequest = 'MatchMakingCreateTeamRequest';
+const createEvidence = '战队与钻石余额回读';
 const ended = '本期赛季组队已结束';
 const promptMessages = {
   78:'申请人已加入其他战队', 79:'申请已被拒绝', 80:'申请已通过', 81:'战队人数已满',
@@ -195,7 +197,10 @@ export async function runSeasonTeamOperation(client, config, player, op, {enable
     const [key, record] = pending[0];
     if (view.season !== op.season || !view.team?.captain || !sameDetails(view.team,record.details.spec)
       || await rubyBalance(client) !== record.details.ruby - fee || !current()) throw Error('前次创建战队的结果或钻石待核对');
-    if (!ledger.resolveKey(key,true,undefined,{expectedPendingId:record.id})) throw Error('前次创建记录已变化，请刷新');
+    const settled = { ...record.details, request:createRequest, origin:'手动',
+      diamondBalanceBefore:record.details.ruby, observedDiamondDebit:fee };
+    if (!ledger.resolveKey(key,true,settled,{expectedPendingId:record.id,observation:createEvidence}))
+      throw Error('前次创建记录已变化，请刷新');
   }
   checkOperation(view,op);
   const [name, label] = operations[op.action], request = 'MatchMaking' + name + 'Request';
@@ -209,7 +214,8 @@ export async function runSeasonTeamOperation(client, config, player, op, {enable
     if (rubyBefore - fee - held < resourceReserve(getSettings(),'RUBY')) throw Error('钻石不足或低于保留量');
     if (!current() || getSettings().resources !== resources) throw Error('账号或钻石授权已变化，请重新确认');
     ticket = ledger.reserve({ diamonds:fee }, { diamonds:resources.diamondDailyLimit }, {},
-      { uniqueKey:'season-team-create:' + randomUUID(), details:{kind:'seasonTeamCreate',worldId:op.world,playerId:op.role,season:op.season,spec:op.spec,ruby:rubyBefore} });
+      { uniqueKey:'season-team-create:' + randomUUID(), details:{kind:'seasonTeamCreate',worldId:op.world,playerId:op.role,
+        season:op.season,spec:op.spec,ruby:rubyBefore,diamondBalanceBefore:rubyBefore,request,origin:'手动'} });
   }
   let sent = false, joined, statePrompt;
   const beforeSend = () => {
@@ -244,7 +250,7 @@ export async function runSeasonTeamOperation(client, config, player, op, {enable
     const confirmed = sameActor && observed(op,after,joined)
       && (!ticket || await rubyBalance(client) === rubyBefore - fee && current());
     if (confirmed && ticket) {
-      ledger.confirm(ticket);
+      ledger.confirm(ticket,{diamonds:fee},{observation:createEvidence});
       after.pending = false;
     }
     return { data:after, confirmed:!!confirmed, message:confirmed ? joined===false ? '申请已提交，等待审批' : label + '已回读确认' : label + '结果待确认' };

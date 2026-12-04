@@ -38,37 +38,27 @@ assert(!giftCodeCandidates([],Date.parse(dated.expiresAt+'T23:59:59+08:00')+1000
 const knownExpired = giftCodeCatalog.rows.find(row=>row[2]&&row[2]<'2026-11-13')[0];
 assert(!catalog.candidates.some(row => row.code === knownExpired));
 
-const { createGiftCodeLibrary,parseXiaomiGiftCodes } = await import('../src/gift-code-library.mjs');
-function xiaomiPage(lines, additional = []) {
-  const post = { viewpointId:'official-1',userInfo:{uuid:1672495402},createTime:Date.parse('2026-11-18T08:00:00+08:00'),
-    mixedContent:{horizontal:lines.map(content=>({verticalInRow:[{contentType:1,content}]}))} };
-  const state={gameId:62416703,game:{official:{viewpoints:{infos:[post]}}},communityGroup:[post,...additional]};
-  return '<script>window.__INITIAL_STATE__='+JSON.stringify(state)+';</script>';
-}
-const sourceArticle = xiaomiPage(['礼包码：测试公共码（有效期至2026/12/1）']);
-const sampleXiaomi = xiaomiPage(['3K7G8C※有效期至2026/11/30点击头像-礼包码-输入兑换','无关公告编号', '礼包码：','社区中文码'],
-  [{viewpointId:'reader',userInfo:{userId:777},createTime:Date.now(),content:'礼包码：玩家广告'}]);
-assert.deepEqual(parseXiaomiGiftCodes(sampleXiaomi).rows, [['3K7G8C','2026-11-18','2026-11-30'],['社区中文码','2026-11-18',null]]);
-assert.throws(()=>parseXiaomiGiftCodes(sampleXiaomi.replace('62416703','123')), /游戏或公告/);
-assert.throws(()=>parseXiaomiGiftCodes(xiaomiPage(['公告正文'])), /未找到/);
-assert.throws(()=>parseXiaomiGiftCodes('<html>读取失败</html>'), /小米社区/);
+const { createGiftCodeLibrary } = await import('../src/gift-code-library.mjs');
+const wikiUrl = 'https://fkssj.game-wiki.cn/api/public/codes';
+const aliUrl = 'https://m.ali213.net/news/gl2602/1747967.html';
 const wikiCodes = [
   {code:'测试Wiki码',status:'valid',expires_at:'2026-11-19T08:01:00'},
-  {code:'测试公共码',status:'valid'},
+  {code:'测试公共码',status:'valid',expires_at:'2026-12-01'},
   {code:'等待复核码',status:'pending_review'},
   {code:'未来生效码',status:'valid',starts_at:'2026-11-19T08:05:00+08:00'},
 ];
-let libraryTime = Date.parse('2026-11-19T07:59:55+08:00'), nextSync, syncCount = 0, sourceAvailable = true, wikiAvailable = true;
+let libraryTime = Date.parse('2026-11-19T07:59:55+08:00'), nextSync, syncCount = 0, wikiAvailable = true;
 const library = createGiftCodeLibrary({
   now:() => libraryTime,
   setTimer:(run, delay) => { nextSync = { run, delay }; return nextSync; },
   clearTimer:() => { nextSync = null; },
   fetcher:async url => {
     syncCount++;
-    if (url.includes('game-wiki.cn')) return wikiAvailable ? Response.json({codes:wikiCodes}) : new Response('', {status:503});
-    return sourceAvailable ? new Response(sourceArticle) : new Response('', {status:503});
+    assert.equal(url,wikiUrl);
+    return wikiAvailable ? Response.json({codes:wikiCodes}) : new Response('',{status:503});
   },
 });
+library.setChannelEnabled('ali213',false);
 assert.equal(library.addManual('用户甲','手动A，手动B\n手动A'),2);
 assert.equal(library.addManual('用户甲','手动A'),0);
 const manualRow = library.view('用户甲').rows.find(([code])=>code==='手动B');
@@ -80,27 +70,22 @@ library.start();
 assert.equal(nextSync.delay,0);
 nextSync.run();
 await library.refresh({ daily:true });
-assert.equal(syncCount,2);
+assert.equal(syncCount,1);
 assert.equal(nextSync.delay,3600_000);
 const hasCode = code => library.view('用户乙').rows.some(([value])=>value===code);
 const original = library.view('用户乙');
+assert.deepEqual(original.sources.filter(source=>source.enabled).map(source=>source.url),[wikiUrl]);
 assert.equal(original.rows.filter(([code])=>code==='测试公共码').length,1);
 assert(hasCode('测试Wiki码'));
 assert(!hasCode('等待复核码') && !hasCode('未来生效码'));
 await library.refresh({ daily:true });
-assert.equal(syncCount,2);
+assert.equal(syncCount,1);
 wikiAvailable = false;
 libraryTime += 1000;
-await library.refresh();
-const partial = library.view('用户乙');
-assert.equal(partial.sources[1].lastSuccessAt, original.sources[1].lastSuccessAt);
-assert(partial.sources[1].lastError);
-assert.notEqual(partial.sources[0].lastSuccessAt, original.sources[0].lastSuccessAt);
-assert.equal(partial.rows.find(([code])=>code==='测试Wiki码')[4],original.sources[1].lastSuccessAt);
-assert.equal(partial.rows.find(([code])=>code==='测试公共码')[4],partial.sources[0].lastSuccessAt);
-assert(hasCode('测试Wiki码'));
-sourceAvailable = false;
 await assert.rejects(library.refresh(),/来源暂时不可用/);
+const unavailable = library.view('用户乙');
+assert.equal(unavailable.sources[0].lastSuccessAt,original.sources[0].lastSuccessAt);
+assert.equal(unavailable.rows.find(([code])=>code==='测试Wiki码')[4],original.sources[0].lastSuccessAt);
 assert(hasCode('测试公共码') && hasCode('测试Wiki码'));
 assert(library.view('用户甲').lastError);
 libraryTime = Date.parse('2026-11-19T08:02:00+08:00');
@@ -113,18 +98,16 @@ await library.close();
   const file = path.join(directory,'gift-code-library.json');
   const legacyAt = '2026-11-18T00:00:00.000Z';
   const legacy = {rows:[['历史游侠码','2026-11-18',null]], lastSyncedAt:legacyAt,
+    xiaomi:{rows:[['历史小米码','2026-11-18','2026-12-01']],updatedAt:legacyAt,lastSyncedAt:legacyAt,lastError:'旧渠道请求失败'},
     wiki:{rows:[{code:'历史Wiki码',startsAt:null,expiresAt:null}],updatedAt:legacyAt,lastSyncedAt:legacyAt}};
   fs.writeFileSync(file,JSON.stringify(legacy));
-  let time = Date.parse('2026-11-19T08:00:00+08:00'), article = ['新同步码'], wiki = ['新同步码'];
-  let articleOnline=true,wikiOnline=true,failedReads=0;
+  let time = Date.parse('2026-11-19T08:00:00+08:00'), wiki = [{code:'新同步码',status:'valid'}];
+  let wikiOnline=true, fetches=0;
   const make=() => createGiftCodeLibrary({
     directory, now:()=>time, fetcher:async url=>{
-      if (url.includes('game-wiki.cn')) {
-        if (!wikiOnline) { failedReads++; return new Response('',{status:503}); }
-        return Response.json({codes:wiki.map(code=>({code,status:'valid'}))});
-      }
-      if (!articleOnline) { failedReads++; return new Response('',{status:503}); }
-      return new Response(xiaomiPage(article.map(code=>'礼包码：'+code)));
+      fetches++;
+      assert.equal(url,wikiUrl);
+      return wikiOnline ? Response.json({codes:wiki}) : new Response('',{status:503});
     },
   });
   const current=make(), read=()=>current.view('用户甲',{includeHistory:true});
@@ -134,12 +117,16 @@ await library.close();
   assert.equal(before.newCount,0);
   assert.deepEqual(before.syncHistory,[]);
   assert.equal(row(before,'历史游侠码').firstSeenAt,null);
+  assert.equal(row(before,'历史小米码').firstSeenAt,null);
   assert.equal(row(before,'历史Wiki码').firstSeenAt,null);
-  assert.equal(before.sources[0].name,'小米游戏中心');
-  assert.equal(before.sources[0].lastSuccessAt,null,'旧来源时间不能算作小米公告已同步');
+  assert.deepEqual(before.sources.map(source=>source.name),['疯狂水世界 Wiki','游侠网']);
+  assert.equal(before.lastError,'','旧渠道错误不计入当前采集状态');
+  assert(available(before,'历史小米码'));
   assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),legacy,'读取旧文件不写迁移数据');
+  current.setChannelEnabled('ali213',false);
 
-  assert.deepEqual(await Promise.all([current.refresh({daily:true}),current.refresh()]),[1,1],'两源同码只计一个新增，并发请求共用结果');
+  assert.deepEqual(await Promise.all([current.refresh({daily:true}),current.refresh()]),[1,1],'并发请求共用结果');
+  assert.equal(fetches,1,'一轮只请求 Wiki');
   const first = read(), firstStamp = new Date(time).toISOString();
   assert.equal(first.newCount,1);
   assert.deepEqual(first.syncHistory,[{
@@ -148,9 +135,10 @@ await library.close();
   assert.equal(first.historyRows[0].code,'新同步码');
   assert.equal(row(first,'新同步码').firstSeenAt,firstStamp);
   assert.equal(row(first,'历史游侠码').syncedAt,legacyAt);
+  assert.equal(row(first,'历史小米码').syncedAt,legacyAt);
   assert.equal(row(first,'历史Wiki码').state,'历史');
-  assert(available(first,'历史游侠码')&&!available(first,'历史Wiki码'),'替换渠道时保留最后一次成功的旧源快照');
-  assert(available(first,'新同步码'));
+  assert(available(first,'历史游侠码')&&!available(first,'历史Wiki码'));
+  assert(available(first,'新同步码')&&available(first,'历史小米码'));
 
   time+=60000;
   assert.equal(await current.refresh(),0,'相同内容复刷无新增');
@@ -162,64 +150,101 @@ await library.close();
   assert.deepEqual(second.syncHistory[0],{at:second.lastSyncedAt,daily:false,addedCodes:[],archivedCodes:[],failedSources:[]});
   assert.deepEqual(second.syncHistory[1],first.syncHistory[0]);
 
-  // 下次同步遇到某渠道失败，已保存记录仍可读，另一渠道新增可计数。
   time=Date.parse('2026-11-20T08:00:00+08:00');
   wikiOnline=false;
-  article=['次日码','历史游侠码'];
-  assert.equal(await current.refresh({daily:true}),1);
-  const third=read();
-  assert.equal(third.newCount,1);
-  assert.equal(third.historyRows[0].code,'次日码');
-  assert.equal(row(third,'新同步码').firstSeenAt,firstStamp);
-  assert.equal(row(third,'历史游侠码').isNew,false,'旧码复现沿用历史记录');
-  assert(available(third,'历史游侠码'));
-  assert.equal(failedReads,1);
-  assert.match(third.lastError,/Wiki/);
-  assert.equal(third.syncHistory[0].daily,true);
-  assert.deepEqual(third.syncHistory[0].addedCodes,['次日码']);
-  assert.deepEqual(third.syncHistory[0].archivedCodes,[],'单渠道失败保留该渠道旧快照');
-  assert.deepEqual(third.syncHistory[0].failedSources,['疯狂水世界 Wiki']);
-  assert.equal(row(third,'历史游侠码').syncedAt,legacyAt);
+  await assert.rejects(current.refresh({daily:true}),/来源暂时不可用/);
+  const failed=read();
+  assert(available(failed,'新同步码')&&available(failed,'历史小米码'));
+  assert.deepEqual(failed.syncHistory[0].failedSources,['疯狂水世界 Wiki']);
+  assert.deepEqual(failed.syncHistory[0].addedCodes,[]);
+  assert.deepEqual(failed.syncHistory[0].archivedCodes,[]);
 
-  // 另一来源后续也移除该码时，历史仍保有入库和最后同步；候选视图只用当前来源。
   time+=60000;
   wikiOnline=true;
-  wiki=['次日码'];
-  assert.equal(await current.refresh(),0);
+  wiki=[{code:'次日码',status:'valid'},{code:'历史游侠码',status:'valid'}];
+  assert.equal(await current.refresh(),1);
+  const third=read();
+  assert.equal(third.historyRows[0].code,'次日码');
+  assert.equal(row(third,'历史游侠码').isNew,false,'旧码复现沿用历史记录');
   const restarted=make().view('用户甲',{includeHistory:true});
   assert.equal(row(restarted,'新同步码').state,'历史');
   assert.equal(row(restarted,'新同步码').firstSeenAt,firstStamp);
-  assert.equal(row(restarted,'新同步码').isNew,false);
   assert(!available(restarted,'新同步码'));
-  assert(!make().view('用户甲').historyRows,'候选和自动兑换入口保持当前视图');
+  assert(!make().view('用户甲').historyRows,'候选和自动兑换入口使用当前视图');
   assert.equal(restarted.historyRows.filter(item=>item.code==='次日码').length,1);
   assert.equal(restarted.syncHistory.length,4);
   assert.deepEqual(restarted.syncHistory[0].archivedCodes,['新同步码']);
   assert.deepEqual(restarted.syncHistory.at(-1),first.syncHistory[0]);
 
   time+=60000;
-  article=['历史游侠码','次日码（有效期至2026/12/1）'];
+  wiki=[{code:'次日码',status:'valid',expires_at:'2026-12-01'}];
   assert.equal(await current.refresh(),0,'有效期变化不计为新码');
   const changed=read();
   assert.equal(row(changed,'次日码').expiresAt,'2026-12-01');
   assert.equal(row(changed,'次日码').syncedAt,changed.lastSyncedAt);
   assert.equal(row(changed,'次日码').firstSeenAt,row(third,'次日码').firstSeenAt);
-  assert.equal(row(changed,'历史游侠码').syncedAt,legacyAt);
-
-  article=['历史游侠码'];wiki=[];time+=60000;
-  assert.equal(await current.refresh(),0);
-  assert(available(read(),'次日码'),'公告滚出首页后，仍在有效期内的发行方礼包继续可用');
-
-  time+=60000;
-  articleOnline=wikiOnline=false;
-  await assert.rejects(current.refresh(),/来源暂时不可用/);
-  const failed=read();
-  assert.deepEqual(failed.historyRows,changed.historyRows);
-  assert.deepEqual(failed.syncHistory[0].failedSources,['小米游戏中心','疯狂水世界 Wiki']);
-  assert.deepEqual(failed.syncHistory[0].addedCodes,[]);
-  assert.deepEqual(failed.syncHistory[0].archivedCodes,[]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')).xiaomi,legacy.xiaomi,'只更新活跃渠道，保留旧渠道快照');
   await current.close();
   console.log('通过：同步保留历史，重复刷新保留原时间，旧码复现与有效期调整不算新增，重启可追溯批次');
+}
+
+{
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'cw-gift-channels-'));
+  const url = 'https://codes.example.test/list', file = path.join(directory,'gift-code-library.json');
+  const draft = {name:'测试自定义渠道',url,mode:'raw',jsonField:'codes',pattern:/"gift":\s*"(?<code>[^"]+)"/.source};
+  const article = '<h1>疯狂水世界礼包码</h1><p>更新时间：2026-11-19 08:00:00</p>'
+    +'<h2> 一、兑换码&nbsp;</h2><p>最新兑换码：</p><p>游侠测试码（有效期至2026/12/01）</p><h2> 二、使用方式&nbsp;</h2>';
+  let clock = Date.parse('2026-11-19T08:00:00+08:00'), aliAvailable=false, pause;
+  const reads=[];
+  const make = () => createGiftCodeLibrary({directory,now:()=>clock,fetcher:async requested=>{
+    reads.push(requested);
+    if (requested===wikiUrl) return Response.json({codes:[wikiCodes[1]]});
+    if (requested===aliUrl) return aliAvailable ? new Response(article) : new Response('',{status:403});
+    assert.equal(requested,url);
+    if (pause) return pause();
+    return Response.json({codes:[{gift:'自定义测试码',updatedGift:'新版规则码'}]});
+  }});
+  const channels = make(), view = owner=>channels.view(owner,{includeHistory:true,manageChannels:true});
+  try {
+    assert.deepEqual(view('甲').sources.map(source=>[source.key,source.enabled]),[['wiki',true],['ali213',true]]);
+    assert.equal(await channels.refresh({daily:true}),1);
+    assert.match(view('甲').sources.find(item=>item.key==='ali213').lastError,/403/);
+    assert(view('乙').rows.some(row=>row[0]==='测试公共码'));
+    clock+=3600_000;aliAvailable=true;
+    assert.equal(await channels.refresh({daily:true}),1);
+    assert(view('乙').rows.some(row=>row[0]==='游侠测试码'&&row[2]==='2026-12-01'));
+    const snapshot=fs.readFileSync(file,'utf8');
+    assert.deepEqual(await channels.previewChannel(draft),{count:1,codes:['自定义测试码']});
+    assert.equal(fs.readFileSync(file,'utf8'),snapshot,'预览不改共享库');
+
+    const key=channels.saveChannel(draft);
+    assert.throws(()=>channels.saveChannel(draft),/已有采集渠道/);
+    assert.throws(()=>channels.saveChannel({...draft,key,pattern:'('}),/提取正则格式无效/);
+    assert.equal(await channels.refresh(),1);
+    assert(view('乙').rows.some(row=>row[0]==='自定义测试码'));
+    assert.equal(make().view('乙',{manageChannels:true}).sources.find(row=>row.key===key).pattern,draft.pattern);
+    assert.equal(channels.view('乙').sources.find(row=>row.key===key).pattern,undefined);
+
+    let entered,release;
+    const started=new Promise(resolve=>{entered=resolve;});
+    pause=()=>new Promise(resolve=>{release=resolve;entered();});
+    const syncing=channels.refresh();
+    await started;
+    channels.saveChannel({...draft,key,pattern:/"updatedGift":\s*"(?<code>[^"]+)"/.source});
+    pause=undefined;release(Response.json({codes:[{gift:'失效请求不应入库'}]}));
+    await syncing;
+    assert(!view('甲').rows.some(row=>row[0]==='失效请求不应入库'));
+    assert.equal(await channels.refresh(),1);
+    assert(view('甲').rows.some(row=>row[0]==='新版规则码'));
+
+    channels.setChannelEnabled(key,false);
+    const before=reads.length;
+    await channels.refresh();
+    assert(!reads.slice(before).includes(url),'停用后手动和自动采集跳过此源');
+    assert(view('甲').rows.some(row=>row[0]==='新版规则码'),'停用时已收录的码仍可使用');
+    assert.equal(make().view('乙').sources.find(row=>row.key===key).enabled,false);
+    console.log('通过：游侠恢复后自动接续、自定义预览只读、共享入库、旧规则回包作废及停用保留历史');
+  } finally { await channels.close(); }
 }
 
 {
@@ -331,10 +356,12 @@ await automatic.close();
     onSync:() => notifications.push(hourlyLibrary.view(owner,{includeHistory:true}).syncHistory[0]),
     fetcher:async url => {
       fetches++;
-      return url.includes('game-wiki.cn') ? Response.json({ codes:published }) : new Response(sourceArticle);
+      assert.equal(url,wikiUrl);
+      return Response.json({codes:published});
     },
   });
   let hourlyLibrary = makeLibrary();
+  hourlyLibrary.setChannelEnabled('ali213',false);
   async function runScheduledSync() {
     time += next.delay;
     next.run();
@@ -344,13 +371,13 @@ await automatic.close();
   assert.equal(next.delay,0);
   await runScheduledSync();
   assert.equal(next.delay,300_000,'启动补查后仍在下一个北京时间整点同步');
-  assert.equal(fetches,2);
+  assert.equal(fetches,1);
   assert.equal(notifications[0]?.at,new Date(time).toISOString(),'启动补查在结果落盘后通知');
   await hourlyLibrary.close();
   hourlyLibrary = makeLibrary();
   hourlyLibrary.start();
   assert.equal(await runScheduledSync(),0);
-  assert.equal(fetches,2,'同一小时重启不重复同步渠道');
+  assert.equal(fetches,1,'同一小时重启不重复同步渠道');
   assert.equal(notifications.length,1,'本时段跳过时不重复通知');
 
   const on = fakeClient('hourly-on'), off = fakeClient('hourly-off');
@@ -453,7 +480,10 @@ const {createConsole}=await import('../src/server.mjs');
 const {PAGE}=await import('../src/page.mjs');
 await bindConsoleFixtureGuests();
 const app=createConsole({port:0,giftCodeTimers:{now:()=>Date.parse('2026-11-19T07:00:00+08:00')},
-  giftCodeFetch:async()=>new Response(sourceArticle)});await app.listen();
+  giftCodeFetch:async url=>{
+    if(url===aliUrl)return new Response('',{status:403});
+    assert.equal(url,wikiUrl);return Response.json({codes:[wikiCodes[1]]});
+  }});await app.listen();
 try {
   const root='http://127.0.0.1:'+app.server.address().port;
   const post=(route,body,headers={})=>fetch(root+route,{method:'POST',body:JSON.stringify(body),headers:{'content-type':'application/json',...headers}});

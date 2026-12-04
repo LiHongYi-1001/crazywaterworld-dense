@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { APPID, decodeUuid, SERVER } from '../tools/sync-art.mjs';
-import { decrypt, inspectArchive } from '../tools/wxapkg.mjs';
 import { extractTables } from './config.mjs';
 import { validateGameplayConfig } from './config-contracts.mjs';
 import { activeResources, RESOURCE_APP_VERSION, RESOURCE_DIRECTORY, resourceAppVersion, resourceRelease, resourceScenarios, resourceToken } from './resource-store.mjs';
 import { atomicJson, readJson } from './json-store.mjs';
+import { DROP_IN_BUNDLES, readProtocolSource } from './protocol-source.mjs';
 import { wechatResourceUsers } from './wechat-resource-paths.mjs';
+import { installedWechatPackage, wechatMainVersions, WECHAT_MAIN_FILE } from './wechat-package-store.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const rows = (tables, name) => Array.isArray(tables[name]?.data) ? tables[name].data : [];
@@ -52,7 +53,7 @@ function importUrl(bundle, index, id) {
   return SERVER + 'remote/' + bundle + '/import/' + uuid.slice(0, 2) + '/' + uuid + '.' + hashes[0] + '.json';
 }
 
-function compareVersions(left, right) {
+export function compareVersions(left, right) {
   const a = left.split('.').map(Number), b = right.split('.').map(Number);
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
   return 0;
@@ -128,21 +129,40 @@ function appConfigVersion(raw) {
   return app.config.version;
 }
 
-async function discoverClientBranch(download) {
+async function downloadClientBranch(indexUrl, download) {
+  const index = await download(indexUrl, 8 * 1024 * 1024);
+  return appConfigVersion(await download(appConfigImport(index)));
+}
+
+async function discoverPortableBranch(download, candidates) {
+  const protocol = candidates.find(file => /\.wxapkg$/i.test(file) && fs.statSync(file, {throwIfNoEntry:false})?.isFile());
+  if (!protocol) return null;
+  const main = path.join(path.dirname(protocol), WECHAT_MAIN_FILE);
+  const info = fs.statSync(main, {throwIfNoEntry:false});
+  if (!info?.isFile()) return null;
+  if (info.size > 64 * 1024 * 1024) throw new Error('手动放置的微信主包过大');
+  try { readProtocolSource(protocol); }
+  catch (error) { throw new Error('请检查手动放置的主包和协议分包是否完整', {cause:error}); }
+  const { resources } = wechatMainVersions(fs.readFileSync(main));
+  return { appVersion:await downloadClientBranch(SERVER + 'remote/resources/config.' + resources + '.json', download),
+    source:'portable', cacheVersion:null };
+}
+
+async function discoverClientBranch(download, manualProtocols) {
+  const uploaded = installedWechatPackage();
+  if (uploaded) {
+    const appVersion = await downloadClientBranch(SERVER + 'remote/resources/config.' + uploaded.resources + '.json', download);
+    return { appVersion, source:'uploaded', cacheVersion:null };
+  }
   let main;
   try { main = newestWechatPackage(); }
   catch (error) { throw new Error('无法读取本机微信游戏包以确认资源版本', { cause: error }); }
-  if (!main) return null;
+  if (!main) return discoverPortableBranch(download, manualProtocols);
   let versionIndexUrl;
   try {
     const info = fs.statSync(main.file);
     if (!info.isFile() || info.size > 64 * 1024 * 1024) throw new Error('主包无效');
-    const { data } = decrypt(APPID, fs.readFileSync(main.file));
-    const settings = inspectArchive(data).files.filter(item => /^src\/settings(?:\.[^/]+)?\.json$/.test(item.relativePath));
-    if (settings.length !== 1) throw new Error('缺少唯一版本设置');
-    const { off, size } = settings[0], assets = JSON.parse(data.toString('utf8', off, off + size)).assets;
-    const revision = assets?.bundleVers?.resources;
-    if (assets?.server !== SERVER || !resourceToken(revision)) throw new Error('资源服务器或索引版本无效');
+    const revision = wechatMainVersions(fs.readFileSync(main.file)).resources;
     versionIndexUrl = SERVER + 'remote/resources/config.' + revision + '.json';
   } catch (error) {
     throw new Error('无法确认最新微信游戏主包 v' + main.version + ' 的资源版本，请检查主包是否下载完整', { cause: error });
@@ -151,11 +171,11 @@ async function discoverClientBranch(download) {
     const cache = fs.realpathSync(path.join(main.user, 'applet', 'local', APPID, 'usr', 'gamecaches'));
     const files = readLocalJson(path.join(cache, 'cacheList.json')).files;
     const index = cachedWechatAsset(cache, files, versionIndexUrl);
-    return appConfigVersion(cachedWechatAsset(cache, files, appConfigImport(index)));
+    return { appVersion:appConfigVersion(cachedWechatAsset(cache, files, appConfigImport(index))),
+      source:'cache', cacheVersion:main.version };
   } catch {
     // 缓存缺失时沿最新主包声明的版本取文件，避免落回旧客户端的缓存。
-    const index = await download(versionIndexUrl, 8 * 1024 * 1024);
-    return appConfigVersion(await download(appConfigImport(index)));
+    return { appVersion:await downloadClientBranch(versionIndexUrl, download), source:'cache', cacheVersion:main.version };
   }
 }
 
@@ -231,13 +251,18 @@ function activate(root, metadata, files) {
   }
 }
 
-export async function syncResources({ root = RESOURCE_DIRECTORY, appVersion, fetchImpl = fetch, signal } = {}) {
+export async function readResourceRelease({ root = RESOURCE_DIRECTORY, appVersion, announcedAppVersion,
+  manualProtocols = process.env.CW_PROTO_BUNDLE ? [process.env.CW_PROTO_BUNDLE] : DROP_IN_BUNDLES, fetchImpl = fetch, signal } = {}) {
   const download = (url, maxBytes) => downloadJson(fetchImpl, url, maxBytes, signal);
   signal?.throwIfAborted();
+  let client = null;
   if (appVersion === undefined) {
-    const discovered = await discoverClientBranch(download);
+    // 服务器通知的分支只用于查发布状态，实际同步仍以已就绪的主包为准。
+    const announced = resourceAppVersion(announcedAppVersion) ? announcedAppVersion : null;
+    try { client = await discoverClientBranch(download, manualProtocols); }
+    catch (error) { if (!announced) throw error; }
     const known = activeResources(root)?.appVersion;
-    appVersion = [known, discovered].filter(Boolean).reduce((latest, version) => compareVersions(version, latest) > 0 ? version : latest,
+    appVersion = [known, client?.appVersion, announced].filter(Boolean).reduce((latest, version) => compareVersions(version, latest) > 0 ? version : latest,
       RESOURCE_APP_VERSION);
   }
   if (!resourceAppVersion(appVersion)) throw new Error('客户端版本应为三段数字，例如 ' + RESOURCE_APP_VERSION);
@@ -248,7 +273,14 @@ export async function syncResources({ root = RESOURCE_DIRECTORY, appVersion, fet
   const version = manifest?.version;
   if (!resourceRelease(version, appVersion) || !resourceToken(configVersion) || !resourceToken(mapVersion))
     throw new Error('远程版本清单不匹配或缺少配置、地图版本');
+  return { appVersion, version, configVersion, mapVersion, client, bundleVersions:manifest.bundleVers };
+}
 
+export async function syncResources({ root = RESOURCE_DIRECTORY, appVersion, fetchImpl = fetch, signal } = {}) {
+  const download = (url, maxBytes) => downloadJson(fetchImpl, url, maxBytes, signal);
+  const release = await readResourceRelease({ root, appVersion, fetchImpl, signal });
+  const { version, configVersion, mapVersion } = release;
+  appVersion = release.appVersion;
   const current = activeResources(root);
   if (current && compareVersions(version, current.version) < 0)
     throw new Error('远程清单 ' + version + ' 低于当前成套版本 ' + current.version + '，已保留当前资源');

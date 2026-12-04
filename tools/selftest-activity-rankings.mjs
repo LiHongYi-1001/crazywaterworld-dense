@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {loadProtocol} from '../src/proto.mjs';
 import {activityRankCatalog,readActivityRanking} from '../src/activity-rankings.mjs';
 import {readActivityStatistics} from '../src/activity-statistics.mjs';
+import {buildActivityDirectory} from '../src/activity-directory.mjs';
 import {automationWireId} from '../src/automation-policy.mjs';
 const p=loadProtocol(),time=Math.floor(Date.now()/1000),player={level:37,playerId:'9007199254740993'},config={tables:{ModuleOpenCfg:{data:['冲榜活动','周活动','世界','跨服积分赛'].map(moduleId=>({moduleId,playerLevel:10}))}}};
 let count=0;const test=async(name,fn)=>{await fn();count++;console.log('通过：'+name);};
@@ -17,6 +18,41 @@ await test('酆都榜只在子活动开放时加入，活动ID精确编码',asyn
 await test('无Boss、比拼分组中和接口异常分别保留真实状态',async()=>{const c=client(n=>n==='WorldBossInfoRequest'?{info:{bossId:0,gridIdx:0,bestDamage:0,gotRewardLevel:0}}:{grouping:true});assert.match((await readActivityRanking(c,config,player,'world-boss')).reason,/没有开放/);assert.match((await readActivityRanking(c,config,player,'week-cross')).reason,/分组/);const failed=client(()=>{throw Error('读取超时');});await assert.rejects(()=>readActivityRanking(failed,config,player,'league'),/读取超时/);});
 await test('非法类型、过期活动、非法页码不能注入任意协议请求',async()=>{const c=client(()=>{throw Error('不应请求');});await assert.rejects(()=>readActivityRanking(c,config,player,'GotRewardRequest'),/暂不支持/);await assert.rejects(()=>readActivityRanking(c,config,player,'league',0),/页码/);await assert.rejects(()=>readActivityRanking(c,config,player,'activity:123:7'),/暂不支持/);assert.equal(c.calls.length,0);});
 await test('冲榜0基首屏同样不伪造后续页，活动窗口排除过期与未来类型',async()=>{const c=client(()=>({endTime:time+300,leaderBoard:{item:[mine],myItem:mine,page:0,totalPage:2}}));assert.equal((await readActivityRanking(c,config,player,'pirate')).totalPages,1);c.openRankActivity.activityTime=[{type:1,startTime:time-100,endTime:time-1},{type:2,startTime:time+100,endTime:time+200},{type:3,startTime:time-10,endTime:time+300}];const tabs=activityRankCatalog(c,config,player);assert(tabs.some(t=>t.key==='pirate'));assert(!tabs.some(t=>['orders','stages'].includes(t.key)));});
+await test('活动目录合并四类冲榜，当前期、过期和旧配置组各自可核对',()=>{
+ const c=client(()=>{throw Error('目录不能发榜单请求');});
+ c.openRankActivity.activityTime[0].endTime=time-1;
+ const d=buildActivityDirectory(c,{now:time,rankUnlocked:true,items:[{
+  id:'open:3',startTime:time-100,status:'进行中',claimable:true,progress:'200 分',
+ }]});
+ const group=d['open-rank'];
+ assert.deepEqual(group.children.filter(row=>row.status==='进行中').map(row=>row.rankKey),['stages','pirate','war']);
+ assert.equal(group.status,'进行中');
+ assert.equal(group.claimable,true);
+ assert.equal(group.children.find(row=>row.id==='open:3').progress,'200 分');
+ assert.deepEqual(d['daily-events'].children.map(row=>row.id),['open:3','open:4','newbie']);
+});
+await test('海商王利润榜只查首屏，串期回包及他人名次不能冒充本人',async()=>{
+ const enabled={tables:{ModuleOpenCfg:{data:[{moduleId:'海商王',playerLevel:10}]}}};
+ const event={period:3001,startTime:time-100,endTime:time+300};
+ const own={...mine,score:0}, other={rank:1,playerId:5,nickname:'榜首',score:42};
+ let rows=[own,other], change=false;
+ const c=client((name,body)=>{
+  assert.equal(name,'TradeRankRequest');assert.deepEqual(body,{page:1});
+  if(change)c.tradeWindow={...event,period:3002};
+  return {item:rows,myItem:other,totalPage:3};
+ });
+ c.tradeWindow=event;
+ assert(activityRankCatalog(c,enabled,player).some(row=>row.key==='merchant'));
+ const read=page=>readActivityRanking(c,enabled,player,'merchant',page);
+ const ranking=await read();
+ assert.deepEqual(ranking.rows.map(row=>row.rank),[1,2]);
+ assert.deepEqual([ranking.mine.playerId,ranking.mine.score,ranking.totalPages],[player.playerId,0,1]);
+ rows=[other];assert.equal((await read()).mine,null);
+ await assert.rejects(()=>read(2),/只支持首屏/);
+ change=true;await assert.rejects(()=>read(),/期次/);
+ c.tradeWindow={...event,endTime:time-1};await assert.rejects(()=>read(),/未开放/);
+ assert.equal(c.calls.length,3);
+});
 await test('军备竞赛验证有效榜单、结算和本人记录精度',async()=>{
  const data={roomLevel:3,subjectId:1,settleTime:time+300,rankList:[
   {rank:2,playerId:mine.playerId,nickname:'自己',score:automationWireId('9007199254740995'),level:30,avatar:{image:0,frame:0}},

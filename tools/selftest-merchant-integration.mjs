@@ -4,12 +4,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadProtocol } from '../src/proto.mjs';
-import { createUsageLedger, defaultSettings, validateSettings, saveAutomationSettings } from '../src/automation-settings.mjs';
+import { createUsageLedger, defaultSettings, validateSettings, saveAutomationSettings, settingsCatalog } from '../src/automation-settings.mjs';
 import { merchantActivity, readMerchantHistory, readMerchantPreview } from '../src/merchant-activity.mjs';
+import { readMerchantTrades, recordMerchantTrade } from '../src/merchant-journal.mjs';
 import { buildActivityDirectory } from '../src/activity-directory.mjs';
 import { evaluateMerchantUpgrade } from '../src/merchant-upgrade.mjs';
 import { merchantTiming } from '../src/merchant-planner.mjs';
 import { merchantPointerIntel, planMerchantSpeed } from '../src/merchant-speed.mjs';
+import { MERCHANT_PRESETS } from '../src/merchant-presets.mjs';
+import { merchantPointerBudget, observeMerchantFreePointers } from '../src/merchant-free-pointers.mjs';
+import { prepareUsageLedgerSQLite, activateUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { closeSQLiteUsageStorage } from '../src/usage-ledger-sqlite.mjs';
 import { seasonalFixture } from './fixtures/seasonal-suite.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-merchant-integration-'));
@@ -655,6 +660,303 @@ try {
       f.state.radar, f.now, { settings }).kind, 'skip');
   });
 
+  await test('两种优化配货共用旧到港窗口，预览与挂机用相同数量的指针', async () => {
+    const at = Date.UTC(2026,10,5,5,40)/1000, naturalArrival = at + 80*60;
+    for (const packing of ['optimized','wholeCargo']) {
+      const f=closingVoyageFixture();
+      f.client.serverClockOffsetMs=at*1000-Date.now();
+      f.state.stock.海商王加速=12;
+      Object.assign(f.state.trade.cargo,{moveStartTime:at-40*60,moveEndTime:naturalArrival,moveToCityId:20});
+      Object.assign(f.settings.merchant,{packing,mode:'window',arrivalWindowMinutes:60,
+        speedDailyLimit:4,keepSpeed:1,eveningVoyage:false});
+      assert.deepEqual((await previewShare(f)).actions,[]);
+      f.settings.merchant.arrivalWindowMinutes=15;
+      const view = await previewShare(f);
+      assert.deepEqual(view.actions[0]?.costs,[{id:'海商王加速',num:2}]);
+      assert.match(view.actions[0].label,/14:15/);
+      f.settings.merchant.mode='before';
+      assert.deepEqual((await previewShare(f)).actions[0]?.costs,[{id:'海商王加速',num:3}]);
+      f.settings.merchant.mode='window';
+      await f.run();
+      assert.deepEqual(f.state.writes,[{name:'TradeSpeedRequest',body:{useNum:2}}]);
+    }
+  });
+
+  await test('各方案的收市接续遵守用针范围，正常航行和非末日预览都不提早用针', async () => {
+    for (const mode of ['stable','finalCargo','full']) {
+      const f=closingVoyageFixture(), at=f.close-12*60;
+      f.client.serverClockOffsetMs=at*1000-Date.now();
+      Object.assign(f.state.trade.cargo,{moveStartTime:at-60*60,moveEndTime:at+20*60,moveToCityId:20});
+      Object.assign(f.settings.merchant,{mode,packing:'optimized',closeAndOvernight:true,eveningVoyage:true});
+      const view=await previewShare(f);
+      assert.equal(view.actions[0]?.kind,mode==='full'?'merchantPointer':undefined);
+      await f.run();
+      assert.deepEqual(f.state.writes.map(x=>x.name),mode==='full'?['TradeSpeedRequest']:[]);
+    }
+  });
+
+  await test('升船计划按方案和共享钻石额度过滤，预览报价与核验的实扣一致', async () => {
+    const f=fixture();
+    const next=f.config.tables.TradeShipCfg.data.find(row=>row.lv===2);
+    const config={...f.config,tables:{...f.config.tables,TradeShipCfg:{data:f.config.tables.TradeShipCfg.data.map(
+      row=>row.lv===2?{...row,upCost:['RUBY',1]}:row)}}};
+    Object.assign(f.state.trade.player,{profit:next.upMoney+1,coins:500000});
+    Object.assign(f.settings.merchant,{enabled:true,mode:'full',packing:'optimized',upgrade:false,targetLevel:2,dailyDiamondBudget:1});
+    Object.assign(f.settings.resources,{allowDiamonds:true,diamondDailyLimit:2,diamondThreshold:9});
+    let ruby=9;
+    const request=f.client.request;
+    f.client.request=async(name,body,response,timeout,options)=>{
+      if(name==='AllResourceRequest')return {list:[{res:4,amount:ruby}]};
+      if(name!=='TradeCargoUpgradeRequest')return request(name,body,response,timeout,options);
+      assert(options.beforeSend());
+      f.state.writes.push({name,body});
+      f.state.trade.cargo.cargoLv++;
+      ruby--;
+      return {cargo:{...f.state.trade.cargo}};
+    };
+    const preview=()=>readMerchantPreview(f.client,config,f.settings,f.ledger(),f.player,60000);
+    assert.equal((await preview()).status.evaluation,null,'升船关闭时不展示升级收益');
+    Object.assign(f.settings.merchant,{upgrade:true,mode:'stable'});
+    assert.match((await preview()).status.evaluation.text,/正常航行/);
+    Object.assign(f.settings.merchant,{mode:'full',dailyDiamondBudget:0});
+    assert.match((await preview()).status.evaluation.text,/上限为 0/);
+    f.settings.merchant.dailyDiamondBudget=1;
+    assert.match((await preview()).status.evaluation.text,/保留量/);
+    ruby++;
+    const planned=(await preview()).actions[0];
+    assert.equal(planned.kind,'merchantUpgrade');
+    assert.deepEqual(planned.costs,[{id:'RUBY',num:1}]);
+    assert.deepEqual(f.state.writes,[]);
+    await merchantActivity(f.client,config,{key:'merchantTrade',label:'海商王',player:f.player,
+      settings:()=>f.settings,enabled:()=>true,ledger:f.ledger(),report:x=>f.reports.push(x)});
+    assert.deepEqual(f.state.writes.map(x=>x.name),['TradeCargoUpgradeRequest']);
+    assert.equal(ruby,9);
+    assert.equal(f.ledger().confirmedCounters().merchantDiamonds,1);
+  });
+
+  await test('海商王总开关关闭时，拟执行和挂机同时停下且商情仍可只读查看', async () => {
+    const f=shareFixture();
+    f.settings.activityAutomation.merchant=false;
+    const view=await previewShare(f);
+    assert.deepEqual(view.actions,[]);
+    assert(view.notes.includes('海商王总开关已关闭'));
+    assert.equal(view.status.firstReport,'海商王总开关已关闭');
+    const reads=f.state.reads.length;
+    await f.run();
+    assert.equal(f.state.reads.length,reads);
+    assert.deepEqual(f.state.writes,[]);
+    assert.equal(f.reports.at(-1).reason,'海商王总开关已关闭');
+  });
+
+  await test('冲刺模板的预算取完整的 1 到 5 级升船费用', () => {
+    const ships = [300,600,1200,2000].map((amount,index) => ({lv:index+2,upCost:['RUBY',amount]}));
+    const getCost = data => settingsCatalog({tables:{TradeShipCfg:{data}}}).merchantSprintUpgradeCost;
+    assert.equal(getCost(ships),4100);
+    assert.equal(getCost(ships.map(row => row.lv===5 ? {...row,upCost:['RUBY',2100]} : row)),4200);
+    assert.equal(getCost(ships.filter(row => row.lv!==4)),null);
+    assert.equal(getCost([...ships,ships[0]]),null);
+  });
+
+  await test('三个上游模板到港优先按解锁条件升船，免费跑船始终零用针', async () => {
+    for (const preset of MERCHANT_PRESETS) {
+      const f=fixture();
+      Object.assign(f.settings.merchant,preset.rules,{dailyDiamondBudget:300});
+      Object.assign(f.settings.resources,{allowDiamonds:true,diamondDailyLimit:300,diamondThreshold:10});
+      validateSettings(f.settings);
+      assert.equal(f.settings.merchant.upgrade,true);
+      assert.equal(f.settings.merchant.targetLevel,5);
+      assert.equal(f.settings.merchant.buySpeed,false);
+      f.state.trade.player.profit=f.config.tables.TradeShipCfg.data.find(row=>row.lv===2).upMoney;
+      f.state.trade.player.goods=[{pid:3,goodsId:1001,cityId:20,num:10,buyPrice:1}];
+      let ruby=310;
+      const request=f.client.request;
+      f.client.request=async(name,body,response,timeout,options)=>{
+        if(name==='AllResourceRequest')return {list:[{res:4,amount:ruby}]};
+        if(name!=='TradeCargoUpgradeRequest')return request(name,body,response,timeout,options);
+        assert(options.beforeSend());
+        f.state.writes.push({name,body});
+        f.state.trade.cargo.cargoLv++;
+        ruby-=300;
+        return {cargo:{...f.state.trade.cargo}};
+      };
+      const view=await previewShare(f);
+      assert.deepEqual(view.actions[0]?.costs,[{id:'RUBY',num:300}]);
+      assert.equal(view.actions[0]?.kind,'merchantUpgrade');
+      await f.run();
+      assert.deepEqual(f.state.writes.map(row=>row.name),['TradeCargoUpgradeRequest']);
+      assert.equal(f.ledger().confirmedCounters().merchantDiamonds,300);
+      if (preset.rules.mode==='free') {
+        f.state.stock.海商王加速=99;
+        Object.assign(f.state.trade.cargo,{moveToCityId:20,moveStartTime:f.now-600,moveEndTime:f.now+1800});
+        await f.run();
+        assert.equal(f.state.writes.length,1);
+      }
+    }
+  });
+
+  await test('SQLite 免费针只计已到账的免费奖励，跨日结转，待确认和付费所得不放大额度', async () => {
+    const f=fixture(), mode=MERCHANT_PRESETS[1].rules;
+    let ledger=f.ledger();
+    const cfg={...f.config,tables:{...f.config.tables,
+      TradePassCfg:{data:[{period:f.window.period,rwdId:99,freeReward:[['海商王加速',3]],payReward:[['海商王加速',2]]}]},
+      TradeGuildTaskCfg:{data:[{id:77,rewards:[['海商王加速',4]]}]},
+      TradeDayRewardCfg:{data:[{id:1,rewards:[['海商王加速',1]]}]},
+    }};
+    const info=f.state.trade;
+    info.player.buySpeedTimes=0;
+    info.gotReportRwdId=0;
+    f.state.passes[3].got=[];
+    f.state.tasks.gotTaskId=[];
+    f.state.stock.海商王加速=12;
+    const observe=()=>observeMerchantFreePointers(f.client,cfg,f.window,info,ledger,f.player,()=>true);
+    const budget=()=>merchantPointerBudget(f.ledger(),f.window,mode,f.player,
+      Math.floor((Date.now()+f.client.serverClockOffsetMs)/1000),f.state.stock.海商王加速);
+    assert.equal((await observe()).available,0);
+    prepareUsageLedgerSQLite(f.file);
+    activateUsageLedgerSQLite(f.file);
+    ledger=f.ledger();
+    try {
+      f.state.passes[3].got=[{id:99,freeGot:true,payGot:true}];
+      f.state.tasks.gotTaskId=[77];
+      info.gotReportRwdId=1;
+      info.player.buySpeedTimes=2;
+      f.state.stock.海商王加速=24;
+      assert.equal((await observe()).available,8);
+      assert.equal(budget().freeRemaining,8);
+      const scope='merchant-advance:merchant:'+f.window.startTime+':'+f.window.period;
+      const pending=ledger.reserve({merchantSpeedUsed:1},{},{},{uniqueKey:'fake-speed',details:{scope,expected:{kind:'speed',useNum:1}}});
+      assert.equal(await observe(),null);
+      assert.equal(budget().freeRemaining,7);
+      f.state.stock.海商王加速--;
+      ledger.confirm(pending);
+      assert.equal((await observe()).available,7);
+      f.client.serverClockOffsetMs+=24*3600*1000;
+      info.gotReportRwdId=0;
+      info.player.buySpeedTimes=0;
+      assert.equal(budget().freeRemaining,null);
+      assert.equal((await observe()).available,7);
+      assert.equal(budget().freeRemaining,7);
+    } finally { closeSQLiteUsageStorage(f.file); }
+  });
+
+  await test('免费针预览和挂机只用已核实额度，到账后用完仍保留其他库存', async () => {
+    const f=closingVoyageFixture(), at=f.close-12*60;
+    f.client.serverClockOffsetMs=at*1000-Date.now();
+    Object.assign(f.settings.merchant,MERCHANT_PRESETS[1].rules);
+    Object.assign(f.state.trade.cargo,{moveStartTime:at-100*60,moveEndTime:at+20*60,moveToCityId:20});
+    f.state.stock.海商王加速=15;
+    assert.deepEqual((await previewShare(f)).actions,[]);
+    const uniqueKey='merchant-free-pointers:'+f.window.startTime+':'+f.window.period;
+    const day=Math.floor((at+28800)/86400);
+    const ledger=f.ledger();
+    ledger.confirm(ledger.reserve({},{},{},{uniqueKey,details:{kind:'merchantFreePointers',
+      world:f.player.worldId,role:f.player.playerId,guild:f.player.guildId,day,stock:15,available:1,used:0}}));
+    assert.deepEqual((await previewShare(f)).actions[0]?.costs,[{id:'海商王加速',num:1}]);
+    await f.run();
+    assert.deepEqual(f.state.writes,[{name:'TradeSpeedRequest',body:{useNum:1}}]);
+    assert.equal(f.state.stock.海商王加速,14);
+    assert.equal((await previewShare(f)).status.pointerPlan.freeRemaining,0);
+  });
+
+  await test('冲刺方案提前回款并执行整期针数上限，达 5,000 万后继续交易', async () => {
+    const f=closingVoyageFixture();
+    f.client.serverClockOffsetMs=(f.close-7*3600)*1000-Date.now();
+    const at=f.now();
+    Object.assign(f.settings.merchant,MERCHANT_PRESETS[2].rules);
+    Object.assign(f.state.trade.cargo,{moveToCityId:20,moveStartTime:at-10,moveEndTime:at+7100});
+    f.state.stock.海商王加速=10;
+    const ledger=f.ledger(),scope='merchant-advance:merchant:'+f.window.startTime+':'+f.window.period;
+    const prior=ledger.reserve({},{},{},{uniqueKey:'earlier-pointers',details:{scope,
+      attemptedAt:at-86400,expected:{kind:'speed',useNum:218}}});
+    ledger.confirm(prior);
+    const view=await previewShare(f);
+    assert.deepEqual(view.actions[0]?.costs,[{id:'海商王加速',num:2}]);
+    assert.match(view.actions[0].label,/尽早解锁升船/);
+    await f.run();
+    assert.deepEqual(f.state.writes,[{name:'TradeSpeedRequest',body:{useNum:2}}]);
+    assert.equal((await previewShare(f)).status.pointerPlan.used,220);
+    assert.deepEqual((await previewShare(f)).actions,[]);
+    f.state.trade.player.profit=50_000_000;
+    Object.assign(f.state.trade.cargo,{cityId:20,moveToCityId:0,moveEndTime:0});
+    const goal=await previewShare(f);
+    assert.equal(goal.status.pointerPlan.stopped,true);
+    assert.equal(goal.actions[0]?.kind,'sell');
+    await f.run();
+    assert.equal(f.state.writes.at(-1).name,'TradeSellRequest');
+  });
+
+  await test('冲刺中段按能多跑一程选针，同港抢货只凭有效期内的实价和到港证据', () => {
+    const f=closingVoyageFixture(), state=f.state.trade;
+    const rules=MERCHANT_PRESETS[2].rules, settings={...rules,autoSpeedUp:true,keepPointers:0};
+    state.cargo.cargoLv=5;
+    state.player.profit=1_000_000;
+    const time=f.close-3*3600;
+    Object.assign(state.cargo,{moveStartTime:f.close-230*60,moveEndTime:f.close-110*60,moveToCityId:20});
+    const stock=new Map([['海商王加速',4]]);
+    const plan=options=>planMerchantSpeed(f.config,f.window,state,f.state.radar,stock,settings,time,
+      {actionSeconds:10,dailyRemaining:4,actor:f.player,...options});
+    const extra=plan({});
+    assert.equal(extra.kind,'speed',extra.reason);
+    assert.equal(extra.useNum,1);
+    assert.equal(extra.expected.accelerationReason,'goalCatchUp');
+    assert.equal(plan({intel:{reason:'紧缺港不足',releaseAt:time+10}}).waitFor,'intel');
+
+    const second=f.config.tables.TradeGoodsCfg.data.find(row=>row.goodsId===1002);
+    Object.assign(state.cargo,{moveEndTime:time+180});
+    state.worldCargo=[{playerId:'50',guildIdx:Number(BigInt(f.player.guildId)%1000n),
+      cargo:{cargoLv:5,cityId:30,moveToCityId:20,moveStartTime:time-120,moveEndTime:time+60}}];
+    f.state.radar.radar.push({cityId:30,rareGoodsId:1002,specGoodsId:1001});
+    const quote={cityId:20,period:f.window.period,startTime:f.window.startTime,observedAt:time,
+      goods:[{goodsId:1001,price:80,stock:1},{goodsId:1002,price:1,stock:second.maxCount-4}]};
+    const race=plan({markets:[quote],intel:{reason:'紧缺港不足',releaseAt:time+10}});
+    assert.equal(race.expected?.accelerationReason,'stockRace',race.reason);
+    assert.equal(race.useNum,1);
+    assert.equal(plan({markets:[{...quote,observedAt:time-360}],intel:{reason:'紧缺港不足'}}).waitFor,'intel');
+  });
+
+  await test('末日收盘备货要有已核实针数和报缺销港，额度不足时跳过', async () => {
+    const f=fixture(), ending=f.window.endTime;
+    f.client.serverClockOffsetMs=(ending-35*60)*1000-Date.now();
+    Object.assign(f.settings.merchant,MERCHANT_PRESETS[2].rules);
+    f.state.trade.player.profit=1_000_000;
+    f.state.trade.player.coins=1_000_000;
+    f.state.trade.cargo.cargoLv=5;
+    f.state.stock.海商王加速=0;
+    assert.deepEqual((await previewShare(f)).actions,[]);
+    f.state.stock.海商王加速=4;
+    const view=await previewShare(f);
+    assert.equal(view.actions[0]?.kind,'buy',view.notes.join('；'));
+    assert.match(view.actions[0].label,/收盘前备货/);
+    await f.run();
+    assert.deepEqual(f.state.writes.map(row=>row.name),['TradeBuyRequest']);
+  });
+
+  await test('海商王按期次和类型分 20 条读取，成交金额及数量取实际证据，账号间隔离', () => {
+    const f = fixture(), ledger = f.ledger(), {period,startTime,endTime}=f.window;
+    const previous = {period:period-1,startTime:startTime-10000,endTime:startTime-5000};
+    const state = (coins, goods = []) => ({player:{coins,profit:0,goods},cargo:{cityId:10}});
+    const good = {pid:1,goodsId:1001,cityId:10,buyPrice:40,num:3};
+    const buy = {request:'TradeBuyRequest',city:10,goodsId:1001,count:3,price:40};
+    for (let i=0;i<21;i++) recordMerchantTrade(ledger,{event:f.window,expected:buy,
+      status:'confirmed',actionKey:'buy'+i,before:state(200),after:state(80,[good]),time:startTime+10+i});
+    recordMerchantTrade(ledger,{event:f.window,expected:{request:'TradeSellRequest',city:10,pid:1,count:2},
+      status:'confirmed',actionKey:'sell',before:state(80,[good]),after:state(220,[{...good,num:1}]),time:startTime+120});
+    recordMerchantTrade(ledger,{event:f.window,expected:buy,status:'unknown',actionKey:'unknown',
+      before:state(200),time:startTime+121});
+    recordMerchantTrade(ledger,{event:previous,expected:buy,status:'confirmed',actionKey:'previous',
+      before:state(200),after:state(80,[good]),time:previous.startTime+10});
+    const get = options => readMerchantTrades(f.config,ledger,options);
+    const first = get({event:{period,startTime,endTime}});
+    assert.deepEqual([first.rows.length,first.pages,first.total],[20,2,23]);
+    assert.deepEqual([first.rows[0].status,first.rows[0].amount,first.rows[0].quantity],['unknown',null,null]);
+    assert.deepEqual([first.rows[1].kind,first.rows[1].quantity,first.rows[1].amount,first.rows[1].profit],['sell',2,140,60]);
+    assert.equal(get({kind:'sell'}).rows.length,1);
+    assert.equal(get({kind:'buy',page:2}).rows.length,2);
+    assert.equal(get({period:previous.period,startTime:previous.startTime}).total,1);
+    assert.throws(()=>get({period,startTime:previous.startTime}),/未找到/);
+    assert.equal(readMerchantTrades(f.config,createUsageLedger('另一个账号',{file:f.file})).total,0);
+  });
+
   await test('本地只读诊断与历史可查看，未连接时不登录，读状态不会写账本或发游戏动作', async () => {
     const f = fixture();
     saveStore({ activeId: 'fixture', accounts: [{ id: 'fixture', label: '隔离账号', url: 'ws://invalid.invalid',
@@ -667,12 +969,16 @@ try {
     try {
       assert.equal((await get('/api/merchant')).status, 400);
       assert.equal((await (await get('/api/merchant/history?replay=1')).json()).summary, null);
+      assert.equal((await (await get('/api/merchant/history?view=trades')).json()).total, 0);
+      assert.equal((await get('/api/activity-ranks/view?key=merchant')).status,400);
       f.client.stop = () => { f.client.connected = false; };
       Object.assign(app.sessions.get('fixture'), { client: f.client, player: f.player });
       const status = await (await get('/api/merchant')).json();
       assert.equal(status.status.active, true);
       assert.equal(status.status.quote.goods[0].price, 40);
       assert.equal(status.status.radar.valid, 2);
+      assert.deepEqual(status.status.portIntel.map(({cityId,name}) => [cityId,name]), [10,20].map(id => [id,
+        f.config.tables['1_CityCfg'].data.find(city => city.id === id).name]));
       assert.equal(status.status.firstReport, '已关闭');
       let reads=0, requests=0, release;
       const both = new Promise(resolve=>{release=resolve;});

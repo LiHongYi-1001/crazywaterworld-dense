@@ -234,15 +234,16 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
   };
   return {
     accountId: key,
-    merchantJournal(event, { recent } = {}) {
+    merchantJournal(event, { recent, periodKeys = false } = {}) {
       if (recent !== undefined && (!Number.isSafeInteger(recent) || recent < 1)) throw Error('海商王历史期数无效');
       const target = file + '.merchant.json', database = sqliteMerchantJournal(scopedBusinessFile(target,{account:key}));
-      if (database) return database.read(key, event, recent);
+      if (database) return database.read(key, event, recent, periodKeys);
       const journals = readJson(target, { version: 1, accounts: {} });
       if (journals.version !== 1 || !plain(journals.accounts)) throw new Error('海商王历史文件格式异常');
       const periods = Object.hasOwn(journals.accounts, key) ? journals.accounts[key] : {};
       if (!plain(periods)) throw new Error('海商王账号历史格式异常');
       if (event) return copy(periods[event] ?? null);
+      if (periodKeys) return Object.keys(periods);
       const rows = Object.values(periods);
       return copy(recent === undefined ? rows : rows.sort((a,b) => a.event.startTime - b.event.startTime).slice(-recent));
     },
@@ -291,12 +292,16 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
       entry.dailyCompletions = { ...entry.dailyCompletions, [name]:true };
       save();
     }),
-    recentDiamondCost: () => inspect(entry => {
+    recentDiamondCost: request => inspect(entry => {
       const at = now();
       const recent = Object.values(entry.pending).filter(row => row.day === entry.day && row.at <= at && at - row.at <= 5000
-        && Number.isSafeInteger(row.counters.diamonds) && row.counters.diamonds > 0);
+        && Number.isSafeInteger(row.counters.diamonds) && row.counters.diamonds > 0
+        && (!request || entry.keys[row.uniqueKey]?.details?.request === request));
       return recent.length === 1 ? recent[0].counters.diamonds : null;
     }),
+    diamondDebits(firstAt,lastAt) {
+      return inspect(() => [], (storage,marker) => storage.diamondDebits(marker,key,firstAt,lastAt));
+    },
     hasKey(uniqueKey) { return inspect(entry => Object.hasOwn(entry.keys, uniqueKey)); },
     keyRecord(uniqueKey) {
       return inspect((entry, taskEntries) => {

@@ -99,6 +99,8 @@ function chipFixture() {
 await test('硅晶本轮加工由档位返晶接续，最后领奖跨到下一轮即停',async()=>{
  const f=chipFixture(), plan=await f.plan();
  assert.deepEqual(plan.progress,{round:2,total:110,score:10,target:100});
+ assert.deepEqual({stock:plan.inventoryPoints,tier:plan.nextTier,end:plan.eventEndAt},
+  {stock:40,tier:{amount:50,gap:40,gapAfterInventory:0},end:f.event.endTime});
  assert.deepEqual(plan.steps.map(step=>step.kind),['gift','open','tier','open','tier']);
  assert.deepEqual(f.writes,[]);
  const result=await f.execute(plan.key);
@@ -109,6 +111,15 @@ await test('硅晶本轮加工由档位返晶接续，最后领奖跨到下一�
  assert.equal(f.ledger.snapshot().uncertain,0);
  await assert.rejects(f.execute(plan.key),/重新预览|不足|已结束/);
  assert.equal(f.writes.length,5);
+});
+await test('硅晶缺口只算下一未领档，库存折分与已加工进度分开',async()=>{
+ const f=chipFixture();f.info.gotTaskId=[1];f.info.score=150;
+ const plan=await f.plan();
+ assert.equal(plan.inventoryPoints,40);
+ assert.deepEqual(plan.nextTier,{amount:100,gap:50,gapAfterInventory:10});
+ f.info.score=200;
+ assert.deepEqual((await f.plan()).nextTier,{amount:100,gap:0,gapAfterInventory:0});
+ assert.deepEqual(f.writes,[]);
 });
 await test('加工超时后拒绝重复提交，库存和本轮积分回读吻合才出现后续领奖',async()=>{
  const f=chipFixture(), plan=await f.plan();

@@ -216,7 +216,8 @@ try {
   await request('hero-raid/challenge', { raidId: 120, stageId: 1201, lineupPresetId: presetId }).then(ok);
   assert.deepEqual(client.saved.slice(-2), [selected, original]);
   assert.equal(readLineupRuntime('a').pending, false);
-  client.heroRaids[0].passedStage = 0;
+  assert.equal(ok(await request('hero-raid'))[0].passed,1);
+  client.heroRaids[0] = { ...client.heroRaids[0], passedStage:0, startTime:now-1 };
   await request('hero-raid/start', { confirm:true, raidId: 120, maxFailures: 1, lineupPresetId: presetId }).then(ok);
   await waitFor(() => !session.heroRaids.get(120)?.view().running);
   assert.equal(session.heroRaids.get(120).view().wins, 1);

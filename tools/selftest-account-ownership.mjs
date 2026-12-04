@@ -307,6 +307,63 @@ try {
       await Promise.all(readers.map(read => read.finished));
     }
   });
+  await test('轻量事件只发摘要和状态，日志分页、增量、详情及清空沿用账号归属', async () => {
+    const clear = id => req('/api/logs/clear?account='+id,{actor:alpha,method:'POST',body:{confirm:true}});
+    assert.equal((await clear('a1')).status,200);
+    const fullMessage = '隔离日志长详情 ' + '队列样本'.repeat(100);
+    const expected = Array.from({length:75},(_,index) => app.emit(app.sessions.get('a1'),index === 0 ? 'warn' : 'info',
+      index === 74 ? fullMessage : '分页样本 '+index, {taskKey:'startProduce',...(index === 74 ? {diagnostic:'隔离长诊断'} : {})}));
+    app.emit(app.sessions.get('a1'),'info','不显示的等待日志',{waitKey:'fixture'});
+    const foreign = app.emit(app.sessions.get('b1'),'error','其他用户的日志');
+    const page = (query = '') => req('/api/logs?account=a1'+query,{actor:alpha});
+    const first = await page();
+    assert.equal(first.status,200);
+    assert.equal(first.data.matching,75);
+    assert.equal(first.data.items.length,50);
+    assert.equal(first.data.items[0].hasDetail,true);
+    assert(first.data.items[0].message.length < fullMessage.length);
+    assert.equal(first.data.items[0].extra,undefined);
+    assert.equal(first.data.items[0].detail,undefined);
+    assert.doesNotMatch(JSON.stringify(first.data),/隔离长诊断|其他用户的日志/);
+    const older = await page('&before='+encodeURIComponent(first.data.nextBefore));
+    assert.equal(older.data.nextBefore,null);
+    assert.deepEqual([...first.data.items,...older.data.items].map(row=>row.id),expected.map(row=>row.id).reverse());
+    const issues = await page('&issues=1&category=production');
+    assert.deepEqual(issues.data.items.map(row=>row.id),[expected[0].id],'异常筛选先于分页');
+    assert.equal((await req('/api/logs?account=b1',{actor:alpha})).status,403);
+    const ref = id => encodeURIComponent(first.data.context+id);
+    const detail = id => req('/api/logs/detail?scope=owned&id='+ref(id),{actor:alpha});
+    assert.equal((await detail(foreign.id)).status,404);
+    assert.deepEqual((await detail(expected.at(-1).id)).data.items,[{id:expected.at(-1).id,message:fullMessage,detail:'隔离长诊断'}]);
+    const incompatible = await req('/api/logs?scope=owned&before='+encodeURIComponent(first.data.nextBefore),{actor:beta});
+    assert.equal(incompatible.data.reset,true,'不能跨用户沿用历史游标');
+
+    const abort = new AbortController();
+    const response = await fetch(base+'/api/events?scope=owned&view=live&account=a1',{headers:{cookie:alpha.cookie},signal:abort.signal});
+    assert.equal(response.status,200);
+    let wire = '';
+    const drain = (async()=>{try{for await(const chunk of response.body) wire+=new TextDecoder().decode(chunk);}catch{}})();
+    try {
+      await until(()=>wire.includes('event: log-summary'),'初始角标未到达');
+      assert(Buffer.byteLength(wire)<2048);
+      assert.doesNotMatch(wire,/^id:|分页样本|隔离长诊断/m);
+      app.emit(app.sessions.get('a2'),'info','非当前账号状态变动',{pauseChanged:true,worldUpdated:true});
+      const newest = app.emit(app.sessions.get('a1'),'info','本次最新样本',{settingsCopied:true,worldUpdated:true});
+      app.emit(app.sessions.get('b1'),'info','其他用户状态变动',{pauseChanged:true});
+      await until(()=>wire.includes('"latest":'+newest.id),'新增日志摘要未送达');
+      assert.equal((wire.match(/event: log-summary/g)??[]).length,2);
+      assert.equal((wire.match(/event: account-status-changed/g)??[]).length,1);
+      assert.equal((wire.match(/event: world-updated/g)??[]).length,1);
+      assert.match(wire,/event: settings-changed/);
+      assert.doesNotMatch(wire,/^id:|本次最新样本|其他用户状态变动/m);
+      const delta = await page('&after='+ref(first.data.latest));
+      assert.deepEqual(delta.data.items.map(row=>row.id),[newest.id]);
+      assert.equal((await clear('a1')).status,200);
+      await until(()=>/event: logs-cleared[^]*"account":"a1"/.test(wire),'清空通知未送达');
+      assert.deepEqual((await page()).data.items,[]);
+      assert.equal((await detail(expected.at(-1).id)).status,404);
+    } finally { abort.abort(); await drain; }
+  });
   await test('同一用户两个账号与另一用户账号可同时挂机，彼此切换和停止不串号', async () => {
     for(const [actor,id] of [[alpha,'a1'],[alpha,'a2'],[beta,'b1']]){
       assert.equal((await req('/api/accounts/pause?account='+id,{actor,method:'POST',body:{paused:false}})).status,200);

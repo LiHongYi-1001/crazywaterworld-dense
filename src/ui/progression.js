@@ -7,7 +7,7 @@ const progressionViews = [
   { id: 'world-boss', tab: 'stages', path: '/api/world-boss', render: renderWorldBossChallenge },
   { id: 'hero-raid', tab: 'stages', hub:'hero-raid-auto', path: '/api/hero-raid', render: renderHeroRaidProgress },
   { id: 'equipment', tab: 'heroes', path: '/api/hero-details', render: renderEquipment },
-  { id: 'guild', tab: 'guild', path: '/api/guild', render: renderGuild },
+  { id: 'guild', tab: 'guild', path: '/api/guild?section=aid', render: renderGuild },
 ];
 const pendingProgression = new Set();
 const trialFailureOptions = new Map();
@@ -38,6 +38,8 @@ async function refreshProgression(only, { strict = false, interactive = false } 
     if(!account||snapshot.paused||disconnected.has(account)){
       box.textContent=!account?'请先选择账号':snapshot.paused?'账号已暂停':'请先连接账号';return;
     }
+    if(view.id==='guild'&&!$('guild-aid-view').childNodes.length)
+      $('guild-aid-view').append(el('p','dim','正在读取成员求助…'));
     if(!box.childNodes.length)box.textContent='正在读取…';
     box.setAttribute('aria-busy','true');
     try {
@@ -45,7 +47,11 @@ async function refreshProgression(only, { strict = false, interactive = false } 
       if(!valid())return;
       const signature=JSON.stringify(data);
       const readError=view.id==='guild'&&(data.aidError||data.myAidError);
-      if(box.progressSnapshot===signature){if(strict&&readError)throw Error('求助清单读取未完成：'+readError);return;}
+      if(box.progressSnapshot===signature){
+        if(view.id==='guild'&&data.state==='member') void $('guild-aid-view').guildAidPanel?.refreshPersonal();
+        if(strict&&readError)throw Error('求助清单读取未完成：'+readError);
+        return;
+      }
       const keep=(view.id==='trial'||view.id==='hero-raid')&&[...box.children].some(item=>(item.trialControls||item.heroRaidControls)?.account===account);
       if(keep)view.render(box,data,account);
       else{
@@ -68,7 +74,16 @@ async function refreshProgression(only, { strict = false, interactive = false } 
       }
       box.progressSnapshot=signature;
       if(strict&&readError)throw Error('求助清单读取未完成：'+readError);
-    }catch(error){if(valid()){reportError(error,undefined,{notify:interactive});if(!box.progressSnapshot)box.textContent='读取失败，详情见运行日志';}if(strict)throw error;}
+    }catch(error){
+      if(valid()){
+        reportError(error,undefined,{notify:interactive});
+        if(!box.progressSnapshot){
+          box.textContent='读取失败，详情见运行日志';
+          if(view.id==='guild')$('guild-aid-view').textContent=box.textContent;
+        }
+      }
+      if(strict)throw error;
+    }
     finally{if(valid())box.removeAttribute('aria-busy');}
   }));
 }
@@ -379,9 +394,10 @@ function renderHeroRaidProgress(box, rows, account) {
     const body = el('div');
     const heading=el('div','title-with-help');heading.append(el('strong','',row.name));
     const end=row.finishAt?new Date(row.finishAt*1000).toLocaleString():'';
-    const help=['进度只在登录和服务器推送时同步，可点右上角刷新。','次数指同一关连续失败多少次后停止自动挑战；每关间隔5秒。',row.next?.rewards?'下一关奖励：'+row.next.rewards:'',end?'活动于'+end+'结束':''].filter(Boolean).join('\n');
+    const help=['进度根据活动推送和本期已确认的战果更新。','次数指同一关连续失败多少次后停止自动挑战；每关间隔5秒。',row.next?.rewards?'下一关奖励：'+row.next.rewards:'',end?'活动于'+end+'结束':''].filter(Boolean).join('\n');
     heading.append(makeHelpTip(row.name,help));body.append(heading);
-    body.appendChild(el('p','dim trial-counts','进度：第 '+(row.passed||0)+' / '+row.total+' 关'+(row.open?'':' · '+row.reason)));
+    const progress = row.passed == null ? '进度待同步' : '进度：第 '+row.passed+' / '+row.total+' 关';
+    body.appendChild(el('p','dim trial-counts',progress+(row.open?'':' · '+row.reason)));
     if (row.next&&row.open) body.appendChild(el('p','dim trial-next','下一关 第'+row.next.index+'关 · 敌方等级 '+row.next.level));
     else if (row.reason&&row.open) body.appendChild(el('p','dim',row.reason));
     const lineup = previous?.heroRaidControls.lineup ?? el('select');
@@ -445,16 +461,16 @@ async function refreshHeroRaidTasks() {
   const account = current,version=++heroRaidTaskVersion;
   try {
     const tasks = await call('/api/hero-raid/tasks'); if (account !== current||version!==heroRaidTaskVersion) return;
-    let finished = false;
+    let dirtyProgress = false;
     for (const status of box.querySelectorAll('[data-hero-raid-task]')) {
       const state = tasks[status.dataset.heroRaidTask]; if (!state) continue;
       const row = status.closest('.progression-row'); const controls = row?.heroRaidControls;
       if (!controls || controls.account !== account||controls.pending) continue;
-      if (controls.row.task?.running && !state.running) finished = true;
+      if (controls.row.task?.running && !state.running || (controls.row.task?.wins ?? 0) !== state.wins) dirtyProgress = true;
       controls.row.task = state;
       paintTrialTask(controls,state);
     }
-    if (finished) await refreshProgression('hero-raid');
+    if (dirtyProgress) await refreshProgression('hero-raid');
   } catch { /* 请求错误由统一日志展示，保留现有状态。 */ }
 }
 setInterval(refreshHeroRaidTasks, 3000);
@@ -1000,7 +1016,8 @@ function renderGuildMutual(box, state = {}, account, guild) {
       '已确认领取 ' + resultCount(run.received, run.options?.claimCount ?? run.claimCount, '件')].filter(Boolean).join(' · ') : '尚未运行');
     const unknown = data.pendingOperations ?? {};
     const cannotCancel = running ? '请先停止本次互助' : unknown.asks || unknown.claims ? '有求助或领取结果待确认'
-      : currentGuild?.myAidError ? '请先刷新我的求助' : !cancellable().length ? '当前没有等待援助的求助' : '';
+      : currentGuild?.myAidLoading ? '正在读取我的求助' : currentGuild?.myAidError ? '请先刷新我的求助'
+      : !cancellable().length ? '当前没有等待援助的求助' : '';
     cancelAll.disabled = loading || manualBusy || snapshot.paused || disconnected.has(account) || Boolean(cannotCancel);
     cancelAll.title = cannotCancel;
     const waiting = [unknown.gifts ? '赠送 ' + unknown.gifts + ' 次' : '', unknown.asks ? '求助 ' + unknown.asks + ' 次' : '',
@@ -1019,12 +1036,16 @@ function renderGuildMutual(box, state = {}, account, guild) {
     loading = true; paint(currentState);
     try {
       await refreshProgression('guild', {strict:true});
-      if (visible()) await refreshGuildMutualState({force:true});
     } catch (error) {
       if (visible()) showFeedback('guild-mutual', error.message, 'error');
     } finally {
       loading = false;
-      if (visible()) paint(currentState);
+      if (visible()) {
+        paint(currentState);
+        void refreshGuildMutualState({force:true}).catch(error=>{
+          if (visible()) showFeedback('guild-mutual','今日求助计数读取失败：'+error.message,'error');
+        });
+      }
     }
   };
   start.onclick = async () => {
@@ -1070,7 +1091,8 @@ function renderGuildMutual(box, state = {}, account, guild) {
       }
     }, '确认撤销');
   };
-  mutualWidgets.set(account, {root, paint});
+  mutualWidgets.set(account, {root, paint, updateGuild:guildView=>paint(currentState,guildView),
+    running:()=>Boolean(currentState.running || currentState.automatic?.running)});
   paint(state);
   void refreshGuildMutualState();
 }
@@ -1091,19 +1113,14 @@ async function refreshGuildMutualState({force = false} = {}) {
   }
 }
 setInterval(refreshGuildMutualState, 3000);
-function guildAidAllyFilter(allies, ally, onSelect) {
+function guildAidAllyFilter(ally, onSelect, readMembers, visible) {
   const picker = el('details', 'config-multi'), summary = el('summary');
   const panel = el('div', 'config-multi-panel'), search = el('input', 'config-input'), list = el('div', 'config-option-list');
+  const status = el('p', 'dim'); status.setAttribute('role', 'status'); status.hidden = true;
   search.type = 'search'; search.placeholder = '搜索盟友昵称'; search.setAttribute('aria-label', '搜索盟友昵称');
-  const optionCounts = new Map();
-  const options = [{text:'全部盟友'}, ...allies.map(member => {
-    const label = member.name + ' · ' + configPlayerPowerLabel(member.power);
-    const count = (optionCounts.get(label) ?? 0) + 1;
-    optionCounts.set(label, count);
-    return {member, text:label + (count > 1 ? ' · 第 ' + count + ' 位' : '')};
-  })];
+  let options = [{text:'全部盟友'}], reading = false;
   const paintSummary = () => {
-    summary.textContent = '筛选盟友 · ' + (options.find(row => row.member?.id === ally?.id)?.text ?? '全部盟友');
+    summary.textContent = '筛选盟友 · ' + (options.find(row => row.member?.id === ally?.id)?.text ?? ally?.name ?? '全部盟友');
   };
   const paintList = () => {
     clear(list);
@@ -1121,13 +1138,36 @@ function guildAidAllyFilter(allies, ally, onSelect) {
     if (matches.length === 1 && query) list.append(el('p', 'config-help', '没有匹配的盟友'));
   };
   search.oninput = paintList;
-  picker.ontoggle = () => {
-    if (picker.open) { search.value = ''; paintList(); focusConfigSearch(search); }
+  picker.ontoggle = async () => {
+    if (!picker.open || !visible()) return;
+    search.value = ''; paintList(); focusConfigSearch(search);
+    if (reading) return;
+    reading = true; status.hidden = false; status.textContent = '正在读取盟友名单…';
+    try {
+      const members = await readMembers();
+      if (!visible() || !members) return;
+      const allies = [...members].sort((a,b) => {
+        const left = configPlayerPower(a.power) ?? -1n, right = configPlayerPower(b.power) ?? -1n;
+        return left === right ? a.name.localeCompare(b.name,'zh-CN') : left > right ? -1 : 1;
+      });
+      const optionCounts = new Map();
+      options = [{text:'全部盟友'}, ...allies.map(member => {
+        const label = member.name + ' · ' + configPlayerPowerLabel(member.power);
+        const count = (optionCounts.get(label) ?? 0) + 1;
+        optionCounts.set(label, count);
+        return {member, text:label + (count > 1 ? ' · 第 ' + count + ' 位' : '')};
+      })];
+      if (ally && !members.some(member=>member.id === ally.id)) { ally = undefined; onSelect(undefined); }
+      status.hidden = true; status.textContent = '';
+      paintSummary(); if (picker.open) paintList();
+    } catch (error) {
+      if (visible()) status.textContent = '盟友名单读取失败：' + error.message;
+    } finally { reading = false; }
   };
   picker.onkeydown = event => {
     if (event.key === 'Escape') { picker.open = false; summary.focus(); event.stopPropagation(); }
   };
-  panel.append(search, list); picker.append(summary, panel); paintSummary(); return picker;
+  panel.append(search, status, list); picker.append(summary, panel); paintSummary(); return picker;
 }
 function renderGuild(box, data, account) {
   const welfareAction = clear($('guild-welfare-action'));
@@ -1135,53 +1175,69 @@ function renderGuild(box, data, account) {
   if (data.state !== 'member') { box.textContent = data.reason; $('guild-aid-view').textContent=data.reason;return; }
   if (!welfareAction.hidden) welfareAction.append(progressionAction('领取联盟福利礼包', '/api/guild/welfare', {}, account));
   const summary = el('div', 'guild-summary');
-  const online = data.onlineCount == null ? '在线待同步' : '在线 ' + fmt(data.onlineCount) + ' 人';
-  summary.append(el('strong', '', data.name + ' · ' + fmt(data.level) + ' 级 · ' + fmt(data.memberCount) + ' 人 · ' + online),
+  const heading = el('strong');
+  const paintOnline = count => {
+    const online = count == null ? '在线待同步' : '在线 ' + fmt(count) + ' 人';
+    heading.textContent = data.name + ' · ' + fmt(data.level) + ' 级 · ' + fmt(data.memberCount) + ' 人 · ' + online;
+  };
+  summary.append(heading,
     el('span', 'dim', data.welfareCount == null ? '福利领取记录待确认' : '待领福利礼包 ' + data.welfareCount + ' 份'));
   box.append(summary);
-  box=$('guild-aid-view');
-  const oldWidget=mutualWidgets.get(account);
-  if(!oldWidget?.root.isConnected){clear(box);renderGuildMutual(box,data.mutualAid,account,data);}
-  else oldWidget.paint(data.mutualAid||{},data);
-  for(const e of box.querySelectorAll(':scope > .guild-tabs,:scope > [role=tabpanel]'))e.remove();
+  const aid = $('guild-aid-view');
+  let view = aid.guildAidPanel;
+  if (!view?.root.isConnected || view.account !== account || view.guildId !== data.id) {
+    clear(aid);
+    renderGuildMutual(aid,data.mutualAid,account,data);
+    view = aid.guildAidPanel = createGuildAidPanel(aid,data,account);
+  }
+  view.update(data,paintOnline);
+}
+
+function createGuildAidPanel(box, data, account) {
   const tabs = el('div', 'log-filter guild-tabs'), panel = el('div');
-  const mutualBusy = data.mutualAid?.running || data.mutualAid?.automatic?.running;
   tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', '联盟求助');
   panel.id = 'guild-aid-panel'; panel.setAttribute('role', 'tabpanel');
-  const filterKey = JSON.stringify([account,data.id]), memberPage = account + ':0';
+  const guildId = data.id, filterKey = JSON.stringify([account,guildId]), memberPage = account + ':0';
+  const widget = mutualWidgets.get(account);
+  const visible = () => current === account && tabs.isConnected && !snapshot.paused && !disconnected.has(account) &&
+    !$('tab-guild').classList.contains('hidden');
+  const read = section => call('/api/guild?section=' + section + '&guild=' + encodeURIComponent(guildId), {}, {quiet:true});
   let ally = guildAidFilters.get(filterKey);
-  const members = data.aidMembers;
-  if (ally && members && !members.some(member=>member.id===ally.id)) {
-    guildAidFilters.delete(filterKey); guildPages.delete(memberPage); ally = undefined;
-  }
-  const allies = [...(members ?? (ally ? [ally] : []))].sort((a,b) => {
-    const left = configPlayerPower(a.power) ?? -1n, right = configPlayerPower(b.power) ?? -1n;
-    return left === right ? a.name.localeCompare(b.name,'zh-CN') : left > right ? -1 : 1;
-  });
+  let selected = guildSelections.get(account) || 0;
+  let onlineCount = null, paintOnline;
+  let personal = { myRequests:[], myAidCount:null }, personalLoading = false, personalQueued = false;
   const filterBar = el('div','bar'), rows = el('div');
-  filterBar.append(guildAidAllyFilter(allies, ally, member => {
+  const picker = guildAidAllyFilter(ally, member => {
     ally = member;
     if (ally) guildAidFilters.set(filterKey, ally);
     else guildAidFilters.delete(filterKey);
     guildPages.delete(memberPage);
-    draw(0);
-  }));
-  if (!members) filterBar.append(el('span','dim','盟友名单待同步'));
+    if (!selected) draw(0);
+  }, async () => {
+    const roster = await read('roster');
+    if (!visible() || roster.guildId !== guildId) return null;
+    onlineCount = roster.onlineCount; paintOnline(onlineCount);
+    return roster.members;
+  }, visible);
+  filterBar.append(picker);
   panel.append(filterBar,rows);
   const buttons = [];
-  const draw = selected => {
+  const draw = next => {
+    selected = next;
     guildSelections.set(account, selected);
     buttons.forEach((button, index) => {
       button.setAttribute('aria-selected', String(index === selected)); button.tabIndex = index === selected ? 0 : -1;
     });
     panel.setAttribute('aria-labelledby', buttons[selected].id);
     filterBar.hidden = Boolean(selected);
+    if (selected) picker.open = false;
     clear(rows);
-    const entries = selected ? data.myRequests ?? [] : (data.requests ?? []).filter(row=>!ally || row.memberId===ally.id);
+    const mutualBusy = widget.running();
+    const entries = selected ? personal.myRequests : (data.requests ?? []).filter(row=>!ally || row.memberId===ally.id);
     const key=account+':'+selected;
     const pages=Math.max(1,Math.ceil(entries.length/10));
     const page=Math.min(guildPages.get(key)||1,pages);guildPages.set(key,page);
-    const visible=entries.slice((page-1)*10,page*10);
+    const pageRows=entries.slice((page-1)*10,page*10);
     function pager(){
       if(pages===1)return;
       const bar=el('div','bar'),prev=smallButton('上一页'),next=smallButton('下一页');
@@ -1192,26 +1248,24 @@ function renderGuild(box, data, account) {
     }
     if (!selected) {
       if (data.aidError) rows.appendChild(el('p','bad','成员求助读取失败：'+data.aidError+'；请刷新重试'));
-      if (entries.length) rows.appendChild(table(['求助成员', '所需材料', '需要数量', '操作'], visible.map(r => [r.requester, r.material, fmt(r.quantity), progressionAction('赠送', '/api/guild/aid/gift', {requestId:r.id,memberId:r.memberId,itemId:r.itemId}, account,
+      if (entries.length) rows.appendChild(table(['求助成员', '所需材料', '需要数量', '操作'], pageRows.map(r => [r.requester, r.material, fmt(r.quantity), progressionAction('赠送', '/api/guild/aid/gift', {requestId:r.id,memberId:r.memberId,itemId:r.itemId}, account,
         mutualBusy?'请先停止本次互助':!r.id||!r.memberId||data.requests.filter(row=>row.id===r.id).length!==1?'求助标识未确认，请刷新':'')])));
       else if (!data.aidError) rows.appendChild(el('p','dim',ally ? '该盟友暂无求助' : '目前没有成员求助'));
       pager();return;
     }
-    if (data.myAidError) { rows.appendChild(el('p', 'bad', '我的求助读取失败：' + data.myAidError)); return; }
-    if (data.myAidPending) rows.appendChild(el('p', 'dim', '上次领取结果待确认，请稍后刷新'));
-    if (data.myAidCount > 0) rows.appendChild(progressionAction('领取待领物资（' + data.myAidCount + '）', '/api/guild/aid/claim', {}, account,
-      mutualBusy ? '请先停止本次互助' : data.myAidPending ? '上次领取结果仍待确认' : ''));
-    if (entries.length) rows.appendChild(table(['所需材料', '数量', '状态', '协助者'], visible.map(r => [r.material, fmt(r.quantity), r.status, r.helper || '—'])));
+    if (personalLoading) rows.appendChild(el('p','dim','正在读取我的求助…'));
+    if (personal.myAidError && !personalLoading) { rows.appendChild(el('p', 'bad', '我的求助读取失败：' + personal.myAidError)); return; }
+    if (personal.myAidPending) rows.appendChild(el('p', 'dim', '上次领取结果待确认，请稍后刷新'));
+    if (personal.myAidCount > 0) rows.appendChild(progressionAction('领取待领物资（' + personal.myAidCount + '）', '/api/guild/aid/claim', {}, account,
+      personalLoading ? '正在读取我的求助' : mutualBusy ? '请先停止本次互助' : personal.myAidPending ? '上次领取结果仍待确认' : ''));
+    if (entries.length) rows.appendChild(table(['所需材料', '数量', '状态', '协助者'], pageRows.map(r => [r.material, fmt(r.quantity), r.status, r.helper || '—'])));
+    else if (personalLoading) return;
     else rows.appendChild(el('p', 'dim', '目前没有自己的求助记录'));
     pager();
   };
   ['成员求助', '我的求助'].forEach((label, index) => {
     const button = smallButton(label); button.id = 'guild-aid-tab-' + index;
     button.setAttribute('role', 'tab'); button.setAttribute('aria-controls', panel.id);
-    if (index && (data.myAidCount > 0 || data.myAidCount == null)) {
-      const count = el('span', 'guild-tab-count', data.myAidCount == null ? '待确认' : String(data.myAidCount));
-      count.setAttribute('aria-label', data.myAidCount == null ? '待领数量未知' : data.myAidCount + ' 份待领取'); button.appendChild(count);
-    }
     button.onclick = () => draw(index);
     button.onkeydown = event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -1220,7 +1274,43 @@ function renderGuild(box, data, account) {
     };
     buttons.push(button); tabs.appendChild(button);
   });
-  box.append(tabs, panel); draw(guildSelections.get(account) || 0);
+  function updatePersonal() {
+    const count = personal.myAidCount;
+    buttons[1].querySelector('.guild-tab-count')?.remove();
+    if (count == null || count > 0) {
+      const badge = el('span','guild-tab-count',count == null ? '待确认' : String(count));
+      badge.setAttribute('aria-label',count == null ? '待领数量未知' : count + ' 份待领取');
+      buttons[1].append(badge);
+    }
+    widget.updateGuild({...personal,myAidLoading:personalLoading});
+    if (selected) draw(1);
+  }
+  async function refreshPersonal() {
+    if (!visible()) return;
+    if (personalLoading) { personalQueued = true; return; }
+    personalLoading = true;
+    updatePersonal();
+    try {
+      do {
+        personalQueued = false;
+        try {
+          const next = await read('personal');
+          if (!visible() || next.guildId !== guildId) return;
+          personal = next;
+        } catch (error) { personal = {myRequests:[],myAidCount:null,myAidError:error.message}; }
+      } while (personalQueued && visible());
+    } finally {
+      personalLoading = false;
+      if (visible()) updatePersonal();
+    }
+  }
+  box.append(tabs,panel);
+  return { root:tabs, account, guildId, refreshPersonal, update(next, drawOnline) {
+    data = next;
+    paintOnline = drawOnline; paintOnline(onlineCount);
+    draw(selected);
+    void refreshPersonal();
+  } };
 }
 
 const guildTechSelections = new Map();

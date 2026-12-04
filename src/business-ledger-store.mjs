@@ -339,7 +339,7 @@ export function sqliteMerchantJournal(file) {
   let storage = route(file);
   if (!storage) return null;
   return {
-    read(account, event, recent) {
+    read(account, event, recent, periodKeys) {
       if (storage.empty) storage = route(file);
       if (storage.empty) return event ? null : [];
       return visit(storage, false, db => {
@@ -347,6 +347,7 @@ export function sqliteMerchantJournal(file) {
           const row = db.prepare('SELECT payload FROM merchant_period WHERE account=? AND event=?').get(account,event);
           return row ? JSON.parse(row.payload) : null;
         }
+        if (periodKeys) return db.prepare('SELECT event FROM merchant_period WHERE account=?').all(account).map(row => row.event);
         const rows = recent === undefined
           ? db.prepare('SELECT payload FROM merchant_period WHERE account=? ORDER BY seq').all(account)
           : db.prepare('SELECT payload FROM merchant_period WHERE account=? ORDER BY CAST(event AS INTEGER) DESC, seq DESC LIMIT ?')

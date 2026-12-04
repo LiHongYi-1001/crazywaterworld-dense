@@ -193,6 +193,9 @@ export async function surveyBaseAutomation(client, protocol, config, player, set
     catch { return missing(`${request} 本轮未取得状态`); }
   };
   const member = !!exactAutomationId(player?.guildId);
+  const speedSources = new Set(settings.loop?.world && settings.factory.enabled
+    ? settings.factory.speedUpSources.filter(source => needs.has(source)) : []);
+  const recruitSpeedOnly = member && speedSources.has('guildRecruit') && !settings.guildRecruit?.enabled;
   const needsGuildShip = member && needs.has('guildShip');
   const readGuildShip = needsGuildShip && !guildShipActivityBlocker(client);
   const [museum, heroes, pets, gold, guildOrder, guildShip, radar] = await Promise.all([
@@ -207,18 +210,29 @@ export async function surveyBaseAutomation(client, protocol, config, player, set
   ]);
   if(settings.petRoom?.enabled){const live=await get('OnWaterRequest');if(live?.building)waterSurvey={...waterSurvey,buildings:waterSurvey.buildings.map(b=>({...b,petServe:live.building.find(v=>v.buildingId===b.buildingId)?.petServe??b.petServe}))};}
   let guildRecruitRemaining=null;
-  if(settings.guildRecruit?.enabled){const reply=await get('CounterInfoRequest'),counter=reply?.counters?.filter(r=>r.type==='DAILY_FINISH_GUILD_ORDER'),limit=guildRecruitLimit(config,player);if(counter?.length<=1&&limit!==null){const used=counter[0]?.num??0;if(Number.isSafeInteger(used))guildRecruitRemaining=Math.max(0,Math.min(settings.guildRecruit.dailyLimit,limit<0?Infinity:limit)-used);}}
+  if (settings.guildRecruit?.enabled || recruitSpeedOnly) {
+    const reply = await get('CounterInfoRequest'), limit = guildRecruitLimit(config,player);
+    const counter = reply?.counters?.filter(row => row.type === 'DAILY_FINISH_GUILD_ORDER');
+    if (counter?.length <= 1 && (limit !== null || recruitSpeedOnly)) {
+      const used = counter[0]?.num ?? 0;
+      const cap = recruitSpeedOnly ? Infinity : settings.guildRecruit.dailyLimit;
+      if (Number.isSafeInteger(used) && used >= 0) guildRecruitRemaining = limit === null ? 0
+        : Math.max(0, Math.min(cap, limit < 0 ? Infinity : limit) - used);
+    }
+  }
   const shipReadKnown = readGuildShip && !guildShipActivityBlocker(client, guildShip?.period)
     && Array.isArray(guildShip?.ship) && Array.isArray(guildShip?.ownRun);
   const guildShipClosed = client.guildShipWindow !== false && !!guildShipActivityBlocker(client);
-  const demandKnown = (!member || !needs.has('guildRecruit') || !!guildOrder && (!settings.guildRecruit?.enabled || guildRecruitRemaining !== null))
+  const demandKnown = (!member || !needs.has('guildRecruit') || !!guildOrder &&
+    (!(settings.guildRecruit?.enabled || recruitSpeedOnly) || guildRecruitRemaining !== null))
     && (!needsGuildShip || guildShipClosed || shipReadKnown)
     && (!needs.has('refugee') || Array.isArray(radar?.radarInfo?.events))
     && (!needs.has('museum') || !(settings.museum.enabled || settings.museum.upgrade) || !!museum);
-  const redShipDemand = shipReadKnown && settings.guildShip?.produceMissing ?
-    redShipSupplyDemand(guildShip, config, player, settings, waterSurvey, ledger, clock(client)) : null;
+  const redShipDemand = shipReadKnown && (settings.guildShip?.produceMissing || speedSources.has('guildShip'))
+    ? redShipSupplyDemand(guildShip, config, player, settings, waterSurvey, ledger, clock(client),
+      {forSpeedUp:speedSources.has('guildShip')}) : null;
   return { now: waterSurvey.serverNow ?? waterSurvey.now, player, world: waterSurvey, demandKnown, guildRecruitRemaining, museum, heroes: heroes?.heroes ?? [], pets: pets?.pets ?? [], gold,
-    guildOrder, guildShip, redShipDemand, radar, choices: [...state.choices.values()], raids: [...state.raids.values()].map(raid=>normalize(raid)), choiceObserved: state.choiceObserved, notes, notesBySetting };
+    guildOrder, recruitSpeedOnly, guildShip, redShipDemand, radar, choices: [...state.choices.values()], raids: [...state.raids.values()].map(raid=>normalize(raid)), choiceObserved: state.choiceObserved, notes, notesBySetting };
 }
 
 function museumFactor(stage, snapshot, config, settings, busy = new Set()) {
@@ -299,7 +313,10 @@ function petAdvanceProgress(pet, config) {
 
 export function baseDemands(snapshot, config, settings) {
   const demands = [];
-  const add = (source, requirements) => { const items = quantities(requirements); if (validCosts(items)) demands.push({ source, requirements: items }); };
+  const add = (source, requirements, flags) => {
+    const items = quantities(requirements);
+    if (validCosts(items)) demands.push({ source, requirements:items, ...flags });
+  };
   const museumStages = snapshot.museum?.exploreStages ?? [];
   const museumBusy = new Set(museumStages.filter(stage => stage.expedition?.endTime > 0).flatMap(stage => stage.expedition.heroIds ?? []));
   let museumOrders = 0;
@@ -317,10 +334,14 @@ export function baseDemands(snapshot, config, settings) {
   }
   if (settings.museum.unlockCases) for(const step of museumBoothActions(config,snapshot.museum,snapshot.now))
     if(step.costs?.length)add('museum', step.costs);
-  if(!settings.guildRecruit?.enabled || snapshot.guildRecruitRemaining>0)add('guildRecruit', snapshot.guildOrder?.order?.requirements);
-  if (settings.guildShip?.produceMissing) {
-    if (snapshot.redShipDemand) demands.push(snapshot.redShipDemand);
-  } else {
+  const recruit = snapshot.guildOrder?.order;
+  if (snapshot.recruitSpeedOnly) {
+    if (snapshot.guildRecruitRemaining > 0 && recruit?.nextRefreshTime > snapshot.now &&
+      !recruit.requirements?.some(item => settings.guildRecruit?.blockedMaterials?.includes(item.id)))
+      add('guildRecruit', recruit.requirements, {speedUpOnly:true});
+  } else if (!settings.guildRecruit?.enabled || snapshot.guildRecruitRemaining > 0) add('guildRecruit', recruit?.requirements);
+  if (snapshot.redShipDemand) demands.push(snapshot.redShipDemand);
+  if (!settings.guildShip?.produceMissing) {
     const self = exactAutomationId(snapshot.player?.playerId ?? snapshot.player?.id);
     const guildShips = new Map([...(snapshot.guildShip?.ship ?? []), ...(snapshot.guildShip?.ownRun ?? [])].map(ship => [ship.shipId, ship]));
     for (const ship of guildShips.values()) if (ship.state === 1) {

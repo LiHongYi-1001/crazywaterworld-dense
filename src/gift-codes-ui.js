@@ -14,6 +14,118 @@ let giftLibraryBusy = false, giftLibraryDraft = '';
 let giftLibraryRefreshQueued = false;
 const giftAutomaticPending = new Set();
 const giftLibraryRoute = '/api/gift-codes/library';
+let giftChannelToggleBusy = false;
+
+const postGiftChannel = (action,values,signal) => call(giftLibraryRoute+'/channels/'+action,{
+  method:'POST',body:JSON.stringify({confirm:true,...values}),signal,
+},{quiet:true});
+
+async function toggleGiftChannel(source,button) {
+  if (giftChannelToggleBusy) return;
+  giftChannelToggleBusy = true;button.disabled = true;
+  try {
+    await postGiftChannel('toggle',{key:source.key,enabled:!source.enabled});
+    showFeedback('gift-library',source.name+(source.enabled?'已停用':'已启用'),'success');
+    refreshVisibleGiftLibrary();
+  } catch(error) { showFeedback('gift-library',error.message,'error'); }
+  finally { giftChannelToggleBusy = false;button.disabled = false; }
+}
+
+function openGiftChannelEditor(source,defaultPattern) {
+  const editor = el('div','gift-channel-editor');
+  const field = (label,control) => {
+    const row = el('label','gift-channel-field');
+    row.append(el('span','',label),control);
+    editor.append(row);
+    return row;
+  };
+  const name = el('input','config-input'),url = el('input','config-input'),mode = el('select','config-select');
+  name.required = url.required = true;name.maxLength = 80;url.maxLength = 4096;url.type = 'url';
+  name.value = source?.name ?? '';url.value = source?.url ?? '';
+  for (const [value,label] of [['text','网页正文'],['raw','原始响应']]) {
+    const option = el('option','',label);option.value = value;mode.append(option);
+  }
+  mode.value = source?.mode ?? 'text';
+  field('渠道名称',name);field('公开网址',url);field('提取方式',mode);
+  const jsonField = el('input','config-input');jsonField.maxLength = 128;jsonField.value = source?.jsonField ?? '';
+  const jsonRow = field('JSON 数组字段（可选）',jsonField);
+  jsonRow.hidden = mode.value !== 'raw';
+  const pattern = el('textarea','config-input');pattern.rows = 3;pattern.maxLength = 2000;pattern.required = true;
+  pattern.value = source?.pattern ?? defaultPattern ?? '';
+  field('提取正则',pattern);
+  const status = el('p','dim gift-channel-preview'), preview = smallButton('预览提取');
+  status.setAttribute('role','status');
+  editor.append(el('p','dim','可用 code 捕获码值，startsAt 与 expiresAt 捕获生效和到期时间。'),preview,status);
+  openConfirm(source ? '编辑礼包渠道' : '新增礼包渠道',[editor],null);
+  const modal = $('modal'), ok = $('m-ok'), previewAbort = new AbortController();
+  modal.addEventListener('close',()=>previewAbort.abort(),{once:true});
+  ok.hidden = false;ok.textContent = '保存';
+  const controls = [name,url,mode,jsonField,pattern];
+  const active = () => modal.open && $('m-body').contains(editor);
+  const draft = () => ({key:source?.key,name:name.value,url:url.value,mode:mode.value,
+    jsonField:mode.value==='raw' ? jsonField.value : '',pattern:pattern.value});
+  let busy = false;
+  const setBusy = value => {
+    busy = value;
+    for (const control of [...controls,preview,ok]) control.disabled = value;
+  };
+  for (const control of controls) control.oninput = ()=>{status.textContent='';};
+  mode.onchange = ()=>{jsonRow.hidden = mode.value!=='raw';status.textContent='';};
+  preview.onclick = async () => {
+    if (busy || !controls.every(control=>control.reportValidity())) return;
+    setBusy(true);status.textContent = '正在读取并提取…';
+    try {
+      const result = await postGiftChannel('preview',draft(),previewAbort.signal);
+      if (active()) status.textContent = ['识别 '+result.count+' 个礼包码',
+        result.count > result.codes.length ? '显示前 '+result.codes.length+' 个' : '',result.codes.join('、')]
+        .filter(Boolean).join(' · ');
+    } catch(error) { if (active()) status.textContent=error.message; }
+    finally { if (active()) setBusy(false); }
+  };
+  ok.onclick = async () => {
+    if (busy || !controls.every(control=>control.reportValidity())) return;
+    setBusy(true);status.textContent = '正在保存…';
+    try {
+      await postGiftChannel('save',draft());
+      if (active()) closeModal();
+      showFeedback('gift-library','礼包渠道已保存','success');
+      refreshVisibleGiftLibrary();
+    } catch(error) { if (active()) status.textContent=error.message; }
+    finally { if (active()) setBusy(false); }
+  };
+  name.focus();
+}
+
+function paintGiftSources(data) {
+  const sources = clear($('gift-library-sources'));
+  if (data.canManageChannels) {
+    const add = smallButton('新增渠道');
+    add.onclick = () => openGiftChannelEditor(null,data.defaultChannelPattern);
+    sources.append(add);
+  }
+  for (const source of data.sources ?? []) {
+    const row = el('div','gift-source-row');
+    const info = el('div','bar'),link = el('a','',source.name);
+    link.href = source.url;link.target = '_blank';link.rel = 'noopener noreferrer';
+    const time = when(source.lastSuccessAt),description = time ? '最近成功 '+time : '尚未同步';
+    info.append(link,el('span','dim',source.enabled === false ? '已停用 · '+description : description));
+    if (data.canManageChannels) {
+      if (!source.builtin) {
+        const edit = smallButton('编辑');
+        edit.setAttribute('aria-label','编辑 '+source.name);
+        edit.onclick = () => openGiftChannelEditor(source,data.defaultChannelPattern);
+        info.append(edit);
+      }
+      const label = source.enabled ? '停用' : '启用',toggle = smallButton(label);
+      toggle.setAttribute('aria-label',label+' '+source.name);
+      toggle.onclick = () => toggleGiftChannel(source,toggle);
+      info.append(toggle);
+    }
+    row.append(info);
+    if (source.lastError) row.append(el('div','warn',source.lastError));
+    sources.append(row);
+  }
+}
 
 function refreshVisibleGiftLibrary() {
   if (document.hidden || giftSection !== 'library' || $('tab-giftcodes').classList.contains('hidden')) return;
@@ -29,17 +141,7 @@ async function refreshGiftLibrary(path = giftLibraryRoute, payload) {
   if (payload) showFeedback('gift-library', path.endsWith('/refresh') ? '正在同步公共礼包码…' : '正在保存礼包码…');
   try {
     const data = await call(path, payload ? { method:'POST', body:JSON.stringify(payload) } : undefined, { quiet:true });
-    const sources = clear($('gift-library-sources'));
-    for (const source of data.sources ?? []) {
-      const row = el('div');
-      const info = el('div', 'bar'), link = el('a', '', source.name);
-      link.href = source.url; link.target = '_blank'; link.rel = 'noopener noreferrer';
-      const time = when(source.lastSuccessAt);
-      info.append(link, el('span', 'dim', time ? '最近成功 ' + time : '尚未同步'));
-      row.append(info);
-      if (source.lastError) row.append(el('div', 'warn', source.lastError));
-      sources.append(row);
-    }
+    paintGiftSources(data);
     giftLibraryEntries = data.historyRows ?? data.rows.map(([code, , expiresAt, manual, syncedAt]) => ({code,expiresAt,manual,syncedAt}));
     const selectable = new Set(giftLibraryEntries.filter(giftLibrarySelectable).map(row=>row.code));
     for (const code of giftLibrarySelected) if (!selectable.has(code)) giftLibrarySelected.delete(code);

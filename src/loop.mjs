@@ -73,6 +73,7 @@ import { normalize } from './worlds.mjs';
 import { surveyTasks, runTasks } from './tasks.mjs';
 import { surveyDailies, runDailies, runArenaClimbFollowup } from './dailies.mjs';
 import { surveyWorld, planWorld, runWorldRound, displayBuilding, reconcileNativeTargets } from './world.mjs';
+import { reconcileBuildingFinishes } from './building-finish.mjs';
 import { resourceFieldParallelism, resourceFieldUpgradeEnabled, runResourceFieldUpgrade } from './resource-fields.mjs';
 import { createActionGuard, nativePreferenceEnabled, needsCargoDemand, exactAutomationId, pendingBaseMaterialSpends, reconcileTrackedSpends, recoverEndedFarmSpeedUps } from './automation-policy.mjs';
 import { reviewEndedOrderHolds } from './order-material-check.mjs';
@@ -485,6 +486,19 @@ export async function runLoop(client, protocol, {
       finishEnabled: () => allowWorld('finishOrder'), getSettings, getUsage: usage,
       beforeStep: guard.before, afterStep: guard.after, cancelStep: guard.cancel,
       materialLedger: usageLedger, materialEnabled: () => !stop.aborted && client.connected };
+    const constructionScope = () => {
+      const epoch = client.connectionEpoch, world = exactAutomationId(player?.worldId), actor = exactAutomationId(player?.playerId);
+      return () => !stop.aborted && client.connected && client.connectionEpoch===epoch &&
+        exactAutomationId(player?.worldId)===world && exactAutomationId(player?.playerId)===actor;
+    };
+    const verifyConstruction = async (survey,current) => {
+      if (!allowMutate || !current()) return;
+      try {
+        const recovered = await reconcileBuildingFinishes(client,player,survey.buildings,current);
+        summary.world.results.push(...recovered);
+        for (const entry of recovered) stepLog('world')(entry);
+      } catch(error) { phaseFailure('world','核对前次建筑竣工',error); }
+    };
     const checkResidentOrders = async () => {
       if (!residentOrdersEnabled() || factorySchedule.residentNextAt() > Date.now()) return;
       const version = factorySchedule.residentVersion(), epoch = client.connectionEpoch, preferences = getSettings();
@@ -1187,6 +1201,7 @@ export async function runLoop(client, protocol, {
       await checkDueFleets();
       await shopCheckpoint();
       let survey;
+      const constructionCurrent = constructionScope();
       const factoryVersion = factorySchedule.version();
       const residentVersion = factorySchedule.residentVersion();
       if (groupEnabled('海面') || hasManualFactoryBatches()) {
@@ -1203,6 +1218,7 @@ export async function runLoop(client, protocol, {
       }
       if (survey) {
         await reconcileNativeTargets(client,survey);
+        await verifyConstruction(survey,constructionCurrent);
         const extra = settings && ((allowWorld('startProduce') && (settings.factory.demandFirst || settings.factory.cooperateNative)) || settings.factory.speedUpSources.length > 0)
           ? await surveyBaseAutomation(client, protocol, config, player, settings, survey, { ledger: usageLedger }) : null;
         const plan = planWorld(survey, { config, enabled: allowWorld,
@@ -1275,7 +1291,7 @@ export async function runLoop(client, protocol, {
             if (enabled('upgrade') || enabled('weekFactory')) {
               summary.world.upgrades = [];
               for (const entry of summary.world.results) {
-                if (!['finishUpgrade', 'upgrade', 'weekFactory'].includes(entry.step?.kind)) continue;
+                if (!['upgrade', 'weekFactory'].includes(entry.step?.kind)) continue;
                 const id = entry.step.body.buildingId;
                 const before = survey.buildings.find(b => b.buildingId === id);
                 const current = after.building?.find(b => b.buildingId === id);
@@ -1454,6 +1470,7 @@ export async function runLoop(client, protocol, {
               if (!factorySchedule.active() && !checkUpgrade) return;
               try {
                 const beforeVersion = factorySchedule.version();
+                const constructionCurrent = constructionScope();
                 const holdForOrders = enabled('startProduce') || enabled('finishOrder') || checkUpgrade;
                 const survey = await surveyWorld(client, protocol, { config, player, includeWeekOrder: holdForOrders || needsCargoDemand(getSettings()),
                   includeCargo: (enabled('cargo') && holdForOrders) || needsCargoDemand(getSettings()) ||
@@ -1468,6 +1485,7 @@ export async function runLoop(client, protocol, {
                 };
                 const settings = getSettings();
                 await reconcileNativeTargets(client,survey);
+                await verifyConstruction(survey,constructionCurrent);
                 const extra = (settings?.factory.demandFirst || settings?.factory.cooperateNative) && allow('startProduce')
                   ? await surveyBaseAutomation(client, protocol, config, player, settings, survey, { ledger: usageLedger }) : null;
                 const plan = planWorld(survey, { config, enabled: allow, settings, blockedCollectionTypes: getBlockedCollectionTypes(), usage: usage(),

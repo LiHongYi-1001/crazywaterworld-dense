@@ -92,7 +92,8 @@ export async function claimWeekHeroStar(client,config,{enabled,ledger,report}){
   const tier=rows(config,'WeekHeroStarRwdCfg').find(r=>r.periodId===event.period&&r.rwdId===state.gotStage+1);if(!tier){report({label:'升星达标奖励',skipped:true,reason:'本期档位奖励已全部领取'});return;}
   const heroes=(await client.request('AllHeroRequest',{},'AllHeroResponse')).heroes;if(!Array.isArray(heroes))throw Error('英雄星级状态未确认');
   const a=heroes.find(h=>h.heroId===period.showHero1),b=heroes.find(h=>h.heroId===period.showHero2);
-  if(!a||!b||![a.star,b.star,tier.hero1Star,tier.hero2Star].every(valid)||a.star<tier.hero1Star||b.star<tier.hero2Star){report({label:'升星达标奖励',skipped:true,reason:'指定英雄星级尚未达到第 '+tier.rwdId+' 档要求'});return;}
+  const first=a?.star??0,second=b?.star??0;
+  if(!a||!b||![first,second,tier.hero1Star,tier.hero2Star].every(valid)||first<tier.hero1Star||second<tier.hero2Star){report({label:'升星达标奖励',skipped:true,reason:'指定英雄星级尚未达到第 '+tier.rwdId+' 档要求'});return;}
   const reply=await claimOnce(client,{ledger,key:'week-star:'+event.startTime+':'+event.period+':'+tier.rwdId,title:'升星达标第 '+tier.rwdId+' 档奖励',request:'WeekHeroStarGotRewardRequest',response:'WeekHeroStarGotRewardResponse',enabled:allowed,report,
    verify:async r=>r.gotStage===tier.rwdId&&(await read()).gotStage>=tier.rwdId});
   if(!reply)return;state=await read();

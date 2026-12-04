@@ -59,7 +59,7 @@ export function evaluateMerchantUpgrade(config, event, state, market, radar, tim
   if (!quoteReady(config, event, state, market, time, settings)) return skip('缺少当前刷新周期内亲自读取的可靠本港报价');
   const timing = merchantTiming(config, event, time), actionSeconds = merchantActionSeconds({}, options.actionSeconds);
   if (!timing.tradingOpen || !positive(timing.travelSeconds)) return skip('不在可确认的贸易时段');
-  const plannerOptions = { settings, markets: options.markets, actionSeconds };
+  const plannerOptions = { settings:{...settings,minDiscountPercent:policy.minDiscountPercent}, markets:options.markets, actionSeconds };
   const before = planMerchant(config, event, state, market, radar, time, [], plannerOptions);
   const upgraded = { ...state, cargo: { ...cargo, cargoLv: next.lv } };
   const after = planMerchant(config, event, upgraded, market, radar, time, [], plannerOptions);

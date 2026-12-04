@@ -147,6 +147,19 @@ dnf_c82() {
 
 **预期结果** RPM 显示 `digests signatures OK`，末行出现「无头浏览器通过」，路径对应 Google Chrome。
 
+### 支付宝无头扫码的 Chrome Headless Shell
+
+用控制台运行用户安装与项目 Playwright 版本匹配的 Shell，再单独自检。
+
+```bash
+sudo -u crazywaterworld -H /opt/app/node24/bin/node \
+  /opt/app/current/node_modules/playwright-core/cli.js install chromium --only-shell
+sudo -u crazywaterworld -H /opt/app/node24/bin/node \
+  /opt/app/current/tools/check-linux-browser.mjs --headless-shell
+```
+
+支付宝发起无头扫码时优先启动 Shell，服务日志显示「使用 Chrome Headless Shell」。Shell 缺失或启动失败时，控制台会尝试已安装的完整浏览器，并记录实际使用的模式。抖音使用完整浏览器的无头模式，按上面的步骤自检。CentOS 8.2 上的兼容性以运行用户的自检为准。
+
 ## 6. 启动服务
 
 首次用空数据启动，先限制 `17323` 的公网入站访问。

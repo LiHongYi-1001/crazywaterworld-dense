@@ -856,6 +856,33 @@ try {
       assert.deepEqual(fs.readFileSync(path.join(directory, 'accounts.json')), before);
       assert.equal(app.sessions.get('qa-a').client, null); assert.equal(app.sessions.get('qa-a').loop.running, false);
       assert.equal((await api('qa-b', '/api/settings')).body.settings.building.keepBlueprints, 0);
+      const fleetSession = app.sessions.get('qa-a');
+      let reads = 0, startFleetRead, settleFleetRead;
+      const fleetStarted = new Promise(resolve=>{startFleetRead=resolve;});
+      const fleetReply = new Promise(resolve=>{settleFleetRead=resolve;});
+      fleetSession.paused = false;
+      fleetSession.player = {worldId:'23',playerId:'101'};
+      fleetSession.client = {connected:true,connectionEpoch:1,stop(){},
+        async request(name) {
+          assert.equal(name,'MyFleetsRequest');reads++;
+          if (reads === 1) {startFleetRead();return fleetReply;}
+          return {fleets:[]};
+        }};
+      const fleetA=api('qa-a','/api/settings/fleets'), fleetB=api('qa-a','/api/settings/fleets');
+      try {
+        await fleetStarted;
+        assert.equal((await api('qa-a','/api/settings')).body.settings.building.keepBlueprints,123);
+        assert.deepEqual((await api('qa-b','/api/settings/fleets')).body,{known:false,ids:[]});
+        settleFleetRead({fleets:[{buildingId:'1远征船'}]});
+        for (const result of await Promise.all([fleetA,fleetB]))
+          assert.deepEqual(result.body,{known:true,ids:['1远征船']});
+        assert.equal(reads,1,'重复读取同一角色舰队时只请求一次');
+        fleetSession.client.connectionEpoch++;
+        assert.deepEqual((await api('qa-a','/api/settings/fleets')).body,{known:true,ids:[]});
+      } finally {
+        settleFleetRead(null);await Promise.allSettled([fleetA,fleetB]);
+        fleetSession.client=null;fleetSession.player=null;fleetSession.paused=true;
+      }
       const exported = (await api('qa-a', '/api/settings/export')).body; assert.deepEqual(Object.keys(exported), ['format', 'version', 'settings']);
       exported.settings.building.keepBlueprints = 200;
       assert.equal((await api('qa-a', '/api/settings/validate', { document: exported })).status, 200);
@@ -876,8 +903,12 @@ try {
       session.client=null;
       assert.equal((await api('qa-a','/api/guild/tech')).status,400);
       assert.equal(session.client,null);
-      let upgrades=0;
-      session.client={connected:true,stop(){},async request(name,body,response,timeout,guards) {
+      let upgrades=0, shortSlots=0;
+      session.client={connected:true,stop(){},async interleaveGuildTech(work,{whileCurrent}) {
+        assert(whileCurrent());
+        shortSlots++;
+        return work();
+      },async request(name,body,response,timeout,guards) {
         if (name==='GuildInfoRequest') return {guild:{guildId:1001}};
         if (name==='GuildTechInfoRequest') return {tech:[{techId:1,level:1+upgrades}]};
         if (name==='SeasonTaskStageRequest') return {stage:1};
@@ -894,8 +925,12 @@ try {
       assert.match(tech.body.rows.find(r=>r.id===2).reason,/超时/);
       assert.deepEqual(ledger.keyRecords(),beforeKeys,'正式 GET 不补确认、不写超时');
       assert.equal(upgrades,0);
-      const upgraded=await api('qa-a','/api/guild/tech/upgrade',{confirm:true,techId:1,expectedLevel:1,maxCost:100});
+      let releaseRound;
+      session.queueTail=new Promise(resolve=>{releaseRound=resolve;});
+      const upgraded=await api('qa-a','/api/guild/tech/upgrade',{confirm:true,techId:1,expectedLevel:1,maxCost:100})
+        .finally(releaseRound);
       assert.equal(upgraded.status,200,upgraded.body.error);
+      assert.equal(shortSlots,1,'手动升级使用独立协议时隙，未等待挂机整轮');
       assert.equal(upgrades,1);assert.equal(upgraded.body.actualCost,null);
       assert.match(upgraded.body.note,/报价 100 科技点.*实扣未核实/);
       assert.equal(ledger.hasKey(key(1)),false);

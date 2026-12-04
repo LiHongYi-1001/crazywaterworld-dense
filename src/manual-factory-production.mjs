@@ -103,6 +103,7 @@ export async function readManualFactoryProducts(client, protocol, config, player
       if(max>immediate&&supplies)reason='';
     }
     products.push({ id:recipe.itemId, name:displayMaterial(config, recipe.itemId), seconds:recipe.produceTime, inputs, reason, recipe,
+      owned:survey.stockKnown ? survey.have(recipe.itemId) : null, stockCap:integer(survey.stockCap, 1) ? survey.stockCap : null,
       max, immediate, supplies, full:total >= survey.stockCap });
   }
   return { buildingId, capacity:survey.factorySlots, stateKey, water, stock:survey.stockKnown ? survey.stock : null, products,

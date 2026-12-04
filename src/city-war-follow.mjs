@@ -87,10 +87,10 @@ function watcherFor(client) {
     return true;
   }
   function ingest(rows, observedAt, eventOrder, push = false) {
-    if (!context || epoch !== client.connectionEpoch || !Array.isArray(rows)) return;
+    if (!context || epoch !== client.connectionEpoch) return;
     if (push && (observedAt < startTime || observedAt >= endTime)) return;
     const updates = new Map();
-    for (const raw of rows) {
+    for (const raw of Array.isArray(rows) ? rows : []) {
       if (exactAutomationId(raw?.owner?.playerId) !== playerId || !fleetIdOf(raw.buildingId)) continue;
       const row = observeFleet(raw), id = raw.buildingId;
       updates.set(id, updates.has(id) && signature(updates.get(id)) !== signature(row) ? null : row);
@@ -114,6 +114,14 @@ function watcherFor(client) {
       const revision = different ? ++version : previous.revision;
       fleets.set(id, { row, leg, lastLeg: leg ?? last, revision, seenAt:observedAt, order:eventOrder, push });
       changed ||= different && (Boolean(leg) || Boolean(previous?.leg));
+    }
+    if (!push) {
+      // 回读缺少该舰队时暂停跟随。保留历史去程判断返航，也保留回读发出后收到的推送。
+      for (const [id, entry] of fleets) {
+        if (updates.has(id) || entry.order > eventOrder) continue;
+        const revision = entry.conflicted || !entry.leg ? entry.revision : ++version;
+        fleets.set(id, { ...entry, order:eventOrder, push:false, conflicted:true, revision });
+      }
     }
     if (push && changed) for (const listener of listeners) listener({ playerId, guildId });
   }
@@ -176,7 +184,7 @@ export function readCityWarFollow(client, worldFleets, worldCities, snapshot, al
     if (integer(owner, 0) && owner !== snapshot.guildIdx && attacks.get(leg.cityId) === owner
       && (row.state === 2 || row.state === 5 && attackQueue || row.state === 3 && sideFighting('leftFighter'))) direction = 'attack';
     else if (owner === snapshot.guildIdx && defences.has(leg.cityId)
-      && (row.state === 5 && defences.get(leg.cityId).queued > 0 || row.state === 3 && sideFighting('rightFighter'))) direction = 'defence';
+      && (row.state === 2 || row.state === 5 && defences.get(leg.cityId).queued > 0 || row.state === 3 && sideFighting('rightFighter'))) direction = 'defence';
     if (!direction) continue;
     const validUntil = Math.min(snapshot.endTime, seenAt + freshnessSeconds, row.state === 2 ? leg.arrivesAt : Infinity);
     if (validUntil <= now) continue;

@@ -12,6 +12,26 @@ function fixture(){
  return {client,sent,closed,reply};
 }
 let passed=0;async function test(name,fn){await fn();passed++;console.log('PASS '+name);}
+await test('联盟科技使用独占协议时隙，写入白名单与后续帧顺序正确',async()=>{
+ const f=fixture();
+ try {
+  const previous=f.client.request('OldRequest',{},'OldResponse',1000);
+  const short=f.client.interleaveGuildTech(async()=>{
+   await assert.rejects(f.client.request('OtherWriteRequest',{}),error=>error.notSent&&/不允许/.test(error.message));
+   return f.client.request('UpgradeGuildTechRequest',{techId:8},'UpgradeGuildTechResponse',1000);
+  });
+  await turn();
+  assert.deepEqual(f.sent.map(row=>row.name),['OldRequest']);
+  f.reply('OldResponse');await previous;await delay(10);
+  assert.deepEqual(f.sent.map(row=>row.name),['OldRequest','UpgradeGuildTechRequest']);
+  const next=f.client.request('NextRequest',{},'NextResponse',1000);
+  assert.equal(f.sent.length,2);
+  f.reply('UpgradeGuildTechResponse',{tech:{techId:8,level:2}});
+  assert.equal((await short).tech.level,2);
+  await turn();f.reply('NextResponse');await next;
+  assert.deepEqual(f.sent.map(row=>row.name),['OldRequest','UpgradeGuildTechRequest','NextRequest']);
+ } finally { f.client.stop(); }
+});
 await test('获取时隙超时拒绝，不发送读请求也不扰动旧请求',async()=>{const f=fixture();try{const original=f.client.request('OldRequest',{},'OldResponse',1000);const rejected=assert.rejects(f.client.interleaveRead(()=>f.client.request('ReadRequest',{}),{acquireTimeout:1}),/安全读取时隙/);await rejected;assert.deepEqual(f.sent.map(r=>r.name),['OldRequest']);assert.equal(f.client.pending.length,1);f.reply('OldResponse',{ok:true});assert.deepEqual(await original,{ok:true});assert.equal(f.client.readGate,null);}finally{f.client.stop();}});
 await test('读执行超过获取限时仍持门，写直到读结算才发送',async()=>{const f=fixture();try{const entered=deferred();const read=f.client.interleaveRead(()=>{entered.resolve();return f.client.request('ReadRequest',{},'ReadResponse',1000);},{acquireTimeout:1});await entered.promise;await turn();const write=f.client.request('WriteRequest',{},'WriteResponse',1000);await delay(12);assert.deepEqual(f.sent.map(r=>r.name),['ReadRequest']);assert.equal(f.client.pending.length,1);f.reply('ReadResponse',{value:1});assert.deepEqual(await read,{value:1});await turn();assert.deepEqual(f.sent.map(r=>r.name),['ReadRequest','WriteRequest']);f.reply('WriteResponse');await write;}finally{f.client.stop();}});
 await test('读request超时关闭旧连接，排队写不发送',async()=>{const f=fixture();try{const entered=deferred();const read=f.client.interleaveRead(()=>{entered.resolve();return f.client.request('ReadRequest',{},['OkResponse','GotRewardResponse'],10);});const readRejected=assert.rejects(read,/OkResponse or GotRewardResponse/);await entered.promise;await turn();const writeRejected=assert.rejects(f.client.request('WriteRequest',{},'WriteResponse',1000),/not connected/);await Promise.all([readRejected,writeRejected]);assert.equal(f.closed.length,1);assert.equal(f.client.connected,false);assert.equal(f.client.pending.length,0);assert.deepEqual(f.sent.map(r=>r.name),['ReadRequest']);}finally{f.client.stop();}});

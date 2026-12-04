@@ -257,6 +257,9 @@ export class GameClient extends EventEmitter {
     if (context?.client === this && (!context.active || context.epoch !== this.connectionEpoch)) {
       throw Object.assign(new Error('读取任务已结束'), { notSent: true, request: name });
     }
+    if (context?.client === this && context.allowedRequests && !context.allowedRequests.has(name)) {
+      throw Object.assign(new Error('联盟科技时隙不允许发送此请求'), { notSent:true, request:name });
+    }
     if (!this.connected) throw Object.assign(new Error('not connected'), { notSent: true, request: name });
     const previousSeq = this.sendSeqNo;
     const seq = this.bumpSeqNo();
@@ -289,9 +292,22 @@ export class GameClient extends EventEmitter {
 
   // 只在协议请求间隙执行真正只读的任务；超时获取不到时隙就拒绝，绝不强行插入。
   // 运行中的读任务必须结算后才释放门，不能用20秒定时器提前放行写请求。
-  interleaveRead(work, { acquireTimeout = READ_GATE_LIMIT_MS, whileCurrent = () => true } = {}) {
+  interleaveRead(work, options) {
+    return this.protocolWindow(work, options);
+  }
+
+  interleaveGuildTech(work, options) {
+    return this.protocolWindow(work, { ...options, allowedRequests:new Set([
+      'GuildInfoRequest', 'GuildTechInfoRequest', 'SeasonTaskStageRequest', 'AllItemRequest', 'UpgradeGuildTechRequest',
+    ]) });
+  }
+
+  protocolWindow(work, { acquireTimeout = READ_GATE_LIMIT_MS, whileCurrent = () => true, allowedRequests = null } = {}) {
     const parent = readScope.getStore();
-    if (parent?.client === this && parent.active) return Promise.resolve().then(() => whileCurrent() ? work() : undefined);
+    if (parent?.client === this && parent.active) {
+      if (allowedRequests) return Promise.reject(new Error('联盟科技时隙不能在其他协议时隙中启动'));
+      return Promise.resolve().then(() => whileCurrent() ? work() : undefined);
+    }
     const epoch = this.connectionEpoch;
     const deadline = Date.now() + acquireTimeout;
     const run = async () => {
@@ -299,7 +315,7 @@ export class GameClient extends EventEmitter {
       if (epoch !== this.connectionEpoch) throw new Error('旧连接读取已取消');
       let open;
       this.readGate = new Promise(resolve => { open = resolve; });
-      const context = { client: this, active: true, epoch };
+      const context = { client: this, active: true, epoch, allowedRequests };
       let started = false;
       try {
         while (epoch === this.connectionEpoch && this.connected && (this.pending.length || this.watchers.length)) {

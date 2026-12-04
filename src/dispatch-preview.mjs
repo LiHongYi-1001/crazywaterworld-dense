@@ -18,19 +18,21 @@ export function planRadarPreview(snapshot, settings, ledger, client, {cityReserv
   const claims=planRadarRewards(client,snapshot,records,radarEntitlement??{});
   if(claims.note)notes.push(claims.note);
   if(claims.batch.length)actions.push({kind:'radarBatchClaim',label:'一键领取 '+claims.batch.length+' 项情报奖励',costs:[]});
-  for(const event of claims.items)actions.push({kind:'radarClaim',label:'领取已完成情报 '+event.eventId,costs:[]});
+  for(const event of claims.items)actions.push({kind:'radarClaim',label:event.name
+   ? '领取「'+event.name+'」奖励' : '领取已完成情报 '+event.eventId,costs:[]});
  }
  const idle=fleets.filter(f=>!f.reason);
  for(const e of snapshot.events){
   if(e.state!==1||!p.enabled||!p.types.includes(e.fixed?'fixed':e.pirate?'pirate':e.refugee?'refugee':e.collectRes?'collect':'spy'))continue;
+  const name=e.name || '情报 '+e.eventId;
   const previous=records[radarDispatchKey(snapshot.world,e)];
   let reason=previous&&!radarDispatchRetryable(e,previous)?'前次请求已记录，等待核对':!idle.length?'没有空闲且符合条件的舰队':fuel-snapshot.cost<p.petrolReserve?'汽油库存低于保留量':p.dailyPetrolLimit>0&&used+snapshot.cost>p.dailyPetrolLimit?'每日情报预算不足':'';
   const {requirements:materials,reason:materialReason}=radarMaterialDecision(snapshot,e,stock,settings);
   reason||=materialReason;
-  if(reason){notes.push('情报 '+e.eventId+'：'+reason);continue;}
+  if(reason){notes.push(name+'：'+reason);continue;}
   const fleet=idle.shift();fuel-=snapshot.cost;used+=snapshot.cost;
   for(const item of materials)stock.set(item.id,(stock.get(item.id)??0)-item.num);
-  actions.push({kind:'radarSend',label:fleet.buildingId+' → 情报 '+e.eventId,costs:[{id:'汽油',num:snapshot.cost},...materials]});
+  actions.push({kind:'radarSend',label:fleet.buildingId+' → '+name,costs:[{id:'汽油',num:snapshot.cost},...materials]});
  }
  if(!actions.length&&!notes.length)notes.push('当前没有可执行的情报');
  return{actions,notes,fleets};

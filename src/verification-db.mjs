@@ -3,6 +3,7 @@ import { usageSQLiteTransaction } from './usage-ledger-sqlite.mjs';
 
 export const verificationKinds = Object.freeze({
   declareWar:['core','宣战'], giveUpField:['core','放弃资源田'], nativeFactoryTarget:['core','切换原生生产目标'],
+  buildingFinish:['core','建筑竣工'],
   manualAppointment:['core','英雄一键委任'], fleetFormation:['core','舰队阵型'], freeTrialSweep:['core','免费试炼扫荡'],
   mail:['rewards','邮件附件'], orderReward:['rewards','居民订单档位领奖'],
   mainline:['challenge','主线挑战'], heroRaid:['challenge','限时英雄副本'], trialChallenge:['challenge','试炼推关'],
@@ -48,6 +49,14 @@ export function usesVerificationGuard(db, {account,world,player,kind,guardKey,at
   return !!db.prepare(`SELECT 1 FROM verification_dedup
     WHERE account=? AND world=? AND player=? AND kind=? AND guard_key=? AND until_at>?`)
     .get(account,world,player,kind,guardKey,at);
+}
+
+export function readVerificationGuardKeys(db, {account,world,player,kind,keys,at}) {
+  if (!keys.length || !hasVerificationTable(db)) return [];
+  return db.prepare(`SELECT guard_key FROM verification_dedup
+    WHERE account=? AND world=? AND player=? AND kind=? AND until_at>?
+      AND guard_key IN (${keys.map(() => '?').join(',')})`)
+    .all(account,world,player,kind,at,...keys).map(row => row.guard_key);
 }
 
 export function assertVerificationRollbackReady(db, now) {

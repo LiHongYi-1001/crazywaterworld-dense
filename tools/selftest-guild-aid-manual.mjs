@@ -247,6 +247,57 @@ await check('设定历史持久化、按账号隔离、保留姓名、最近20�
   for(const broken of ['invalid',JSON.stringify({version:1,accounts:{甲:'invalid'}})]){fs.writeFileSync(file,broken);assert.throws(()=>saveGuildMutualHistory('甲',input),/读取失败/);assert.equal(fs.readFileSync(file,'utf8'),broken);}
   fs.writeFileSync(file,bytes);
 });
+await check('求助首屏、个人求助、盟友筛选和今日计数分别通过账号只读时隙', async () => {
+  const f = guildMutualFixture(), account = 'guild-read';
+  fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:account,accounts:[
+    {id:account,label:'求助读取验证',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}},
+  ]}));
+  await bindConsoleFixtureGuests();
+  const {createConsole} = await import('../src/server.mjs');
+  const app = createConsole({port:0}), root = await app.listen();
+  let releaseRound, gates = 0, inReadGate = false;
+  const round = new Promise(resolve=>{releaseRound=resolve;});
+  const get = (route) => fetch(root+route, {signal:AbortSignal.timeout(3000)});
+  let session;
+  try {
+    await (await get('/api/settings')).json();
+    session = app.sessions.get(account);
+    Object.assign(session,{client:f.client,player:f.player,paused:false,queueTail:round});
+    f.client.interleaveRead = async work => {
+      gates++; inReadGate = true;
+      try { return await work(); } finally { inReadGate = false; }
+    };
+    f.state.onRead = () => assert(inReadGate,'托管队列忙时只能在只读时隙发包');
+    f.state.own.push({reqId:'9007199254770010',reqItemId:'橡胶圈',endTime:2_000_000_000,
+      helper:{playerId:f.friend,nickname:'已协助盟友'}});
+    f.state.askUsed = 6;
+    const scope = '&guild='+f.player.guildId;
+    const section = async (route, expected) => {
+      const response = await get(route), body = await response.json();
+      assert.equal(response.status,200,JSON.stringify(body));
+      assert.deepEqual(f.state.reads.splice(0),expected);
+      assert.equal(session.queueTail,round,'读取结束时托管队列仍保留原任务');
+      return body;
+    };
+    const front = await section('/api/guild?section=aid',['GuildInfoRequest','GuildAidListRequest']);
+    assert.equal(front.requests.length,20);
+    assert.equal(front.myAidCount,null);
+    assert.equal(front.aidMembers,undefined);
+    assert.equal(front.mutualAid.daily.askUsed,null);
+    assert.equal((await section('/api/guild?section=personal'+scope,['MyGuildAidRequest'])).myAidCount,1);
+    assert.equal((await section('/api/guild/mutual?counter=refresh',['CounterInfoRequest'])).daily.askUsed,6);
+    const roster = await section('/api/guild?section=roster'+scope,['GuildInfoRequest','GuildMemberRequest']);
+    assert.deepEqual(roster.members.map(row=>row.id),[f.friend,f.other]);
+    assert.equal((await get('/api/guild?section=roster&guild=42')).status,400);
+    assert.equal(gates,4);
+    assert.deepEqual(f.state.reads,[]);
+    assert.deepEqual(f.state.writes,[]);
+  } finally {
+    releaseRound();
+    if (session?.queueTail === round) session.queueTail = null;
+    app.server.closeAllConnections(); await app.close();
+  }
+});
 await check('HTTP保存不连接游戏；手动接口须确认，正常操作后GET立即看到最新列表', async () => {
   const f=guildMutualFixture();fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:'http',accounts:[{id:'http',label:'手动互助验证',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}},{id:'other',label:'另一账号',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:true}}]}));
   await bindConsoleFixtureGuests();

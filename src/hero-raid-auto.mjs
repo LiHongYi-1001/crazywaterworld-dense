@@ -2,7 +2,7 @@ import {read,table,clock,dayOf,natural,positive,digest,waiting,hasReward,itemBal
 import {exactAutomationId,resourceReserve} from './automation-policy.mjs';
 import {activityTaskEnabled} from './activity-automation.mjs';
 import {advanceRoundBlocker,dailyAdvanceRound} from './advance-rounds.mjs';
-import {reconcileHeroRaidChallenge} from './hero-raid.mjs';
+import {heroRaidStages,reconcileHeroRaidChallenge,rememberHeroRaidWin,restoreHeroRaidProgress} from './hero-raid.mjs';
 import {DEMAND_SOURCES} from './automation-settings.mjs';
 import {readInventoryReservations} from './inventory-reservations.mjs';
 import {pendingRadarMaterials as pendingMaterials,radarStockVersion as materialVersion} from './radar-materials.mjs';
@@ -40,6 +40,10 @@ export async function readHeroRaidAuto(client,config,player,settings,records,led
  const p=settings.heroRaidAuto,time=clock(client),actions=[],notes=[],states=[];
  const prefix='hero-raid-auto:'+exactAutomationId(player.worldId)+':'+exactAutomationId(player.playerId)+':';
  records??=ledger?.keyRecords({prefixes:[prefix],...(p.challenge?{}:{unconfirmedOnly:true})})??{};
+ if(p.challenge&&p.targetStage>0){
+  for(const id of p.raidIds.map(Number))
+   restoreHeroRaidProgress(client,player,current(client,id),heroRaidStages(config,id),{records});
+ }
  const outstanding=Object.entries(records).filter(([key,r])=>!r.confirmed&&!r.details?.orderHoldReleased&&key.startsWith(prefix)&&r.details?.expected);
  const heroes=p.challenge&&p.targetStage>0?await read(client,'AllHero'):null;
  if(heroes&&!Array.isArray(heroes.heroes))throw Error('限时英雄参战状态未同步');
@@ -98,7 +102,7 @@ export async function readHeroRaidAuto(client,config,player,settings,records,led
    let blocked=false,journal;
    try{journal=await reconcileHeroRaidChallenge(client,id,state,'挂机',{persist,notes});}
    catch(error){if(error.code!=='VERIFICATION_PENDING')throw error;blocked=true;notes.push(definition.name+' '+error.message);}
-   const stages=table(config,'HeroRaidStageCfg').filter(r=>r.raidId===id).sort((a,b)=>a.stageId-b.stageId),passed=state.passedStage;
+   const stages=heroRaidStages(config,id),passed=state.passedStage;
    if(!natural(passed)||passed&&!stages.some(r=>r.stageId===passed))throw Error('限时英雄副本进度与配置不符');
    const next=stages.find(r=>r.stageId>passed),index=next?stages.indexOf(next)+1:0;
    if(!blocked&&next&&index<=p.targetStage){const failures=Object.values(records).filter(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.fingerprint===fingerprint&&!r.details.won).length;
@@ -175,13 +179,21 @@ export async function serviceHeroRaidAuto(client,config,{player,getSettings,ledg
   const body={raidId:action.raidId,...(action.kind==='battle'?{stageId:action.stageId}:action.kind==='draw'?{times:1}:{})},reply=await client.request(action.request,body,action.response,15000,{beforeSend});
   daily?.markStarted();
   let won;
-  if(action.kind==='battle'){if(reply.raidId!==action.raidId||reply.stageId!==action.stageId)throw Error('英雄副本战斗回包不匹配');won=!!reply.reward||current(client,action.raidId)?.passedStage>=action.stageId;const result=ledger.reserve({},{},{},{uniqueKey:key+':result',details:{scope:action.scope,kind:'heroRaidResult',stageId:action.stageId,fingerprint:action.fingerprint,won}});ledger.confirm(result);}
+  if(action.kind==='battle'){
+   if(reply.raidId!==action.raidId||reply.stageId!==action.stageId)throw Error('英雄副本战斗回包不匹配');
+   const live=current(client,action.raidId);
+   won=reply.reward!=null||(live?.startTime===action.start&&live.passedStage>=action.stageId);
+   const result=ledger.reserve({},{},{},{uniqueKey:key+':result',details:{scope:action.scope,kind:'heroRaidResult',stageId:action.stageId,fingerprint:action.fingerprint,won}});
+   ledger.confirm(result);
+  }
   else{
    if(!hasReward(reply)&&!reply.heroIds?.length)throw Error('英雄活动奖励回包未确认');const after=current(client,action.raidId);if(!after||after.startTime!==action.start)throw Error('英雄活动周期已变化');
    if(['draw','drawClaim'].includes(action.kind)){if(!reply.gotInfo||!natural(reply.gotInfo.times)||!natural(reply.gotInfo.gotIndex))throw Error('英雄活动招募进度未确认');if(action.kind==='draw'&&reply.gotInfo.times<action.target||action.kind==='drawClaim'&&reply.gotInfo.gotIndex<action.target)throw Error('英雄活动招募回包进度不足');if(!after.drawTimesInfo||after.drawTimesInfo.times<=reply.gotInfo.times&&after.drawTimesInfo.gotIndex<=reply.gotInfo.gotIndex)after.drawTimesInfo={...reply.gotInfo};}
    else{if(!reply.order||!natural(reply.order.gotOrderId)||!natural(reply.order.gotTimes))throw Error('英雄活动订单进度未确认');if(action.kind==='order'&&reply.order.gotOrderId<action.target||action.kind==='orderClaim'&&reply.order.gotTimes<action.target)throw Error('英雄活动订单回包进度不足');if(!after.order||after.order.gotOrderId<=reply.order.gotOrderId&&after.order.gotTimes<=reply.order.gotTimes)after.order={...reply.order};}
    if(!progressed(action,after)||action.kind==='draw'&&await itemBalance(client,'英雄副本抽卡券')>action.stockAfter)throw Error('英雄活动实际进度或耗券未确认');
   }
-  ledger.confirm(ticket);report({label:action.label,ok:true,status:'confirmed',...(action.kind==='battle'?{reason:won?'已确认通关，等待推送同步下一关':'本关未通关，累计失败次数'}:{})});
+  ledger.confirm(ticket);
+  if(won)rememberHeroRaidWin(client,state,action.stageId);
+  report({label:action.label,ok:true,status:'confirmed',...(action.kind==='battle'?{reason:won?'已确认通关':'本关未通关，累计失败次数'}:{})});
  }catch(error){const rejected=error.notSent||error.prompt&&error.request===action.request;if(rejected)ledger.cancel(ticket);else daily?.markStarted();report({label:action.label,ok:false,status:rejected?'rejected':'unknown',error:error.message});}
 }

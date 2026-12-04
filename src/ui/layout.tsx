@@ -68,7 +68,12 @@ export function journal() {
         <Button id="log-clear" size="sm" variant="outline" disabled>清空日志</Button>
       </div>
       <div id="log" role="log" aria-live="polite" aria-label="操作记录" />
-      <p id="log-empty">还没有运行记录</p>
+      <p id="log-empty" role="status">还没有运行记录</p>
+      <div id="log-pages" className="bar" role="group" aria-label="日志分页" hidden>
+        <Button id="log-latest" size="sm" variant="outline" hidden>返回最新</Button>
+        <Button id="log-older" size="sm" variant="outline" hidden>加载更早</Button>
+        <Button id="log-retry" size="sm" variant="outline" hidden>重试</Button>
+      </div>
     </CardContent>
   </Card></aside></dialog>)
 }

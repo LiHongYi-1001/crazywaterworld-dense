@@ -15,6 +15,7 @@ import { expeditionBuffName, expeditionRaidName, guildAidMaterialOptions } from 
 import { DEFAULT_UNAVAILABLE_CHECK_MINUTES } from './reward-schedule.mjs';
 import { MILITARY_TOPICS, militaryOptionKey, militaryTopicFields } from './military-settings.mjs';
 import { scheduledShops } from './shop-types.mjs';
+import { merchantSprintUpgradeCost } from './merchant-presets.mjs';
 import { recruitRewardTiers, ticketRecruitSizes } from './ticket-recruitment.mjs';
 import { accountKey, createUsageLedger as createLedger, fileStamp } from './usage-ledger.mjs';
 export { accountKey, beijingDay, factorySpeedBatchEnded, guildAidGiftLimitKey,
@@ -144,7 +145,8 @@ export const DEFAULT_SETTINGS = {
     settleHeroes:false, decorate:false, buyDecorations:false,
     unlockFloors:false, clean:false, tech:false, upgrade:false, checkEverySeconds:300,
     maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180 },
-  merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false },
+  merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false,
+    speedPeriodLimit:-1, speedUpMaxPerLeg:4, monitorSeconds:60, estimateDiscountPercent:10, minPurchaseReturnPercent:0, knownPortChains:false },
   guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', memberGiftLimits:{}, askPublishMode:'single', ...guildMutualOptions, ...guildMutualLaunch },
   guildMutualOnce: guildMutualOnceOptions,
   antiqueTickets: { enabled: false, keepTickets: 0, dailyLimit: 0, batchSize:1, targetTimes:0, allowSingleTail:false },
@@ -182,6 +184,8 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   'expedition.presetIds', 'appoint.restoreOnGoal',
   ...['pirateHunt','mainlineAuto','trialAuto','heroRaidAuto','ultra','expedition'].map(group => group + '.oncePerDay'),
   'merchant.guardLastPointer', 'merchant.speedUpIntelPorts', 'merchant.eveningVoyage', 'merchant.closeAndOvernight',
+  'merchant.speedPeriodLimit', 'merchant.speedUpMaxPerLeg', 'merchant.monitorSeconds', 'merchant.estimateDiscountPercent',
+  'merchant.minPurchaseReturnPercent', 'merchant.knownPortChains',
   ...Object.keys(DEFAULT_SETTINGS.discountShop).map(key=>'discountShop.'+key),
   ...Object.keys(DEFAULT_SETTINGS.shopSweep).map(id => 'shopSweep.' + id),
   ...Object.keys(DEFAULT_SETTINGS.military).map(key => 'military.' + key),
@@ -251,12 +255,14 @@ const constraints = {
   'leagueBattle.keepPoints':int(), 'leagueBattle.dailyLimit':int(1000), 'leagueBattle.minPowerPercent':int(10000,1), 'leagueBattle.refreshDailyLimit':int(10),
   'petRoom.levels':{kind:'crops'}, 'petRoom.grades':{kind:'crops'}, 'petRoom.keepExp':int(), 'petRoom.keepMaterials':int(), 'petRoom.dailyLimit':int(1000),
   'merchant.packing':{kind:'choice',values:['single','reference','optimized','wholeCargo']},'merchant.nightStartMinute':int(1439),
-  'merchant.mode':{kind:'choice',values:['stable','window','before','race','full','finalCargo']}, 'merchant.firstTrip':{kind:'choice',values:['immediate','delay','report']},
+  'merchant.mode':{kind:'choice',values:['stable','window','before','race','full','finalCargo','free','eventFree','targetFirst']}, 'merchant.firstTrip':{kind:'choice',values:['immediate','delay','report']},
   'discountShop.rules':{kind:'shopRules'}, 'discountShop.dailyDiamondLimit':int(),
   ...Object.fromEntries(Object.keys(DEFAULT_SETTINGS.shopSweep).map(id => ['shopSweep.' + id, { kind:'shopSweep', shop:id }])),
   'merchant.firstWaitMinutes':int(1440), 'merchant.profitTarget':int(1000000000), 'merchant.targetPeriod':{kind:'choice',values:['event','day']}, 'merchant.closeout':{kind:'choice',values:['sell','hold']},
   'merchant.minDiscountPercent':int(99), 'merchant.speedDailyLimit':int(1000), 'merchant.keepSpeed':int(), 'merchant.arrivalWindowMinutes':int(120,1), 'merchant.buySpeedDailyLimit':int(50), 'merchant.targetLevel':int(5,1), 'merchant.dailyDiamondBudget':int(),
   'merchant.speedUpIntelPorts':int(100),
+  'merchant.speedPeriodLimit':int(10000,-1), 'merchant.speedUpMaxPerLeg':int(100,1), 'merchant.monitorSeconds':int(300,10),
+  'merchant.estimateDiscountPercent':int(99), 'merchant.minPurchaseReturnPercent':int(100),
   'guildMutual.target':int(20), 'guildMutual.askTarget':int(20), 'guildMutual.keepStock':int(),
   'guildMutual.askPublishMode':{kind:'choice',values:['single','full']},
   'guildMutual.mode':{kind:'choice',values:['all','selected']}, 'guildMutual.askMode':{kind:'choice',values:['season','manual']},
@@ -807,6 +813,7 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
   const recruitTiers = kind => recruitRewardTiers(config,kind,guildAidSeason).map(row => option(row.times,'第 '+row.id+' 档 · '+row.times+' 次'));
   return {
     heroRecruitTiers:recruitTiers('hero'), antiqueRecruitTiers:recruitTiers('antique'),
+    merchantSprintUpgradeCost:merchantSprintUpgradeCost(config),
     buildings, factories: buildings.filter(r => factoryTypes.has(r.value)), refillFactories,
     collectionBuildings: buildings.filter(r => collectionTypes.has(r.value)),
     materials, treasureRewards: treasureRewardOptions(config, materials),

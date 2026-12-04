@@ -24,10 +24,11 @@
 .expedition-work-layout { display:grid; gap:12px; margin-block-start:10px; min-width:0 }
 .expedition-work-section { min-width:0; display:grid; align-content:start; gap:7px }
 .expedition-work-section :is(h3,p) { margin:0 }
-.expedition-work-inputs { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px }
+.expedition-work-inputs { display:grid; grid-template-columns:minmax(0,1fr) 74px; gap:6px }
 .expedition-work-inputs label, .expedition-work-preset { display:grid; gap:4px; min-width:0 }
-.expedition-work-inputs input { width:7ch }
+.expedition-work-inputs input { width:100%; min-width:0 }
 .expedition-work-section select { width:100%; min-width:0 }
+.expedition-work-actions { gap:5px }
 .expedition-work-members { display:flex; flex-wrap:wrap; gap:6px; min-width:0 }
 .expedition-work-members > span { display:grid; justify-items:center; min-width:54px }
 .expedition-work-detail { padding-block:4px; border-top:1px solid var(--line) }
@@ -459,6 +460,15 @@ body:has(#lineup-dialog[open]) { overflow:hidden }
 .resource-field-candidates { max-height: min(53vh, 420px); overflow:auto; }
 .resource-field-upgrade-actions { margin-top:6px; }
 .gift-library-heading > [data-slot=card-title] { margin-inline-end:4px; }
+.gift-source-row { margin-top:5px; }
+.gift-channel-editor { display:grid; gap:6px; }
+.gift-channel-field { display:grid; grid-template-columns:minmax(88px,auto) minmax(0,1fr); align-items:center; gap:6px; }
+.gift-channel-field[hidden] { display:none; }
+.gift-channel-field > :is(input,select,textarea) { width:100%; min-width:0; }
+.gift-channel-editor > button { justify-self:start; }
+.gift-channel-editor > p { margin:0; }
+.gift-channel-preview { overflow-wrap:anywhere; }
+.gift-channel-preview:empty { display:none; }
 #resource-field-upgrade-plan details > summary { padding:3px 0; cursor:pointer; }
 .factory-detail-content { display:grid; gap:7px; }
 .factory-detail-content > section { min-width:0; }
@@ -488,6 +498,7 @@ body:has(#lineup-dialog[open]) { overflow:hidden }
 .manual-factory-card[aria-pressed=true] { border-color:var(--teal); background:#e3f1ee; color:var(--ink); }
 .manual-factory-card .ico { flex:none; }
 .manual-factory-card-name { min-width:0; overflow-wrap:anywhere; line-height:1.25; flex:1 1 auto; }
+.manual-factory-card-stock { flex:none; white-space:nowrap; font-size:11px; font-variant-numeric:tabular-nums }
 .manual-forge-picker { display:grid; gap:8px }
 .manual-forge-picker h4,.manual-forge-picker p { margin:0 }
 .manual-forge-picker h4 { font-size:12px; font-weight:650; margin-bottom:4px }
@@ -640,6 +651,8 @@ header .warn { color:#8c401f } header .dim { color:#426963 }
 .row.error { color:#963d36 } .row.warn { color:#785018 } .row.state { color:var(--teal) }
 #journal.issues .row:not(.error):not(.warn) { display:none }
 #log-empty { padding:16px 0 4px; font-size:12px; color:var(--muted) }
+#log-pages:not([hidden]) { gap:6px; margin-top:6px }
+#log-pages[hidden],#log-pages button[hidden] { display:none!important }
 dialog { width:min(520px,93vw); border:0; padding:0; border-radius:9px; color:var(--ink); background:transparent; max-height:90vh; overflow:auto }
 dialog::backdrop { background:#102d398c }
 .douyin-verification-dialog { width:min(900px,95vw); background:var(--card,#fff); padding:12px; box-sizing:border-box; }
