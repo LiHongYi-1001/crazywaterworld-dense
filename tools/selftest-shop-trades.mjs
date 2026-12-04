@@ -295,10 +295,10 @@ try {
     await assert.rejects(f.act({shop:'ad',operation:'buy',id:fresh.id,quantity:1,quote:fresh.quote}),/广告奖励总开关/);
     assert.deepEqual(f.state.writes,[]);
   });
-  await test('七个商店在挂机集中管理，修改开关保留日期、额度和商品规则',()=>{
+  await test('八个商店在挂机集中管理，修改开关保留日期、额度和商品规则',()=>{
     const settings=defaultSettings();
     settings.shopSweep.arena={enabled:false,times:[720],budgets:{竞技币:20},rules:[{id:7,itemId:'GOLD',quantity:2}]};
-    const expected=['discount-shop','ad-shop','arena-shop','guild-shop','shuimu-shop','league-shop','vip-shop'];
+    const expected=['discount-shop','ad-shop','arena-shop','guild-shop','shuimu-shop','league-shop','vip-shop','season-shop'];
     const view=automationControlView(settings).filter(row=>row.idleGroup==='日常'&&expected.includes(row.configTarget));
     assert.deepEqual(view.map(row=>row.configTarget),expected);
     const changed=validateSettings(setAutomationControl(settings,'shopSweep.arena.enabled',true));
@@ -343,6 +343,41 @@ try {
     assert.equal((await f.view('arena')).products[0].maxQuantity,1);
     assert.equal((await f.view('ad')).products[0].maxQuantity,1);
     assert.equal((await f.view('discount')).products[0].maxQuantity,1);
+  });
+  await test('赛季货架使用 10 号类型，手动购买和定时扫货都核对赛季币与限购',async()=>{
+    const f=fixture(), sweep=sweepHarness(f), buys=[];
+    let seasonCoins=45, used=0;
+    const request=f.client.request;
+    f.client.request=async(name,body,...args)=>{
+      if (name==='ShopInfoRequest') {
+        assert.equal(body.type,10);
+        return {product:[{id:7,price:{id:'赛季币',num:10},asset:{id:'GOLD',num:20},buyTimes:used,limitBuyTimes:3}],
+          nextRefreshTime:serverTime+3600};
+      }
+      if (name==='AllItemRequest') return {items:[{itemId:'赛季币',num:seasonCoins}]};
+      return request(name,body,...args);
+    };
+    f.client.sendWatch=async(name,body,options)=>{
+      assert.equal(name,'BuyShopProductRequest');
+      assert.equal(body.type,10);
+      assert(options.beforeSend());
+      buys.push(body.num);
+      used+=body.num;
+      seasonCoins-=10*body.num;
+      f.state.gold+=20*body.num;
+    };
+    const view=await f.view('season');
+    assert.equal(view.shop.name,'赛季');
+    assert.equal(view.currencies[0].count,45);
+    assert.equal(view.products[0].maxQuantity,3);
+    assert.equal((await f.act({shop:'season',operation:'buy',id:7,quantity:1,quote:view.products[0].quote})).status,'confirmed');
+    f.settings.shopSweep.season={enabled:true,times:[720],budgets:{赛季币:20},rules:[{id:7,itemId:'GOLD',quantity:3}]};
+    assert.equal(planShopSweep(await readShopCatalog(f.client,f.config,f.player,'season'),f.player,f.settings,f.ledger).actions[0].quantity,2);
+    await sweep.run();
+    await sweep.run();
+    assert.deepEqual(buys,[1,2]);
+    assert.equal(seasonCoins,15);
+    assert.equal((await f.view('season')).products[0].remaining,0);
   });
   await test('商店每天按一个时点，旧时点名单采用最早时间并按优先级扫货', async()=>{
     const f=fixture(), sweep=sweepHarness(f);

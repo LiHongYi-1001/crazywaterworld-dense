@@ -144,13 +144,17 @@ function progressionAction(label, path, payload, account, reason, extraPayload, 
     pendingProgression.add(key);
     button.disabled = true;
     setLabel('执行中…');
+    const techUpgrade=path==='/api/guild/tech/upgrade';
+    let confirmedLevel = false;
     try {
-      await call(path, { method: 'POST', body: JSON.stringify({ ...payload, ...extraPayload?.(), confirm: true }) });
+      const result = await call(path, { method: 'POST', body: JSON.stringify({ ...payload, ...extraPayload?.(), confirm: true }) });
+      if (techUpgrade && result.ok && result.level === payload.expectedLevel + 1 && account === current) {
+        confirmedLevel = paintGuildTechReceipt(account,payload.techId,result.level);
+      }
     } catch (error) { if (account === current) reportError(error); }
     finally {
       pendingProgression.delete(key);
       if (account === current) {
-        const techUpgrade=path==='/api/guild/tech/upgrade';
         const view=techUpgrade?'guild-tech':path.includes('/guild/')?'guild':path.includes('/equipment/')?'equipment':path.includes('/hero-raid/')?'hero-raid':'trial';
         if (path === '/api/guild/aid/claim') {
           button.textContent = '正在刷新领取状态…';
@@ -160,7 +164,7 @@ function progressionAction(label, path, payload, account, reason, extraPayload, 
           setLabel(label);
         }
         await refreshProgression(view);
-        if (techUpgrade) { button.disabled=Boolean(reason); setLabel(label); }
+        if (techUpgrade && !confirmedLevel) { button.disabled=Boolean(reason); setLabel(label); }
       }
     }
   };
@@ -537,9 +541,11 @@ function heroDetailAction(account, label, { path, payload, title, description, c
       pendingProgression.add(key);
       button.disabled = true;
       button.textContent = '执行中…';
+      let pending = false;
       try {
         const result = await call(path, { method: 'POST', body: JSON.stringify({ ...payload, ...choice?.payload, confirm: true }) });
-        if (account === current) {
+        pending = result.operation?.status === 'pending';
+        if (account === current && !result.operation) {
           const message = result?.label || result?.lines?.join('；');
           if (message) showFeedback('hero-details', message, result.status === 'unknown' || result.ok === false ? 'warning' : 'success');
         }
@@ -549,7 +555,7 @@ function heroDetailAction(account, label, { path, payload, title, description, c
         if (account === current) {
           button.disabled = Boolean(blocked);
           button.textContent = label;
-          await refreshProgression('equipment');
+          if (!pending) await refreshProgression('equipment');
         }
       }
     });
@@ -1314,6 +1320,22 @@ function createGuildAidPanel(box, data, account) {
 }
 
 const guildTechSelections = new Map();
+function paintGuildTechReceipt(account, techId, level) {
+  const box = $('guild-tech-view');
+  if (account !== current || box.dataset.owner !== account) return false;
+  const row = [...box.querySelectorAll('tr[data-tech-state]')].find(node => JSON.parse(node.dataset.techState).id === techId);
+  if (!row) return false;
+  const old = JSON.parse(row.dataset.techState);
+  if (old.level >= level) return true;
+  viewVersions.set('guild-tech',(viewVersions.get('guild-tech') ?? 0)+1);
+  delete box.progressSnapshot;
+  row.dataset.techState = JSON.stringify({...old,level});
+  row.cells[1].textContent = level+'/'+(old.maxLevel ?? '?');
+  row.cells[2].textContent = '刷新费用中';
+  const button = row.querySelector('button');
+  if (button) { button.disabled = true; button.textContent = '已升级'; }
+  return true;
+}
 function renderGuildTech(box,data,account){
  if(data.state!=='member'){box.textContent=data.reason||'科技信息未同步';return;}
  box.append(el('p','',data.balances.map(b=>b.name+' '+(b.value==null?'未同步':fmt(b.value))+(b.held?'（预占 '+(Number.isFinite(b.held)?fmt(b.held):'未同步')+'）':'')).join(' · ')),el('p','dim','已研究 '+data.learned+'/'+data.total+' 项 · 累计 '+data.totalLevels+' 级 · '+(data.stage?'赛季阶段 '+data.stage:'赛季阶段已全部开放')));

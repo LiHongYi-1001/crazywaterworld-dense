@@ -2312,8 +2312,11 @@ export async function runWorld(client, protocol, plan, {
   }
   await reconcileBaseMaterialSpends(client, player, settlement, { enabled: materialEnabled });
   await reconcileTrackedSpends(client, player, settlement, { enabled: materialEnabled, probes: new Set(['OnWater']) });
-  const pendingProduction = id => pendingBaseMaterialSpends(settlement, player).some(([, row]) =>
-    ['StartFactoryProduceRequest', 'CancelFactoryProduceRequest'].includes(row.details.evidence?.request) && row.details.evidence.body?.buildingId === id);
+  const pendingProduction = id => pendingBaseMaterialSpends(settlement, player).some(([, row]) => {
+    const {evidence,manualOperation} = row.details;
+    return evidence?.body?.buildingId === id && (['StartFactoryProduceRequest','CancelFactoryProduceRequest'].includes(evidence.request) ||
+      (manualOperation && evidence.request === 'SpeedUpFactoryProduceRequest'));
+  });
   const collectionRule = () => makeCollectionRule(config,
     getBlockedCollectionTypes?.() ?? (getSettings?.() ?? settings)?.factory?.blockedCollectionTypes);
   const canRecover = () => plan.actions.some(step => enabled(step.kind) && worldActionAllowed(getSettings?.() ?? settings, step, config, militarySpeedUp)

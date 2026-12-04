@@ -267,7 +267,8 @@ export async function readActivityStatistics(client,config,player,ledger,{direct
     }
    }catch{ /* 账本读取失败时保留已同步的库存和船况。 */ }
    row.progress=['商会币 '+text(st.player.coins),'累计利润 '+text(st.player.profit),
-    '商会指针 '+text(pointers)+(pointers===null?'':' 枚')+pointerUsage,journey].join(' · ');
+    '商会指针 '+text(pointers)+(pointers===null?'':' 枚')+pointerUsage,
+    st.cargo.cargoLv>0&&valid(st.cargo.cargoLv)?'商船 '+text(st.cargo.cargoLv)+' 级':'商船等级待同步',journey].join(' · ');
    if(valid(st.player.profit)&&valid(st.gotAchieveRwdId))recordRewards(row,rows(config,'TradeAchieveRewardCfg').filter(t=>t.id===st.period),t=>t.target<=st.player.profit,t=>t.rewardId<=st.gotAchieveRwdId);
    else row.rewards='未同步';
    const pass=await ask('BattlePass',{type:3});row.welfare='战令 '+text(pass.score)+' 分';});

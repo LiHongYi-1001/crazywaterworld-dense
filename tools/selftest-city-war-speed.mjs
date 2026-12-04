@@ -185,6 +185,25 @@ try {
     assert.equal(f.ledger.confirmedCounters().diamonds, step.cost);
     assert.equal(f.ledger.pendingCounters().diamonds ?? 0, 0);
   });
+  await test('手动舰队加速先返回待核验，随后接续已核对的扣费', async () => {
+    const f = fixture('march',150,true,false);
+    f.mode = 'unknown';
+    const snapshot = {...await readFleetSpeedStatus(f.client),worldId:String(f.player.worldId),playerId:String(f.player.playerId)};
+    const {step} = planManualFleetSpeed(snapshot,f.config,f.settings,f.ledger,f.fleet.buildingId);
+    let verify;
+    const result = await runFleetSpeed(f.client,step,{config:f.config,settings:f.settings,snapshot,ledger:f.ledger,allowed:()=>true,
+      manualOperation:'a'.repeat(32),onPending(pending,read) { assert.equal(pending.status,'unknown'); verify=read; },
+    });
+    assert.equal(result.status,'unknown');
+    assert.equal(f.ledger.pendingCounters().diamonds,step.cost);
+    assert(verify);
+    f.ruby -= step.cost;
+    f.fleet.moveEndTs -= 30;
+    await checkFleetSettlement(f.client,f.player,f.ledger);
+    assert.equal((await verify()).status,'confirmed');
+    assert.equal(f.ledger.confirmedCounters().diamonds,step.cost);
+    assert.equal(f.client.writes.length,1);
+  });
   await test('旧配置继承往返开关和秒数，新配置保留各航段自己的值', () => {
     const old = defaultSettings();
     for (const key of ['repairSpeedUp','repairSpeedUpWaitSeconds','dispatchSpeedUp','dispatchTargetSeconds','fleetSpeedLimits','returnSpeedUp','returnTargetSeconds']) delete old.cityWar[key];

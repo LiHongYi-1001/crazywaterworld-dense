@@ -1,5 +1,5 @@
 import { clock, digest, moduleOpen, moduleUnlockLevel, natural, positive, read, table } from './activity-actions.mjs';
-import { exactAutomationId, automationWireId } from './automation-policy.mjs';
+import { exactAutomationId, automationWireId, finishManualSpend } from './automation-policy.mjs';
 import { displayMaterial } from './config.mjs';
 import { iconEntry } from './art.mjs';
 import { gearAffixFormatter } from './gear-warehouse.mjs';
@@ -366,7 +366,7 @@ function checkPendingAutomaticWeapon(player, step, snapshot, ledger) {
   if (pending.length) throw Error('已核对前次专武养成，请刷新后重新确认');
 }
 
-export async function upgradeHeroDetail(client, config, player, settings, { heroId, key, enabled, guard, ledger, protocol }) {
+export async function upgradeHeroDetail(client, config, player, settings, { heroId, key, enabled, guard, ledger, protocol, flow }) {
   if (typeof heroId !== 'string' || !heroId || typeof key !== 'string' || !/^[0-9a-f]{32}$/.test(key))
     throw Error('请刷新英雄详情后重新选择');
   const watch = watchBadgeGrowth(client), revision = watch.revision;
@@ -381,7 +381,7 @@ export async function upgradeHeroDetail(client, config, player, settings, { hero
     const exclusive = Object.hasOwn(exclusiveUpgradeFields, step.request);
     if (exclusive) checkPendingAutomaticWeapon(player,step,snapshot,ledger);
     const body = {heroId,...(['star','exclusiveStar'].includes(step.kind)?{universal:false}:step.kind==='skill'?{skillIdx:step.slot}:{})};
-    const budgetStep = {...step,body,from:step.before,to:step.next};
+    const budgetStep = {...step,body,from:step.before,to:step.next,manualOperation:flow?.id};
     let balanceChanged = false;
     const watchMaterials = ({name,body}) => {
       if (name === 'SCUpdateItem' && (!Array.isArray(body?.items)
@@ -396,16 +396,18 @@ export async function upgradeHeroDetail(client, config, player, settings, { hero
         await guard.cancel(budgetStep,ticket);
         throw Error('无法确认操作目标或材料记录，请刷新');
       }
+      let error;
       try {
         if (step.kind==='star') await client.request(step.request,body,'HeroStarUpResponse',15000,{beforeSend});
         else await client.sendWatch(step.request,body,{window:500,beforeSend});
-        outcome = await guard.after(budgetStep,ticket,{ok:true,sent:true});
-      } catch(error) {
-        outcome = await guard.after(budgetStep,ticket,{ok:false,error:error.message},error);
-      }
+      } catch (cause) { error = cause; }
+      outcome = await finishManualSpend(guard,budgetStep,ticket,error,flow,result => ({...result,
+        label:step.label + (result.ok ? '已确认' : '结果待核验'),
+      }));
     } finally {
       if (exclusive) client.off?.('message',watchMaterials);
     }
+    if (flow && outcome?.status === 'unknown') return outcome;
     if (!outcome?.ok || outcome.status !== 'confirmed') throw Error(outcome?.error ?? '养成结果待确认，请刷新查看');
   }
   return { ok:true, status:'confirmed', label:step.label };

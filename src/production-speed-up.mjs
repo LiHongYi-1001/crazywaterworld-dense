@@ -1,4 +1,4 @@
-import { createActionGuard, resourceReserve } from './automation-policy.mjs';
+import { createActionGuard, finishManualSpend, resourceReserve } from './automation-policy.mjs';
 import { factoryProductionSnapshot, readSpendState } from './spend-evidence.mjs';
 import { SPEED_UP_ITEM, SPEED_UP_ITEM_TYPE } from './world.mjs';
 
@@ -35,7 +35,7 @@ export async function readProductionSpeedUp(client, protocol, settings, input) {
   return { target, stock, reserve, cost: Math.min(Math.ceil(remaining / 60), Math.max(0, stock - reserve)) };
 }
 
-export async function speedUpProduction(client, protocol, player, ledger, getSettings, enabled, payload) {
+export async function speedUpProduction(client, protocol, player, ledger, getSettings, enabled, payload, flow) {
   if (!integer(payload.maxCost, 1)) throw Error('加速费用未确认，请重新打开加速窗口');
   if (!enabled()) throw Error('账号连接已变化，请刷新后再试');
   const settings = getSettings();
@@ -49,6 +49,7 @@ export async function speedUpProduction(client, protocol, player, ledger, getSet
   const speedUp = { type: SPEED_UP_ITEM_TYPE, useNum: cost };
   const step = {
     kind: 'manualProductionSpeedUp', request,
+    manualOperation:flow?.id,
     body: farm ? { buildingId, param: speedUp } : { buildingId, index, speedUp },
     verify: { productId, finishTime: finishAt, ...(farm ? { plantTime } : {}) },
     costs: [{ id: SPEED_UP_ITEM, num: cost }],
@@ -67,7 +68,12 @@ export async function speedUpProduction(client, protocol, player, ledger, getSet
   let error;
   try { await client.sendWatch(request, step.body, { window: 600, beforeSend }); }
   catch (cause) { error = cause; }
-  const result = await guard.after(step, ticket, { ok: false, status: 'unknown' }, error);
-  if (error?.notSent || (error?.prompt && error.request === request)) throw error;
-  return { ...result, label: buildingId + ' · ' + (result.ok ? '已确认加速，使用 ' + cost + ' 个加速器' : '加速结果待确认') };
+  const result = await finishManualSpend(guard,step,ticket,error,flow,outcome => {
+    if (flow && !farm && outcome.ok && enabled()) client.emit?.('factoryProductionChanged',{buildingId});
+    return {...outcome,label:buildingId + ' · ' + (outcome.ok ? '已确认加速，使用 ' + cost + ' 个加速器' : '加速结果待核验')};
+  });
+  if (!farm && enabled() && (result.ok || result.status === 'unknown')) {
+    client.emit?.('factoryProductionChanged', { buildingId });
+  }
+  return result;
 }

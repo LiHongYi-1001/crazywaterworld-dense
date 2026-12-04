@@ -173,6 +173,10 @@ function matching(record, state) {
   return record.details?.worldId === state.worldId && record.details?.playerId === state.playerId;
 }
 
+const aidOperations = ['guildAidAsk', 'guildAidGift', 'guildAidClaim'];
+const aidHistoryKinds = [...aidOperations, 'guildAidGiftLimit', 'guildAidRun'];
+const readAidHistory = ledger => ledger.keyRecords({ kinds:aidHistoryKinds, prefixes:aidHistoryKinds.map(kind=>kind+':') });
+
 export function recordGuildGiftRejection(ledger, ticket, error) {
   const prompt = [error.message, ...(Array.isArray(error.prompt?.args) ? error.prompt.args : [])].join(' ');
   const dailyLimit = !/对方|该盟友|该成员|接收|领取|求助次数|请求频率/.test(prompt) &&
@@ -206,7 +210,8 @@ function verifiedRecords(pending, state) {
   });
 }
 
-export function reconcileGuildAid(ledger, state, verified = verifiedRecords(pendingRecords(ledger.keyRecords(), state), state)) {
+export function reconcileGuildAid(ledger, state, verified = verifiedRecords(pendingRecords(
+  ledger.keyRecords({kinds:aidOperations,unconfirmedOnly:true}), state), state)) {
   for (const [key, record] of verified) {
     const d = record.details;
     const details = d.kind === 'guildAidClaim' ? {...d, ids:guildAidSettlement(d, state.ownRequests, state.now).claimedIds} : undefined;
@@ -259,11 +264,12 @@ const giftKey = (state, id) => 'guildAidGift:' + state.worldId + ':' + state.pla
 const claimKey = (state, ids) => 'guildAidClaim:' + state.worldId + ':' + state.playerId + ':' +
   createHash('sha256').update([...ids].sort().join(',')).digest('hex').slice(0, 32);
 const outstandingAsks = (state, itemId) => state.ownRequests.filter(row => row.itemId === itemId && (row.ready || row.endTime > state.now)).length;
-export const hasPending = (ledger, state, kind) => pendingRecords(ledger.keyRecords(), state).some(([, record]) => record.details.kind === kind);
+export const hasPending = (ledger, state, kind) => pendingRecords(ledger.keyRecords({kinds:[kind],unconfirmedOnly:true}), state)
+  .some(([, record]) => record.details.kind === kind);
 const previouslyClaimed = (records, state, ids) => Object.values(records).some(record =>
   record.confirmed && matching(record, state) && record.details.kind === 'guildAidClaim' &&
   record.details.ids.some(id => ids.includes(id)));
-const sendDay = (client, ledger, day) => beijingDay(nowOf(client) * 1000) === day && ledger.snapshot().day === day;
+const sendDay = (client, ledger, day) => beijingDay(nowOf(client) * 1000) === day && ledger.snapshot({includeFactoryTasks:false}).day === day;
 const notSent = message => Object.assign(new Error(message), {notSent:true, released:true});
 
 function claimBatchLimit(requests, now, itemId, remaining) {
@@ -284,7 +290,7 @@ async function claimMutualAid(context, state, allowed, askItemId = '', claimLimi
     const enabled = () => allowed() && sendDay(client, ledger, state.day);
     const result = await claimMyGuildAid(client, config, {player, enabled, beforeSend:(ids, _ready, allRequests, candidates) => {
       if (!enabled()) throw notSent('领取前状态已变化');
-      if (previouslyClaimed(ledger.keyRecords(), state, ids)) throw notSent('求助列表仍含已领取的记录，请刷新后再试');
+      if (previouslyClaimed(ledger.keyRecords({kinds:['guildAidClaim']}), state, ids)) throw notSent('求助列表仍含已领取的记录，请刷新后再试');
       if (claimLimit !== Infinity) {
         const reason = claimBatchLimit(allRequests, nowOf(client), askItemId, claimLimit);
         if (reason) throw notSent(reason);
@@ -329,7 +335,7 @@ export async function publishMutualAsk(context, options, state, allowed, {
 } = {}) {
   const {client, config, player, ledger} = context;
   if (!allowed() || !sendDay(client, ledger, state.day)) return {done:true, reason:'发起求助前状态已变化'};
-  const records = ledger.keyRecords();
+  const records = ledger.keyRecords({kinds:['guildAidAsk'],prefixes:['guildAidAsk:' + state.worldId + ':' + state.playerId + ':']});
   if (pendingRecords(records, state).some(([,record]) => record.details.kind === 'guildAidAsk')) {
     return {done:true, pending:true, reason:'上次发起求助结果待确认，不重复发布'};
   }
@@ -437,7 +443,7 @@ async function giftMutualMaterial(context, options, state, chosen, allowed) {
 
 export function planSingleGuildMutual(context, options, state, progress, {openBatch = true} = {}) {
   const {ledger, config, singleRun, replyToAidFirst} = context;
-  const usage = ledger.snapshot(), records = ledger.keyRecords(), pending = pendingRecords(records, state);
+  const usage = ledger.snapshot({includeFactoryTasks:false}), records = readAidHistory(ledger), pending = pendingRecords(records, state);
   const verified = verifiedRecords(pending, state);
   const unresolved = new Set(pending.filter(row => !verified.includes(row)).map(([, row]) => row.details.kind));
   const totals = singleRun ? singleRun.progress(records, verified) : progress;
@@ -564,7 +570,7 @@ async function legacyMutualStep(context, options, startIdentity, day, signal, ex
       return {...result, received};
     }
   }
-  const used = ledger.snapshot().counters.guildAidGifts ?? 0;
+  const used = ledger.snapshot({includeFactoryTasks:false}).counters.guildAidGifts ?? 0;
   if (!valid(used)) throw new Error('今日赠送记录异常，未发送材料');
   if (options.target === 0) return {done:true, received, reason:'本次发起/领取检查完成，赠送目标为0'};
   if (hasPending(ledger, state, 'guildAidGift')) return {done:true, pending:true, received, reason:'前次赠送结果待确认，保留次数，停止新增赠送'};
@@ -676,12 +682,13 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
   }
 
   const state = await readMutualAid(client, config, player, options);
-  const usage = ledger.snapshot(), records = ledger.keyRecords();
+  const usage = ledger.snapshot({includeFactoryTasks:false}), records = readAidHistory(ledger);
   const used = usage.counters.guildAidGifts ?? 0;
   const counts = {gifts:used, candidates:state.candidates.length, ready:state.ready.length};
   if (manualRunning()) return {notes:['单次互助运行中，常驻等待'], counts};
   if (state.day !== usage.day || !sendDay(client, ledger, state.day)) return {notes:['游戏与本地额度日期尚未对齐'], counts};
-  const pending = pendingRecords(records, state);
+  const pending = pendingRecords(ledger.keyRecords({unconfirmedOnly:true,
+    details:{worldId:state.worldId,playerId:state.playerId}}), state);
   const verified = verifiedRecords(pending, state);
   const unresolved = new Set(pending.filter(entry => !verified.includes(entry)).map(([, record]) => record.details.kind));
   const shares = giftShareLimit != null ? mixedGiftShares(options, state, records) : null;
@@ -831,7 +838,7 @@ export async function runGuildMutual(context, options, {signal,wait=sleep,onStep
   const progress = {sent:0, received:0, published:0, askThrough:null};
   const legacy = {seen:false, sent:0, received:0};
   const counts = () => {
-    const {sent, received, published} = singleRun ? singleRun.progress(ledger.keyRecords()) : progress;
+    const {sent, received, published} = singleRun ? singleRun.progress(readAidHistory(ledger)) : progress;
     return {sent, received, published, day};
   };
   try {

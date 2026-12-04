@@ -8,7 +8,7 @@ export const automationTasks = [
   ['comicDrama', '漫剧奖励', '领奖', true],
   ['heroShowRewards', '英雄技能展示领奖', '领奖', false],
   ['tournamentDailyGift', '擂台赛每日礼包', '挑战', true],
-  ['seasonChest', '赛季宝箱（消耗已有钥匙，每轮最多5箱）', '周期活动', false],
+  ['seasonChest', '赛季奖励', '周期活动', false],
   ['afkAd', '挂机广告收益（权益或授权等待）', '领奖', false],
   ['adSpeedUpProduce', '工厂广告加速（权益或授权等待）', '海面', false],
   ['adSpeedUpBuilding', '建筑广告加速（权益或授权等待）', '海面', false],

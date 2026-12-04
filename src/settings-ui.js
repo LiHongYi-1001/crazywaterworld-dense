@@ -299,8 +299,9 @@ async function refreshMerchantActivity() {
   try {
     const data = await call('/api/merchant');
     if (!currentView()) return;
+    const openPacking = box.querySelector('.merchant-packing-comparison')?.open;
     clear(box);
-    renderMerchantPreview(box, data.status, { interactive:true });
+    renderMerchantPreview(box, data.status, { interactive:true, openPacking });
     if (data.actions?.length) {
       const next = el('details', 'activity-hub-plan');
       const actions = el('ul');
@@ -421,10 +422,13 @@ function activityHubTab(row, selected) {
   const badge = el('span', 'activity-hub-type', type.replace(/性?活动$/, ''));
   badge.setAttribute('aria-hidden', 'true');
   badge.dataset.category = definition.category;
-  heading.append(el('span', 'activity-hub-tab-title', title), badge);
+  const badges = el('span','activity-hub-tab-badges');
+  badges.append(badge);
+  if (readiness.includes('可抽')) badges.append(activityReadinessBadge('可抽'));
+  heading.append(el('span', 'activity-hub-tab-title', title), badges);
   const status = el('span', 'activity-hub-tab-meta');
   status.append(el('span', 'activity-hub-tab-time', timeLabel));
-  for (const label of readiness) status.append(activityReadinessBadge(label));
+  for (const label of readiness) if (label !== '可抽') status.append(activityReadinessBadge(label));
   button.append(heading, status);
   button.onclick = () => {
     activityHubSelections.set(current, definition.id);
@@ -1223,8 +1227,15 @@ const configGroups = [
   {id:'tournament',title:'擂台赛',category:'daily',fields:[
     configField('schedule.tournamentDailyGift','擂台赛每日礼包','switch',{help:'仅在已同步的正赛至公示阶段领取；未知记录当日不重发。'}),
   ]},
-  {id:'season-chest',title:'赛季宝箱',category:'daily',fields:[
-    configField('schedule.seasonChest','赛季宝箱','switch',{help:'默认关闭，只消耗服务器指定的3把已有钥匙，不购买。每轮最多5箱；结果未知保留记录，不因超过10分钟而重试。'}),
+  {id:'season-chest',title:'赛季奖励',category:'daily',fields:[
+    configField('schedule.seasonChest','赛季奖励总开关'),
+    configField('seasonRewards.claimGoals','领取赛季目标奖励','switch',{help:'领取已达标的个人目标及全服或联盟目标奖励。'}),
+    configField('seasonRewards.openChests','自动开启赛季宝箱','switch',{help:'按本箱要求的三把钥匙扣减，重复钥匙按实际数量算。每轮最多开 5 箱。'}),
+    configField('seasonRewards.exchangeKeys','自动交换钥匙','switch',{help:'按当前宝箱缺少的钥匙优先响应盟友，找不到合适挂单时自动发起一笔。已完成的本人交换会自动领取。'}),
+    configField('seasonRewards.keepKeys','每种换出钥匙保留量','number',{unit:'把',parent:'seasonRewards.exchangeKeys',help:'响应和发起都遵守此下限，并优先留足本箱所需的钥匙。'}),
+    configField('seasonRewards.composeEquipment','兑换超凡装备洗刷皂','switch'),
+    configField('seasonRewards.composePet','兑换超凡海兽洗刷皂','switch'),
+    configField('seasonRewards.keepGears','精密齿轮保留量','number',{unit:'个',help:'兑换同时核对同类传说洗刷皂。两种都可换时，按可用齿轮分别安排。'}),
   ]},
   {id:'shop-rewards',title:'商城奖励',category:'daily',keepControlFields:true,fields:[
     configField('welfareExtras.passStage','领取商城闯关达标奖励','switch',{help:'领取已通关档的免费奖励及已购奖励，与「每日任务与福利」共用补充福利总开关和每日上限。上限为 0 时暂停自动领取。'}),
@@ -1273,7 +1284,7 @@ const configGroups = [
     configField('merchant.shareFirstReport','首趟自动共享商情','switch',{help:'默认关闭。自动走商开启时，本期首趟离港前可共享当前港口尚未上报的有效商情。与「使用自定义走商规则」分别控制。上报后回读港口状态，结果待确认时保留记录并跳过重复上报。'}),
     configField('merchant.shareOnArrival','到港自动共享商情','switch',{help:'启用自动走商后，商船在交易时段停靠港口时可共享本港紧缺商情。同一角色和联盟每天每港检查一次有效上报，同日价格刷新不会重复提交。共享待确认时仍可买卖。'}),
     configField('schedule.merchantRewards','领取战令、利润和联盟奖励','switch',{help:'按本期利润、战令分数和联盟任务进度领奖。联盟商情礼包按游戏返回的联盟共享进度领取。'}),
-    configField('merchant.enabled','使用自定义走商规则','switch',{help:'开启后使用下方自定义规则。关闭时按原单货方式买入、航行和盈利卖出。自动走商、首趟共享商情和领奖由上方各自开关控制。'}),
+    configField('merchant.enabled','使用自定义走商规则','switch',{help:'开启后使用下方自定义规则。关闭时采用默认的整船收益配货。自动走商、共享商情和领奖由各自开关控制。'}),
     configField('merchant.mode','旧版到港方式','choice',{when:d=>!merchantUsesPreset(d),options:[
       ['stable','正常航行（省指针、省钻石）'],['window','赶在刷新后的窗口内到港'],['before','赶在刷新前到港'],['race','抢在同港同盟船前到港'],['full','在额度内尽快到港'],['finalCargo','最后一船收盘前到港'],
       ...merchantPresetChoices.map(({label,rules})=>[rules.mode,label]),
@@ -1289,7 +1300,11 @@ const configGroups = [
       '主动共享由「首趟自动共享商情」单独控制，也可以在游戏内的港口贸易页手动上报。'
     ].join('\n\n')}),
     configField('merchant.firstWaitMinutes','首趟等待','number',{unit:'分钟',when:d=>d.merchant.firstTrip==='delay',help:'从本期首次检查计时，重启不会重新等待。'}),
-    configField('merchant.packing','一船怎么装货','choice',{options:[['single','原单货策略'],['reference','按参考价逐笔拼舱'],['optimized','按本港特产和紧缺商情走商'],['wholeCargo','按整船收益配货']],help:'整船配货按同一目的港逐批估算净利，同时检查资金、舱位、库存和收盘前可售批次。带风险折扣的估算优先，找不到可配路线时可考虑薄利参考方案。到港按实价复核。'}),
+    configField('merchant.packing','一船怎么装货','choice',{options:[['wholeCargo','整船收益（默认）'],['optimized','按紧缺走商']],help:[
+      '整船收益：默认按同一目的港组合多种货，优先本程净利，核对本金、库存、舱位与收盘前可售批次。',
+      '按紧缺走商：优先装他港明确报缺的本港特产，再选有报缺的折价货。',
+      '到活动页展开「配货策略对照」，可用当前报价试算满舱双向。',
+    ].join('\n')}),
     configField('merchant.minDiscountPercent','采购最低折价','number',{unit:'%',help:'相对配置参考价；参考价不代表异地确定卖价。0 沿用原折价条件。'}),
     configField('merchant.profitTarget','利润目标','number',{help:'0 不设目标，达到后不再采购或发船。'}),
     configField('merchant.targetPeriod','利润目标周期','choice',{options:[['event','本期累计利润'],['day','本日首次检查后的新增利润']],help:'日目标从保存的首次检查基线计，不冒充服务器全日利润。'}),
@@ -2307,7 +2322,7 @@ function configUpdateVisibility() {
     }
     notice.textContent=configGet('merchant.enabled')
       ?'下方自定义规则已启用。指针使用、购买和升船还需各自开关及额度允许。'
-      :'当前使用原单货策略。自动走商、共享商情及领奖仍由上方开关控制。';
+      :'当前按整船收益配货。自动走商、共享商情和领奖由各自开关控制。';
   }
   const shopStatus=$('config-shop-rewards-status');
   if(shopStatus){
@@ -2449,7 +2464,7 @@ function configRenderMerchantFields(host, fields) {
   });
   actions.append(...buttons);
   presets.append(actions, status, diamondSettings,
-    el('p','config-help','套用后保存生效。三套方案都开启走商、领奖和升船。升船遵守账号的钻石权限及额度。'));
+    el('p','config-help','三套方案默认都按整船收益配货，主要区别是何时用针。套用后保存生效，升船遵守账号的钻石权限及额度。'));
   presets.paint = () => {
     const draft = configEditor.draft?.merchant;
     if (!draft) return;
@@ -2458,7 +2473,7 @@ function configRenderMerchantFields(host, fields) {
       button.disabled = blocked();
       button.setAttribute('aria-pressed', String(index === active));
     });
-    const text = active < 0 ? (draft.enabled ? '按下方所选到港方式走商。' : '当前使用原单货策略。')
+    const text = active < 0 ? (draft.enabled ? '按下方所选到港方式走商。' : '当前按整船收益配货。')
       : merchantPresetChoices[active].detail;
     const notice = [text];
     const sprint = draft.enabled && draft.mode === 'targetFirst';
@@ -4466,7 +4481,7 @@ function openMerchantTrades() {
   void load();
 }
 
-function renderMerchantPreview(root, status, { interactive = false } = {}) {
+function renderMerchantPreview(root, status, { interactive = false, openPacking = false } = {}) {
   const time = value => value ? new Date(value * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '未同步';
   const hour = value => new Date(value * 1000).toLocaleTimeString('zh-CN', { timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
   const number = value => value == null ? '—' : Number(value).toLocaleString('zh-CN');
@@ -4500,12 +4515,13 @@ function renderMerchantPreview(root, status, { interactive = false } = {}) {
         (shipPort.arrivalAt ? '预计到港 ' + time(shipPort.arrivalAt) : '等待到港确认')
       : shipPort?.state === 'docked' ? (portName ? '停靠 ' + portName : '停靠城池待同步') : '船况待同步';
     root.append(el('p', 'config-help', location + ' · 商会币 ' + number(state.coins) + ' · 游戏累计利润 ' + number(state.profit)));
-    if (status.shipCargo) {
-      if (!interactive) root.append(el('p', 'config-help', '当前船货 · ' + status.shipCargo.current));
-      const last = status.shipCargo.last;
-      if (last) root.append(el('p', 'config-help', '上次出港 · ' + time(last.time) + ' · ' + last.text));
-    }
-    if (state.goods.length) root.append(table(['持货批次', '数量', '买入单价'], state.goods.map(g => [g.name + ' · ' + g.pid, number(g.num), number(g.buyPrice)])));
+    if (status.shipCargo && !interactive) root.append(el('p', 'config-help', '当前船货 · ' + status.shipCargo.current));
+    const cargoRows = state.goods.map(g => [g.name + ' · ' + g.pid, number(g.num), number(g.buyPrice)]);
+    if (!cargoRows.length) cargoRows.push(['空载','—','—']);
+    cargoRows[0].push(state.capacity == null ? '待同步' : number(state.occupied)+' / '+number(state.capacity)+' 格');
+    const cargoTable = table(['持货批次','数量','买入单价','船舱'],cargoRows);
+    cargoTable.querySelector('tbody tr').lastElementChild.rowSpan = cargoRows.length;
+    root.append(cargoTable);
     if (quote.collectedAt) {
       const prices = el('details');
       prices.append(el('summary', '', '本港实价 · ' + time(quote.collectedAt)),
@@ -4543,10 +4559,27 @@ function renderMerchantPreview(root, status, { interactive = false } = {}) {
     }
     if (evaluation?.text) root.append(el('p', 'config-help', evaluation.text));
     if (comparison?.length) {
-      const trade = el('details');
-      trade.append(el('summary', '', '配货策略对照'), table(['策略', '计划', '收益'], comparison.map(row => [
-        row.name, row.plan, row.profit == null ? '—' : (row.estimated ? '估算 ' : '') + number(row.profit),
-      ])));
+      const trade = el('details','merchant-packing-comparison');
+      trade.open = openPacking;
+      trade.append(el('summary','','配货策略对照'),el('p','config-help','按当前报价试算。满舱双向要求两港特产互为紧缺，凑满才出发。'));
+      if (status.comparisonAdvice) trade.append(el('p','config-help',status.comparisonAdvice));
+      trade.append(table(['装法','本程方案','净收益'],comparison.map(row => {
+        const plan = el('div','',row.plan);
+        if (row.packing) {
+          const {space,capacity,batches} = row.packing;
+          plan.append(el('div','dim',number(space)+' / '+number(capacity)+' 格 · 可售 '+number(batches)+' 批'));
+        }
+        if (row.purchases?.length) {
+          const items = el('details');
+          items.append(el('summary','','采购明细 · '+row.purchases.length+' 种'));
+          for (const item of row.purchases) items.append(el('div','',item.name+' ×'+number(item.count)),el('div','dim',
+            '每件买 '+number(item.buyPrice)+' · 估卖 '+number(item.sellPrice)+'（'+(item.source || '参考价估算')+'）' +
+            ' · 占 '+number(item.space)+' 格 · 预计净利 '+number(item.profit)));
+          plan.append(items);
+        }
+        const profit = row.profit == null ? '—' : (row.estimated ? '预计 ' : '实价 ') + number(row.profit) + (row.approximate?'（近似）':'');
+        return [row.name+(row.current?'（当前）':''),plan,profit];
+      })));
       root.append(trade);
     }
   }
@@ -4616,7 +4649,7 @@ async function configPreview() {
   configBusy(true); configUpdateState(); $('config-preview').textContent = '读取真实状态…';
   try {
     const selected=scope.startsWith('module:')?configEditor.groups.get(scope.slice(7)):null;
-    const dedicated={'guild-ship':'guildShip','guild-mutual':'guildMutual','week-merchant':'weekMerchant','hero-raid-auto':'heroRaidAuto','shop-rewards':'passStage','discount-shop':'discountShop','merchant-week':'merchant',catcher:'catcher','blind-box':'blindBox',ultra:'ultra',snap:'snap','appoint-activity':'appoint',expedition:'expedition','chip-mine':'chipMine','limited-boss':'limitedBoss','hero-extra':'heroExtra','pet-room':'petRoom','trial-auto':'trialAuto','league-battle':'leagueBattle','guild-recruit':'guildRecruit','guild-fort':'guildFort','guild-tech':'guildTech',treasure:'world',radar:'radar','fleet-dispatch':'fleetDispatch','pirate-sweep':'pirateSweep','pirate-hunt':'pirateHunt',worldBoss:'worldBoss',cityWar:'cityWar',forge:'forge',antique:'antique',heroes:'heroes',runtime:'runtime',homeland:'homeland'};
+    const dedicated={'season-chest':'seasonRewards','guild-ship':'guildShip','guild-mutual':'guildMutual','week-merchant':'weekMerchant','hero-raid-auto':'heroRaidAuto','shop-rewards':'passStage','discount-shop':'discountShop','merchant-week':'merchant',catcher:'catcher','blind-box':'blindBox',ultra:'ultra',snap:'snap','appoint-activity':'appoint',expedition:'expedition','chip-mine':'chipMine','limited-boss':'limitedBoss','hero-extra':'heroExtra','pet-room':'petRoom','trial-auto':'trialAuto','league-battle':'leagueBattle','guild-recruit':'guildRecruit','guild-fort':'guildFort','guild-tech':'guildTech',treasure:'world',radar:'radar','fleet-dispatch':'fleetDispatch','pirate-sweep':'pirateSweep','pirate-hunt':'pirateHunt',worldBoss:'worldBoss',cityWar:'cityWar',forge:'forge',antique:'antique',heroes:'heroes',runtime:'runtime',homeland:'homeland'};
     const runtime=await readLoopStatus(account);
     const source=selected?.shop?'shopSweep':selected?.id==='resource-field-upgrade'?'resourceFieldUpgrade':selected?.id==='military-week'?'military':selected?.id==='return-event'?'welfareExtras':selected?dedicated[selected.id]:scope;
     let data;

@@ -431,7 +431,7 @@ function paintMapFleets(fleets) {
       price.disabled=true;
       try{
        const result=await call(path,{method:'POST',body:JSON.stringify({buildingId:f.id,quoteKey:quote.quoteKey,maxCost:quote.cost,confirm:true})});
-       if(!result.ok)throw Error(result.reason);
+       if(!result.ok && result.operation?.status!=='pending')throw Error(result.reason);
       }finally{
        price.disabled=false;
        if(account===current)void refreshWorldMap();

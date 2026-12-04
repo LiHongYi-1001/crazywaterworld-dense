@@ -384,6 +384,7 @@ body:has(#lineup-dialog[open]) { overflow:hidden }
 .world-section-stat { margin-inline-start:6px; font-size:12px; font-weight:400; color:var(--muted); font-variant-numeric:tabular-nums; }
 .resident-shortage-table td:first-child { white-space:normal; overflow-wrap:anywhere; }
 .factory-table :is(th,td) { white-space:normal; }
+.building-action-table td:last-child { width:1%; white-space:nowrap; }
 .factory-table > table > tbody > .factory-detail-row > td { padding:6px 8px; background:var(--paper); }
 .factory-detail-toggle { white-space:nowrap; }
 .appointments-priorities { padding:0; margin:4px 0; list-style:none; }

@@ -257,6 +257,7 @@
 .activity-hub-tab:hover { background:var(--paper); }
 .activity-hub-tab[aria-selected=true] { background:#e5f2ee; border-color:#c3dcd4; }
 .activity-hub-tab-heading { display:flex; align-items:center; justify-content:space-between; gap:5px; min-width:0; }
+.activity-hub-tab-badges { display:inline-flex; align-items:center; gap:3px; flex:none; }
 .activity-hub-tab-title { font-size:var(--control-font); font-weight:600; line-height:1.25; overflow-wrap:anywhere; }
 .activity-hub-tab-time { font-size:12px; line-height:1.25; color:var(--muted); font-variant-numeric:tabular-nums; }
 .activity-hub-type, .activity-hub-phase { padding:1px 5px; border-radius:4px; color:var(--muted); background:#edf3f2; white-space:nowrap; }

@@ -10,14 +10,14 @@ const validTarget = target => natural(target?.level) && target.level > 0 &&
   natural(target.startAt) && natural(target.finishAt) && target.finishAt > 0 && target.finishAt >= target.startAt;
 const period = ({buildingId, construction}) => [buildingId,construction.startAt,construction.finishAt,construction.level].join(':');
 
-function finishStore(client, player, create = false) {
-  const journal = sceneVerification(client,kind,undefined,'挂机',{readOnly:true}) ??
-    (create ? sceneVerification(client,kind) : null);
+function finishStore(client, player, create = false, origin = '挂机') {
+  const journal = sceneVerification(client,kind,undefined,origin,{readOnly:true}) ??
+    (create ? sceneVerification(client,kind,undefined,origin) : null);
   if (journal) {
     const writers = new Map();
     const writer = id => {
       if (writers.has(id)) return writers.get(id);
-      const opened = sceneVerification(client,kind,id);
+      const opened = sceneVerification(client,kind,id,origin);
       if (!opened || opened.world !== journal.world || opened.player !== journal.player)
         throw Object.assign(Error('核验角色已变化'),{notSent:true});
       writers.set(id,opened);
@@ -87,13 +87,13 @@ export async function reconcileBuildingFinishes(client, player, buildings, curre
 
 // 每组竣工共用一次海面回读。写请求保持原顺序，未决凭据按建筑单独防重。
 export async function runBuildingFinishes(client, protocol, steps, {
-  player, enabled, getSettings, config, materialEnabled, window, timeout, rejected,
+  player, enabled, getSettings, config, materialEnabled, window, timeout, rejected, manual = false,
 }) {
-  const store = finishStore(client,player,true);
+  const store = finishStore(client,player,true,manual ? '手动' : '挂机');
   const epoch = client.connectionEpoch, world = exactAutomationId(player?.worldId), actor = exactAutomationId(player?.playerId);
   const same = () => client.connected !== false && client.connectionEpoch === epoch &&
     world === exactAutomationId(player?.worldId) && actor === exactAutomationId(player?.playerId) && (materialEnabled?.() ?? true);
-  const current = step => same() && enabled(step.kind) && worldActionAllowed(getSettings(),step,config);
+  const current = step => same() && enabled(step.kind) && (manual || worldActionAllowed(getSettings(),step,config));
   const results = [], checking = [], pending = new Map(store.pending().map(row=>[row.buildingId,row]));
   const processed = new Set();
   for (const step of steps) {

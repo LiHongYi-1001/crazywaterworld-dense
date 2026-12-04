@@ -34,7 +34,7 @@ export function dailyAdvanceRound(ledger, runs, player, activity, target, oncePe
     if (oncePerDay) throw Error('无法确认自动推进所属角色或当日轮次');
     return null;
   }
-  const usage = ledger.snapshot();
+  const usage = ledger.snapshot({includeFactoryTasks:false});
   const day = usage.day, counter = counterName(scope);
   const checkpointKey = activity==='pirate' ? 'pirate-round:'+scope+':'+day : null;
   const checkpoint=checkpointKey && ledger.keyRecord?.(checkpointKey)?.details;
@@ -47,7 +47,7 @@ export function dailyAdvanceRound(ledger, runs, player, activity, target, oncePe
     runs.set(scope, run);
   }
   const current = () => roundScope(player, activity, target) === scope && (ledger.reservationNow
-    ? beijingDay(ledger.reservationNow()) === day : ledger.snapshot().day === day);
+    ? beijingDay(ledger.reservationNow()) === day : ledger.snapshot({includeFactoryTasks:false}).day === day);
   const reasonFor = snapshot => oncePerDay && !run.started && (snapshot.counters?.[counter] ?? 0) >= 1
     ? limitReached : '';
   return {
@@ -55,7 +55,7 @@ export function dailyAdvanceRound(ledger, runs, player, activity, target, oncePe
     current,
     reason:checkpoint?.progress?.finished && oncePerDay ? '今日海盗首杀已结束，等待北京时间零点' : reasonFor(usage),
     reservation() {
-      const known = ledger.snapshot();
+      const known = ledger.snapshot({includeFactoryTasks:false});
       if (!current() || known.day !== day) throw Object.assign(Error('自动推进已换日或角色已切换'), { notSent:true });
       if (run.started) return {};
       const reason = reasonFor(known);

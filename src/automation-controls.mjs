@@ -140,7 +140,7 @@ const idleModules = {
  'loop.tasks':['tasks-rewards','任务成就'],
  'loop.dailies':['rewards','日常动作总开关'],
  'schedule.tournamentDailyGift':['tournament','擂台赛礼包总开关'],
- 'schedule.seasonChest':['season-chest','赛季宝箱总开关'],
+ 'schedule.seasonChest':['season-chest','赛季奖励总开关'],
  'welfareExtras.passStage':['shop-rewards','商城闯关达标奖励'],
  'schedule.vipDailyGift':['rewards','VIP每日免费礼包'],
  'schedule.limitedFreeGifts':['rewards','商城限购免费礼包'],

@@ -11,6 +11,7 @@ export const operationLabels = {
   '/api/gift-codes/library/channels/save':'保存礼包码渠道',
   '/api/gift-codes/library/channels/toggle':'切换礼包码渠道状态',
   '/api/world/order/reroll':'手动刷新居民订单',
+  '/api/world/buildings/actions':'手动建设',
   '/api/world/buildings/speed-up':'建筑加速',
   '/api/world/production-speed-up':'工厂与农田加速',
   '/api/world/production-start':'工厂手动排产',
@@ -82,3 +83,9 @@ export const operationLabels = {
   '/api/loop': '查看挂机设置', '/api/loop/start': '开始挂机', '/api/loop/stop': '暂停挂机',
   '/api/loop/task': '修改自动任务', '/api/loop/fishing-reserve': '设置钓具预留金币',
 };
+export const manualPriorityPaths = [
+  '/api/guild/tech/upgrade','/api/guild/welfare','/api/guild/aid/claim',
+  '/api/hero-details/upgrade','/api/equipment/enhance',
+  '/api/world/buildings/actions','/api/world/buildings/speed-up',
+  '/api/world/production-speed-up','/api/world/fleet-speed',
+];

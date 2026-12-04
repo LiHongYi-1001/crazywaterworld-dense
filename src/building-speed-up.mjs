@@ -1,4 +1,4 @@
-import { createActionGuard, resourceReserve, usageLimits } from './automation-policy.mjs';
+import { createActionGuard, finishManualSpend, resourceReserve, usageLimits } from './automation-policy.mjs';
 import { readSpendState } from './spend-evidence.mjs';
 import { SPEED_UP_ITEM, SPEED_UP_ITEM_TYPE } from './world.mjs';
 
@@ -52,7 +52,7 @@ export async function readBuildingSpeedUp(client, config, settings, ledger, buil
   ] };
 }
 
-export async function speedUpBuilding(client, config, player, ledger, getSettings, enabled, payload) {
+export async function speedUpBuilding(client, config, player, ledger, getSettings, enabled, payload, flow) {
   const { buildingId, level, startAt, finishAt, mode, maxCost } = payload;
   if (!integer(level) || !integer(startAt) || !integer(finishAt, 1) || !integer(maxCost, 1) || !['diamond','item'].includes(mode)) {
     throw Error('加速选项不完整，请重新打开加速窗口');
@@ -69,6 +69,7 @@ export async function speedUpBuilding(client, config, player, ledger, getSetting
   const useItem = mode === 'item';
   const step = {
     kind:'manualBuildingSpeedUp', request,
+    manualOperation:flow?.id,
     body:{ buildingId, speedUp:{ type:useItem ? SPEED_UP_ITEM_TYPE : 1, useNum:useItem ? option.cost : 0 } },
     costs:[{ id:useItem ? SPEED_UP_ITEM : 'RUBY', num:option.cost }],
     verify:{ buildingSpeedUp:{ level, startAt, finishAt } },
@@ -84,8 +85,8 @@ export async function speedUpBuilding(client, config, player, ledger, getSetting
   let error;
   try { await client.sendWatch(request, step.body, { window:600, beforeSend }); }
   catch (cause) { error = cause; }
-  const outcome = await guard.after(step, ticket, { ok:false, status:'unknown' }, error);
-  if (error?.notSent || (error?.prompt && error.request === request)) throw error;
   const action = useItem ? '加速器加速' : '钻石加速';
-  return { ...outcome, label:buildingId + ' · ' + action + (outcome.ok ? '已确认' : '结果待确认') };
+  return finishManualSpend(guard,step,ticket,error,flow,outcome => ({
+    ...outcome,label:buildingId + ' · ' + action + (outcome.ok ? '已确认' : '结果待核验'),
+  }));
 }

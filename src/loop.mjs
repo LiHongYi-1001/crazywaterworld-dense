@@ -66,7 +66,8 @@ import { serviceAntiqueRecruit } from './antique-recruit.mjs';
 import { claimAdShop, beginAdRound, endAdRound } from './ad-shop.mjs';
 import { claimAfkAd, claimAdSpeedUps } from './ad-rewards.mjs';
 import { runAfkUpgrades } from './afk-progression.mjs';
-import { claimComicDrama, claimTournamentDaily, openSeasonChests } from './side-rewards.mjs';
+import { claimComicDrama, claimTournamentDaily } from './side-rewards.mjs';
+import { runSeasonRewards } from './season-rewards.mjs';
 import { rewardSchedule } from './reward-schedule.mjs';
 import { moduleUnlockLevel, positive } from './activity-actions.mjs';
 import { normalize } from './worlds.mjs';
@@ -133,7 +134,7 @@ export async function runLoop(client, protocol, {
   getEveryMs = () => everyMs,
   schedule = work => work(),
   shouldYieldQueue = () => false,
-  shopCheckpoint = () => null,
+  manualCheckpoint = () => null,
   onRound,
   onStep,
   onWorldUpdated,
@@ -799,7 +800,7 @@ export async function runLoop(client, protocol, {
         try { await reviewEndedOrderHolds(client,player,usageLedger,{persist:true,enabled:()=>!stop.aborted&&client.connected}); }
         catch(error){phaseFailure('world','订单材料跨期核验',error);}
       }
-      await shopCheckpoint();
+      await manualCheckpoint();
       await checkGuildMutual();
       if (allowMutate && usageLedger) {
         try {
@@ -837,7 +838,7 @@ export async function runLoop(client, protocol, {
         } catch (error) { phaseFailure('tasks', '任务检查', error); }
       }
       await checkDueFleets();
-      await shopCheckpoint();
+      await manualCheckpoint();
       await checkShopSweeps();
       if (enabled('shop') && getSettings()?.discountShop?.enabled && usageLedger && player) {
         try {
@@ -848,6 +849,7 @@ export async function runLoop(client, protocol, {
           });
         } catch (error) { phaseFailure('dailies','折扣商店检查',error); }
       }
+      await manualCheckpoint();
       if (automationTasks.some(task => task.group === '日常' && task.key !== 'shop' && enabled(task.key))) {
         try {
           const includeTask = id => !isEnabled || dailyActionKeys[id]?.some(enabled);
@@ -937,11 +939,11 @@ export async function runLoop(client, protocol, {
           });
         } catch(error) { phaseFailure('tasks','自动升级挂机等级',error); }
       }
-      for (const [key,service] of [['comicDrama',claimComicDrama],['tournamentDailyGift',claimTournamentDaily],['seasonChest',openSeasonChests]]) {
+      for (const [key,service] of [['comicDrama',claimComicDrama],['tournamentDailyGift',claimTournamentDaily],['seasonChest',runSeasonRewards]]) {
         if (!isEnabled || !enabled(key)) continue;
         const label=automationTasks.find(task=>task.key===key).label;
-        try { await service(client,config,{player,key,label,ledger:usageLedger,scheduler:rewards,enabled:()=>rewardActive(key),
-          report:entry=>{summary.tasks.results.push(entry);if(!entry.skipped)summary.tasks.planned++;logReward({...entry,taskKey:key},key==='seasonChest'?'钥匙开箱':'免费领奖');}}); }
+        try { await service(client,config,{player,key,label,ledger:usageLedger,getSettings,scheduler:rewards,enabled:()=>rewardActive(key),
+          report:entry=>{summary.tasks.results.push(entry);if(!entry.skipped)summary.tasks.planned++;logReward({...entry,taskKey:key},key==='seasonChest'?'赛季奖励':'免费领奖');}}); }
         catch(error){phaseFailure('tasks',label,error);}
       }
       if (isEnabled && enabled('adShop')) {
@@ -960,6 +962,7 @@ export async function runLoop(client, protocol, {
           stepLog('dailies')({ ...entry, taskKey:'trialSweep', category: '试炼' });
         }, rewards,{ ledger:usageLedger });
       }
+      await manualCheckpoint();
       if (isEnabled && enabled('guildWelfare')) {
         // 联盟福利仍按原设置独立检查。
         try {
@@ -1003,6 +1006,7 @@ export async function runLoop(client, protocol, {
           taskAvailable('tasks', 'leagueBattle.enabled', '跨服积分赛', '跨服积分赛'))try{await serviceLeagueBattles(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>activityEnabled('leagueBattle.enabled'),report:entry=>logReward({...entry,taskKey:'leagueBattle.enabled'},'积分赛')});}catch(error){phaseFailure('tasks','跨服积分赛',error);}
       if(isEnabled && getSettings()?.petRoom?.enabled)try{await servicePetRoomTargets(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>!stop.aborted&&client.connected,report:entry=>logReward({...entry,taskKey:'petRoom.enabled'},'海兽')});}catch(error){phaseFailure('tasks','海兽战备室',error);}
       if (homelandAt() <= Date.now()) await checkHomeland();
+      await manualCheckpoint();
       await checkGuildShip();
       if (isEnabled && getSettings()?.snowball?.enabled && activityEnabled('snowball.enabled')) {
         try {
@@ -1199,7 +1203,7 @@ export async function runLoop(client, protocol, {
         catch(error){phaseFailure('world','广告加速',error);}
       }
       await checkDueFleets();
-      await shopCheckpoint();
+      await manualCheckpoint();
       let survey;
       const constructionCurrent = constructionScope();
       const factoryVersion = factorySchedule.version();
@@ -1355,7 +1359,7 @@ export async function runLoop(client, protocol, {
         }
       }
       await checkDueFleets();
-      await shopCheckpoint();
+      await manualCheckpoint();
       const latest = getSettings();
       if (latest && (hasExtraWork(latest) || (latest.loop.dailies && latest.gold.enabled))) {
         try {
@@ -1377,6 +1381,7 @@ export async function runLoop(client, protocol, {
           summary.world.notes = [...(summary.world.notes ?? []), ...plan.notes];
         } catch (error) { phaseFailure('world', '基地设置执行', error); }
       }
+      await manualCheckpoint();
       if (getSettings()?.loop.heroes && getSettings().heroes.enabled && !stop.aborted) {
         try {
           const list = normalize(await client.request('AllHeroRequest', {}, 'AllHeroResponse'));
@@ -1391,6 +1396,7 @@ export async function runLoop(client, protocol, {
           summary.tasks.results.push(...results);
         } catch (error) { phaseFailure('tasks', '自动英雄养成', error); }
       }
+      await manualCheckpoint();
       await checkForge();
       await checkAntique();
       await checkDispatch();

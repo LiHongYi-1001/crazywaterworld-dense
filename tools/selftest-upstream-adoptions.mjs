@@ -87,7 +87,7 @@ try {
     assert.equal(usage.snapshot().counters.resourceFieldPetrol,20);
   });
 
-  await test('七类商店使用读取请求，校验限购、售罄、钻石余额和半价', async () => {
+  await test('八类商店使用读取请求，校验限购、售罄、钻石余额和半价', async () => {
     const calls = [];
     const client = { connected:true, serverClockOffsetMs:time*1000-Date.now(), async request(name,body) {
       calls.push(name);
@@ -102,12 +102,13 @@ try {
     } };
     const data = [];
     for (const shop of shopCatalog) data.push(await readShopCatalog(client,{},player,shop.id));
-    assert.equal(data.length,7);
+    assert.equal(data.length,8);
     assert.equal(data[0].products[0].soldOut,true);
     assert.deepEqual(data[0].products[0].currency,{name:'钻石',count:123});
     assert.equal(data[1].products[0].remaining,2);
     assert.equal(data.find(row=>row.shop.id==='shuimu').products[0].price.count,15);
-    assert.equal(calls.filter(name=>name==='ShopInfoRequest').length,5);
+    assert.equal(data.find(row=>row.shop.id==='season').products[0].id,10);
+    assert.equal(calls.filter(name=>name==='ShopInfoRequest').length,6);
   });
 
   await test('关闭换位的预测、拟执行和实际挑战使用同一对手及队序', async () => {

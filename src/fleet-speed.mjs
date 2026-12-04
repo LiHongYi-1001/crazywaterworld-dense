@@ -559,7 +559,10 @@ export function settleFleetSpeeds(ledger, snapshot) {
     const details = record.details;
     if (!speedActor(details, snapshot) || snapshot.kinds && !snapshot.kinds.includes(details.kind)
       || snapshot.baseline && snapshot.baseline[key]?.id !== record.id) continue;
-    if (record.confirmed) { ledger.releaseCompletedKey(key); continue; }
+    if (record.confirmed) {
+      if (!details.manualOperation || clockMs(ledger) >= details.confirmBy) ledger.releaseCompletedKey(key);
+      continue;
+    }
     if (record.expired) continue;
     const fleets = snapshot.fleets?.filter(fleet => fleet.buildingId === details.buildingId) ?? [];
     const now = clockMs(ledger), deadline = confirmationDeadline(ledger, key, details);
@@ -568,8 +571,9 @@ export function settleFleetSpeeds(ledger, snapshot) {
       const counter = details.diamondCounter ?? (details.kind === 'cityWarSpeed' ? 'cityWarDiamonds' : 'treasureDiamonds');
       const actual = details.kind === 'manualFleetSpeed' ? { diamonds:debit } : { diamonds:debit, [counter]:debit,
         ...(details.fleetCounter ? { [details.fleetCounter]:debit } : {}) };
+      if (details.manualOperation && !ledger.updateKeyDetails(key,{...details,observedDiamondDebit:debit},{expectedActivePendingId:record.id})) continue;
       ledger.confirm({ id: record.id }, actual);
-      ledger.releaseCompletedKey(key);
+      if (!details.manualOperation) ledger.releaseCompletedKey(key);
       changes.push({ key, cost: debit });
     } else if (now >= deadline && ledger.resolveKey(key, false, { ...details, timedOutAt: now }, { expectedPendingId: record.id })) {
       changes.push({ key, timedOut: true, kind: details.kind, repair: details.repair, returning: details.returning, buildingId: details.buildingId,
@@ -579,7 +583,7 @@ export function settleFleetSpeeds(ledger, snapshot) {
   return changes;
 }
 
-export async function runFleetSpeed(client, step, { config, settings, snapshot, ledger, allowed, deadline = Infinity }) {
+export async function runFleetSpeed(client, step, { config, settings, snapshot, ledger, allowed, deadline = Infinity, manualOperation, onPending }) {
   const skip = reason => ({ step, status: 'skipped', skipped: true, reason });
   if (sending.has(client)) return skip('其他舰队加速正在发送');
   const failures = rejected.get(client) ?? new Map();
@@ -591,8 +595,31 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
   sending.add(client);
   let pricingTicket, ticket, stopped = false;
   const watcher = watchFleetSpeed(client), today = dayOf(snapshot.now);
-  const details = { ...step, sentAt: clock(client), confirmBy: clockMs(ledger) + secondsToConfirm * 1000 };
   const manual = step.kind === 'manualFleetSpeed';
+  const deferred = manual && manualOperation && onPending;
+  const details = { ...step, sentAt:clock(client), confirmBy:clockMs(ledger)+secondsToConfirm*1000,
+    ...(deferred ? {manualOperation} : {}),
+  };
+  const waiting = {step,status:'unknown',sent:true,note:'加速结果待核验，保留钻石额度'};
+  const confirmed = (cost, after) => ({step:{...step,cost,costs:[{id:'RUBY',num:cost}]},ok:true,status:'confirmed',
+    note:'已核对加速结果，消耗 '+cost+' 钻石',after,
+  });
+  const verify = async () => {
+    if (!allowed(false)) return waiting;
+    const record = deferred && ledger.keyRecord(step.uniqueKey);
+    if (record?.id === ticket.id && record.confirmed && integer(record.details.observedDiamondDebit,1)) {
+      ledger.releaseCompletedKey(step.uniqueKey,{expectedRecordId:ticket.id});
+      return confirmed(record.details.observedDiamondDebit);
+    }
+    const after = await readFleetSpeedStatus(client,{deadline,timeout:deadline === Infinity ? requestTimeout : CITY_WAR_CONFIRM_MS});
+    if (!allowed(false)) return waiting;
+    const match = settleFleetSpeeds(ledger,{...after,playerId:step.playerId,worldId:step.worldId,
+      baseline:{[step.uniqueKey]:{id:ticket.id}},
+    }).find(row=>row.key===step.uniqueKey);
+    if (!match?.cost) return waiting;
+    if (deferred) ledger.releaseCompletedKey(step.uniqueKey,{expectedRecordId:ticket.id});
+    return confirmed(match.cost,after);
+  };
   const retryTimeout = reason => ({ ...skip(reason), retryAt:Date.now() + CITY_WAR_RETRY_MS, timedOut:true });
   try {
     const wait = deadline === Infinity ? requestTimeout : cityWarReadTimeout(deadline, CITY_WAR_READ_MS);
@@ -636,14 +663,11 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
       }
       return true;
     } }), wait, '加速发送确认超时');
-    const after = await readFleetSpeedStatus(client, {deadline, timeout:deadline === Infinity ? requestTimeout : CITY_WAR_CONFIRM_MS});
-    if (allowed(false)) {
-      const match = settleFleetSpeeds(ledger, { ...after, playerId: step.playerId, worldId: step.worldId,
-        baseline: { [step.uniqueKey]: { id: ticket.id } } }).find(row => row.key === step.uniqueKey);
-      if (match?.cost) return { step: { ...step, cost: match.cost, costs: [{ id: 'RUBY', num: match.cost }] },
-        ok: true, status: 'confirmed', note: '已核对加速结果，消耗 ' + match.cost + ' 钻石', after };
+    if (deferred) {
+      onPending(waiting,verify);
+      return waiting;
     }
-    return { step, status: 'unknown', sent: true, note: '加速结果待确认，保留钻石额度' };
+    return await verify();
   } catch (error) {
     const timedOut = deadline !== Infinity && cityWarDeadlineError(error);
     if (!ticket) return timedOut ? retryTimeout(error.message) : skip(error.message);
@@ -657,6 +681,10 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
     if (explicitlyRejected && step.activity === 'cityWar') {
       failures.set(step.uniqueKey, { end: step.end, until: Date.now() + 300000 });
       rejected.set(client, failures);
+    }
+    if (deferred && !explicitlyRejected) {
+      onPending(waiting,verify);
+      return waiting;
     }
     return { step, status: explicitlyRejected ? 'rejected' : 'unknown', ok: false, error: error.message,
       ...(timedOut && !explicitlyRejected ? { timedOut:true } : {}) };

@@ -139,13 +139,14 @@ export const DEFAULT_SETTINGS = {
   discountShop: { enabled:false, rules:[], freeRefresh:false, fallbackCheapest:false, dailyDiamondLimit:0 },
   shopSweep: { ad:{ times:[], rules:[] }, ...Object.fromEntries(scheduledShops.map(({ id }) =>
     [id, { enabled:false, times:[], budgets:{}, rules:[] }])) },
+  seasonRewards: {claimGoals:true,openChests:true,exchangeKeys:false,keepKeys:1,composeEquipment:false,composePet:false,keepGears:0},
   petRoom: {enabled:false,level:true,advance:true,levels:[],grades:[],keepExp:0,keepMaterials:0,dailyLimit:0,levelMode:'rooms',levelUids:[]},
   homeland: { enabled:false, freeStamina:false, freeBox:false, submitOrders:false, takeWarehouse:false, mergeOrders:false,
     warehouseBuffer:false, produceOrders:false, buildProducers:false, useSupplies:false,
     settleHeroes:false, decorate:false, buyDecorations:false,
     unlockFloors:false, clean:false, tech:false, upgrade:false, checkEverySeconds:300,
     maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180 },
-  merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'single',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false,
+  merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'wholeCargo',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false,
     speedPeriodLimit:-1, speedUpMaxPerLeg:4, monitorSeconds:60, estimateDiscountPercent:10, minPurchaseReturnPercent:0, knownPortChains:false },
   guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', memberGiftLimits:{}, askPublishMode:'single', ...guildMutualOptions, ...guildMutualLaunch },
   guildMutualOnce: guildMutualOnceOptions,
@@ -188,6 +189,7 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   'merchant.minPurchaseReturnPercent', 'merchant.knownPortChains',
   ...Object.keys(DEFAULT_SETTINGS.discountShop).map(key=>'discountShop.'+key),
   ...Object.keys(DEFAULT_SETTINGS.shopSweep).map(id => 'shopSweep.' + id),
+  ...Object.keys(DEFAULT_SETTINGS.seasonRewards).map(key => 'seasonRewards.' + key),
   ...Object.keys(DEFAULT_SETTINGS.military).map(key => 'military.' + key),
   ...Object.keys(DEFAULT_SETTINGS.homeland).map(key => 'homeland.' + key),
   'museum.maxDispatches', 'museum.factorMode', 'museum.fullRecommendedFactor', 'museum.partialRecommendedFactor', 'museum.noRecommendedFallback', 'museum.noRecommendedFactor','museum.guideTargetOnly','museum.guideMinMinutes',
@@ -254,10 +256,11 @@ const constraints = {
   'trialAuto.targets':{kind:'crops'}, 'trialAuto.maxFailures':int(10,1), 'trialAuto.dailyLimit':int(1000),
   'leagueBattle.keepPoints':int(), 'leagueBattle.dailyLimit':int(1000), 'leagueBattle.minPowerPercent':int(10000,1), 'leagueBattle.refreshDailyLimit':int(10),
   'petRoom.levels':{kind:'crops'}, 'petRoom.grades':{kind:'crops'}, 'petRoom.keepExp':int(), 'petRoom.keepMaterials':int(), 'petRoom.dailyLimit':int(1000),
-  'merchant.packing':{kind:'choice',values:['single','reference','optimized','wholeCargo']},'merchant.nightStartMinute':int(1439),
+  'merchant.packing':{kind:'choice',values:['wholeCargo','optimized']},'merchant.nightStartMinute':int(1439),
   'merchant.mode':{kind:'choice',values:['stable','window','before','race','full','finalCargo','free','eventFree','targetFirst']}, 'merchant.firstTrip':{kind:'choice',values:['immediate','delay','report']},
   'discountShop.rules':{kind:'shopRules'}, 'discountShop.dailyDiamondLimit':int(),
   ...Object.fromEntries(Object.keys(DEFAULT_SETTINGS.shopSweep).map(id => ['shopSweep.' + id, { kind:'shopSweep', shop:id }])),
+  'seasonRewards.keepKeys':int(), 'seasonRewards.keepGears':int(),
   'merchant.firstWaitMinutes':int(1440), 'merchant.profitTarget':int(1000000000), 'merchant.targetPeriod':{kind:'choice',values:['event','day']}, 'merchant.closeout':{kind:'choice',values:['sell','hold']},
   'merchant.minDiscountPercent':int(99), 'merchant.speedDailyLimit':int(1000), 'merchant.keepSpeed':int(), 'merchant.arrivalWindowMinutes':int(120,1), 'merchant.buySpeedDailyLimit':int(50), 'merchant.targetLevel':int(5,1), 'merchant.dailyDiamondBudget':int(),
   'merchant.speedUpIntelPorts':int(100),
@@ -516,6 +519,8 @@ export function settingsUiRules() {
     numbers: Object.fromEntries(Object.entries(constraints).filter(([, rule]) => rule.kind === 'number').map(([key, rule]) => [key, { min: rule.min, max: rule.max }])) };
 }
 
+const canonicalMerchantPacking = value => value === 'single' || value === 'reference' ? 'wholeCargo' : value;
+
 export function validateSettings(input, { partial = false, catalog = null } = {}) {
   const errors = Object.create(null);
   const output = defaultSettings();
@@ -530,7 +535,7 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
       }
       continue;
     }
-    if (!Object.hasOwn(input, group)) { if (!partial && !['mainlineAuto','military','discountShop','shopSweep','heroTickets','afk','homeland','guildTech'].includes(group)) errors[group] = `缺少设置分组：${group}`; continue; }
+    if (!Object.hasOwn(input, group)) { if (!partial && !['mainlineAuto','military','discountShop','shopSweep','heroTickets','afk','homeland','guildTech','seasonRewards'].includes(group)) errors[group] = `缺少设置分组：${group}`; continue; }
     if (!plain(input[group])) { errors[group] = `${group} 必须是对象`; continue; }
     for (const key of Object.keys(input[group])) if (!Object.hasOwn(defaults, key)) errors[`${group}.${key}`] = `不支持的设置项：${group}.${key}`;
     for (const [key, initial] of Object.entries(defaults)) {
@@ -540,7 +545,9 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
         continue;
       }
       const rawValue = input[group][key];
-      const value = name==='forge.decomposeQualities' && Array.isArray(rawValue) ? rawValue.filter(q=>q!=='GREEN') : rawValue;
+      let value = rawValue;
+      if (name === 'merchant.packing') value = canonicalMerchantPacking(rawValue);
+      if (name === 'forge.decomposeQualities' && Array.isArray(rawValue)) value = rawValue.filter(q=>q!=='GREEN');
       const rule = constraints[name];
       if (typeof initial === 'boolean') {
         if (typeof value !== 'boolean') errors[name] = '开关值必须为 true 或 false';
@@ -911,7 +918,7 @@ function preserveExplicitSettings(input, output, field = '') {
       if (!Object.hasOwn(output, name)) throw new SettingsError({ [keyOf(name)]:'当前版本无法保留此设置项' });
       preserveExplicitSettings(input[name], output[name], keyOf(name));
     }
-  } else if (!Object.is(input, output)) {
+  } else if (!Object.is(field === 'merchant.packing' ? canonicalMerchantPacking(input) : input, output)) {
     throw new SettingsError({ [field || 'settings']:'当前版本无法原样保留此设置值' });
   }
 }

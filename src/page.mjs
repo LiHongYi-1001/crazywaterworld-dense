@@ -9,7 +9,7 @@ import { dispatchLabels } from './fleet-availability.mjs';
 import { ACTIVITY_DIRECTORY_CONTROLS } from './activity-automation.mjs';
 import { MERCHANT_PRESETS } from './merchant-presets.mjs';
 import { isRoutineJournalRecord, LOG_CATEGORIES, LOG_GROUPS, LOG_SECTIONS } from './log-categories.mjs';
-import { operationLabels } from './operation-labels.mjs';
+import { manualPriorityPaths, operationLabels } from './operation-labels.mjs';
 import { scheduledShops } from './shop-types.mjs';
 import { chrome, journal, dialogs, templates, giftCodesPage, overviewPage, manualPage, inventoryPage, heroesPage, dailiesPage, homelandPage, guildPage, chatPage, seasonPage, snowballPage, snapPage, activityHubPage, accountPage, generalPage, idlePanel, stagePanel, settingsPage } from './ui/dist/console.mjs';
 const componentCss = readFileSync(new URL('./ui/dist/theme.css', import.meta.url), 'utf8');
@@ -237,6 +237,8 @@ new ResizeObserver(([{ target }]) => {
 }).observe(document.querySelector('body > header'));
 const logEl = $('log');
 const operationNames = ${JSON.stringify(operationLabels)};
+const manualPaths = new Set(${JSON.stringify(manualPriorityPaths)});
+const manualOperations = new Map();
 const consolePageVersion = document.querySelector('meta[name="cw-console-version"]')?.content;
 const consoleReadRequests = (${createConsoleReadRequests.toString()})();
 const consoleIdentity = new AbortController();
@@ -269,6 +271,29 @@ function when(value) {
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false });
 }
 
+function receiveManualOperation(update, account) {
+  const operation = manualOperations.get(update?.id);
+  if (!operation || operation.account !== account || !Number.isSafeInteger(update.revision) || update.revision <= operation.revision) return;
+  const stages = {queued:['排队','info'],running:['执行中','info'],pending:['待核验','warning'],confirmed:['已确认','success'],failed:['未完成','warning']};
+  const stage = stages[update.status];
+  if (!stage) return;
+  const wasConfirmed = operation.status === 'confirmed';
+  operation.revision = update.revision;
+  operation.status = update.status;
+  if (account === current) {
+    showFeedback('manual-'+update.id,stage[0]+' · '+(update.message || operation.label),stage[1]);
+    if (update.status === 'confirmed' && !wasConfirmed) {
+      if (operation.path === '/api/world/fleet-speed') void refreshWorldMap();
+      else if (operation.path.startsWith('/api/world/')) {
+        void refreshManualWorld(true);
+        const panel = $('world-building-actions');
+        if (panel?.open) void panel.refreshBuildingActions(true);
+      } else if (operation.path === '/api/hero-details/upgrade') void refreshProgression('equipment');
+    }
+  }
+  if (update.status === 'failed') manualOperations.delete(update.id);
+}
+
 async function call(path, options, { quiet = false } = {}) {
   const opts = { ...options };
   opts.signal = opts.signal ? AbortSignal.any([opts.signal, consoleIdentity.signal]) : consoleIdentity.signal;
@@ -285,6 +310,18 @@ async function call(path, options, { quiet = false } = {}) {
     opts.headers = headers;
   }
   const account = current;
+  const method = (opts.method || 'GET').toUpperCase(), pathname = path.split('?')[0];
+  let manualId;
+  if (method === 'POST' && account && manualPaths.has(pathname)) {
+    manualId = Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+    const headers = new Headers(opts.headers);
+    headers.set('x-cw-operation',manualId);
+    opts.headers = headers;
+    const label = operationNames[pathname] || '手动操作';
+    if (manualOperations.size >= 48) manualOperations.delete(manualOperations.keys().next().value);
+    manualOperations.set(manualId,{account,path:pathname,label,revision:-1});
+    receiveManualOperation({id:manualId,revision:0,status:'queued',message:label},account);
+  }
   try {
     const read = async signal => {
       const res = await fetch(url, { ...opts, signal });
@@ -292,7 +329,6 @@ async function call(path, options, { quiet = false } = {}) {
       signal?.throwIfAborted();
       return { res, data };
     };
-    const method = (opts.method || 'GET').toUpperCase();
     const { res, data } = await (method === 'GET' || method === 'HEAD'
       ? consoleReadRequests.read(read, opts.signal) : read(opts.signal));
     if (!res.ok) {
@@ -307,8 +343,22 @@ async function call(path, options, { quiet = false } = {}) {
       }
       throw error;
     }
+    if (manualId) {
+      if (data.operation?.id === manualId) receiveManualOperation(data.operation,account);
+      else {
+        receiveManualOperation({id:manualId,revision:Number.MAX_SAFE_INTEGER,
+          status:data.pending || ['unknown','pending','unconfirmed'].includes(data.status) ? 'pending' : data.skipped || data.ok === false ? 'failed' : 'confirmed',
+          message:data.label || data.reason,
+        },account);
+        manualOperations.delete(manualId);
+      }
+    }
     return data;
   } catch (error) {
+    if (manualId && manualOperations.has(manualId)) {
+      manualOperations.delete(manualId);
+      dismissFeedback('manual-'+manualId);
+    }
     if (opts.signal?.aborted) throw error;
     if (!quiet && !error.logged && account === current) reportError(error, path, { notify:false });
     error.logged = true;
@@ -981,6 +1031,7 @@ function subscribe({ recheck = false } = {}) {
   source.addEventListener('logs-cleared', event => { if (stream === source) clearLogBefore(JSON.parse(event.data)); });
   source.addEventListener('account-status-changed', () => { if (stream === source) void refreshAccountStatuses(); });
   source.addEventListener('world-updated', () => { if (stream === source && account === current) queueManualWorldRefresh(); });
+  source.addEventListener('manual-operation',event => { if (stream === source) receiveManualOperation(JSON.parse(event.data),account); });
   source.addEventListener('settings-changed', () => {
     if (stream !== source || account !== current) return;
     if (configVisible() && !configIsDirty()) void configLoad();
@@ -1399,7 +1450,10 @@ async function loadAccounts(reload) {
   snapshot = accounts.find(a => a.id === current)?.status ?? {};
   renderAccountSelect();
   if (previous !== current || reload) refreshProgression();
-  if (previous !== current) refreshManualWorld();
+  if (previous !== current) {
+    for (const [id,operation] of manualOperations) if (operation.account !== current) dismissFeedback('manual-'+id);
+    refreshManualWorld();
+  }
   if (previous !== current) { refreshSeasonView(); refreshExpeditionWorkbench(); }
   if (previous !== current) {configAccountChanged();giftAccountChanged();snapAccountChanged();lineupAccountChanged();resetProductionPreview();}
   if (previous !== current && !$('tab-activity-hub').classList.contains('hidden')) void syncMenuActivities();
@@ -3131,11 +3185,13 @@ async function selectBuildingSpeedUp(building, button) {
     openConfirm('加速 ' + quote.target.buildingId + ' · ' + buildingProgress(quote.target.level), [options], async () => {
       if (!selected || current !== account || snapshot.paused || disconnected.has(account)) throw Error('账号状态已变化，请刷新后再试');
       button.disabled = true;
+      let pending = false;
       try {
         const result = await call(path, {method:'POST', body:JSON.stringify({ ...quote.target, mode:selected.mode, maxCost:selected.cost, confirm:true })});
-        if (!result.ok) throw Error(result.reason || result.label);
+        pending = result.operation?.status === 'pending';
+        if (!result.ok && !pending) throw Error(result.reason || result.label);
       } finally {
-        if (current === account) refreshManualWorld(true);
+        if (!pending && current === account) refreshManualWorld(true);
       }
     });
     $('m-ok').disabled = true;
@@ -3161,11 +3217,13 @@ function productionSpeedButton(target, title) {
       ], async () => {
         if (current !== account || snapshot.paused || disconnected.has(account)) throw Error('账号状态已变化，请刷新后再试');
         button.disabled = true;
+        let pending = false;
         try {
           const result = await call(path, { method:'POST', body:JSON.stringify({ ...quote.target, maxCost:quote.cost, confirm:true }) });
-          if (!result.ok) throw Error(result.reason || result.label);
+          pending = result.operation?.status === 'pending';
+          if (!result.ok && !pending) throw Error(result.reason || result.label);
         } finally {
-          if (current === account) refreshManualWorld(true);
+          if (!pending && current === account) refreshManualWorld(true);
         }
       }, '确认加速');
       $('m-ok').disabled = quote.cost <= 0;
@@ -3178,9 +3236,87 @@ function productionSpeedButton(target, title) {
   return button;
 }
 
+function manualBuildingPanel() {
+  const panel = el('details','config-dispatch-fold');
+  panel.id = 'world-building-actions';
+  const account = current, path = '/api/world/buildings/actions';
+  const refresh = component('ui-button');
+  refresh.type = 'button';
+  refresh.textContent = '刷新条件';
+  const status = el('span','dim');
+  status.setAttribute('role','status');
+  const bar = el('div','bar');
+  bar.append(refresh,status);
+  const list = el('div');
+  panel.append(el('summary','','建设与升级'),bar,list);
+  const names = {build:'建造',upgrade:'升级',finish:'竣工'};
+  const active = () => account === current && panel.isConnected && !snapshot.paused && !disconnected.has(account);
+  let loaded = false, readVersion = 0;
+  const read = async (force = false) => {
+    if (!active() || (refresh.disabled && !force)) return;
+    const version = ++readVersion, currentRead = () => active() && version === readVersion;
+    refresh.disabled = true;
+    status.textContent = '正在核对建设条件';
+    clear(list);
+    try {
+      const {scope,buildings} = await call(path);
+      if (!currentRead()) return;
+      const render = (rows) => {
+        const grid = table(['建筑','条件与缺料','操作'],rows.map(row => {
+          const name = names[row.action], button = component('ui-button');
+          button.type = 'button';
+          button.textContent = name || '施工中';
+          button.disabled = !name || row.blockers.length > 0;
+          button.setAttribute('aria-label',(name || '施工中') + ' ' + row.buildingId);
+          button.onclick = () => {
+            if (!active()) return;
+            const costs = row.materials.map(({id,num}) => ({id,num}));
+            const nodes = [el('p','dim',row.buildingId + ' · ' + row.level + ' → ' + (row.level+1) + ' 级')];
+            if (row.materials.length) nodes.push(table(['材料','需要','可用'],row.materials.map(item => [item.name,fmt(item.num),fmt(item.available)])));
+            openConfirm(name + ' ' + row.name,nodes,async () => {
+              if (!active()) throw Error('账号状态已变化，请刷新后再试');
+              button.disabled = true;
+              let pending = false;
+              try {
+                const {buildingId,action,level,startAt,finishAt} = row;
+                const result = await call(path,{method:'POST',body:JSON.stringify({scope,buildingId,action,level,startAt,finishAt,costs,confirm:true})});
+                pending = result.operation?.status === 'pending';
+              } finally {
+                if (!pending && active()) { void read(); void refreshManualWorld(true); }
+              }
+            },name);
+          };
+          const building = row.name === row.buildingId ? row.name : row.name + ' · ' + row.buildingId;
+          const condition = row.blockers.join('、') || (row.action === 'finish' ? '待竣工' : !row.action ? '施工中' : '条件已满足');
+          return [building + (row.level > 0 ? ' · ' + row.level + ' 级' : ''),condition,button];
+        }));
+        grid.classList.add('factory-table','building-action-table');
+        return grid;
+      };
+      loaded = true;
+      status.textContent = '';
+      const ready = buildings.filter(row => !row.locked), locked = buildings.filter(row => row.locked);
+      if (ready.length) list.append(render(ready));
+      if (locked.length) {
+        const missing = el('details');
+        missing.append(el('summary','','前置条件未满足 · ' + locked.length + ' 项'),render(locked));
+        list.append(missing);
+      }
+      if (!buildings.length) status.textContent = '暂无待建设、升级或竣工的建筑';
+    } catch (error) {
+      if (currentRead()) status.textContent = error.message;
+    } finally { if (version === readVersion) refresh.disabled = false; }
+  };
+  panel.refreshBuildingActions = read;
+  refresh.onclick = () => void read();
+  panel.ontoggle = () => { if (panel.open && !loaded) void read(); };
+  return panel;
+}
+
 function renderWorld(data) {
   orderClockOffset=Number.isFinite(data.serverNow)?data.serverNow*1000-Date.now():0;
   $('world-view').textContent = '';
+  const buildingPanel = $('world-building-actions') ?? manualBuildingPanel();
   const fbox = clear($('world-factories'));
   if (data.farms?.length) {
     const heading = el('h2', '', '农田');
@@ -3218,15 +3354,7 @@ function renderWorld(data) {
     fbox.appendChild(grid);
   }
   const buildings = data.buildings || [];
-  const slots = buildings.filter(b => b.level === 0 && !b.building && !b.awaitingFinish);
-  if (slots.length) {
-    fbox.appendChild(el('h2', null, '空位'));
-    fbox.appendChild(table(['空位', '类型', '状态'], slots.map((b) => [
-      { cell: b.icon, text: b.buildingId },
-      b.typeName || b.type || '未知类型',
-      chip('ready', '待建'),
-    ])));
-  }
+  fbox.append(buildingPanel);
   const inProgress = buildings.filter(b => b.building || b.awaitingFinish).sort((a, b) => (a.finishAt ?? Infinity) - (b.finishAt ?? Infinity));
   fbox.append(el('h2', '', '在建'));
   if (inProgress.length) {

@@ -83,6 +83,47 @@ test('长轮询间隔按可售批次数约束出航和最新发送时间', () =>
   assert.equal(f.plan().kind, 'wait');
 });
 
+test('同报价下满舱双向覆盖本金、库存、互缺及收盘批次约束', () => {
+  const f = fixture();
+  Object.assign(f.config.tables.TradeShipCfg.data[0],{capacity:6,profitMargin:0});
+  Object.assign(f.config.tables.TradeGoodsCfg.data[0],{capacity:3,unitPrice:4,maxCount:2});
+  Object.assign(f.config.tables.TradeGoodsCfg.data[1],{capacity:4,unitPrice:24,maxCount:1});
+  f.market.rareGoodsId = 3;
+  f.market.goods = [{goodsId:1,price:1,stock:0},{goodsId:2,price:9,stock:0}];
+  f.radar.radar[2].rareGoodsId = 1;
+  const plan = fullCargoPreview => planMerchant(f.config,f.event,f.state,f.market,f.radar,f.now,[],{
+    settings:{estimateDiscountPercent:0},allowExplore:false,profitableOnly:true,limitKindsToWindow:true,
+    includePackingDetails:true,fullCargoPreview,
+  });
+  const whole = plan(false), full = plan(true);
+  assert.deepEqual([whole.expectedProfit,whole.packingDetail.space,whole.packingDetail.batches],[15,4,1]);
+  assert.deepEqual([full.expectedProfit,full.packingDetail.space,full.packingDetail.batches,full.destination],[6,6,1,30]);
+  assert.deepEqual(full.purchases.map(row=>[row.goodsId,row.count,row.expectedPrice,row.priceSource]),[[1,2,4,'正常价折扣估算']]);
+  f.radar.radar[2].rareGoodsId = 2;
+  assert.match(plan(true).reason,/互为紧缺/);
+  f.radar.radar[2].rareGoodsId = 1;
+  f.state.player.coins = 1;
+  assert.match(plan(true).reason,/无法凑齐满舱/);
+  f.state.player.coins = 1000;
+  f.market.goods[0].stock = 1;
+  assert.match(plan(true).reason,/无法凑齐满舱/);
+  f.market.goods[0].stock = 0;
+  f.now = Date.UTC(2026,10,12,12,0)/1000-100;
+  assert.equal(plan(true).kind,'wait');
+});
+
+test('满舱组合在同舱位下优先净利且保留必装特产', () => {
+  const offers = [
+    {goodsId:1,price:1,capacity:1,count:4,unitProfit:4},
+    {goodsId:2,price:3,capacity:2,count:3,unitProfit:10},
+    {goodsId:3,price:1,capacity:2,count:1,unitProfit:6},
+  ];
+  const filled = optimizePurchasePlan(offers,6,8,{fillToCapacity:true,requiredGoodsId:1,maxTypes:2});
+  assert.deepEqual(filled.purchases.map(row=>[row.goodsId,row.count]),[[1,2],[2,2]]);
+  assert.equal(filled.profit,28);
+  assert.equal(optimizePurchasePlan(offers,6,8,{fillToCapacity:true,requiredGoodsId:1,maxTypes:1}).purchases.length,0);
+});
+
 test('特产无商情或售罄时按本港折扣顺延，跳过不可购或无异港报缺的货', () => {
   const f = fixture();
   const plan = () => planMerchant(f.config, f.event, f.state, f.market, f.radar, f.now, f.visited,

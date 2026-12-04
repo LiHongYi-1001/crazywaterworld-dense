@@ -1,6 +1,6 @@
 import {powerRatioAllows,worldTimeWindow} from './world-strategy.mjs';
 import {recordsInWorld,checkFleetSettlement} from './fleet-settlement.mjs';
-import { fleetRecordReason, reserveDispatch, dispatchReservationReason } from './fleet-availability.mjs';
+import { fleetRecordReason, readFleetPlanRecords, reserveDispatch, dispatchReservationReason } from './fleet-availability.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inspectHunt, startPirateHunt } from './pirates.mjs';
 import { normalize } from './worlds.mjs';
@@ -48,9 +48,13 @@ function singleHuntFleetReason(fleet, preferences, records, world) {
  return '';
 }
 
+const huntRecords = (ledger, world, fleets) => readFleetPlanRecords(ledger, world, fleets.map(fleet=>fleet.buildingId), {
+ kinds:['pirateFirst'], prefixes:[world ? 'pirate-first:'+world+':' : 'pirate-first:'],
+});
+
 export async function readSinglePirateHunt(client, config, player, settings, ledger, { reservedFleetIds = [], advancing = false } = {}) {
  const { view } = await inspectHunt(client, config, player);
- const world = exactAutomationId(player.worldId), records = ledger.keyRecords(), preferences = settings.pirateHunt;
+ const world = exactAutomationId(player.worldId), records = huntRecords(ledger,world,view.fleets), preferences = settings.pirateHunt;
  const reason = advancing ? '连续首杀正在运行，请停止后再单次出征' : view.reason || singleHuntBudgetReason(client, view, preferences, ledger);
  return { ...view, reason, minPowerPercent: preferences.minPowerPercent ?? 0,
    targets: view.targets.map(target => ({ ...target, reason: target.reason || singleHuntTargetReason(target, preferences, records, world) })),
@@ -79,7 +83,7 @@ export async function runSinglePirateHunt(client,config,player,{targetKey,fleetK
    await prepareDispatch();
    if(!live())throw Object.assign(Error('账号或首杀设置已变化，出征已取消'),{notSent:true});
    const settings=getSettings(),p=settings.pirateHunt;
-   const world=exactAutomationId(player.worldId), records=ledger.keyRecords();
+   const world=exactAutomationId(player.worldId), records=huntRecords(ledger,world,[fleet]);
    const reason=dispatchReservationReason(client,settings,'pirateHunt',fleet.buildingId) ||
      singleHuntFleetReason(fleet,p,records,world) || singleHuntTargetReason(target,p,records,world) ||
      singleHuntBudgetReason(client,view,p,ledger);
@@ -144,7 +148,7 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
   ...(byType?{currentType:0,typeFailures:{},timedOutTypes:[]} : {}),...resumed?.state};
  let active=resumed?.active??null, fuelCeiling=resumed?.fuelCeiling??null;
  if(daily&&!resumed) {
-  const pending=Object.entries(ledger.keyRecords()).find(([,row])=>row.details?.kind==='pirateFirst'&&
+  const pending=Object.entries(ledger.keyRecords({kinds:['pirateFirst']})).find(([,row])=>row.details?.kind==='pirateFirst'&&
     row.details.advanceRound?.scope===daily.scope&&row.details.advanceRound.day===daily.day);
   if(pending){
    const [key,row]=pending,d=row.details,at=d.sentAt-(client.serverClockOffsetMs||0);
@@ -182,7 +186,7 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
    const snap=await inspectHunt(client,config,player);
    if(!live())return{stop:'执行条件已变化，停止推进'};
    if(!Array.isArray(snap.records)||!Array.isArray(snap.ownFleets))return{stop:snap.view.reason||'首杀记录或舰队信息不完整'};
-   for(const [key,record]of Object.entries(ledger.keyRecords()).filter(([key])=>key.startsWith(prefix))) {
+   for(const [key,record]of Object.entries(ledger.keyRecords({prefixes:[prefix]})).filter(([key])=>key.startsWith(prefix))) {
     const d=record.details;
     if(d && snap.records.some(r=>r.type===d.type && r.maxKilledLevel>=d.level))update(key,{status:'won'},record.id);
    }
@@ -217,11 +221,12 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
      state.reason=outcome==='started'||outcome==='ended'?'等待个人首杀记录更新':'等待服务器确认出征';return{wait:true,waitMs};
     }
    }
-   const unresolved=Object.values(ledger.keyRecords()).find(r=>r.details?.kind==='pirateFirst' && String(r.details.world)===world &&
+   const records=huntRecords(ledger,world,snap.view.fleets);
+   const unresolved=Object.values(records).find(r=>r.details?.kind==='pirateFirst' && String(r.details.world)===world &&
      !['won','lost'].includes(r.details.outcome) && !(byType&&daily&&r.details.active===false&&state.timedOutTypes.includes(r.details.type)));
    if(unresolved)return{stop:'前次首杀出征结果仍待确认，禁止重复派遣'};
    if(fuelCeiling!==null && Number.isSafeInteger(snap.view.fuel))snap.view.fuel=Math.min(snap.view.fuel,fuelCeiling);
-   for(const f of snap.view.fleets)f.reason ||= fleetRecordReason(ledger.keyRecords(),f.buildingId,world) || dispatchReservationReason(client,getSettings(),'pirateHunt',f.buildingId);
+   for(const f of snap.view.fleets)f.reason ||= fleetRecordReason(records,f.buildingId,world) || dispatchReservationReason(client,getSettings(),'pirateHunt',f.buildingId);
    const picked=selectPirateAdvance(snap,options,{spent:state.spent,pendingFuel:pendingPetrol(ledger),progress:state});
    if(picked.waitForTarget){state.reason=picked.reason;reserveDispatch(client,'pirateHunt',[]);return{wait:true};}
    if(picked.reason)return{stop:picked.reason};
@@ -236,12 +241,13 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
      async beforeSend({view,target:reviewed,fleet:raw}) {
       await prepareDispatch();
       if(!live()||client.connected===false)throw Object.assign(Error('账号状态已变化，出征已取消'),{notSent:true});
-      for(const f of view.fleets)f.reason ||= fleetRecordReason(ledger.keyRecords(),f.buildingId,world) || dispatchReservationReason(client,getSettings(),'pirateHunt',f.buildingId);
+      const currentRecords=readFleetPlanRecords(ledger,world,view.fleets.map(f=>f.buildingId));
+      for(const f of view.fleets)f.reason ||= fleetRecordReason(currentRecords,f.buildingId,world) || dispatchReservationReason(client,getSettings(),'pirateHunt',f.buildingId);
       if(fuelCeiling!==null && Number.isSafeInteger(view.fuel))view.fuel=Math.min(view.fuel,fuelCeiling);
       const check=selectPirateAdvance({view},options,{spent:state.spent,pendingFuel:pendingPetrol(ledger),progress:state});
       if(check.reason || check.target?.uid!==reviewed.uid || check.fleet?.buildingId!==raw.buildingId || !live())throw Error(check.reason||'首杀目标或舰队已变化');
       if(maxCost!==undefined&&check.cost!==maxCost)throw Error('首杀油费已变化，请重新确认');
-      if(Object.values(recordsInWorld(ledger.keyRecords(),world)).some(r=>!r.expired && r.details?.buildingId===raw.buildingId && (!r.confirmed||r.details?.kind==='radarSend'&&r.details.active!==false)))throw Error('舰队还有待确认任务');
+      if(Object.values(recordsInWorld(currentRecords,world)).some(r=>!r.expired && r.details?.buildingId===raw.buildingId && (!r.confirmed||r.details?.kind==='radarSend'&&r.details.active!==false)))throw Error('舰队还有待确认任务');
       quotedFuel=view.fuel;
       const reservation=daily?.reservation()??{};
       ticket=ledger.reserve({piratePetrol:view.fuelPerFleet,...reservation.counters},reservation.limits,{},

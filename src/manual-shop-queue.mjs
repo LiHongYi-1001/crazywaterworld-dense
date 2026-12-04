@@ -1,4 +1,4 @@
-// 手动交易仍登记在账号队列。当前操作已完整核对时，挂机检查点可以提前取走一笔。
+// 手动动作登记在账号队列，也可以在挂机结束一个安全步骤后先执行一笔。
 export function createManualShopQueue() {
   const waiting = new Set();
   return {

@@ -144,7 +144,9 @@ export function createInventoryReservations(survey, settings, { extraDemand = []
   };
 }
 
-export async function readInventoryReservations(client, config, settings, player, ledger, source, {replies, protocol:providedProtocol} = {}) {
+export async function readInventoryReservations(client, config, settings, player, ledger, source, {
+  replies, protocol:providedProtocol, view, includeCargo = true, includeWeekOrder,
+} = {}) {
   if (!settings?.factory?.demandPriority || !player) return null;
   const priority=settings.factory.demandPriority, position=priority.indexOf(source);
   const higher=priority.filter((_,index)=>position<0||index<position);
@@ -159,7 +161,7 @@ export async function readInventoryReservations(client, config, settings, player
     import('./world.mjs'),import('./base-automation.mjs'),import('./proto.mjs'),
   ]);
   const protocol=providedProtocol ?? loadProtocol();
-  const survey=await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeCargo:true,replies});
+  const survey=await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeCargo,includeWeekOrder,replies,view});
   if (survey.orderCheckError) throw Error(survey.orderCheckError);
   if(!higher.length)return {survey,reservations:createInventoryReservations(survey,settings,{config,usage:ledger?.snapshot()})};
   const readSettings={...settings,factory:{...settings.factory,demandFirst:true,demandPriority:higher}};

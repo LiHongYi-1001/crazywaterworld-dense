@@ -123,8 +123,14 @@ export function watchFactorySchedule(client, { modes, residentsEnabled = () => f
     stock.clear();
     invalidate();
   };
+  const onProductionChanged = ({ buildingId } = {}) => {
+    if (typeof buildingId !== 'string' || !buildingId || !active()) return;
+    failures = 0;
+    invalidate();
+  };
   client.on?.('message', onMessage);
   client.on?.('factorySettingsChanged', onSettings);
+  client.on?.('factoryProductionChanged', onProductionChanged);
   return {
     active,
     version: () => version,
@@ -192,6 +198,7 @@ export function watchFactorySchedule(client, { modes, residentsEnabled = () => f
     dispose() {
       client.off?.('message', onMessage);
       client.off?.('factorySettingsChanged', onSettings);
+      client.off?.('factoryProductionChanged', onProductionChanged);
     },
   };
 }

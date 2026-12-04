@@ -7,6 +7,7 @@ import {EventEmitter} from 'node:events';
 import {defaultSettings,validateSettings,createUsageLedger,nativeTaskValues} from '../src/automation-settings.mjs';
 import {planWorld,settingDemands,runWorld} from '../src/world.mjs';
 import { watchFactorySchedule } from '../src/factory-schedule.mjs';
+import { speedUpProduction } from '../src/production-speed-up.mjs';
 import {runAllianceRadar,readAllianceRadar} from '../src/alliance-radar.mjs';
 import {planRadarPreview} from '../src/dispatch-preview.mjs';
 import {reserveDispatch,dispatchReservationReason} from '../src/fleet-availability.mjs';
@@ -112,6 +113,51 @@ await test('工厂推送合并检查，读取期间推送保留，失败退避�
     assert.equal(schedule.nextAt(), Infinity);
   } finally { schedule.dispose(); }
   assert.equal(client.listenerCount('message'), 0);
+});
+await test('手动工厂加速无推送也唤醒补队，拒绝加速及关闭挂机时不唤醒', async () => {
+  const client = new EventEmitter(), now = Math.floor(Date.now()/1000), buildingId = '1种子厂';
+  const player = {worldId:'1',playerId:'2'}, settings = defaultSettings();
+  const ledger = createUsageLedger('speed-fixture',{file:path.join(dir,'manual-factory-speed.json')});
+  const target = {kind:'factory',buildingId,productId:'小麦种子',finishAt:now+100,index:0,maxCost:2};
+  const building = {buildingId,level:2,factory:{factoryQ:[{idx:0,productId:target.productId,finishTime:target.finishAt}],finishedProducts:[]}};
+  const protocol = {SpeedUpFactoryProduceRequest:{}};
+  let time = 10_000, wakes = 0, accelerators = 5, active = true, mode = 'refuse';
+  const schedule = watchFactorySchedule(client,{modes:()=>({collect:active,produce:active}),now:()=>time,wake:()=>wakes++});
+  client.request = async name => {
+    if (name === 'AllItemRequest') return {items:[{itemId:'加速器',num:accelerators}]};
+    assert.equal(name,'OnWaterRequest');
+    return {building:[structuredClone(building)]};
+  };
+  client.sendWatch = async (name,_body,{beforeSend}) => {
+    assert(beforeSend());
+    if (mode === 'refuse') throw Object.assign(Error('模拟拒绝'),{request:name,prompt:true});
+    if (mode === 'unknown') throw Error('模拟发包后断线');
+    building.factory.factoryQ.length = 0;
+    building.factory.finishedProducts.push({id:target.productId,num:1});
+    accelerators -= 2;
+  };
+  const send = () => speedUpProduction(client,protocol,player,ledger,()=>settings,()=>true,target);
+  try {
+    schedule.checked([building],schedule.version(),false);
+    await assert.rejects(send(),/模拟拒绝/);
+    assert.equal(wakes,0);
+    mode = 'confirmed';
+    assert.equal((await send()).status,'confirmed');
+    assert.equal(wakes,1);
+    assert.equal(schedule.nextAt(),time+3000);
+    time += 3000;
+    schedule.checked([building],schedule.version(),false);
+    building.factory.factoryQ.push({idx:0,productId:target.productId,finishTime:target.finishAt});
+    mode = 'unknown';
+    assert.equal((await send()).status,'unknown');
+    assert.equal(wakes,2);
+    assert.equal(Object.keys(ledger.keyRecords({kinds:['baseSpend'],pendingOnly:true})).length,1);
+    active = false;
+    client.emit('factoryProductionChanged',{buildingId});
+    assert.equal(wakes,2);
+    assert.equal(schedule.nextAt(),Infinity);
+  } finally { schedule.dispose(); }
+  assert.equal(client.listenerCount('factoryProductionChanged'),0);
 });
 await test('道具推送只在余额变化、库存不完整或连接改变时标记生产检查', () => {
   const client=new EventEmitter();

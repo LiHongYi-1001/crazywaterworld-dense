@@ -18,7 +18,14 @@ function setup(sqlite=false){const f=seasonalFixture(),file=path.join(dir,Math.r
   }
   if(opts?.beforeSend)assert.equal(opts.beforeSend(),true);return old(name,body,response,timeout,opts);
  };
- return {...f,file,ledger,reports,run:()=>merchantActivity(f.client,f.config,{player:f.player,key:'merchantTrade',label:'海商王',settings:()=>settings,enabled:()=>true,ledger,report:x=>reports.push(x)}),sail:()=>Object.assign(f.state.trade.cargo,{moveToCityId:20,moveEndTime:f.now+7200,moveStartTime:f.now})};}
+ return {...f,file,ledger,reports,run:()=>merchantActivity(f.client,f.config,{player:f.player,key:'merchantTrade',label:'海商王',settings:()=>settings,enabled:()=>true,ledger,report:x=>reports.push(x)}),sail:()=>{
+  Object.assign(f.state.trade.cargo,{moveToCityId:20,moveEndTime:f.now+7200,moveStartTime:f.now});
+  f.state.trade.player.goods=[{pid:1,goodsId:1001,cityId:10,buyPrice:10,num:100}];
+ }};}
+function profitableUpgrade(f) {
+ Object.assign(f.state.trade.player,{profit:20000,coins:200000});
+ Object.assign(f.settings.merchant,{upgradeCoinValuePerDiamond:1,upgradeMinReturnPercent:100,upgrade:true,targetLevel:2});
+}
 await test('买指针和升船实扣进入 SQLite，回包丢失只补核对一次',async()=>{
  for(const [request,label,amount] of [['TradeBuySpeedItemRequest','海商王 · 购买商会指针',2400],
   ['TradeCargoUpgradeRequest','海商王 · 升级商船',300]]){
@@ -29,8 +36,7 @@ await test('买指针和升船实扣进入 SQLite，回包丢失只补核对一�
      f.sail();f.state.stock.海商王加速=0;
      Object.assign(f.settings.merchant,{allowSpeed:true,speedDailyLimit:3,buySpeed:true,buySpeedDailyLimit:3});
     }else{
-     f.state.trade.player.profit=20000;
-     Object.assign(f.settings.merchant,{upgrade:true,targetLevel:2});
+     profitableUpgrade(f);
     }
     if(lost)f.state.mode='lostExtra';
     await f.run();
@@ -55,10 +61,10 @@ await test('指针保留线、钻石全局与专项上限同时限制购买',asy
 await test('服务器已买次数进入购买上限，不因重建账本绕过',async()=>{const f=setup();f.sail();f.state.stock.海商王加速=0;f.state.trade.player.buySpeedTimes=3;Object.assign(f.settings.merchant,{allowSpeed:true,speedDailyLimit:3,buySpeed:true,buySpeedDailyLimit:3});await f.run();assert.equal(f.state.writes.length,0);});
 await test('首趟等待起点跨重建保留，等待商情策略不盲买',async()=>{const f=setup();Object.assign(f.settings.merchant,{firstTrip:'delay',firstWaitMinutes:15});await f.run();await f.run();assert.equal(f.state.writes.length,0);f.client.serverClockOffsetMs+=16*60000;await f.run();assert.equal(f.state.writes[0].name,'TradeBuyRequest');const g=setup();g.settings.merchant.firstTrip='report';g.state.radar.radar.forEach(r=>r.rareGoodsId=0);await g.run();assert.equal(g.state.writes.length,0);});
 await test('利润目标恰达不新增风险，日基线从首次检查持久计量',async()=>{const f=setup();f.settings.merchant.profitTarget=6000;await f.run();assert.equal(f.state.writes.length,0);const g=setup();Object.assign(g.settings.merchant,{profitTarget:100,targetPeriod:'day'});await g.run();g.state.trade.player.goods=[];g.state.trade.player.profit+=100;await g.run();assert.equal(g.state.writes.length,1);});
-await test('升级前核实利润，余额保留与预算；升级后回读等级',async()=>{const f=setup();Object.assign(f.settings.merchant,{upgrade:true,targetLevel:2});await f.run();assert.equal(f.state.writes[0].name,'TradeBuyRequest');const g=setup();g.state.trade.player.profit=20000;Object.assign(g.settings.merchant,{upgrade:true,targetLevel:2});await g.run();assert.equal(g.state.trade.cargo.cargoLv,2);assert.equal(g.ledger.snapshot().counters.diamonds,300);});
+await test('升级前核实利润，余额保留与预算；升级后回读等级',async()=>{const f=setup();Object.assign(f.settings.merchant,{upgrade:true,targetLevel:2});await f.run();assert.equal(f.state.writes[0].name,'TradeBuyRequest');const g=setup();profitableUpgrade(g);await g.run();assert.equal(g.state.trade.cargo.cargoLv,2);assert.equal(g.ledger.snapshot().counters.diamonds,300);});
 await test('加速已发未知保留额度，核实到港与扣减后才继续',async()=>{const f=setup();f.sail();Object.assign(f.settings.merchant,{allowSpeed:true,speedDailyLimit:3});f.state.mode='lostExtra';await f.run();assert.equal(f.ledger.snapshot().counters.merchantSpeedUsed,3);f.state.mode='';await f.run();await f.run();assert.equal(f.state.writes.length,1);assert.equal(Object.values(f.ledger.keyRecords()).filter(r=>!r.confirmed).length,0);});
 await test('读取门后关闭再开启设置不复活旧消费，确认未发才释放',async()=>{const f=setup();f.sail();Object.assign(f.settings.merchant,{allowSpeed:true,speedDailyLimit:3});f.state.beforeExtra=()=>{f.settings.merchant={...f.settings.merchant};};await f.run();assert.equal(f.state.writes.length,0);assert.equal(f.ledger.snapshot().counters.merchantSpeedUsed,0);});
-await test('显式参考价拼舱按剩余容量、资金和库存逐笔补货并保留同一目的港',()=>{
+await test('历史参考价策略回放保留逐笔拼舱和原目的港',()=>{
  const table=data=>({data}),now=Math.floor(Date.UTC(2026,10,5,4)/1000),cfg={tables:{ActivityTradeCfg:table([{key:'海商王贸易时间',value:'10-22'},{key:'海商王行驶时间',value:'120'}]),TradeShipCfg:table([{lv:1,capacity:10,profitMargin:0}]),TradeGoodsCfg:table([{goodsId:1,itemName:'甲',capacity:2,unitPrice:100,maxCount:10},{goodsId:2,itemName:'乙',capacity:1,unitPrice:80,maxCount:10}])}},event={period:1,startTime:now-10,endTime:now+86400},state={period:1,cargo:{cityId:10,cargoLv:1,moveEndTime:0},player:{coins:1000,profit:0,goods:[]}},market={goods:[{goodsId:1,price:50,stock:8},{goodsId:2,price:50,stock:0}]},radar={radar:[{cityId:20,rareGoodsId:1}]},options={enabled:true,packing:'reference',minDiscountPercent:0};
  let p=planMerchant(cfg,event,state,market,radar,now,[],options);assert.equal(p.goodsId,1);assert.equal(p.count,2);assert.equal(p.destination,20);state.player.goods=[{pid:1,goodsId:1,num:2,buyPrice:50,cityId:10}];state.player.coins=900;market.goods[0].stock=10;p=planMerchant(cfg,event,state,market,radar,now,[],options);assert.equal(p.goodsId,2);assert.equal(p.count,6);assert.match(p.label,/预计折价不等于/);state.player.goods.push({pid:2,goodsId:2,num:6,buyPrice:50,cityId:10});p=planMerchant(cfg,event,state,market,radar,now,[],options);assert.equal(p.kind,'move');assert.equal(p.destination,20);
 });
@@ -76,7 +82,7 @@ await test('旧晚间选港设置下仍须有货才能发船',async()=>{
   await f.run();assert.deepEqual(f.state.writes,[]);
  }
 });
-await test('走商预览只读，显示报价来源且不创建日利润/首趟基线',async()=>{const f=setup();Object.assign(f.settings.merchant,{targetPeriod:'day',profitTarget:1,firstTrip:'delay',firstWaitMinutes:10,packing:'reference'});const before=f.ledger.keyRecords();const plan=await readMerchantPreview(f.client,f.config,f.settings,f.ledger);assert.deepEqual(f.ledger.keyRecords(),before);assert.equal(f.state.writes.length,0);assert.match(plan.quote.source,/本港实价/);assert.ok(plan.notes.some(n=>/预测/.test(n)));});
+await test('走商预览只读，旧参考价选择按整船收益展示且不创建基线',async()=>{const f=setup();Object.assign(f.settings.merchant,{targetPeriod:'day',profitTarget:1,firstTrip:'delay',firstWaitMinutes:10,packing:'reference'});const before=f.ledger.keyRecords();const plan=await readMerchantPreview(f.client,f.config,f.settings,f.ledger);assert.deepEqual(f.ledger.keyRecords(),before);assert.equal(f.state.writes.length,0);assert.match(plan.quote.source,/本港实价/);assert.equal(plan.status.comparison.find(row=>row.current)?.name,'整船收益');assert.ok(plan.notes.some(n=>/整船净利/.test(n)));});
 await test('船况按当前地图显示目标城，抵达时刻过去后仍以停靠回读为准',async()=>{
  const f=setup(), cargo=f.state.trade.cargo;
  f.config.tables['1_CityCfg']={data:[{id:10,name:'太阳岛'},{id:34,name:'要塞D6'}]};

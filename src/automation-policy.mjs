@@ -512,7 +512,7 @@ export async function reconcileTrackedSpends(client, player, ledger, {
     if (farmSpeedReceiptMatches(details)) {
       const { id:material, used } = details.farmSpeedDebit;
       ledger.resolveKey(key, true, { ...details, observed:true, observedItems:[{id:material,count:used}],
-        ...(material === 'RUBY' ? {observedDiamondDebit:used} : {}) }, { expectedPendingId:id, releaseCompleted:true });
+        ...(material === 'RUBY' ? {observedDiamondDebit:used} : {}) }, { expectedPendingId:id, releaseCompleted:!details.manualOperation });
       continue;
     }
     if (details.farmSpeedNeedsReceipt) continue;
@@ -557,7 +557,7 @@ export async function reconcileTrackedSpends(client, player, ledger, {
       !pending.some(([,other]) => other.id !== id && other.details.materials?.includes(material)));
     const observedDiamondDebit = observedItems.find(item => item.id === 'RUBY')?.count;
     ledger.resolveKey(key, true, { ...detailsBefore, observedItems, observedDiamondDebit },
-      { expectedRecordId:id, releaseCompleted:!detailsBefore.manualFactoryBatch });
+      { expectedRecordId:id, releaseCompleted:!detailsBefore.manualFactoryBatch && !detailsBefore.manualOperation });
   }
 }
 
@@ -592,7 +592,9 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
       const costs = actionCosts(step);
       const ids = new Set(costs.keys());
       const defer = step.request === 'CancelFactoryProduceRequest';
-      const needsEvidence = tracked && (costs.size > 0 || step.request === 'StartFactoryProduceRequest' || defer || feeding);
+      const manualConstruction = step.kind === 'manualBuildingConstruction';
+      const needsEvidence = tracked && (costs.size > 0 || step.request === 'StartFactoryProduceRequest' || defer || feeding || manualConstruction);
+      if (manualConstruction && !needsEvidence) throw new AutomationSkip('未能记录本次施工凭据');
       if (defer && !needsEvidence) throw new AutomationSkip('缺少可确认退队结果的角色记录');
       if (step.deferredFactoryKey) {
         const pending = ledger?.keyRecord(step.deferredFactoryKey);
@@ -663,6 +665,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
         const details = evidence ? { kind: 'baseSpend', worldId, playerId, materials: [...ids], targets, evidence,
           quotedItems:[...costs].map(([id,count])=>({id,count})), balanceBefore,
           ...(step.keepSpendRecord ? { manualFactoryBatch:true } : {}),
+          ...(step.manualOperation ? { manualOperation:step.manualOperation } : {}),
           ...(step.factoryBatchId ? { factoryBatchId:step.factoryBatchId } : {}),
           ...(step.request === 'FarmSpeedUpRequest' ? { farmSpeedNeedsReceipt:true } : {}),
           ...(step.deferredFactoryKey ? { deferredFactoryKey: step.deferredFactoryKey } : {}) } : null;
@@ -702,7 +705,7 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
         try { await reconcileTrackedSpends(client, player, ledger, { key: ticket.spendKey, enabled: () => enabled() && sameActor() }); }
         catch { /* 保留未结算的记录。 */ }
         const record = ledger.keyRecord(ticket.spendKey);
-        if (!record || record.confirmed) {
+        if ((!record && !step.manualOperation) || (record?.confirmed && (!step.manualOperation || record.id === ticket.id))) {
           if (record?.confirmed && !step.keepSpendRecord) {
             try { ledger.releaseCompletedKey(ticket.spendKey); } catch { /* 已确认状态可以保留。 */ }
           }
@@ -725,6 +728,23 @@ export function createActionGuard(client, getSettings, ledger, { enabled = () =>
       if (!ticket?.spendKey) for (const [id, amount] of actionCosts(step)) if (remaining.has(id)) remaining.set(id, remaining.get(id) + amount);
     },
   };
+}
+
+// 凭据先持久化。无明确回包时先反馈，后续仅凭这笔记录回读。
+export async function finishManualSpend(guard, step, ticket, error, flow, display) {
+  const pending = {ok:false,status:'unknown',reason:'操作结果待核验'};
+  if (error?.notSent || (error?.prompt && error.request === step.request)) {
+    await guard.after(step,ticket,pending,error);
+    throw error;
+  }
+  const verify = async () => display(await guard.after(step,ticket,{...pending},error));
+  if (flow) {
+    const result = display(pending);
+    flow.pending(result,verify);
+    // 农田加速需在同一发送窗口回读原批次和实扣，避免其他请求造成误归属。
+    if (step.request !== 'FarmSpeedUpRequest') return result;
+  }
+  return verify();
 }
 
 export function budgetPreview(actions, stock, settings, usage = {}) {

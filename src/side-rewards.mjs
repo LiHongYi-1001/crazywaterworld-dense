@@ -179,6 +179,11 @@ export async function openSeasonChests(client, config, ctx) {
   const items = new Map(table(config, 'ItemCfg').map((row) => [row.id, row.show_name || row.id]));
   const chests = table(config, 'SeasonExchangeChestCfg');
   const scope = 'season-chest:' + access.season;
+  const epoch = client.connectionEpoch;
+  const world = exactAutomationId(ctx.player?.worldId), actor = exactAutomationId(ctx.player?.playerId);
+  const current = () => client.connected !== false && client.connectionEpoch === epoch &&
+    exactAutomationId(ctx.player?.worldId) === world && exactAutomationId(ctx.player?.playerId) === actor &&
+    seasonChestAccess(config,ctx.player,clock(client)).season === access.season;
   const view = async () => (await read(client, 'SeasonChestInfo')).flow;
 
   for (let opened = 0; opened < CHEST_ROUND_LIMIT; opened++) {
@@ -198,14 +203,22 @@ export async function openSeasonChests(client, config, ctx) {
       defer(CHEST_KEY_RECHECK_SECONDS);
       return waiting(ctx, '开箱消耗包含钥匙以外的道具，已跳过');
     }
-    // 时间流逝或阶段循环不能证明未扣钥匙；未知记录跨重启/跨日保留。
-    if (Object.values(ctx.ledger.keyRecords()).some(record => !record.confirmed && record.details?.scope === scope)) {
-      defer(RECHECK_SECONDS);
-      return waiting(ctx, '前次开箱结果未知，保留钥匙防重记录，不自动重试');
-    }
-
     const bag = await read(client, 'AllItem');
-    const inventory = chestInventory(bag);
+    const inventory = seasonChestInventory(bag);
+    // 保留原作用域，旧凭据同样通过阶段与实扣补核对。
+    const pending = Object.entries(ctx.ledger.keyRecords({details:{scope},unconfirmedOnly:true}));
+    if (pending.length) {
+      for (const [key,record] of pending) {
+        if (!ctx.enabled() || !current() || !chestOpened(record.details?.expected,flow.stage,inventory,keyIds)) {
+          defer(RECHECK_SECONDS);
+          return waiting(ctx,'前次开箱结果未知，等待阶段和钥匙实扣确认');
+        }
+        if (ctx.ledger.resolveKey(key,true,undefined,{expectedPendingId:record.id}))
+          ctx.report({label:'赛季宝箱 · 已回读确认上次开箱',ok:true,status:'confirmed'});
+      }
+      return;
+    }
+    if (ctx.reconcileOnly) return;
     const need = new Map();
     for (const id of flow.costItemId) need.set(id, (need.get(id) ?? 0) + 1);
     const stock = Object.fromEntries([...need.keys()].map(id => [id, inventory.get(id) ?? 0]));
@@ -224,18 +237,17 @@ export async function openSeasonChests(client, config, ctx) {
         before: { stage: flow.stage, cost: flow.costItemId, stock },
         expected: { request: 'SeasonChestOpenRequest', stage: flow.stage, cost: flow.costItemId, stock, start: clock(client) },
         label: '赛季宝箱 · ' + chest + ' · 消耗 ' + flow.costItemId.map((id) => items.get(id) ?? id).join('、'),
-        allowed: () => client.connected !== false && seasonChestAccess(config, ctx.player, clock(client)).season === access.season,
+        allowed: current,
         send: async () => {
-          const fresh = await view(), freshStock = chestInventory(await read(client, 'AllItem'));
-          if (!ctx.enabled() || client.connected === false || seasonChestAccess(config, ctx.player, clock(client)).season !== access.season ||
+          const fresh = await view(), freshStock = seasonChestInventory(await read(client, 'AllItem'));
+          if (!ctx.enabled() || !current() ||
               fresh?.stage !== flow.stage || JSON.stringify(fresh.costItemId) !== JSON.stringify(flow.costItemId) ||
               [...need.keys()].some(id => (freshStock.get(id) ?? 0) !== stock[id]))
             throw Object.assign(Error('发送前钥匙或宝箱阶段已变化，未开箱'), { released: true });
-          return client.request('SeasonChestOpenRequest', {}, 'SeasonChestOpenResponse');
+          return client.request('SeasonChestOpenRequest',{},'SeasonChestOpenResponse',8000,{beforeSend:() => ctx.enabled() && current()});
         },
-        inspect: async () => ({ stage: (await view()).stage, inventory: chestInventory(await read(client, 'AllItem')) }),
-        matches: (expected, after) => positive(after.stage) && after.stage !== expected.stage && after.inventory instanceof Map &&
-          [...need].every(([id, count]) => expected.stock[id] - (after.inventory.get(id) ?? 0) === count),
+        inspect: async () => ({stage:(await view()).stage,inventory:seasonChestInventory(await read(client,'AllItem'))}),
+        matches: (expected,after) => current() && chestOpened(expected,after.stage,after.inventory,keyIds),
         accept: hasReward
       }
     );
@@ -243,8 +255,15 @@ export async function openSeasonChests(client, config, ctx) {
   }
 }
 
+function chestOpened(expected, stage, inventory, keyIds) {
+  if (expected?.request !== 'SeasonChestOpenRequest' || !positive(stage) || stage === expected.stage ||
+      !Array.isArray(expected.cost) || expected.cost.length !== 3 || expected.cost.some(id=>!keyIds.has(id))) return false;
+  return [...new Set(expected.cost)].every(id => positive(expected.stock?.[id]) &&
+    expected.stock[id]-(inventory.get(id) ?? 0) === expected.cost.filter(cost=>cost===id).length);
+}
+
 // 不累加重复行，不接受负数/字符串/NaN/溢出；缺失的道具才按0处理。
-function chestInventory(bag) {
+export function seasonChestInventory(bag) {
   if (!Array.isArray(bag?.items)) throw Error('库存未同步');
   const stock = new Map();
   for (const item of bag.items) {

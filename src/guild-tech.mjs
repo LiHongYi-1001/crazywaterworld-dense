@@ -140,7 +140,7 @@ export async function serviceGuildTech(client,config,{player,getSettings,ledger,
  report({label:result.label,ok:true,status:'confirmed',note:result.note});
 }
 
-export async function upgradeGuildTech(client,config,player,{techId,expectedLevel,maxCost,enabled=()=>true,ledger,policy,expectedIdentity}={}){
+export async function upgradeGuildTech(client,config,player,{techId,expectedLevel,maxCost,enabled=()=>true,ledger,policy,expectedIdentity,onConfirmed}={}){
  if(!valid(techId)||techId<1||!valid(expectedLevel)||!valid(maxCost)||maxCost<1)throw Error('升级参数无效，请刷新科技列表');
  if(!ledger)throw Error('升级记录不可用，未执行');
  if(!enabled()||active.has(client))throw Error('账号已暂停或科技升级正在进行');
@@ -169,6 +169,8 @@ export async function upgradeGuildTech(client,config,player,{techId,expectedLeve
      && (!policy || planGuildTech(view,policy).actions[0]?.techId===techId)});
    if(identity(player)!==who||client.connectionEpoch!==epoch||reply.tech?.techId!==techId||reply.tech?.level!==expectedLevel+1)
     throw Error('升级结果待确认，请稍后刷新，暂不重复提交');
+   const result={ok:true,status:'confirmed',label:row.name+'已升至'+reply.tech.level+'级',level:reply.tech.level,cost:row.cost,itemName:row.itemName};
+   onConfirmed?.({...result,actualCost:null,note:'等级已确认，正在核对实扣'});
    let settled=details;
    try {
     const after=normalize(await techRequest(client,'AllItem'));
@@ -180,7 +182,7 @@ export async function upgradeGuildTech(client,config,player,{techId,expectedLeve
    ledger.resolveKey(key,true,settled,{expectedRecordId:ticket.id,observation:'guild-tech-receipt'});
    const actualCost=settled.observedDebit ?? null;
    const note=actualCost===null ? '报价 '+row.cost+' '+row.itemName+' · 实扣未核实' : '实扣 '+actualCost+' '+row.itemName;
-   return{ok:true,label:row.name+'已升至'+reply.tech.level+'级',level:reply.tech.level,cost:row.cost,itemName:row.itemName,actualCost,note};
+   return{...result,actualCost,note};
   }catch(error){if(error.notSent||error.prompt&&error.request==='UpgradeGuildTechRequest')ledger.cancel(ticket);throw error;}
   finally{finished=true;}
  }finally{active.delete(client);}

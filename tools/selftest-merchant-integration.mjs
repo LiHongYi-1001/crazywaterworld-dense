@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadProtocol } from '../src/proto.mjs';
-import { createUsageLedger, defaultSettings, validateSettings, saveAutomationSettings, settingsCatalog } from '../src/automation-settings.mjs';
+import { accountKey, createUsageLedger, defaultSettings, exportAutomationSettings, importAutomationSettings,
+  loadAutomationSettings, validateSettings, saveAutomationSettings, settingsCatalog,
+} from '../src/automation-settings.mjs';
 import { merchantActivity, readMerchantHistory, readMerchantPreview } from '../src/merchant-activity.mjs';
 import { readMerchantTrades, recordMerchantTrade } from '../src/merchant-journal.mjs';
 import { buildActivityDirectory } from '../src/activity-directory.mjs';
@@ -457,6 +459,46 @@ try {
     assert.equal(readMerchantHistory(f.config, f.ledger(), { event: f.window }).summary.pointerUsed, spent);
   });
 
+  await test('旧装货设置按两项归并，读取和导入保留其他字段', () => {
+    const id='merchant-old-packing', key=accountKey(id);
+    for (const version of [1,51]) for (const packing of ['single','reference','optimized','wholeCargo']) {
+      const source=validateSettings(defaultSettings());
+      Object.assign(source.merchant,{enabled:true,packing,allowSpeed:true,speedDailyLimit:15,targetLevel:4,dailyDiamondBudget:970});
+      const expected={...source.merchant,packing:packing==='optimized'?'optimized':'wholeCargo'};
+      const file=path.join(dir,`merchant-settings-${version}-${packing}.json`);
+      const document=JSON.stringify({version,accounts:{[key]:{revision:7,settings:source}}});
+      fs.writeFileSync(file,document);
+      const loaded=loadAutomationSettings(id,{file});
+      assert.equal(loaded.revision,7);
+      assert.deepEqual(loaded.settings.merchant,expected);
+      assert.equal(fs.readFileSync(file,'utf8'),document);
+      const imported=importAutomationSettings({format:'crazywaterword-automation',version,settings:source});
+      assert.deepEqual(imported.merchant,expected);
+      assert.deepEqual(exportAutomationSettings(imported).settings.merchant,expected);
+    }
+    assert.throws(()=>validateSettings({merchant:{packing:'unknown'}},{partial:true}),error=>!!error.fields?.['merchant.packing']);
+  });
+
+  await test('旧两项和默认规则都用整船收益，按紧缺走商按实际报缺出计划', async () => {
+    for (const [packing,enabled] of [['single',true],['reference',true],['wholeCargo',false],['optimized',true]]) {
+      const f=fixture();
+      Object.assign(f.settings.merchant,{packing,enabled,allowSpeed:false});
+      const rows=f.config.tables.TradeGoodsCfg.data;
+      const offers=[1001,1006].map(id=>rows.find(row=>row.goodsId===id)).map(good=>({goodsId:good.goodsId,price:15,stock:good.maxCount-1}));
+      f.state.markets[10].goods=offers;
+      const before=f.ledger().keyRecords();
+      const {status,actions:[planned]}=await previewShare(f);
+      assert.equal(status.comparison.find(row=>row.current)?.name,packing==='optimized'?'按紧缺走商':'整船收益');
+      assert.equal(planned?.kind,'buy');
+      if (packing==='optimized') assert.equal(planned.goodsId,1001);
+      else assert.equal(planned.purchases.length,2);
+      assert.deepEqual(f.state.writes,[]);
+      assert.deepEqual(f.ledger().keyRecords(),before);
+      await f.run();
+      assert.deepEqual(f.state.writes,[{name:'TradeBuyRequest',body:{cityId:10,goodsId:planned.goodsId,buyNum:planned.count}}]);
+    }
+  });
+
   await test('整船配货在没有紧缺商品时比较多种货，预览与挂机采购一致', async () => {
     const f = fixture();
     Object.assign(f.settings.merchant, { enabled: true, packing: 'wholeCargo', allowSpeed: false });
@@ -468,11 +510,17 @@ try {
     basePort.rareGoodsId = target.rareGoodsId = 0;
     f.state.markets[10].goods = offers;
     const before = f.ledger().keyRecords();
-    const { actions: [planned] } = await previewShare(f);
+    const { actions: [planned], status } = await previewShare(f);
     assert.equal(planned.kind, 'buy');
     assert.equal(planned.destination, 20);
     assert.equal(planned.purchases.length, 2);
     assert.deepEqual(planned.costs, [{ id: '商会币', num: planned.count * planned.price }]);
+    assert.equal(status.state.occupied,0);
+    assert.equal(status.state.capacity,f.config.tables.TradeShipCfg.data.find(row => row.lv === f.state.trade.cargo.cargoLv).capacity);
+    assert.equal(status.comparison[1].current,true);
+    assert.match(status.comparison[2].name,/满舱双向/);
+    assert.match(status.comparison[2].plan,/互为紧缺/);
+    assert.equal(status.comparison[1].packing.batches,2);
     assert.deepEqual(f.state.writes, []);
     assert.deepEqual(f.ledger().keyRecords(), before);
     await f.run();

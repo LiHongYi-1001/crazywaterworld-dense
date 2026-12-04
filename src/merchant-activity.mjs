@@ -44,8 +44,8 @@ const fingerprint = (state) => ({
   cargo: state.cargo
 });
 
-// 只读取当前港成交价。联盟商情给出的异地紧缺货是选港信号，不能当作目的港实时报价。
-export function planMerchant(config, event, state, market, radar, time, visited = [], options = null) {
+// 复用本港盈利出售检查。旧买货方式用于按历史参数回放。
+export function planMerchant(config, event, state, market, radar, time, visited = [], options = null, saleOnly = false) {
   const wait = (reason) => ({ kind: 'wait', reason });
   if (!windowOpen(event, time) || state?.period !== event.period || !tradingHours(config, time))
     return wait('等待本期开放交易时段');
@@ -108,6 +108,7 @@ export function planMerchant(config, event, state, market, radar, time, visited 
       label: '出售' + definitions.get(g.goodsId).itemName + ' ×' + g.num + '，报价预计盈利 ' + gain
     };
   }
+  if (saleOnly) return wait('本港暂无可盈利出售的货物');
   if (player.goods.length && !hasMerchantReport(radar)) return wait('本港无盈利批次，等待有效联盟商情');
   const occupied=player.goods.reduce((n,g)=>n+g.num*definitions.get(g.goodsId).capacity,0);
   if(!natural(occupied)||occupied>ship.capacity)return wait('当前持货舱位超出已核容量');
@@ -200,8 +201,7 @@ function visitedPorts(records, scope, epoch) {
     .map(record => record.details.expected.city);
 }
 
-const wholePacking = options => options?.enabled && options.packing === 'wholeCargo';
-const optimized = options => options?.enabled && ['optimized','wholeCargo'].includes(options.packing);
+const wholePacking = options => !options?.enabled || options.packing !== 'optimized';
 const inPort = (cargo, time) => positive(cargo?.cityId) && natural(cargo.moveEndTime) && cargo.moveEndTime <= time
   && (!cargo.moveToCityId || cargo.moveToCityId === cargo.cityId);
 const marketHistory = entries => entries.filter(entry => entry.type === 'snapshot').map(entry => entry.market);
@@ -378,27 +378,32 @@ async function shareReport(client, config, ctx, event, state, market, allowed, a
   } finally { client.off?.('message', onPush); }
 }
 
-function selectMerchantPlan(config, event, state, market, radar, time, visited, { settings, actionSeconds, hasGuild = true, markets = [], actor, upgradeBeforeSale } = {}) {
+function selectMerchantPlan(config, event, state, market, radar, time, visited, {
+  settings, actionSeconds, hasGuild = true, markets = [], actor, upgradeBeforeSale, recorded = false,
+} = {}) {
+  const historicalPacking = recorded && (!settings?.packing || ['single','reference'].includes(settings.packing));
   if (merchantFinalCargoWindow(config,event,time,settings)) {
     return optimizeMerchant(config,event,state,market,hasGuild?radar:null,time,visited,
       { settings, markets, actionSeconds, actor, allowExplore:false, limitKindsToWindow:true });
   }
-  const local = planMerchant(config, event, state, market, radar, time, visited, settings);
+  const local = planMerchant(config,event,state,market,radar,time,visited,settings,!historicalPacking);
   const localSale = local.kind === 'sell' ? { ...local, expectedProfit: local.gain, estimated: false } : null;
-  if (localSale && (!hasGuild || !wholePacking(settings) ||
+  if (localSale && (!hasGuild || historicalPacking || !wholePacking(settings) ||
     settings?.closeAndOvernight && merchantClosingWindow(config,event,time).active)) return localSale;
-  if (!hasGuild && local.kind !== 'wait') return { kind: 'wait', reason: '采购和调港等待本盟商情' };
-  if (!hasGuild) return local;
+  if (!hasGuild) return historicalPacking && local.kind === 'wait' ? local : { kind:'wait',reason:'采购和调港等待本盟商情' };
   if (!state.player?.goods?.length && settings?.enabled && settings.firstTrip === 'report' && !radarReady(radar)) {
     return { kind: 'wait', reason: '首趟等待本盟商情' };
   }
-  if (!optimized(settings)) return local;
+  if (historicalPacking) return local;
+  const packingSettings = settings?.enabled ? settings : {};
   if (!wholePacking(settings)) return optimizeMerchant(config,event,state,market,radar,time,visited,
-    { settings,markets,actionSeconds,actor,specialtyByDemand:true });
-  const options = { settings, markets, actionSeconds, actor, allowExplore:false, profitableOnly:true, limitKindsToWindow:true, upgradeBeforeSale };
+    { settings:packingSettings,markets,actionSeconds,actor,specialtyByDemand:true });
+  const options = { settings:packingSettings, markets, actionSeconds, actor, allowExplore:false,
+    profitableOnly:true, limitKindsToWindow:true, upgradeBeforeSale,
+  };
   const wholeCargo = optimizeMerchant(config,event,state,market,radar,time,visited,options);
   const discount = merchantSettings(settings).estimateDiscountPercent;
-  if (isMerchantPresetMode(settings.mode) || wholeCargo.kind !== 'wait' || wholeCargo.mode !== 'TRADE' ||
+  if (!settings?.enabled || isMerchantPresetMode(settings.mode) || wholeCargo.kind !== 'wait' || wholeCargo.mode !== 'TRADE' ||
     discount === 0 || discount === 100) return wholeCargo;
   const thin = optimizeMerchant(config,event,state,market,radar,time,visited,
     { ...options, settings:{ ...settings, estimateDiscountPercent:0 } });
@@ -452,10 +457,8 @@ async function readMerchantMarket(config, event, state, time, ask, { options, ha
       } else quoteReason = '本港报价字段尚未同步';
     } catch { quoteReason = '本港报价读取失败'; }
   }
-  const local = market && planMerchant(config, event, state, market, null, time);
   if (!hasGuild) radarReason = '未加入联盟';
-  else if (diagnostics || optimized(options) || (local?.kind !== 'sell' && (state.player?.goods?.length
-    || (options?.enabled && (options.firstTrip === 'report' || options.packing !== 'single'))))) {
+  else if (diagnostics || options?.enabled || market) {
     try {
       const current = await ask('TradeGuildRadar');
       if (Array.isArray(current?.radar)) {
@@ -519,7 +522,10 @@ export function readMerchantHistory(config, ledger, { event, period, startTime, 
   }));
   const variants = [{ name: '按记录参数回放', settings: null }, { name: '当前特产走商',
     settings: { ...settings?.merchant, enabled: true, packing: 'optimized' } }];
-  const result = replay ? replayMerchantJournal(config, entries, { variants, planner: selectMerchantPlan }) : null;
+  const result = replay ? replayMerchantJournal(config,entries,{variants,
+    planner:(configuration,window,snapshot,market,radar,at,visited,options) =>
+      selectMerchantPlan(configuration,window,snapshot,market,radar,at,visited,{...options,recorded:true}),
+  }) : null;
   return { periods, summary: merchantJournalSummary(ledger, selected), recent, lastCargo:lastMerchantCargo(config, entries, time),
     replay: result && { observations: result.observations, variants: result.variants.map(({ decisions, ...variant }) => variant) } };
 }
@@ -593,19 +599,45 @@ export async function readMerchantPreview(client, config, settings, ledger, play
   const plan = await selectMerchantVoyage(client,config,event,state,market,radar,time,visited,
     {settings:options,actionSeconds,hasGuild,markets,ledger,actor:player,upgradeBeforeSale:upgradeBeforeSale(settings),
       eveningAllowed:!tradeBlocker && !pendingTrade && !targetReached});
-  const comparisonOptions = { settings: options, markets, actionSeconds, allowExplore:false, profitableOnly:true, limitKindsToWindow:true };
+  const comparisonOptions = { settings:options.enabled ? options : {}, markets, actionSeconds, actor:player,
+    allowExplore:false, profitableOnly:true, limitKindsToWindow:true, includePackingDetails:true,
+  };
   const wholeCargo = optimizeMerchant(config, event, state, market, radar, time, visited, comparisonOptions);
-  const summarize = (name, result) => ({ name, plan: result.label ?? result.reason,
-    profit: Number.isSafeInteger(result.expectedProfit) ? result.expectedProfit : null, estimated: result.estimated === true });
-  const previous = wholePacking(options) ? optimizeMerchant(config,event,state,market,radar,time,visited,
-    { ...comparisonOptions, specialtyByDemand:true }) : plan;
-  status.comparison = [summarize(wholePacking(options) ? '按报缺配货' : '当前走商策略', previous),
-    summarize('整船配货', wholePacking(options) ? plan : wholeCargo)];
-  const riskDiscount = merchantSettings(options).estimateDiscountPercent;
+  const fullCargo = optimizeMerchant(config,event,state,market,radar,time,visited,{...comparisonOptions,fullCargoPreview:true});
+  const goods = new Map(table(config,'TradeGoodsCfg').map(good => [good.goodsId,good]));
+  const cities = new Map(table(config,(player?.scenarioId || 1)+'_CityCfg').map(city => [city.id,city.name]));
+  const currentPacking = wholePacking(options) ? 'wholeCargo' : 'optimized';
+  const goodName = id => goods.get(id)?.itemName || '商品 '+id;
+  const summarize = (id,name,result) => {
+    const destination = cities.get(result.destination) ?? (result.destination ? '目标城池待同步' : '');
+    const heading = destination ? '前往'+destination : '';
+    const action = result.kind === 'buy' ? '买入'+goodName(result.goodsId)+' ×'+result.count :
+      result.kind === 'sell' ? '本港出售'+goodName(result.goodsId)+' ×'+result.count : '';
+    return { name, current:id === currentPacking, plan:result.kind === 'wait' ? result.reason :
+      [action,heading].filter(Boolean).join(' · ') || result.label,
+      profit:Number.isSafeInteger(result.expectedProfit) ? result.expectedProfit : null, estimated:result.estimated === true,
+      packing:result.packingDetail ?? null, approximate:result.approximate === true,
+      purchases:(result.purchases ?? []).map(item => ({name:goodName(item.goodsId),count:item.count,buyPrice:item.price,
+        sellPrice:item.expectedPrice,source:item.priceSource,space:item.count*item.capacity,profit:item.gain})),
+    };
+  };
+  const specialty = optimizeMerchant(config,event,state,market,radar,time,visited,
+    {...comparisonOptions,specialtyByDemand:true});
+  status.comparison = [summarize('optimized','按紧缺走商',specialty),
+    summarize('wholeCargo','整船收益',wholeCargo),summarize('fullCargo','满舱双向（试算）',fullCargo)];
+  const estimatedVoyage = result => result.mode === 'TRADE' && ['buy','move'].includes(result.kind) && Number.isSafeInteger(result.expectedProfit);
+  if (estimatedVoyage(wholeCargo) && estimatedVoyage(fullCargo)) {
+    const difference = wholeCargo.expectedProfit - fullCargo.expectedProfit;
+    status.comparisonAdvice = difference ? '本轮'+(difference>0?'整船收益':'满舱双向')+'预计多赚 '+Math.abs(difference).toLocaleString('zh-CN')+' 商会币。'
+      : '本轮两种装法的预计净利相同，可结合收盘前可售批次选。';
+  } else if (estimatedVoyage(wholeCargo) && fullCargo.kind === 'wait') {
+    status.comparisonAdvice = '本轮整船收益有可行方案，满舱双向需继续等条件齐备。';
+  }
+  const riskDiscount = merchantSettings(comparisonOptions.settings).estimateDiscountPercent;
   if (wholeCargo.kind === 'wait' && wholeCargo.mode === 'TRADE' && riskDiscount > 0 && riskDiscount < 100) {
     const thinMargin = optimizeMerchant(config, event, state, market, radar, time, visited,
-      { ...comparisonOptions, settings: { ...options, estimateDiscountPercent: 0 } });
-    if (thinMargin.estimated && thinMargin.expectedProfit > 0) status.comparison.push(summarize('薄利候选（参考价）', thinMargin));
+      { ...comparisonOptions, settings: { ...comparisonOptions.settings, estimateDiscountPercent: 0 } });
+    if (thinMargin.estimated && thinMargin.expectedProfit > 0) status.comparison.push(summarize('thin','薄利候选（参考价）',thinMargin));
   }
   const blockers = [];
   if (tradeBlocker) blockers.push(tradeBlocker);
@@ -618,8 +650,7 @@ export async function readMerchantPreview(client, config, settings, ledger, play
     if (first == null || time < first + options.firstWaitMinutes * 60) blockers.push('首趟等待尚未完成');
   }
   if (wholePacking(options)) notes.push('按同一目的港比较整船净利，核对可购库存、资金、容量及收盘前可售批次；到港按实价重算');
-  else if (optimized(options)) notes.push('优先采购有销路的本港特产，缺商情或售罄时按本港折价顺延；到港读取实价后核对出售');
-  else if (options.packing === 'reference') notes.push('异地参考价用于预测；到港后按本港实价重新计算');
+  else notes.push('优先装他港明确报缺的本港特产，再选有报缺的折价货。到港按实价核对出售');
   if (plan.kind === 'wait') notes.push(plan.reason);
   if (pendingTrade) {
     blockers.push('前次海商王操作待核实');
@@ -637,21 +668,26 @@ export async function readMerchantPreview(client, config, settings, ledger, play
         { market,radar,markets,trades,actionSeconds,metrics:history.summary,actor:player });
     } catch { notes.push('商会指针或钻石余额尚未同步'); }
   }
-  const goodsName = id => table(config, 'TradeGoodsCfg').find(good => good.goodsId === id)?.itemName ?? String(id);
-  status.shipCargo = { current:merchantCargoText(config, state.player.goods), last:history.lastCargo };
   const cargo = state.cargo;
+  status.shipCargo = {current:merchantCargoText(config,state.player.goods)};
   const sailing = positive(cargo.moveEndTime) && cargo.moveEndTime > time;
   const headingToPort = sailing || (positive(cargo.moveToCityId) && cargo.moveToCityId !== cargo.cityId);
   const portId = headingToPort ? cargo.moveToCityId : inPort(cargo, time) ? cargo.cityId : null;
   status.shipPort = {
     cityId:positive(portId) ? portId : null,
-    name:positive(portId) ? table(config, (player?.scenarioId || 1) + '_CityCfg').find(city => city.id === portId)?.name ?? null : null,
+    name:positive(portId) ? cities.get(portId) ?? null : null,
     state:headingToPort ? 'target' : positive(portId) ? 'docked' : 'unknown',
     arrivalAt:sailing ? cargo.moveEndTime : null,
   };
+  const capacity = table(config,'TradeShipCfg').find(ship => ship.lv === cargo.cargoLv)?.capacity;
+  const occupied = state.player.goods.reduce((total,good) => {
+    const size = goods.get(good?.goodsId)?.capacity;
+    return total + (positive(good?.num) && positive(size) ? good.num*size : NaN);
+  },0);
   status.state = { cargo: state.cargo, coins: state.player.coins, profit: state.player.profit,
-    goods: state.player.goods.map(good => ({ ...good, name: goodsName(good.goodsId) })) };
-  status.quote = { ...quote, goods: quote.goods.map(good => ({ ...good, name: goodsName(good.goodsId) })) };
+    capacity:positive(capacity) ? capacity : null, occupied:positive(capacity) && natural(occupied) && occupied <= capacity ? occupied : null,
+    goods: state.player.goods.map(good => ({ ...good, name: goodName(good.goodsId) })) };
+  status.quote = { ...quote, goods: quote.goods.map(good => ({ ...good, name: goodName(good.goodsId) })) };
   status.radar = { count: reports.length, valid: radar ? reports.filter(row => positive(row.rareGoodsId)).length : null, reason: radarReason };
   status.portIntel = comparePortIntel(client,config,radar?.radar,player,event,time);
   status.timing = timing;
@@ -725,9 +761,7 @@ export async function merchantProgress(config, event, state, player, time, ask, 
   const goodsName = (id) => table(config, 'TradeGoodsCfg').find((g) => g.goodsId === id)?.itemName || '商品 ' + id;
   const cities = table(config, (player.scenarioId || 1) + '_CityCfg');
   const cityName = (id) => cities.find((c) => c.id === id)?.name || '港口 ' + id;
-  const { current, last } = readMerchantCargo(config, ledger, event, state, time);
-  const progress = ['当前船货 ' + current];
-  if (last) progress.push('上次出港船货 ' + last.text);
+  const progress = ['当前船货 ' + merchantCargoText(config,state.player.goods)];
   const scope = 'merchant:' + event.startTime + ':' + event.period;
   if (cargo.moveEndTime > time || (cargo.moveToCityId && cargo.moveToCityId !== cargo.cityId)) {
     progress.push('目标城池：' + (positive(cargo.moveToCityId) ? cityName(cargo.moveToCityId) : '未同步'));
@@ -741,7 +775,7 @@ export async function merchantProgress(config, event, state, player, time, ask, 
   if (!positive(cargo.cityId)) return wait('等待商船位置同步');
   const timing = merchantTiming(config, event, time), preferences = settings?.merchant;
   let markets;
-  if (optimized(preferences) && !wholePacking(preferences) && timing.previousRefreshAt === timing.tradeStartTime) {
+  if (!wholePacking(preferences) && timing.previousRefreshAt === timing.tradeStartTime) {
     try { markets = marketHistory(readMerchantJournal(ledger, event)); }
     catch { /* 历史暂不可读，沿用本港实价与配置参考价。 */ }
   }
@@ -818,7 +852,7 @@ export async function merchantActivity(client, config, ctx) {
   const allowed = () =>
     ctx.enabled() && !settingsBlocker() && role[0] === exactAutomationId(ctx.player.worldId) && role[1] === exactAutomationId(ctx.player.playerId) &&
     guild === exactAutomationId(ctx.player.guildId) &&
-    (!preferences?.enabled || ctx.settings?.()?.merchant===preferences) &&
+    (preferences?.enabled ? ctx.settings?.()?.merchant === preferences : !ctx.settings?.()?.merchant?.enabled) &&
     moduleOpen(config, ctx.player, '海商王') &&
     windowOpen(client.tradeWindow, clock(client)) &&
     client.tradeWindow?.period === event.period &&
@@ -894,11 +928,10 @@ export async function merchantActivity(client, config, ctx) {
   const currentVisited = () => visitedPorts(ctx.ledger?.keyRecords({ details:{ scope } }) ?? {}, scope, currentEpoch);
   const ask = (name, body) => read(client, name, body);
   const actionSeconds = tradingCadence(settings,client,ctx.everyMs);
-  const pointerQuotes = preferences?.enabled && preferences.allowSpeed && (optimized(preferences)
-    || ['race','full','finalCargo'].includes(preferences.mode) || preferences.guardLastPointer ||
-    preferences.eveningVoyage || preferences.closeAndOvernight || positive(preferences.speedUpIntelPorts));
+  const pointerQuotes = preferences?.enabled && preferences.allowSpeed;
+  const inspectMarket = preferences?.enabled || inPort(info.cargo,currentTime);
   let trades = [], markets = [], metrics;
-  if (optimized(preferences) || pointerQuotes) {
+  if (inspectMarket) {
     try { trades = readMerchantJournal(ctx.ledger,event); markets = marketHistory(trades); metrics = merchantJournalSummary(ctx.ledger,event); }
     catch { /* 历史暂不可读，继续用当期实价。 */ }
   }
@@ -912,7 +945,7 @@ export async function merchantActivity(client, config, ctx) {
     return data;
   };
   let current = null;
-  if (optimized(preferences) || pointerQuotes || inPort(info.cargo, currentTime)) current = await observe(info, currentTime, true);
+  if (inspectMarket) current = await observe(info,currentTime,true);
   if ((preferences?.shareFirstReport || preferences?.shareOnArrival) &&
       !Object.values(ctx.ledger?.keyRecords({ details:{ scope:'merchant-advance:' + scope }, unconfirmedOnly:true }) ?? {})
         .some(row => !row.confirmed && row.details?.scope === 'merchant-advance:' + scope)) {

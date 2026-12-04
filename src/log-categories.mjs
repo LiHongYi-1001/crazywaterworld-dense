@@ -20,7 +20,7 @@ const categoriesByModule = {
   'daily-events': { ranking:'冲榜活动', newbie:'新手七日登录' }, 'skin-event': { skin:'皮肤活动' }, 'return-event': { churn:'回归／成长助力' },
   'merchant-week': { merchant:'海商王' }, 'hero-raid-auto': { heroRaid:'超凡英雄' },
   'daily-weekly': { weekly:'周轮换奖励', weekPass:'勇士战令', weekHero:'英雄升星达标', lottery:'幸运转盘与周抽奖', weekChip:'硅晶补给', weekSupply:'周活动补给' },
-  'guild-ship': { guildShip:'联盟商船' }, tournament: { tournament:'擂台赛' }, 'season-chest': { seasonChest:'赛季宝箱' },
+  'guild-ship': { guildShip:'联盟商船' }, tournament: { tournament:'擂台赛' }, 'season-chest': { seasonChest:'赛季奖励' },
   'week-merchant': { orders:'不差钱商人' }, 'military-week': { military:'军备竞赛' }, 'league-battle': { league:'跨服积分赛' },
   expedition: { expedition:'远征' }, 'tasks-rewards': { taskRewards:'任务成就' }, 'shop-rewards': { shopRewards:'商城奖励' },
 };
@@ -80,7 +80,7 @@ const activityRules = [
   ['weekSupply',/周活动补给/], ['newbie',/新手七日|Newbie/],
   ['weekChip',/硅晶补给|硅晶达标|WeekChip/], ['skin',/皮肤活动|SkinActive/], ['churn',/成长助力|回归(?:活动|礼包)|Churn/],
   ['comic',/漫剧|ComicDrama/], ['tournament',/擂台赛|Tournament/],
-  ['seasonChest',/赛季宝箱|SeasonChest/], ['shopRewards',/闯关达标|通关礼包|PassStage/],
+  ['seasonChest',/赛季奖励|赛季目标|赛季宝箱|赛季钥匙|赛季兑换|SeasonChest|GotSeasonTask|SeasonFactoryCompose/], ['shopRewards',/闯关达标|通关礼包|PassStage/],
   ['fishBook',/钓鱼图鉴/],
 ];
 const rules = [

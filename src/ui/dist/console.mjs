@@ -405,7 +405,8 @@ var shopCatalog = [
   { id: "guild", name: "\u8054\u76DF", type: 2 },
   { id: "shuimu", name: "\u6C34\u59C6", type: 13 },
   { id: "league", name: "\u79EF\u5206\u8D5B", type: 4 },
-  { id: "vip", name: "VIP", type: 3 }
+  { id: "vip", name: "VIP", type: 3 },
+  { id: "season", name: "\u8D5B\u5B63", type: 10 }
 ];
 var scheduledShops = shopCatalog.filter((shop) => !["discount", "ad"].includes(shop.id));
 
@@ -565,7 +566,7 @@ var categoriesByModule = {
   "daily-weekly": { weekly: "\u5468\u8F6E\u6362\u5956\u52B1", weekPass: "\u52C7\u58EB\u6218\u4EE4", weekHero: "\u82F1\u96C4\u5347\u661F\u8FBE\u6807", lottery: "\u5E78\u8FD0\u8F6C\u76D8\u4E0E\u5468\u62BD\u5956", weekChip: "\u7845\u6676\u8865\u7ED9", weekSupply: "\u5468\u6D3B\u52A8\u8865\u7ED9" },
   "guild-ship": { guildShip: "\u8054\u76DF\u5546\u8239" },
   tournament: { tournament: "\u64C2\u53F0\u8D5B" },
-  "season-chest": { seasonChest: "\u8D5B\u5B63\u5B9D\u7BB1" },
+  "season-chest": { seasonChest: "\u8D5B\u5B63\u5956\u52B1" },
   "week-merchant": { orders: "\u4E0D\u5DEE\u94B1\u5546\u4EBA" },
   "military-week": { military: "\u519B\u5907\u7ADE\u8D5B" },
   "league-battle": { league: "\u8DE8\u670D\u79EF\u5206\u8D5B" },
@@ -681,7 +682,7 @@ var activityRules = [
   ["churn", /成长助力|回归(?:活动|礼包)|Churn/],
   ["comic", /漫剧|ComicDrama/],
   ["tournament", /擂台赛|Tournament/],
-  ["seasonChest", /赛季宝箱|SeasonChest/],
+  ["seasonChest", /赛季奖励|赛季目标|赛季宝箱|赛季钥匙|赛季兑换|SeasonChest|GotSeasonTask|SeasonFactoryCompose/],
   ["shopRewards", /闯关达标|通关礼包|PassStage/],
   ["fishBook", /钓鱼图鉴/]
 ];

@@ -141,7 +141,7 @@ export async function readChipMineOverview(client, config, player, current = () 
   // 行军状态只确认矿区，具体矿位由本角色的派遣记录关联。
   const world = exactAutomationId(player.worldId), actor = exactAutomationId(player.playerId);
   const dispatches = new Map();
-  const reserved = mineSlotReservations(ledger?.keyRecords(), {
+  const reserved = mineSlotReservations(ledger?.keyRecords({kinds:['chipMine','chipMineCombat']}), {
     world, playerId:actor, fleets, observedFleets:new Set([...ownSlots.keys()].filter(id => !ambiguousFleets.has(id))),
   });
   for (const { grid, index, fleetId, kind, pending } of reserved) {

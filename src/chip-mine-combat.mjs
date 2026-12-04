@@ -1,6 +1,6 @@
 import {rewardData} from './missing-rewards.mjs';
 import {read,clock,dayOf,natural,positive,digest,waiting} from './activity-actions.mjs';import {exactAutomationId,automationWireId} from './automation-policy.mjs';import {worldTimeWindow,powerRatioAllows,mergeDispatchReason} from './world-strategy.mjs';import {fleetAtHome, recordsInWorld} from './fleet-settlement.mjs';
-import { dispatchReservationReason, fleetRecordReason } from './fleet-availability.mjs';
+import { dispatchReservationReason, fleetRecordReason, readFleetPlanRecords } from './fleet-availability.mjs';
 import { pendingPetrol } from './dispatch-preview.mjs';
 import { mineRoleName } from './automation-settings.mjs';
 import { mineObservedFleets, mineSlotReservations, sailingToMine } from './chip-mine-slots.mjs';
@@ -128,7 +128,11 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  if (!self || !guildIdx) return { actions, notes: ['矿战未确认本人和本盟身份'] };
  if (!p.dailyAttackLimit || !p.perTargetFailureLimit || !p.perFleetFailureLimit)
    return { actions, notes: ['矿战每日尝试/对手失败/舰队失败上限为0'] };
- const day = dayOf(state.time), history = ledger.keyRecords(), returns = mineReturns(history, state.world, self);
+ const day = dayOf(state.time);
+ const history = readFleetPlanRecords(ledger,state.world,state.fleets.map(f=>f.buildingId), {
+   kinds:['chipMine','chipMineCombat','chipMineRecall'],
+ });
+ const returns = mineReturns(history,state.world,self);
  const targetLosses = new Map(), fleetLosses = new Map();
  for (const { confirmed, expired, details } of Object.values(history)) {
    if (!confirmed || expired || details?.kind !== 'chipMineCombat' || details.world !== state.world ||
@@ -246,7 +250,7 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  return { actions: verified, notes };
 }
 export async function reconcileMineCombat(client,player,ledger,state,report){
- const actor=exactAutomationId(player.playerId),records=Object.entries(ledger.keyRecords()).filter(([,r])=>!r.expired&&r.details?.kind==='chipMineCombat'&&r.details.world===state.world&&r.details.player===actor&&r.details.active!==false);
+ const actor=exactAutomationId(player.playerId),records=Object.entries(ledger.keyRecords({kinds:['chipMineCombat']})).filter(([,r])=>!r.expired&&r.details?.kind==='chipMineCombat'&&r.details.world===state.world&&r.details.player===actor&&r.details.active!==false);
  if(!records.length)return null;let rows;
  for(const[key,record]of records){const d=record.details,f=state.fleets.find(f=>f.buildingId===d.buildingId);if(['won','lost'].includes(d.outcome)){if(fleetAtHome(f))ledger.updateKeyDetails(key,{...d,active:false});continue;}
   rows??=await campaignRows(client);const candidates=rows.filter(r=>r.type===11&&r.chipWar?.fleetId===d.buildingId&&r.chipWar.color===d.color&&natural(r.createTime)&&r.createTime>=d.sentAt&&!d.reportsBefore.includes(exactAutomationId(r.uid))&&typeof r.win==='boolean');
@@ -266,7 +270,7 @@ export async function executeMineCombat(client,config,player,{action,state,getSe
  const epoch = client.connectionEpoch, guildId = exactAutomationId(player.guildId), preferences = JSON.stringify(p);
  const allowed=()=>enabled()&&client.connected&&client.connectionEpoch===epoch&&getSettings()===settings&&settings.chipMine===p&&JSON.stringify(p)===preferences&&p.enabled&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':')&&guildId===exactAutomationId(player.guildId)&&dayOf(clock(client))===day&&mineCombatMode(client,p,action.buildingId)===(action.chase?'chase':'occupy')&&!dispatchReservationReason(client,settings,'chipMine',action.buildingId);
  const fresh=await readState();if(!allowed()||watchMineCombat(client).revision!==version||!fresh.actions.some(a=>digest(a)===digest(action)))return waiting(ctx,'矿位、目标身份、编队或设置已变化');
- const before=await campaignRows(client),key='chip-combat:'+actor.join(':')+':'+digest([day,action,ledger.snapshot().counters.chipMineAttacks??0]);let ticket;
+ const before=await campaignRows(client),key='chip-combat:'+actor.join(':')+':'+digest([day,action,ledger.snapshot({includeFactoryTasks:false}).counters.chipMineAttacks??0]);let ticket;
  if (!allowed() || !mineBudgetAllows(fresh, p, ledger, { attack: true, returnKey: action.returnKey }))
    return waiting(ctx, '矿战授权或剩余预算已变化');
  try{ticket=ledger.reserve({chipMinePetrol:fresh.cost,chipMineDispatches:1,chipMineAttacks:1},{chipMinePetrol:p.dailyPetrolLimit,chipMineDispatches:p.dailyDispatchLimit,chipMineAttacks:p.dailyAttackLimit},{},{uniqueKey:key,details:{kind:'chipMineCombat',world:actor[0],player:actor[1],day,grid:action.grid,index:action.index,color:action.color,targetPlayerId:action.targetPlayerId,buildingId:action.buildingId,returnKey:action.returnKey,sentAt:clock(client),reportsBefore:before.map(r=>exactAutomationId(r.uid)),outcome:'sent',active:true,observed:false}});}catch(error){return waiting(ctx,error.message);}
