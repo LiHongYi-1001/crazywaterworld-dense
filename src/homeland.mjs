@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { toNumber } from './client.mjs';
 import { gameplayOpenDay, worldOpenDays } from './reward-calendar.mjs';
-import { planWorkshopOrder, sortWorkshopOrders, workshopMergeOutput, workshopReservations } from './homeland-orders.mjs';
+import { planWorkshopOrder, planWorkshopSpace, planWorkshopUnlock, sortWorkshopOrders, workshopMergeOutput, workshopReservations } from './homeland-orders.mjs';
 import { confirmsWorkshopProduction, planWorkshopProduction } from './homeland-production.mjs';
 import { confirmsWorkshopResource, planWorkshopSupplies } from './homeland-supplies.mjs';
 import { homelandFurnitureCount, planHomelandArrangement } from './homeland-arrangement.mjs';
@@ -308,14 +308,32 @@ function pendingRecords(context, records = context.ledger?.keyRecords() ?? {}) {
 function settlePending(context, state) {
   for (const [key, record] of pendingRecords(context)) {
     const expected = record.details.expected;
-    if (confirmed(expected, state)) context.ledger.resolveKey(key, true, resolvedWorkshopDetails(record.details), { expectedPendingId: record.id });
+    if (confirmed(expected, state)) context.ledger.resolveKey(key, true, resolvedWorkshopDetails(record.details, state), { expectedPendingId: record.id });
     else if (pastDailyAction(expected, state)) context.ledger.archiveHomelandDaily(key, record.id, day(state.now));
   }
 }
 
-function resolvedWorkshopDetails(details) {
+function workshopSpaceStamp(workshop, action = {}) {
+  const movingUid = action.kind === 'takeWarehouse' ? action.uid : null;
+  return digest([
+    workshop.cells.map(({ cellId, state, piece }) => [
+      cellId, state, !piece || cellId === action.source || cellId === action.destination || piece.uid === movingUid
+        ? null : [piece.uid, piece.id],
+    ]),
+    workshop.warehouse.filter(piece => piece.uid !== movingUid).map(piece => [piece.uid, piece.id]),
+    workshop.warehouseCapacity, workshop.orders.map(order => order.identity).sort(),
+  ]);
+}
+
+function resolvedWorkshopDetails(details, state) {
   if (details.expected.kind === 'buyStamina')
     return { ...details, observed:true, observedDiamondDebit:details.expected.diamondCost };
+  const space = details.expected.spaceRecovery;
+  if (space) {
+    const after = !space.finished && space.unchanged === workshopSpaceStamp(state.workshop, details.expected)
+      ? workshopSpaceStamp(state.workshop) : null;
+    return { ...details, expected:{ ...details.expected, spaceRecovery:{ pair:space.pair, after } } };
+  }
   if (!['produceOrders','openSupplies','takeRewards','useSupplies'].includes(details.expected.kind)) return undefined;
   const { board, storage, ...expected } = details.expected;
   return { ...details, expected };
@@ -367,7 +385,10 @@ function nextHomelandAction(actions, focus) {
     ?? available.find(action => action.kind === 'submitOrders') : available.find(action => action.expected.order);
   return available.find(action => action.kind === 'freeStamina')
     ?? available.find(action => action.kind === 'freeBox')
-    ?? order ?? available.find(action => action.expected.forSupply)
+    ?? (order?.kind === 'submitOrders' ? order : available.find(action => action.expected.unlock?.immediate))
+    ?? order ?? available.find(action => action.expected.unlock)
+    ?? available.find(action => action.expected.forSupply)
+    ?? available.find(action => action.expected.spaceRecovery)
     ?? available.find(action => !action.expected.order);
 }
 
@@ -381,10 +402,18 @@ function buildPlan(context, state, automatic) {
   const pending = unresolved.filter(([, record]) =>
     !confirmed(record.details.expected, state) && !pastDailyAction(record.details.expected, state));
   const continuations = new Map();
+  let spaceResume, spaceStamp;
   for (const [key, record] of Object.entries(records)) {
     const evidence = record.details?.expected;
-    if (!key.startsWith(context.scope) || record.expired || !evidence?.order
-      || !record.confirmed && !confirmed(evidence, state)) continue;
+    if (!key.startsWith(context.scope) || record.expired || !evidence) continue;
+    const space = evidence.spaceRecovery;
+    if (!spaceResume && space) {
+      // 续接已确认的腾位，或在只读预览中识别刚回读确认的未决动作。
+      if (record.confirmed ? space.after && space.after === (spaceStamp ??= workshopSpaceStamp(workshop))
+        : !space.finished && confirmed(evidence, state) && space.unchanged === workshopSpaceStamp(workshop, evidence))
+        spaceResume = space;
+    }
+    if (!evidence.order || !record.confirmed && !confirmed(evidence, state)) continue;
     if (evidence.kind === 'submitOrders' || Array.isArray(evidence.retained)) continuations.delete(evidence.order);
     if (evidence.kind !== 'submitOrders' && Array.isArray(evidence.retained)) continuations.set(evidence.order, evidence.retained);
   }
@@ -603,6 +632,50 @@ function buildPlan(context, state, automatic) {
       }
     }
   }
+  const canMergeBoard = !automatic || pref.submitOrders && allowMerge;
+  const canAdvanceOrder = actions.some(action =>
+    action.expected.order && !action.reason && (!automatic || permits(settings, action)));
+  let unlock;
+  if (canMergeBoard) {
+    const plan = planWorkshopUnlock(workshop, catalog.pieces, activeOrders, {
+      take:allowTake, buffer:allowBuffer, prepare:!automatic || !canAdvanceOrder,
+    });
+    if (plan?.next) {
+      const { cell, immediate, next:{ kind, piece, source, target, nextId } } = plan;
+      const title = immediate ? '解锁格位 ' + cell.cellId : '格位 ' + cell.cellId + ' 配对备料';
+      const proof = { requiresMerge:true, unlock:{ cellId:cell.cellId, uid:cell.piece.uid, immediate:!!immediate } };
+      const signature = [proof.unlock, workshopSpaceStamp(workshop)];
+      if (kind === 'takeWarehouse') {
+        unlock = { token:add(kind, title + ' · 取出' + labelPiece(catalog, piece.id), { pieceUid:piece.uid },
+          { ...proof, uid:piece.uid, pieceId:piece.id }, '', 0, signature) };
+      } else if (kind === 'warehouseBuffer') {
+        unlock = { token:add(kind, title + ' · 暂存' + labelPiece(catalog, source.piece.id), { cellId:source.cellId },
+          { ...proof, source:source.cellId, uid:source.piece.uid, pieceId:source.piece.id }, '', 0, signature) };
+      } else {
+        unlock = { token:add(kind, title + ' · 合成' + labelPiece(catalog, nextId),
+          { fromCellId:source.cellId, toCellId:target.cellId },
+          { ...proof, source:source.cellId, destination:target.cellId, uid:source.piece.uid, otherUid:target.piece.uid, nextId },
+          '', 0, signature) };
+      }
+    } else if (plan?.reason) unlock = { reason:plan.reason };
+  }
+  let space;
+  if (canMergeBoard && !canAdvanceOrder && !actions.some(action => action.expected.unlock && !action.reason)) {
+    const plan = planWorkshopSpace(workshop, catalog.pieces, activeOrders, { take:allowTake, resume:spaceResume });
+    if (plan?.next) {
+      const { kind, piece, source, target, nextId, pair, finished } = plan.next;
+      const take = kind === 'takeWarehouse';
+      const body = take ? { pieceUid:piece.uid } : { fromCellId:source.cellId, toCellId:target.cellId };
+      const proof = take ? { uid:piece.uid, pieceId:piece.id } : {
+        source:source.cellId, destination:target.cellId, uid:source.piece.uid, otherUid:target.piece.uid, nextId,
+      };
+      const title = take ? '腾位取出' + labelPiece(catalog, piece.id)
+        : '合成腾位 · ' + labelPiece(catalog, source.piece.id) + ' ×2 → ' + labelPiece(catalog, nextId);
+      const spaceRecovery = { pair:pair ?? null, finished:finished ?? false,
+        unchanged:workshopSpaceStamp(workshop, { kind, ...proof }) };
+      space = { token:add(kind, title, body, { ...proof, requiresMerge:true, spaceRecovery }) };
+    } else if (plan?.reason) space = { reason:plan.reason };
+  }
   const freeBox = state.shop.length === DAILY_SHELVES.length && state.shop.every(row => row.bought >= row.limit);
   const stored = new Map();
   for (const { id } of warehouse) stored.set(id, (stored.get(id) ?? 0) + 1);
@@ -616,6 +689,7 @@ function buildPlan(context, state, automatic) {
     budget: { used: spentToday, limit: pref.dailyCoinLimit ?? 0, keep: pref.keepCoins ?? 0 },
     staminaBudget: { used:staminaUsed, limit:pref.dailyStaminaLimit ?? 0, keep:pref.keepStamina ?? 0 },
     supply: { token:supplyToken, reason:supply.reason ?? (supply.clearance && !supplyToken ? guidance.note : undefined), guidance },
+    unlock, space,
     nextLevel: next?.level ?? null, conditions, floors, techLevel: home.tech,
     tech: tech ? { level: tech.level, name: tech.name, cost: tech.unlockCost[1], token: techToken } : null,
     boardFree: workshop.free, warehouse: { used:warehouse.length, capacity:workshop.warehouseCapacity, items },
@@ -727,7 +801,7 @@ async function execute(context, state, action, automatic) {
   try {
     const after = await readParts(context, before, actionReads(action, true));
     if (confirmed(expected, after)) {
-      const reduced = resolvedWorkshopDetails(details);
+      const reduced = resolvedWorkshopDetails(details, after);
       if (reduced) {
         if (!ledger.resolveKey(key,true,reduced,{expectedPendingId:ticket.id})) {
           return { state:after, outcome:result('pending','工坊记录已变化，等待核对') };
@@ -798,7 +872,7 @@ export async function serviceHomeland(client, config, options) {
         const reasons = [...new Set([view.reason, ...view.actions.map(row => row.reason),
           ...(view.arrangementNotes ?? []),
           ...(pref.useSupplies ? [view.supply?.reason] : []),
-          ...(pref.submitOrders ? view.orders?.map(row => row.reason) ?? [] : [])].filter(Boolean))];
+           ...(pref.submitOrders ? view.orders?.map(row => row.reason) ?? [] : []), view.unlock?.reason, view.space?.reason].filter(Boolean))];
         if (view.pending?.length) reasons.unshift('前次家园操作待确认');
         report('家园', 'waiting', reasons.join('；') || '当前没有符合设置的家园动作');
         break;

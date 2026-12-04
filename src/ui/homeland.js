@@ -132,6 +132,14 @@ const homelandPanel = (() => {
       ['仓库占用', data.warehouse.items === null ? '待同步' : quantity(data.warehouse.used) + ' / ' + (data.warehouse.capacity ?? '待同步')],
       ['工坊奖品', quantity(data.chestCount)],
     ]));
+    if (data.unlock) {
+      const section = el('div', 'homeland-workshop-row');
+      section.append(el('h4', '', '棋盘解锁'));
+      const action = actionNode(actions.get(data.unlock.token));
+      if (action) section.append(action);
+      else if (data.unlock.reason) section.append(el('p', 'dim', data.unlock.reason));
+      workshopState.append(section);
+    }
     const warehouse = el('div', 'homeland-workshop-row');
     const items = data.warehouse.items;
     warehouse.append(el('h4', '', '仓库棋子'));
@@ -142,6 +150,14 @@ const homelandPanel = (() => {
       warehouse.append(pieces);
     } else warehouse.append(el('span', 'dim', items ? '仓库为空' : '待同步'));
     workshopState.append(warehouse);
+    if (data.space) {
+      const section = el('div', 'homeland-workshop-row');
+      section.append(el('h4', '', '满仓腾位'));
+      const action = actionNode(actions.get(data.space.token));
+      if (action) section.append(action);
+      else if (data.space.reason) section.append(el('p', 'dim', data.space.reason));
+      workshopState.append(section);
+    }
 
     const supplies = el('div', 'homeland-workshop-row');
     const freeActions = el('div', 'homeland-inline-actions');

@@ -103,16 +103,22 @@ function mineGuildIndex(value) {
   return value === 0 || value === '0' || (value?.low === 0 && value?.high === 0) ? 0 : null;
 }
 
+function mineSkinKey(value = 0) {
+  // 两份协议的 skinId 都是 int32，省略时默认 0。
+  if (natural(value)) return String(value);
+  return typeof value === 'string' ? value || '0' : null;
+}
+
 export function mineOccupantIdentity(mine, position, fleets) {
   const player = position.player, name = mineRoleName(player?.nickname);
-  if (!name || !natural(player.power) || !natural(player.guildIdx) || player.guildIdx > 999 ||
-      typeof player.skinId !== 'string') return null;
-  const signature = p => digest([mineRoleName(p.nickname), p.power, p.guildIdx, p.skinId]);
+  const skin = mineSkinKey(player?.skinId);
+  if (!name || !natural(player.power) || !natural(player.guildIdx) || player.guildIdx > 999 || skin === null) return null;
+  const signature = p => digest([mineRoleName(p.nickname), p.power, p.guildIdx, mineSkinKey(p.skinId)]);
   const expected = signature(player);
   if (mine.occupiedPositions.filter(row => row.player && signature(row.player) === expected).length !== 1) return null;
   const possible = fleets.filter(f => f.curGridIdx === mine.gridId && [1, 3, 5].includes(f.state) &&
     positive(f.chipWar?.rewardTs) && mineRoleName(f.owner?.nickname) === name && f.power === player.power &&
-    f.skinId === player.skinId);
+    mineSkinKey(f.skinId) === skin);
   if (possible.some(f => mineGuildIndex(f.owner?.guildId) === null)) return null;
   const matches = possible.filter(f => mineGuildIndex(f.owner.guildId) === player.guildIdx);
   const ids = new Set(matches.map(f => exactAutomationId(f.owner?.playerId)));

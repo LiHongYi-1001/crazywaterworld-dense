@@ -21,6 +21,27 @@ function addOpponent(f, {id, nickname, power, guildIdx = 2, identified = true}) 
 }
 
 await test('同矿公开快照唯一关联64位角色ID后才向指定矿位派遣',async()=>{const f=fixture();await f.run();assert.equal(f.writes.length,1,JSON.stringify(f.observations));assert.deepEqual(f.writes[0].body,{gridId:77,index:0,fleetId:'1远征船'});assert.equal(f.ledger.snapshot().counters.chipMineAttacks,1);assert.equal(Object.values(f.ledger.keyRecords())[0].details.targetPlayerId,'9007199254741111');});
+await test('按真实协议解析数字皮肤和缺省皮肤，皮肤冲突或角色不唯一时仍不派遣', async () => {
+  const wire = (name, data) => protocol[name].decode(protocol[name].encode(data).finish());
+  for (const [slotSkin, fleetSkin] of [[0,undefined],[undefined,0],[12,12]]) {
+    const f = fixture(), originalFleet = f.world[0];
+    f.positions[0].player = wire('DispChipMinePlayer',{...f.enemy,avatar:{},skinId:slotSkin});
+    f.world[0] = wire('WorldFleet',{...originalFleet,skinId:fleetSkin});
+    const preview = () => readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{mapLoader:async()=>f.map});
+    f.world[0].skinId = 37;
+    assert.equal((await preview()).actions.length,0);
+    f.world[0].skinId = fleetSkin;
+    f.world.push(wire('WorldFleet',{...originalFleet,skinId:fleetSkin,owner:{
+      ...originalFleet.owner,playerId:automationWireId('9007199254741112'),
+    }}));
+    assert.equal((await preview()).actions.length,0);
+    f.world.pop();
+    assert.equal((await preview()).actions[0]?.targetPlayerId,'9007199254741111');
+    assert.deepEqual(f.writes,[]);
+    await f.run();
+    assert.deepEqual(f.writes.map(row=>row.body.index),[0]);
+  }
+});
 await test('抢占名单留空可以保存，按战力择弱并跳过受保护、身份待确认和超线目标', async () => {
   const f = fixture(), preferences = f.settings.chipMine;
   Object.assign(preferences,{attackPlayerIds:[],protectedPlayerNames:['受保护']});

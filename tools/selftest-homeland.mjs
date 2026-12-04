@@ -17,6 +17,9 @@ const pieceRows = [
   { pieceId: '木料3', level: 3, name: '木箱', type: '产品' },
   { pieceId: '碎屑1', level: 1, name: '碎屑', type: '普通', nextId:'碎屑2' },
   { pieceId: '碎屑2', level: 2, name: '再生板', type: '普通' },
+  { pieceId: '石头1', pieceGroup:'石头', level:1, name:'碎石', type:'普通', nextId:'石头2' },
+  { pieceId: '石头2', pieceGroup:'石头', level:2, name:'海石', type:'普通', nextId:'石头3' },
+  { pieceId: '石头3', pieceGroup:'石头', level:3, name:'石堆', type:'普通' },
   { pieceId: '生产器1', level: 1, name: '生产器', type: '生产器' },
   { pieceId: '有限生产器', level: 1, name: '有限生产器', type: '生产器' },
   { pieceId: '生产工具1', pieceGroup:'生产工具', level:1, name:'生产工具零件', type:'普通', nextId:'生产工具2' },
@@ -192,6 +195,8 @@ function fixture() {
     } else if (name === 'DualCombineMoveRequest') {
       const from = state.workshop.cells.find(cell => cell.cellId === wire.fromCellId);
       const to = state.workshop.cells.find(cell => cell.cellId === wire.toCellId);
+      assert.equal(from.state,2);
+      assert.ok([1,2].includes(to.state));
       assert.equal(from.piece.pieceCfgId, to.piece.pieceCfgId);
       to.piece = newPiece(pieceRows.find(row => row.pieceId === from.piece.pieceCfgId).nextId);
       to.state = 2;
@@ -280,6 +285,26 @@ function spaceFixture(free = 0) {
   return f;
 }
 
+function fullStorageFixture(board = ['木料1','木料1','鱼1','鱼1'], stored = ['木料1']) {
+  const f = fixture();
+  Object.assign(f.state.workshop, {
+    cells:board.map((pieceCfgId, cellId) => ({ cellId, state:2, piece:{ pieceCfgId, uid:100+cellId } })),
+    warehouse:{ warehouseCap:stored.length, pieces:stored.map((pieceCfgId, i) => ({ pieceCfgId, uid:200+i })) },
+    orders:[], lastFreeStaminaTime:f.now(),
+  });
+  for (const row of f.state.shop) row.buyTimes = row.limitBuyTimes;
+  f.settings.loop.world = true;
+  Object.assign(f.settings.homeland, { enabled:true, submitOrders:true, mergeOrders:true, takeWarehouse:true, maxActions:8 });
+  return f;
+}
+
+function unlockFixture(board = ['石头2','石头2','石头2'], stored = []) {
+  const f = fullStorageFixture(board, stored);
+  f.state.workshop.cells.at(-2).state = 1;
+  f.state.workshop.cells.at(-1).state = 0;
+  return f;
+}
+
 function fishSoupFixture(paired = true) {
   const f = productionFixture();
   f.state.workshop.cells = [
@@ -326,13 +351,15 @@ if (process.argv.includes('--serve')) {
   const supplies = process.argv.includes('--supplies');
   const arrangement = process.argv.includes('--arrangement');
   const fishSoup = process.argv.includes('--fish-soup');
-  const f = process.argv.includes('--space') ? spaceFixture(process.argv.includes('--space-ready') ? 2 : 0)
+  const fullStorage = process.argv.includes('--full-storage');
+  const unlockBoard = process.argv.includes('--unlock-board');
+  const f = unlockBoard ? unlockFixture() : fullStorage ? fullStorageFixture() : process.argv.includes('--space') ? spaceFixture(process.argv.includes('--space-ready') ? 2 : 0)
     : fishSoup ? fishSoupFixture() : arrangement ? arrangementFixture() : supplies ? suppliesFixture() : production ? productionFixture() : fixture();
   if (production) {
     Object.assign(f.settings.homeland, { produceOrders:true, dailyStaminaLimit:2 });
   }
   if (supplies) f.settings.homeland.useSupplies=true;
-  if (production || supplies || arrangement || fishSoup) saveAutomationSettings('homeland-fixture', f.settings, { revision:0 });
+  if (production || supplies || arrangement || fishSoup || fullStorage || unlockBoard) saveAutomationSettings('homeland-fixture', f.settings, { revision:0 });
   const { url } = await fixtureConsole(f);
   console.log('离线家园浏览器验证 ' + url);
 } else {
@@ -659,6 +686,167 @@ if (process.argv.includes('--serve')) {
     assert.equal(unknown.boardFree, null);
     assert.equal(unknown.warehouse.items, null);
     assert.match(unknown.supply.reason, /空位待同步/);
+  });
+  await check('满盘满仓无订单时先腾棋盘，留出盘仓配对，分轮确认后两处都有空位', async () => {
+    const f = fullStorageFixture();
+    f.settings.homeland.maxActions = 1;
+    const file = path.join(directory, 'space-resume.json');
+    const reopen = () => createUsageLedger('space-resume', { file, now:() => f.now()*1000 });
+    f.options.ledger = reopen();
+    const full = await view(f,true);
+    assert.equal(full.boardFree,0);
+    assert.equal(full.warehouse.used,full.warehouse.capacity);
+    assert.match(full.nextAction.title,/鱼 ×2 → 生鱼片/);
+    assert.deepEqual(f.state.writes,[]);
+    for (const [kind, free, used] of [['mergeOrders',1,1],['takeWarehouse',0,0],['mergeOrders',1,0]]) {
+      const plan = await view(f,true);
+      assert.equal(plan.nextAction.kind,kind);
+      await serviceHomeland(f.client,config,f.options);
+      const actual = await view(f);
+      assert.deepEqual([actual.boardFree,actual.warehouse.used],[free,used]);
+      f.client.serverClockOffsetMs += (f.settings.homeland.checkEverySeconds + 1)*1000;
+      f.options.ledger = reopen();
+    }
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest','DualCombineTakeFromWarehouseRequest','DualCombineMoveRequest']);
+    assert.equal((await view(f,true)).space,undefined);
+    await serviceHomeland(f.client,config,f.options);
+    assert.equal(f.state.writes.length,3);
+    assert.equal(f.state.stamina,17);
+  });
+  await check('纯仓库配对先核足两个棋盘空位，只有一格时暂停取料', async () => {
+    const short = fullStorageFixture(['木料1','木料1','生产器1'], ['鱼1','鱼1']);
+    await serviceHomeland(short.client,config,short.options);
+    assert.deepEqual(short.state.writes,['DualCombineMoveRequest']);
+    assert.match((await view(short,true)).space.reason,/还需要一个棋盘空位/);
+
+    const f = fullStorageFixture(['木料1','木料1','碎屑1','碎屑1','生产器1'], ['鱼1','鱼1']);
+    await serviceHomeland(f.client,config,f.options);
+    f.client.serverClockOffsetMs += (f.settings.homeland.checkEverySeconds + 1)*1000;
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest','DualCombineMoveRequest',
+      'DualCombineTakeFromWarehouseRequest','DualCombineTakeFromWarehouseRequest','DualCombineMoveRequest']);
+    assert.equal((await view(f,true)).boardFree,1);
+    assert.equal(f.state.workshop.warehouse.pieces.length,0);
+  });
+  await check('订单优先且余料整理保留成品、低阶用料、锁定棋子和生产器', async () => {
+    const ready = fullStorageFixture(['木料1','木料1','碎屑2'], ['鱼1']);
+    ready.state.workshop.orders = [{ slot:0, orderId:17, reqs:[{ pieceCfgId:'碎屑2', count:1 }] }];
+    assert.equal((await view(ready,true)).nextAction.kind,'submitOrders');
+    await serviceHomeland(ready.client,config,ready.options);
+    assert.deepEqual(ready.state.writes,['DualCombineSubmitOrderRequest']);
+
+    const f = fullStorageFixture(['木料1','木料1','木料2','碎屑1','碎屑1','生产器1','生产器1','鱼1','鱼1'], ['体力瓶1']);
+    f.state.workshop.cells.at(-1).state = 1;
+    f.state.workshop.orders = [{ slot:0, orderId:18, reqs:[{ pieceCfgId:'木料3', count:1 },{ pieceCfgId:'鱼6', count:1 }] }];
+    assert.match((await view(f,true)).nextAction.title,/碎屑 ×2 → 再生板/);
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest']);
+    const pieces = f.state.workshop.cells.filter(cell => cell.piece).map(cell => cell.piece.pieceCfgId);
+    assert.deepEqual(pieces,['木料1','木料1','木料2','碎屑2','生产器1','生产器1','鱼1','鱼1']);
+    assert.equal(f.state.workshop.cells.at(-1).state,1);
+
+    const blocked = fullStorageFixture(['木料1','木料2','鱼1'], ['鱼1','鱼1']);
+    delete blocked.state.workshop.warehouse.warehouseCap;
+    assert.equal((await view(blocked,true)).space,undefined);
+    blocked.state.workshop.warehouse.warehouseCap = 2;
+    assert.match((await view(blocked,true)).space.reason,/棋盘没有可安全合成的余料配对/);
+    await serviceHomeland(blocked.client,config,blocked.options);
+    assert.deepEqual(blocked.state.writes,[]);
+
+    const disabled = fullStorageFixture();
+    disabled.settings.homeland.mergeOrders = false;
+    assert.equal((await view(disabled,true)).space,undefined);
+    await serviceHomeland(disabled.client,config,disabled.options);
+    assert.deepEqual(disabled.state.writes,[]);
+
+    const dish = fullStorageFixture(['鱼5','鱼5','鱼皮4','鱼皮4'], ['体力瓶1']);
+    assert.match((await view(dish,true)).nextAction.title,/烤鱼丸 ×2 → 烤鱼/);
+    await serviceHomeland(dish.client,config,dish.options);
+    assert.deepEqual(dish.state.writes,['DualCombineMoveRequest']);
+    assert.equal(dish.state.workshop.cells.filter(cell => cell.piece?.pieceCfgId === '鱼皮4').length,2);
+  });
+  await check('满仓取料回包未知先等核验，确认后续接原配对，回读变化时停下', async () => {
+    const f = fullStorageFixture();
+    let applyLate;
+    f.state.writeHook = (name, _body, apply) => {
+      if (name !== 'DualCombineTakeFromWarehouseRequest') return apply();
+      applyLate = apply;
+      throw Error('模拟取料回执超时');
+    };
+    await serviceHomeland(f.client,config,f.options);
+    assert.equal((await view(f,true)).pending.length,1);
+    f.client.serverClockOffsetMs += (f.settings.homeland.checkEverySeconds + 1)*1000;
+    await serviceHomeland(f.client,config,f.options);
+    assert.equal(f.state.writes.length,2);
+    applyLate();
+    assert.match((await view(f,true)).nextAction.title,/木料 ×2 → 木板/);
+    f.client.serverClockOffsetMs += (f.settings.homeland.checkEverySeconds + 1)*1000;
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest','DualCombineTakeFromWarehouseRequest','DualCombineMoveRequest']);
+    assert.deepEqual((await view(f,true)).pending,[]);
+
+    const changed = fullStorageFixture();
+    changed.state.writeHook = (name, _body, apply) => {
+      const reply = apply();
+      if (name === 'DualCombineTakeFromWarehouseRequest') {
+        changed.state.workshop.orders.push({ slot:0, orderId:19, reqs:[{ pieceCfgId:'木料1', count:4 }] });
+      }
+      return reply;
+    };
+    await serviceHomeland(changed.client,config,changed.options);
+    assert.deepEqual(changed.state.writes,['DualCombineMoveRequest','DualCombineTakeFromWarehouseRequest']);
+    assert.equal(changed.state.workshop.cells.filter(cell => cell.piece?.pieceCfgId === '木料1').length,3);
+  });
+  await check('开局没有订单也可解锁带网格，服务器露出下一格后才继续', async () => {
+    const f = unlockFixture(['石头2','石头2','石头2','石头2']);
+    const cells = f.state.workshop.cells;
+    [cells[1].state, cells[2].state, cells[3].state] = [1,0,2];
+    const plan = await view(f,true);
+    assert.deepEqual(plan.orders,[]);
+    assert.match(plan.nextAction.title,/解锁格位 1 · 合成石堆/);
+    assert.deepEqual(f.state.writes,[]);
+    f.state.writeHook = (name, body, apply) => {
+      const result = apply();
+      if (name === 'DualCombineMoveRequest' && body.toCellId === 1) cells[2].state = 1;
+      return result;
+    };
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest','DualCombineMoveRequest']);
+    assert.equal(cells[1].piece.pieceCfgId,'石头3');
+    assert.equal(cells[2].piece.pieceCfgId,'石头3');
+    assert.equal((await view(f,true)).boardFree,2);
+  });
+  await check('带网格缺配对棋子时可用仓库现货或低阶材料，按现有权限逐步回读', async () => {
+    const stored = unlockFixture(['碎屑1','石头2','石头2'],['石头2']);
+    delete stored.state.workshop.cells[0].piece;
+    stored.settings.homeland.takeWarehouse = false;
+    assert.match((await view(stored,true)).unlock.reason,/缺少可用的同级配对棋子/);
+    assert.deepEqual(stored.state.writes,[]);
+    stored.settings.homeland.takeWarehouse = true;
+    assert.equal((await view(stored,true)).nextAction.kind,'takeWarehouse');
+    await serviceHomeland(stored.client,config,stored.options);
+    assert.deepEqual(stored.state.writes,['DualCombineTakeFromWarehouseRequest','DualCombineMoveRequest']);
+    assert.equal(stored.state.workshop.cells[1].piece.pieceCfgId,'石头3');
+
+    const combined = unlockFixture(['石头1','石头1','石头2','石头2']);
+    const plan = await view(combined,true);
+    assert.match(plan.nextAction.title,/配对备料 · 合成海石/);
+    await serviceHomeland(combined.client,config,combined.options);
+    assert.deepEqual(combined.state.writes,['DualCombineMoveRequest','DualCombineMoveRequest']);
+    assert.equal(combined.state.workshop.cells[2].piece.pieceCfgId,'石头3');
+    assert.equal(combined.state.workshop.cells[3].state,0);
+  });
+  await check('带网格解锁保留订单所需低阶材料，只能从可用格移动', async () => {
+    const f = unlockFixture();
+    f.state.workshop.orders = [{ slot:0, orderId:21, reqs:[{ pieceCfgId:'石头3', count:1 },{ pieceCfgId:'木料3', count:1 }] }];
+    assert.equal((await view(f,true)).nextAction,undefined);
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,[]);
+    f.state.workshop.orders = [];
+    f.state.workshop.cells[0].state = 1;
+    assert.match((await view(f,true)).unlock.reason,/缺少可用的同级配对棋子/);
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,[]);
   });
   await check('满盘补料先合成解锁，烤鱼可作为合成产物交单', async () => {
     const f = productionFixture();
