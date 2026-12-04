@@ -300,6 +300,31 @@ await test('保护名称、同名角色或未能识别的同名矿位阻止按�
 await test('同名快照重复、多个角色匹配或没有世界舰队均不猜身份',async()=>{for(const kind of ['positions','fleets','missing']){const f=fixture();if(kind==='positions'){f.positions.push({index:1,player:{...f.enemy}});f.mine.positionNum=2;f.mine.occupiedNum=2;}if(kind==='fleets')f.world.push({...f.world[0],owner:{...f.world[0].owner,playerId:automationWireId('9007199254741112')}});if(kind==='missing')f.world.length=0;await f.run();assert.equal(f.writes.length,0,kind);}});
 await test('本盟、安全角色、安全阵营、名单外目标与满员初等矿均不攻击',async()=>{for(const kind of ['guild','player','guildSafe','unselected','blue']){const f=fixture(),p=f.settings.chipMine;if(kind==='guild')f.enemy.guildIdx=1;if(kind==='player')p.protectedPlayerIds=['9007199254741111'];if(kind==='guildSafe')p.protectedGuildIndices=['2'];if(kind==='unselected')p.attackPlayerIds=['9007199254741112'];if(kind==='blue'){f.mine.color=3;f.mine.positionNum=999;f.positions.push({index:1,player:{...f.enemy}},{index:2,player:{...f.enemy}});}await f.run();assert.equal(f.writes.length,0,kind);}});
 await test('真实战力比例、游戏剩余战次及工具日限同时限制',async()=>{for(const kind of ['power','game','day','fuel']){const f=fixture();if(kind==='power')f.fleets.forEach(x=>x.power=119);if(kind==='game')f.game.fightTimes=10;if(kind==='day')f.settings.chipMine.dailyAttackLimit=0;if(kind==='fuel')f.settings.chipMine.dailyPetrolLimit=499;await f.run();assert.equal(f.writes.length,0,kind);}});
+await test('抢占预览和挂机共用战力说明，每队展示最接近门槛的矿位', async () => {
+  const f = fixture(), p = f.settings.chipMine;
+  p.fleetIds = ['2远征船'];
+  p.attackPlayerIds = [];
+  f.fleets[1].power = 1_199_999;
+  f.enemy.power = f.world[0].power = 1_300_000;
+  addOpponent(f, { id:'9007199254741112', nickname:'最接近门槛', power:1_000_000 });
+  addOpponent(f, { id:'9007199254741113', nickname:'受保护', power:1_000_001, guildIdx:1 });
+  const preview = () => readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{mapLoader:async()=>f.map});
+  const plan = await preview();
+  assert.deepEqual(plan.actions, []);
+  assert.match(plan.notes[0], /2远征船 抢占跳过 · 矿区 77 槽位 1 · 战力不足 · 舰队战力 1,199,999 · 对方战力 1,000,000 · 实际比例 119\.99% · 设定门槛 120% · 共 2 个矿位/);
+  await f.run();
+  assert.ok(f.observations.at(-1).reason.startsWith(plan.notes[0]));
+  assert.equal(f.writes.length, 0);
+  assert.deepEqual(f.ledger.keyRecords(), {});
+  f.fleets[1].power = 1_200_000;
+  assert.deepEqual((await preview()).actions.map(action => action.index), [1]);
+  delete f.fleets[1].power;
+  const unknown = await preview();
+  assert.deepEqual(unknown.actions, []);
+  assert.match(unknown.notes[0], /战力待核对 · 舰队战力 待核对 · 对方战力 1,300,000 · 实际比例 待核对 · 设定门槛 120%/);
+  assert.equal(f.writes.length, 0);
+  assert.equal(p.minPowerPercent, 120);
+});
 await test('只有新战报且本人、指定对手和舰队均匹配才核销胜败',async()=>{const f=fixture();await f.run();f.finish(false);await f.run();assert.equal(Object.values(f.ledger.keyRecords())[0].details.outcome,'lost');assert.equal(f.writes.length,1);await f.run();assert.equal(f.writes.length,1,'同一对手失败到限不重试');});
 await test('战报实际对手不同则保留未知，不能以返航或空闲猜胜败',async()=>{const f=fixture();await f.run();f.finish(true,'9007199254741999');await f.run();const d=Object.values(f.ledger.keyRecords())[0].details;assert.equal(d.outcome,'sent');settleFleetSnapshot(f.ledger,{worldId:f.player.worldId,fleets:f.fleets});assert.match(fleetRecordReason(f.ledger.keyRecords(),'1远征船',f.player.worldId),/未结束/);await f.run();assert.equal(f.writes.length,1);});
 await test('抢占战败后提前核对，原槽位跳过同一对手，换槽位和换矿区重新筛选', async () => {

@@ -99,6 +99,17 @@ const sameMineTarget = (intent, target) => intent.grid === target.grid && intent
   intent.targetPlayerId === target.targetPlayerId;
 const mineSlotKey = (grid, index) => grid + ':' + index;
 
+function minePowerSkipText(skip, threshold) {
+  const { fleet, grid, index, opponentPower, ratio, count } = skip;
+  const formatPower = power => positive(power) ? power.toLocaleString('zh-CN') : '待核对';
+  const actual = ratio == null ? '待核对' : ratio.toLocaleString('zh-CN', {
+    style: 'percent', maximumFractionDigits: 2, roundingMode: 'floor',
+  });
+  return `${fleet.buildingId} 抢占跳过 · 矿区 ${grid} 槽位 ${index} · ${ratio == null ? '战力待核对' : '战力不足'}` +
+    ` · 舰队战力 ${formatPower(fleet.power)} · 对方战力 ${formatPower(opponentPower)} · 实际比例 ${actual} · 设定门槛 ${threshold}%` +
+    (count > 1 ? ` · 共 ${count} 个矿位未通过战力核对` : '');
+}
+
 export function finishMineReturn(ledger, key) {
   const record = ledger.keyRecord(key);
   if (record?.details?.active) ledger.resolveKey(key, true, { ...record.details, active: false });
@@ -344,6 +355,7 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    }
  }
  const lossNotes = new Set();
+  const powerSkips = new Map();
  const observeIdentity = (name, id) => {
    if (!name || !(nameCounts.has(name) || nameRanks.occupy.has(name) || nameRanks.chase.has(name))) return;
    if (!observedNames.has(name)) observedNames.set(name, new Set());
@@ -385,8 +397,21 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    const targetNameKey = mineNameKey(occupant), targetBattleKey = mineBattleKey(occupant);
    const slotLosses = occupyLosses.get(mineSlotKey(mine.gridId, pos.index));
    let lostByName = slotLosses?.names.has(targetNameKey) ?? false;
-   const modes = eligibleFleets.filter(({ fleet, mode }) => powerRatioAllows(fleet.power, occupant.power, p.minPowerPercent) &&
-     (!nameRanks[mode].size || nameRanks[mode].has(targetName)));
+   const modes = eligibleFleets.filter(({ fleet, mode }) => {
+     if (nameRanks[mode].size && !nameRanks[mode].has(targetName)) return false;
+     if (powerRatioAllows(fleet.power, occupant.power, p.minPowerPercent)) return true;
+     if (mode === 'occupy' && (!linked || linked.playerId !== self && !p.protectedPlayerIds.includes(linked.playerId)) &&
+         (nameRanks.occupy.size || !p.attackPlayerIds.length || p.attackPlayerIds.includes(linked?.playerId))) {
+       const previous = powerSkips.get(fleet.buildingId);
+       const ratio = positive(fleet.power) && positive(occupant.power) ? fleet.power / occupant.power : null;
+       // 每队只展示最接近门槛的矿位，避免挂机状态逐槽重复。
+       if (!previous || (ratio ?? -1) > (previous.ratio ?? -1)) {
+         powerSkips.set(fleet.buildingId, { fleet, grid: mine.gridId, index: pos.index, opponentPower: occupant.power,
+           ratio, count: (previous?.count ?? 0) + 1 });
+       } else previous.count++;
+     }
+     return false;
+   });
    const nameAllowed = modes.some(({ mode }) => mode === 'occupy' &&
      (nameRanks.occupy.size ? nameRanks.occupy.has(targetName) : !p.attackPlayerIds.length));
    let nameProof = false;
@@ -458,7 +483,8 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  notes.push(...lossNotes);
  verified.sort((a, b) => priority(a) - priority(b) || targetRank(a) - targetRank(b)
    || (b.color ?? 0) - (a.color ?? 0) || a.grid - b.grid || a.index - b.index);
- return { actions: verified, notes };
+  const powerNotes = Array.from(powerSkips.values(), skip => minePowerSkipText(skip, p.minPowerPercent));
+  return { actions: verified, notes: [...powerNotes, ...notes] };
 }
 
 function reportById(battles, actor, target) {

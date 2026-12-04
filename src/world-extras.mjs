@@ -181,7 +181,7 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
  else if (p.enabled && !targetGrids.size) notes.push('没有符合逐队矿级设置的矿区');
  const combat = await planMineCombat(client, config, player, settings, ledger,
   { ...state, mines, targetMines: mines.filter(mine => mine.occupancyComplete && targetGrids.has(String(mine.gridId))) }, { mapLoader });
- notes.push(...combat.notes);
+  notes.unshift(...combat.notes);
  actions.unshift(...combat.actions.filter(action => action.chase || action.intent));
  actions.push(...combat.actions.filter(action => !action.chase && !action.intent));
  if (returns.length) notes.push('有撤回任务待核对。追踪返航期间保留目标、用油和次数。');
