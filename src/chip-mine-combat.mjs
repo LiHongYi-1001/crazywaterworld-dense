@@ -72,7 +72,11 @@ export function mineBudgetAllows(state, p, ledger, { attack = false, returnKey }
 export function capMinePreview(state, p, ledger) {
   if (state.actions.length < 2) return state;
   const budget = remainingMineBudget(state, p, ledger), actions = [], limits = new Set();
+  const plannedFleets = new Set(), plannedSlots = new Set();
   for (const action of state.actions) {
+    const slots = [action, action.intent].filter(row => positive(row?.grid) && natural(row.index))
+      .map(row => mineSlotKey(row.grid, row.index));
+    if (plannedFleets.has(action.buildingId) || slots.some(slot => plannedSlots.has(slot))) continue;
     const attack = action.kind === 'chipMineCombat' || Boolean(action.intent);
     if (action.kind === 'chipMine' || attack) {
       const reason = mineBudgetLimit(budget, state.cost, attack, action.returnKey);
@@ -84,6 +88,8 @@ export function capMinePreview(state, p, ledger) {
       if (attack) budget.attacks += reused - 1;
       budget.held.delete(action.returnKey);
     }
+    if (action.buildingId) plannedFleets.add(action.buildingId);
+    for (const slot of slots) plannedSlots.add(slot);
     actions.push(action);
   }
   return { ...state, actions, notes:[...limits,...state.notes] };
@@ -91,6 +97,7 @@ export function capMinePreview(state, p, ledger) {
 
 const sameMineTarget = (intent, target) => intent.grid === target.grid && intent.index === target.index &&
   intent.targetPlayerId === target.targetPlayerId;
+const mineSlotKey = (grid, index) => grid + ':' + index;
 
 export function finishMineReturn(ledger, key) {
   const record = ledger.keyRecord(key);
@@ -109,13 +116,24 @@ function mineSkinKey(value = 0) {
   return typeof value === 'string' ? value || '0' : null;
 }
 
+const mineSlotSignature = player => digest([mineRoleName(player.nickname), player.power, player.guildIdx, mineSkinKey(player.skinId)]);
+
+function mineNameKey(player) {
+  const name = mineRoleName(player?.nickname);
+  return name && natural(player.guildIdx) && player.guildIdx < 1000 ? digest([name, player.guildIdx]) : null;
+}
+
+function mineBattleKey(player) {
+  const name = mineRoleName(player?.nickname), { image, frame = 0 } = player?.avatar ?? {};
+  return name && natural(image) && natural(frame) ? digest([name, image, frame]) : null;
+}
+
 export function mineOccupantIdentity(mine, position, fleets) {
   const player = position.player, name = mineRoleName(player?.nickname);
   const skin = mineSkinKey(player?.skinId);
   if (!name || !natural(player.power) || !natural(player.guildIdx) || player.guildIdx > 999 || skin === null) return null;
-  const signature = p => digest([mineRoleName(p.nickname), p.power, p.guildIdx, mineSkinKey(p.skinId)]);
-  const expected = signature(player);
-  if (mine.occupiedPositions.filter(row => row.player && signature(row.player) === expected).length !== 1) return null;
+  const expected = mineSlotSignature(player);
+  if (mine.occupiedPositions.filter(row => row.player && mineSlotSignature(row.player) === expected).length !== 1) return null;
   const possible = fleets.filter(f => f.curGridIdx === mine.gridId && [1, 3, 5].includes(f.state) &&
     positive(f.chipWar?.rewardTs) && mineRoleName(f.owner?.nickname) === name && f.power === player.power &&
     mineSkinKey(f.skinId) === skin);
@@ -125,6 +143,127 @@ export function mineOccupantIdentity(mine, position, fleets) {
   if (ids.size !== 1 || ids.has(null)) return null;
   return { playerId: [...ids][0], signature: expected, source: 'WorldFleet.owner.playerId 与同矿唯一公开快照关联' };
 }
+
+function mineProfileKey(player) {
+  const name = mineRoleName(player?.nickname), { image, frame } = player?.avatar ?? {};
+  return name && natural(player.guildIdx) && player.guildIdx < 1000 && natural(image) && natural(frame)
+    ? digest([name, player.guildIdx, image, frame]) : null;
+}
+
+function mineIdentityReader(client, player, state) {
+  const epoch = client.connectionEpoch;
+  const current = () => client.connected && client.connectionEpoch === epoch && exactAutomationId(player.worldId) === state.world
+    && exactAutomationId(player.playerId) === state.actor[1];
+  return async (name, args) => {
+    if (!current()) throw Error('角色连接已变化');
+    const request = () => client.request(name + 'Request', args, name + 'Response', 4000, { beforeSend:current });
+    const value = rewardData(await (client.interleaveRead ? client.interleaveRead(request, { whileCurrent:current }) : request()));
+    if (!current()) throw Error('角色连接已变化');
+    return value;
+  };
+}
+
+function mineOnSiteIds(mine, occupant, fleets) {
+  const name = mineRoleName(occupant.nickname);
+  const onSite = fleets.filter(fleet => fleet.curGridIdx === mine.gridId && [1,3,5].includes(fleet.state)
+    && mineRoleName(fleet.owner?.nickname) === name);
+  const ids = new Set(onSite.map(fleet => exactAutomationId(fleet.owner?.playerId)));
+  if (ids.size > 1 || ids.has(null) || onSite.some(fleet =>
+    mineGuildIndex(fleet.owner.guildId) !== occupant.guildIdx || fleet.power !== occupant.power ||
+    mineSkinKey(fleet.skinId) !== mineSkinKey(occupant.skinId))) return null;
+  return ids;
+}
+
+function mineProfileLookup(client, player, state, prefs, returns, observeIdentity) {
+  const protocol = client.protocol;
+  if (!protocol?.OtherPlayerInfoRequest || !protocol.OtherPlayerInfoResponse) return null;
+  const read = mineIdentityReader(client, player, state);
+  const slots = new Map(), profiles = new Map(), rankIds = new Map();
+  for (const mine of state.mines) if (mine.occupancyComplete && mine.color >= 4) {
+    for (const { player } of mine.occupiedPositions) {
+      const key = mineProfileKey(player);
+      if (key) slots.set(key, (slots.get(key) ?? 0) + 1);
+    }
+  }
+  const knownIds = [...new Set([...prefs.attackPlayerIds, ...prefs.chasePlayerIds, ...prefs.protectedPlayerIds,
+    ...returns.map(([, row]) => row.details.intent?.targetPlayerId)].map(exactAutomationId).filter(Boolean))];
+  let requested = 0, failed = false, ranked = false;
+  async function profile(id) {
+    if (!profiles.has(id)) {
+      if (failed || requested >= 12) return undefined;
+      requested++;
+      try {
+        const value = await read('OtherPlayerInfo', { playerId:id });
+        const world = exactAutomationId(value?.worldId), name = mineRoleName(value?.nickname);
+        if (!world || !name) throw Error('角色资料未完整同步');
+        profiles.set(id, { world, name, key:mineProfileKey(value) });
+      } catch {
+        // 角色资料回包不带请求 ID，超时后结束这轮查找。
+        failed = true;
+      }
+    }
+    return profiles.get(id);
+  }
+  async function rank() {
+    if (ranked || !protocol.RankRequest || !protocol.RankResponse || !natural(protocol.RankType?.PLAYER_POWER)) return;
+    ranked = true;
+    for (let page = 1; page <= 2; page++) {
+      let data;
+      try { data = await read('Rank', { rankType:protocol.RankType.PLAYER_POWER, page }); }
+      catch { rankIds.clear(); return; }
+      if (!Array.isArray(data?.rankData)) { rankIds.clear(); return; }
+      for (const row of data.rankData) {
+        const key = mineProfileKey(row), id = exactAutomationId(row?.playerId);
+        if (!id) continue;
+        observeIdentity(mineRoleName(row.nickname), id);
+        if (!slots.has(key)) continue;
+        if (!rankIds.has(key)) rankIds.set(key, new Set());
+        rankIds.get(key).add(id);
+      }
+      if (!positive(data.maxPage) || page >= data.maxPage) return;
+    }
+  }
+  const link = async (mine, position, fleets, discover) => {
+    const occupant = position.player, key = mineProfileKey(occupant);
+    if (slots.get(key) !== 1 || !natural(occupant.power) || mineSkinKey(occupant.skinId) === null || failed) return null;
+    const name = mineRoleName(occupant.nickname);
+    const visible = fleets.filter(fleet => mineRoleName(fleet.owner?.nickname) === name);
+    // 地图已有驻矿资料时，资料冲突或两个不同角色都指向同一位置均不做补证。
+    const onSiteIds = mineOnSiteIds(mine, occupant, visible);
+    if (!onSiteIds) return null;
+    const candidates = new Set([...knownIds, ...visible.filter(fleet => mineGuildIndex(fleet.owner.guildId) === occupant.guildIdx)
+      .map(fleet => exactAutomationId(fleet.owner.playerId)).filter(Boolean)]);
+    const matches = new Set();
+    async function verify(ids) {
+      for (const id of ids) {
+        const identity = await profile(id);
+        if (!identity || (identity.world === state.world && !identity.key)) return false;
+        if (identity.world === state.world && identity.key === key) matches.add(id);
+        if (matches.size > 1) return false;
+      }
+      return true;
+    }
+    if (!await verify(candidates)) return null;
+    if (!matches.size && discover) await rank();
+    const listed = rankIds.get(key);
+    if (listed?.size > 1 || (listed && !await verify(listed))) return null;
+    if (matches.size !== 1) return null;
+    const [playerId] = matches;
+    if (onSiteIds.size && !onSiteIds.has(playerId)) return null;
+    return { playerId, signature:mineSlotSignature(occupant), source:'同服角色资料与唯一矿位关联' };
+  };
+  async function namesFor(ids) {
+    const names = new Set();
+    for (const id of ids) {
+      const value = await profile(id);
+      if (!value) return null;
+      names.add(value.name);
+    }
+    return names;
+  }
+  return { link, namesFor };
+}
+
 async function campaignRows(client){const rows=[];let total=Infinity;for(let pageNo=0;pageNo<200&&rows.length<total;pageNo++){const page=await read(client,'CampaignReports',{pageNo});if(!Array.isArray(page.reports)||!natural(page.total)||page.total>20000)throw Error('本人战报分页未完整返回或超过核验范围');total=page.total;if(!page.reports.length)break;rows.push(...page.reports);}if(rows.length<total||new Set(rows.map(r=>exactAutomationId(r.uid))).size!==rows.length)throw Error('本人战报未读完整或编号重复');return rows;}
 export async function planMineCombat(client,config,player,settings,ledger,state,{mapLoader}={}){
  const p = settings.chipMine, actions = [], notes = [];
@@ -140,11 +279,32 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  });
  const returns = mineReturns(history,state.world,self);
  const targetLosses = new Map(), fleetLosses = new Map();
+ const occupyLosses = new Map(), nameBlockedIds = new Set(p.protectedPlayerIds);
+ let nameGuardsKnown = true;
+ const blockLegacyTarget = ({ targetPlayerId }) => {
+   const id = exactAutomationId(targetPlayerId);
+   if (id) nameBlockedIds.add(id);
+   else nameGuardsKnown = false;
+ };
+ for (const [, row] of returns) {
+   const intent = row.details.intent;
+   if (intent && !intent.targetNameKey) blockLegacyTarget(intent);
+ }
  for (const { confirmed, expired, details } of Object.values(history)) {
    if (!confirmed || expired || details?.kind !== 'chipMineCombat' || details.world !== state.world ||
        details.player !== self || (details.battleDay ?? details.day) !== day || details.outcome !== 'lost') continue;
-   const { targetPlayerId, buildingId } = details;
-   targetLosses.set(targetPlayerId, (targetLosses.get(targetPlayerId) ?? 0) + 1);
+   const { targetNameKey, buildingId, grid, index } = details;
+   const targetPlayerId = exactAutomationId(details.targetPlayerId);
+   if (targetPlayerId) targetLosses.set(targetPlayerId, (targetLosses.get(targetPlayerId) ?? 0) + 1);
+   if (positive(grid) && natural(index)) {
+     const key = mineSlotKey(grid, index);
+     const losses = occupyLosses.get(key) ?? { ids:new Set(), names:new Set(), legacyIds:new Set(), incomplete:false };
+     if (targetPlayerId) losses.ids.add(targetPlayerId);
+     if (targetNameKey) losses.names.add(targetNameKey);
+     else if (targetPlayerId) losses.legacyIds.add(targetPlayerId);
+     else losses.incomplete = true;
+     occupyLosses.set(key, losses);
+   }
    fleetLosses.set(buildingId, (fleetLosses.get(buildingId) ?? 0) + 1);
  }
  const reservations = state.slotReservations ?? mineSlotReservations(history, { world:state.world, playerId:self,
@@ -176,14 +336,27 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  const nameRanks = { occupy: ranks(p.attackPlayerNames), chase: ranks(p.chasePlayerNames) };
  const protectedNames = new Set((p.protectedPlayerNames ?? []).map(mineRoleName));
  const observedNames = new Map(), actionNames = new Map(), chaseRanks = new Map();
+ const nameCounts = new Map();
+ for (const mine of state.mines) if (mine.occupancyComplete && mine.color >= 4) {
+   for (const { player } of mine.occupiedPositions) {
+     const name = mineRoleName(player?.nickname);
+     if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+   }
+ }
  const lossNotes = new Set();
  const observeIdentity = (name, id) => {
-   if (!name || !(nameRanks.occupy.has(name) || nameRanks.chase.has(name))) return;
+   if (!name || !(nameCounts.has(name) || nameRanks.occupy.has(name) || nameRanks.chase.has(name))) return;
    if (!observedNames.has(name)) observedNames.set(name, new Set());
    observedNames.get(name).add(id);
  };
+ const profiles = mineProfileLookup(client, player, state, p, returns, observeIdentity);
+ const ownBattle = mineBattleKey(player);
+ let excludedNames;
+ const namesForExclusions = () => excludedNames ??= nameBlockedIds.size ? profiles?.namesFor(nameBlockedIds) ?? Promise.resolve(null)
+   : Promise.resolve(new Set());
  const targetsHeld = (target, owner) => returns.some(([key, row]) => key !== owner && row.details.intent &&
-   (row.details.intent.targetPlayerId === target.targetPlayerId ||
+   (target.targetPlayerId && row.details.intent.targetPlayerId === target.targetPlayerId ||
+     target.targetNameKey && row.details.intent.targetNameKey === target.targetNameKey ||
      (row.details.intent.grid === target.grid && row.details.intent.index === target.index))) ||
    reservations.some(row => row.grid === target.grid && row.index === target.index);
  const map=await mapLoader(player.scenarioId||1,config?.resources);if(!positive(map?.width)||!positive(map.tileWidth)||!positive(map.tileHeight))throw Error('矿战地图坐标未确认');
@@ -208,32 +381,62 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
        observeIdentity(targetName, mineOccupantIdentity(mine,pos,world.fleets)?.playerId ?? null);
      continue;
    }
-   const linked=mineOccupantIdentity(mine,pos,world.fleets);
-   observeIdentity(targetName, linked?.playerId ?? null);
-   if(!linked){notes.push('矿区 '+mine.gridId+' 槽位 '+pos.index+' 无法唯一关联角色ID，不进攻');continue;}
-   if(linked.playerId===self||p.protectedPlayerIds.includes(linked.playerId))continue;
-   for (const { fleet, mode, startReturn, ownSlot, returnKey, intendedTarget } of eligibleFleets) {
+   let linked=mineOccupantIdentity(mine,pos,world.fleets);
+   const targetNameKey = mineNameKey(occupant), targetBattleKey = mineBattleKey(occupant);
+   const slotLosses = occupyLosses.get(mineSlotKey(mine.gridId, pos.index));
+   let lostByName = slotLosses?.names.has(targetNameKey) ?? false;
+   const modes = eligibleFleets.filter(({ fleet, mode }) => powerRatioAllows(fleet.power, occupant.power, p.minPowerPercent) &&
+     (!nameRanks[mode].size || nameRanks[mode].has(targetName)));
+   const nameAllowed = modes.some(({ mode }) => mode === 'occupy' &&
+     (nameRanks.occupy.size ? nameRanks.occupy.has(targetName) : !p.attackPlayerIds.length));
+   let nameProof = false;
+   if (!linked && nameAllowed && nameGuardsKnown && ownBattle && targetBattleKey && targetNameKey &&
+     ownBattle !== targetBattleKey && nameCounts.get(targetName) === 1 && mineSkinKey(occupant.skinId) !== null &&
+     mineOnSiteIds(mine, occupant, world.fleets)) {
+     const excluded = await namesForExclusions();
+     nameProof = !!excluded && !excluded.has(targetName) && !slotLosses?.incomplete;
+     if (nameProof && !lostByName && slotLosses?.legacyIds.size) {
+       const legacy = await profiles?.namesFor(slotLosses.legacyIds);
+       lostByName = legacy?.has(targetName) ?? false;
+       nameProof = !!legacy;
+     }
+   }
+   if (!linked && profiles && modes.length && (!nameProof || modes.some(({ mode }) => mode === 'chase'))) {
+     const discover = modes.some(({ mode }) => nameRanks[mode].has(targetName) || mode === 'occupy' && !p.attackPlayerIds.length);
+     linked = await profiles.link(mine,pos,world.fleets,discover);
+   }
+   if (linked || !nameProof) observeIdentity(targetName, linked?.playerId ?? null);
+   if (!linked && !nameProof) {
+     if (modes.length) notes.push('矿区 '+mine.gridId+' 槽位 '+pos.index+(nameAllowed
+       ? ' 名称或保护信息待核对，暂缓抢占' : ' 目标角色 ID 待核对'));
+     continue;
+   }
+   if (linked && (linked.playerId===self || p.protectedPlayerIds.includes(linked.playerId))) continue;
+   for (const { fleet, mode, startReturn, ownSlot, returnKey, intendedTarget } of modes) {
      const chase = mode === 'chase', ids = chase ? p.chasePlayerIds : p.attackPlayerIds, id = fleet.buildingId;
      const byName = nameRanks[mode].size > 0;
      const chooseByPower = !chase && !byName && ids.length === 0;
-     const rank = byName ? nameRanks[mode].get(targetName) : ids.indexOf(linked.playerId);
-     if ((!chooseByPower && (rank === undefined || rank < 0)) ||
-         !powerRatioAllows(fleet.power, occupant.power, p.minPowerPercent)) continue;
-     if ((targetLosses.get(linked.playerId) ?? 0) >= (chase ? p.perTargetFailureLimit : 1)) {
-       lossNotes.add(chase ? '追踪目标本日失败已达上限' : '已跳过本日确认战败的抢占目标');
+     if (!linked && (chase || !byName && !chooseByPower)) continue;
+     const rank = byName ? nameRanks[mode].get(targetName) : ids.indexOf(linked?.playerId);
+     if (!chooseByPower && (rank === undefined || rank < 0)) continue;
+     const lost = chase ? (targetLosses.get(linked.playerId) ?? 0) >= p.perTargetFailureLimit
+       : lostByName || slotLosses?.ids.has(linked?.playerId);
+     if (lost) {
+       lossNotes.add(chase ? '追踪目标本日失败已达上限' : '已跳过本日与该对手确认战败的原矿位');
        continue;
      }
-     const target = { grid: mine.gridId, index: pos.index, targetPlayerId: linked.playerId };
+     const target = { grid:mine.gridId, index:pos.index, targetPlayerId:linked?.playerId ?? null, targetNameKey };
      if ((intendedTarget && !sameMineTarget(intendedTarget, target)) || targetsHeld(target, returnKey)) continue;
      const action = startReturn
        ? { kind: 'chipMineRecall', label: id + ' 发现名单目标，撤回后重新核对',
          grid: fleet.curGridIdx, index: ownSlot.index, buildingId: id, rewardTs: fleet.chipWar.rewardTs,
          intent: { ...target, signature: linked.signature, cost: state.cost }, costs: [] }
        : { kind: 'chipMineCombat', label: id + (chase ? ' 追踪' : ' 抢占矿位') + (byName || chooseByPower ? '「' + targetName + '」' : ''),
-         ...target, color: mine.color, buildingId: id, targetSignature: linked.signature, enemyPower: occupant.power, chase,
-         ...(returnKey ? { returnKey } : {}), source: linked.source, costs: [{ id:'汽油', num:state.cost }] };
+          ...target, color:mine.color, buildingId:id, targetSignature:mineSlotSignature(occupant), targetBattleKey,
+          enemyPower:occupant.power, chase, ...(returnKey ? { returnKey } : {}),
+          source:linked?.source ?? '完整名称与唯一矿位核对', costs:[{ id:'汽油', num:state.cost }] };
      actions.push(action);
-     if (byName) actionNames.set(action, targetName);
+     if (byName || !linked) actionNames.set(action, targetName);
      if (chase) chaseRanks.set(action, rank);
    }
   }
@@ -245,7 +448,9 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    const name = actionNames.get(action);
    if (!name) return true;
    const candidates = observedNames.get(name);
-   if (candidates?.size === 1 && candidates.has(action.intent?.targetPlayerId ?? action.targetPlayerId)) return true;
+   const id = action.intent?.targetPlayerId ?? action.targetPlayerId;
+   if (id ? candidates?.size === 1 && candidates.has(id)
+     : nameCounts.get(name) === 1 && (candidates?.size ?? 0) <= 1) return true;
    ambiguous.add(name);
    return false;
  });
@@ -255,15 +460,63 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    || (b.color ?? 0) - (a.color ?? 0) || a.grid - b.grid || a.index - b.index);
  return { actions: verified, notes };
 }
+
+function reportById(battles, actor, target) {
+  return !!target && battles.every(battle => {
+    const left = exactAutomationId(battle.leftCamp?.player?.playerId), right = exactAutomationId(battle.rightCamp?.player?.playerId);
+    return left === actor && right === target || right === actor && left === target;
+  });
+}
+
+function reportOpponent(battles, actor, target, ownBattleKey) {
+  if (!ownBattleKey) return null;
+  let opponent = null;
+  for (const battle of battles) {
+    const left = battle.leftCamp?.player, right = battle.rightCamp?.player;
+    const leftId = exactAutomationId(left?.playerId), rightId = exactAutomationId(right?.playerId);
+    const key = mineBattleKey(right);
+    if (leftId && leftId !== actor || rightId && (rightId === actor || target && rightId !== target) ||
+      mineBattleKey(left) !== ownBattleKey || !key || key === ownBattleKey || opponent && key !== opponent) return null;
+    opponent = key;
+  }
+  return opponent;
+}
+
 export async function reconcileMineCombat(client,player,ledger,state,report){
  const actor=exactAutomationId(player.playerId),records=Object.entries(ledger.keyRecords({kinds:['chipMineCombat']})).filter(([,r])=>!r.expired&&r.details?.kind==='chipMineCombat'&&r.details.world===state.world&&r.details.player===actor&&r.details.active!==false);
  if(!records.length)return null;let rows;
  for(const[key,record]of records){const d=record.details,f=state.fleets.find(f=>f.buildingId===d.buildingId);if(['won','lost'].includes(d.outcome)){if(fleetAtHome(f))ledger.updateKeyDetails(key,{...d,active:false});continue;}
   rows??=await campaignRows(client);const candidates=rows.filter(r=>r.type===11&&r.chipWar?.fleetId===d.buildingId&&r.chipWar.color===d.color&&natural(r.createTime)&&r.createTime>=d.sentAt&&!d.reportsBefore.includes(exactAutomationId(r.uid))&&typeof r.win==='boolean');
-  const attributed=[];for(const row of candidates){const id=exactAutomationId(row.uid);if(!id)continue;const detail=await read(client,'CampaignReportDetail',{campaignId:automationWireId(id)});if(!Array.isArray(detail.battles)||!detail.battles.length)continue;const matches=detail.battles.every(b=>{const left=exactAutomationId(b.leftCamp?.player?.playerId),right=exactAutomationId(b.rightCamp?.player?.playerId);return left===actor&&right===d.targetPlayerId||right===actor&&left===d.targetPlayerId;});if(matches)attributed.push(row);}
+   const attributed = [], target = exactAutomationId(d.targetPlayerId);
+   const ownBattle = d.ownBattleKey ?? mineBattleKey(player);
+   let targetBattle = d.targetBattleKey, targetName = d.targetNameKey, checkedLegacy = false;
+   for (const row of candidates) {
+    const id = exactAutomationId(row.uid);
+    if (!id) continue;
+    const detail = await read(client,'CampaignReportDetail',{ campaignId:automationWireId(id) });
+    if (!Array.isArray(detail.battles) || !detail.battles.length) continue;
+    if (reportById(detail.battles, actor, target)) { attributed.push(row); continue; }
+    if (row.mySide !== 0) continue;
+    const opponent = reportOpponent(detail.battles, actor, target, ownBattle);
+    if (!opponent) continue;
+    if (!targetBattle && target && !checkedLegacy && client.protocol?.OtherPlayerInfoRequest && client.protocol.OtherPlayerInfoResponse) {
+      checkedLegacy = true;
+      // 旧未决记录只有目标 ID，用同服角色资料补核昵称和头像。
+      try {
+        const profile = await mineIdentityReader(client, player, state)('OtherPlayerInfo', { playerId:target });
+        if (exactAutomationId(profile?.worldId) === state.world) {
+          targetBattle = mineBattleKey(profile);
+          targetName ??= mineNameKey(profile);
+        }
+      } catch { /* 资料不足时保留原未决记录。 */ }
+    }
+    if (opponent === targetBattle) attributed.push(row);
+   }
   if (attributed.length === 1) {
    const row = attributed[0], outcome = row.win ? 'won' : 'lost';
-   ledger.resolveKey(key, true, { ...d, outcome, reportId:exactAutomationId(row.uid), battleDay:dayOf(row.createTime), active:!fleetAtHome(f) });
+    ledger.resolveKey(key, true, { ...d, ...(targetName ? { targetNameKey:targetName } : {}),
+      ...(targetBattle ? { targetBattleKey:targetBattle } : {}), outcome,
+      reportId:exactAutomationId(row.uid), battleDay:dayOf(row.createTime), active:!fleetAtHome(f) });
    report({ label:'硅矿矿战', ok:true, status:'confirmed', reason:row.win ? '战报确认获胜' : '战报确认战败，按当日失败记录继续筛选' });
    return outcome;
   }
@@ -279,7 +532,17 @@ export async function executeMineCombat(client,config,player,{action,state,getSe
  const before=await campaignRows(client),key='chip-combat:'+actor.join(':')+':'+digest([day,action,ledger.snapshot({includeFactoryTasks:false}).counters.chipMineAttacks??0]);let ticket;
  if (!allowed() || !mineBudgetAllows(fresh, p, ledger, { attack: true, returnKey: action.returnKey }))
    return waiting(ctx, '矿战授权或剩余预算已变化');
- try{ticket=ledger.reserve({chipMinePetrol:fresh.cost,chipMineDispatches:1,chipMineAttacks:1},{chipMinePetrol:p.dailyPetrolLimit,chipMineDispatches:p.dailyDispatchLimit,chipMineAttacks:p.dailyAttackLimit},{},{uniqueKey:key,details:{kind:'chipMineCombat',world:actor[0],player:actor[1],day,grid:action.grid,index:action.index,color:action.color,targetPlayerId:action.targetPlayerId,buildingId:action.buildingId,returnKey:action.returnKey,sentAt:clock(client),reportsBefore:before.map(r=>exactAutomationId(r.uid)),outcome:'sent',active:true,observed:false}});}catch(error){return waiting(ctx,error.message);}
+  const details = {
+   kind:'chipMineCombat', world:actor[0], player:actor[1], day, grid:action.grid, index:action.index, color:action.color,
+   targetPlayerId:action.targetPlayerId, targetNameKey:action.targetNameKey, targetBattleKey:action.targetBattleKey,
+   ownBattleKey:mineBattleKey(player), buildingId:action.buildingId, returnKey:action.returnKey, sentAt:clock(client),
+   reportsBefore:before.map(r=>exactAutomationId(r.uid)), outcome:'sent', active:true, observed:false,
+  };
+  try {
+   ticket = ledger.reserve({chipMinePetrol:fresh.cost,chipMineDispatches:1,chipMineAttacks:1},
+    {chipMinePetrol:p.dailyPetrolLimit,chipMineDispatches:p.dailyDispatchLimit,chipMineAttacks:p.dailyAttackLimit},
+    {}, {uniqueKey:key,details});
+  } catch(error) { return waiting(ctx,error.message); }
  const beforeSend=()=>{if(!allowed()||clock(client)>=fresh.reward.rewardResetTime||watchMineCombat(client).revision!==version
   ||mergeDispatchReason(fresh.mergePlan,clock(client)))throw Object.assign(Error('矿位、合服时段、奖励周期或授权已变化，未发送'),{notSent:true});return true;};
  try{

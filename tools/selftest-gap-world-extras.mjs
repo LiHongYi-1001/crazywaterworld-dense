@@ -98,6 +98,50 @@ await test('硅矿预测按回读和全账号次数截断，活动截止秒及�
  assert.deepEqual([recalling.rows[0].status,recalling.rows[0].times,recalling.times,recalling.points],['拟撤回',0,1,17.9]);
  assert.equal(f.writes.length,0);
 });
+await test('硅矿预览按候选顺序去重，矿区不同的同编号槽位分别计入预算', () => {
+ const f=setup(), p=f.settings.chipMine;
+ Object.assign(p,{dailyDispatchLimit:2,dailyPetrolLimit:1000,dailyAttackLimit:2});
+ const first={kind:'chipMineCombat',buildingId:'1远征船',grid:77,index:0,costs:[{id:'汽油',num:500}]};
+ const second={...first,buildingId:'2远征船',grid:78};
+ const actions=[first,{...first,grid:78},{...first,buildingId:'2远征船'},second];
+ const state={world:f.player.worldId,actor:[f.player.worldId,f.player.playerId],cost:500,fuel:2000,
+  maxFightTimes:10,fightTimes:0,actions,notes:[]};
+ const preview=capMinePreview(state,p,f.ledger);
+ assert.deepEqual(preview.actions,[first,second]);
+ assert.equal(preview.actions.reduce((sum,row)=>sum+row.costs[0].num,0),1000);
+ assert.deepEqual(preview.notes,[]);
+ assert.equal(state.actions.length,4);
+ p.dailyPetrolLimit=500;
+ const limited=capMinePreview(state,p,f.ledger);
+ assert.deepEqual(limited.actions,[first]);
+ assert.deepEqual(limited.notes,['本次预览剩余可用汽油不足']);
+ assert.deepEqual(f.ledger.keyRecords(),{});
+ assert.deepEqual(f.writes,[]);
+});
+await test('无矿战额度的候选不预占预览舰队和矿位', () => {
+ const f=setup(), p=f.settings.chipMine;
+ Object.assign(p,{dailyDispatchLimit:1,dailyPetrolLimit:500,dailyAttackLimit:0});
+ const dispatch={kind:'chipMine',buildingId:'1远征船',grid:78,index:0};
+ const state={world:f.player.worldId,actor:[f.player.worldId,f.player.playerId],cost:500,fuel:2000,
+  maxFightTimes:10,fightTimes:0,actions:[{...dispatch,kind:'chipMineCombat',grid:77},dispatch],notes:[]};
+ const preview=capMinePreview(state,p,f.ledger);
+ assert.deepEqual(preview.actions,[dispatch]);
+ assert.deepEqual(preview.notes,['本次预览剩余矿战次数不足']);
+ assert.deepEqual(f.writes,[]);
+});
+await test('追踪撤回的起点和意向矿位各只排一次，普通撤回仍可排入', () => {
+ const f=setup(), p=f.settings.chipMine;
+ Object.assign(p,{dailyDispatchLimit:2,dailyPetrolLimit:1000,dailyAttackLimit:1});
+ const recall={kind:'chipMineRecall',buildingId:'1远征船',grid:77,index:0,intent:{grid:78,index:0,cost:500}};
+ const next={kind:'chipMine',buildingId:'2远征船',grid:79,index:0};
+ const plain={kind:'chipMineRecall',buildingId:'3远征船',grid:80,index:0};
+ const actions=[recall,{...next,grid:78},{...next,grid:77},{...next,buildingId:'1远征船'},next,plain];
+ const preview=capMinePreview({world:f.player.worldId,actor:[f.player.worldId,f.player.playerId],cost:500,fuel:2000,
+  maxFightTimes:10,fightTimes:0,actions,notes:[]},p,f.ledger);
+ assert.deepEqual(preview.actions,[recall,next,plain]);
+ assert.deepEqual(preview.notes,[]);
+ assert.deepEqual(f.writes,[]);
+});
 await test('硅矿预览将返航预留转入已排额度，普通撤回不占用派遣额度',async()=>{
  const f=setup(), p=f.settings.chipMine;
  Object.assign(p,{dailyDispatchLimit:1,dailyPetrolLimit:500,dailyAttackLimit:1});
