@@ -464,7 +464,7 @@ function closeModal() {
   $('m-factory-auto').onclick = null;
   $('m-factory-auto').hidden = true;
 }
-function openConfirm(title, bodyNodes, onOk, confirmText = '确认') {
+function openConfirm(title, bodyNodes, onOk, confirmText = '确认', { extraActions, cancelText = '取消' } = {}) {
   $('m-title').textContent = title;
   const body = clear($('m-body'));
   for (const node of bodyNodes) body.appendChild(node);
@@ -473,6 +473,10 @@ function openConfirm(title, bodyNodes, onOk, confirmText = '确认') {
   $('m-factory-auto').hidden = true;
   $('m-ok').hidden = !onOk;
   $('m-ok').textContent = confirmText;
+  const extra = clear($('m-extra-actions'));
+  extra.hidden = !extraActions;
+  if (extraActions) extra.append(extraActions);
+  $('m-cancel').textContent = cancelText;
   $('m-ok').onclick = onOk ? async () => {
     const run = onOk;
     closeModal();

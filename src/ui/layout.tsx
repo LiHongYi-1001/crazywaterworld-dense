@@ -90,7 +90,7 @@ export function dialogs() {
     <dialog id="modal" aria-labelledby="m-title"><Card>
       <CardHeader><CardTitle id="m-title" /></CardHeader>
       <CardContent><div id="m-body" />
-        <div className="bar dialog-actions"><Button id="m-ok">确认</Button><Button id="m-factory-auto" type="button" variant="outline" hidden>自动生产</Button><Button id="m-cancel" variant="outline">取消</Button></div>
+        <div className="bar dialog-actions"><Button id="m-ok">确认</Button><Button id="m-factory-auto" type="button" variant="outline" hidden>自动生产</Button><div id="m-extra-actions" hidden /><Button id="m-cancel" variant="outline">取消</Button></div>
       </CardContent>
     </Card></dialog>
     <dialog id="account-dialog" aria-labelledby="account-title"><form method="dialog"><Card>

@@ -146,6 +146,8 @@
 .config-add select { flex:1; min-width:0; width:auto; }
 .config-crop-quantity { display:flex; align-items:center; gap:5px; }
 .config-crop-quantity input { width:88px; min-height:34px; padding:4px 7px; border:1px solid #9db5b4; border-radius:5px; font-variant-numeric:tabular-nums; }
+.config-guild-tech-target .config-crop-quantity input { width:44px; }
+.config-guild-tech-progress { margin-inline-start:6px; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .config-order-row.config-trial-target-row { grid-template-columns:16px minmax(0,1fr) auto; }
 .config-trial-target-row .config-order-tools { grid-column:auto; flex-wrap:nowrap; }
 .config-trial-target-row .config-crop-quantity input { width:64px; }
@@ -314,7 +316,18 @@
 .merchant-profit-rewards { margin-block:8px; min-width:0 }
 .merchant-profit-heading { margin-block:0 4px }
 .merchant-profit-navigation { margin:0 0 0 auto }
-.merchant-history-filters .config-select { width:auto; min-width:0 }
+#modal:has(.merchant-trade-history) { max-height:90dvh; overflow:clip }
+body:has(#modal[open] .merchant-trade-history) { overflow:hidden }
+.merchant-history-filters .config-select { width:auto; min-width:0; max-width:100% }
+.merchant-history-pages { gap:4px; margin:0 }
+.merchant-history-records table { table-layout:fixed; }
+.merchant-history-records [data-slot=table-container] { overflow:hidden; }
+.merchant-history-records tbody tr { height:42px; }
+.merchant-history-records th:nth-child(1) { width:24%; }
+.merchant-history-records th:nth-child(2) { width:32%; }
+.merchant-history-records th:nth-child(3) { width:26%; }
+.merchant-history-line { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.merchant-history-product { display:flex; flex-wrap:wrap; gap:0 3px; }
 .merchant-profit-tiers { display:grid; position:relative; grid-auto-flow:column; grid-auto-columns:minmax(150px,1fr); gap:5px; max-width:100%; margin:0; padding:2px 0 4px; list-style:none; overflow-x:auto; overscroll-behavior-inline:contain }
 .merchant-profit-tier { display:grid; align-content:start; gap:2px; padding:5px 7px; border:1px solid var(--line); border-radius:4px; overflow-wrap:anywhere }
 .merchant-profit-next { background:var(--paper); border-color:var(--teal) }

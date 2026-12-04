@@ -222,8 +222,8 @@ export function readMerchantJournal(ledger, event) {
   return entries.sort((a, b) => a.time - b.time || (a.type === b.type ? a.id.localeCompare(b.id) : a.type === 'snapshot' ? -1 : 1));
 }
 
-export function readMerchantTrades(config, ledger, { event, period = 0, startTime = 0, kind = '', page = 1, scenario = 1 } = {}) {
-  if (!['', 'buy', 'sell'].includes(kind) || !positive(page) ||
+export function readMerchantTrades(config, ledger, { event, period = 0, startTime = 0, kind = '', page = 1, pageSize = 20, scenario = 1 } = {}) {
+  if (!['', 'buy', 'sell'].includes(kind) || !positive(page) || !positive(pageSize) || pageSize > 20 ||
     (!(period === 0 && startTime === 0) && !(positive(period) && positive(startTime)))) throw Error('成交记录筛选参数无效');
   const periods = (ledger?.merchantJournal?.(undefined,{periodKeys:true}) ?? []).flatMap(key => {
     if (typeof key !== 'string' || !/^\d+:\d+$/.test(key)) return [];
@@ -240,7 +240,7 @@ export function readMerchantTrades(config, ledger, { event, period = 0, startTim
   const matches = (journal?.trades ?? []).filter(row => kinds[row.expected?.request]
     && (!kind || kinds[row.expected.request] === kind))
     .sort((a,b) => (b.attemptedAt ?? b.time) - (a.attemptedAt ?? a.time) || b.id.localeCompare(a.id));
-  const pageSize = 20, pages = Math.max(1, Math.ceil(matches.length / pageSize));
+  const pages = Math.max(1, Math.ceil(matches.length / pageSize));
   page = Math.min(page, pages);
   const names = new Map((config?.tables?.TradeGoodsCfg?.data ?? []).map(row => [row.goodsId, row.itemName]));
   const cities = new Map((config?.tables?.[scenario + '_CityCfg']?.data ?? []).map(row => [row.id, row.name]));

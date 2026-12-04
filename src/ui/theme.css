@@ -41,6 +41,10 @@
   #modal:has(#m-factory-auto:not([hidden])) .dialog-actions { grid-template-columns:repeat(3,minmax(0,1fr)) }
   dialog .dialog-actions > button, .system-management dialog .actions > button { width:100%; min-width:0; white-space:normal }
 }
+#modal:has(.merchant-trade-history) .dialog-actions { display:flex; justify-content:space-between; align-items:center; margin:6px 0 0 }
+#modal:has(.merchant-trade-history) #m-cancel { width:auto; flex:none }
+.merchant-history-records [data-slot=table-head] { height:26px }
+.merchant-history-records :is([data-slot=table-head],[data-slot=table-cell]) { padding:3px 4px; line-height:16px }
 [data-slot=input], [data-slot=native-select] { font-size:13px; min-height:30px }
 header [data-tab] { position:relative; height:34px; padding:0 8px; gap:5px; border:0; border-radius:0; color:#51676c; background:transparent }
 header [data-tab]:hover { color:#115f68; background:#f1f7f6 }

@@ -1,5 +1,7 @@
 import { consoleMenu } from './menu-navigation.mjs';
-import { scheduledShops } from './shop-types.mjs';
+import { shopCatalog } from './shop-types.mjs';
+
+const shopLogCategories = shopCatalog.map(({ id, name }) => ({ id, key:'shop-' + id, label:name + '商店' }));
 
 const categoriesByModule = {
   building: { building:'建筑' },
@@ -14,6 +16,8 @@ const categoriesByModule = {
   'daily-actions': { arena:'竞技场' }, 'hero-recruit': { recruit:'英雄招募' }, 'antique-recruit': { antiqueRecruit:'藏品招募', antiqueTickets:'藏品券招募' }, 'trial-auto': { trials:'试炼推关与扫荡' },
   'mainline-auto': { stages:'主线推关' }, 'pirate-sweep': { pirateSweep:'海盗扫荡' }, 'daily-other': { fishBook:'钓鱼图鉴' },
   'guild-mutual': { guildAid:'常驻联盟互助' }, 'guild-recruit': { guildRecruit:'联盟自助募兵' }, 'guild-fort': { guildFort:'联盟工事捐料' },
+  'guild-tech': { guildTech:'联盟科技' },
+  ...Object.fromEntries(shopLogCategories.map(({ id, key, label }) => [id + '-shop', { [key]:label }])),
   snap: { snap:'水世界牌' }, snowball: { snowball:'走江踏浪' }, ultra: { ultra:'极限试炼' }, catcher: { catcher:'海底捞月' },
   'blind-box': { blindBox:'双节盲盒' }, 'river-series': { edict:'酆都法旨', fengdu:'酆都诡事与驱邪除祟', compass:'龙王罗盘' },
   'beauty-contest': { beauty:'海上风采大赛' }, 'limited-boss': { invasion:'远古邪龟入侵' },
@@ -24,7 +28,7 @@ const categoriesByModule = {
   'week-merchant': { orders:'不差钱商人' }, 'military-week': { military:'军备竞赛' }, 'league-battle': { league:'跨服积分赛' },
   expedition: { expedition:'远征' }, 'tasks-rewards': { taskRewards:'任务成就' }, 'shop-rewards': { shopRewards:'商城奖励' },
 };
-const logOnlyCategories = { guild: { guildTech:'联盟科技' }, 'activity-limited': { activity:'其他限时活动' } };
+const logOnlyCategories = { 'activity-limited': { activity:'其他限时活动' } };
 const sectionsFor = families => Object.fromEntries(families.map(({ id, title, groups }) =>
   [title, Object.assign({}, ...groups.map(group => categoriesByModule[group]), logOnlyCategories[id])]));
 
@@ -43,7 +47,7 @@ export const LOG_GROUPS = Object.fromEntries(Object.entries(LOG_MENU).map(([name
   [name, Object.keys(families).flatMap(title=>LOG_SECTIONS[title])]));
 
 const tasksByCategory = {
-  idle:['loop.world','loop.tasks','loop.dailies','resources.allowDiamonds'], base:['museum','paidGold','gold','adSpeedUpMuseum'],
+  idle:['loop.world','loop.tasks','loop.dailies','resources.allowDiamonds'], base:['museum','freeGold','paidGold','gold','adSpeedUpMuseum'],
   resourceFields:['resources.autoUpgradeFields','resources.fieldUpgradeLoop'],
   building:['build','finishUpgrade','buildSupply','upgrade','speedUp','building.finish','building.collect','adSpeedUpBuilding'], production:['collect','startProduce','nativeProduce','factory','farm','factory.cooperateNative','adSpeedUpProduce'],
   gather:['autoFish','fishEnhance','autoDive','diveEnhance','autoSalvage','salvageEnhance','floaters','antiqueFloaters','gather.upgradeFishing','gather.keyOpen'],
@@ -56,21 +60,24 @@ const tasksByCategory = {
   antiqueRecruit:['antiqueAdRecruit','freeAntiqueRecruit','antiqueRecruitRewards'],
   seaBeast:['pet','petRoom'], antiques:['antique'], antiqueTickets:['antiqueTickets'], appoint:['appoint'],
   homeland:['homeland'],
-  arena:['arena'], league:['leagueBattle','leagueCollect','leaguePassRewards'], trials:['trialAuto','trialSweep','trialPaidSweep','trialAdSweep'],
+  arena:['arena','arenaTopBonus'], league:['leagueBattle','leagueCollect','leaguePassRewards'], trials:['trialAuto','trialSweep','trialPaidSweep','trialAdSweep'],
   expedition:['expedition'], heroRaid:['heroRaidAuto'], ultra:['ultra'], stages:['mainlineAuto'],
   welfare:['welfareExtras','limitedFreeGifts','vipDailyGift'],
   skin:['welfareSkin','welfareExtras.skinActivity'], churn:['welfareChurn','welfareExtras.churnTasks'], weekChip:['welfareChip'],
-  ads:['afkAd','adShop'],
+  ads:['afkAd'],
   weekPass:['weekPass'],lottery:['weekTimes','weekGift'],weekHero:['weekHeroStar'],weekSupply:['weekSupplyFree'],military:['armsRaceRewards','military.enabled'],
   edict:['edict','edictPass'],fengdu:['evilExpel','festivalSign','festivalFreeGift','festivalActiveRewards'],
   compass:['compassDaily','compassSpin','compassReward','compassAdGift'],beauty:['beautyVotes','beautyGift'],
   newbie:['newbieLogin'],comic:['comicDrama'],tournament:['tournamentDailyGift'],seasonChest:['seasonChest'],fishBook:['fishBook'],
   ranking:['pirateRankRewards','warRankRewards'], snowball:['snowball','snowballPlay','riverScore','riverPass','riverHelp'],
   snap:['snap'],catcher:['catcher'],blindBox:['blindBox'],merchant:['merchant','merchantTrade','merchantRewards'],
-  taskRewards:['tasks','main','branch','achievement'], daily:['dailyRewards','chests','gift','mail','afk','battleReportRewards','freeGold','shop',
-    ...scheduledShops.map(({id})=>'shopSweep.'+id)],
+  taskRewards:['tasks','main','branch','achievement'], daily:['dailyRewards','chests','gift','mail','afk','afkUpgrade','battleReportRewards'],
+  ...Object.fromEntries(shopLogCategories.map(({ id, key }) => [key, ['shopSweep.' + id]])),
 };
 const taskCategory = new Map(Object.entries(tasksByCategory).flatMap(([category,keys])=>keys.map(key=>[key,category])));
+taskCategory.set('shop', 'shop-discount');
+taskCategory.set('discountShop', 'shop-discount');
+taskCategory.set('adShop', 'shop-ad');
 const activityRules = [
   ['edict',/酆都法旨|法旨战令|Edict/],
   ['fengdu',/酆都诡事|驱邪除祟|EvilExpel/],
@@ -85,6 +92,9 @@ const activityRules = [
 ];
 const rules = [
   ['homeland',/家园|\b(?:Homeland|DualCombine)\w*|工坊(?:体力|棋盘|棋子|订单|免费宝箱|奖励区)/],
+  ['shop-discount',/折扣(?:商店|店)|DiscountShop/i], ['shop-ad',/广告商店|AdShop/i],
+  ...shopLogCategories.filter(({ id }) => id !== 'discount' && id !== 'ad')
+    .map(({ key, label }) => [key, new RegExp(label, 'i')]),
   ...activityRules,
   ['idle',/^\s*(?:挂机第\s*\d+\s*轮结束|自动挂机(?:开始|结束|中止))/],
   ['codes',/礼包码|礼包兑换|GiftCode|\/api\/gift-codes/],
@@ -100,7 +110,7 @@ const rules = [
   ['welfare',/补充福利|成长助力|回归礼包|通关礼包|赛季卡|月卡|每日VIP|VIP每日|限购免费|赛季宝箱|Churn|PassStage/],
   ['recruit',/英雄(?:免费|免广告|广告|累计|券)?招募|用招募券补足|日常招募/],
   ['antiqueRecruit',/藏品(?:免费|免广告|广告|累计)?招募/],
-  ['ads',/广告商店|无权益广告|广告收益|广告加速|广告礼包|AdShop|UseAd/],
+  ['ads',/无权益广告|广告收益|广告加速|广告礼包|UseAd/],
   ['merchant',/海商王|走商|商会币|商船从港口|Trade(?:Move|Buy|Sell|Info|City)/],
   ['orders',/周订单|不差钱商人|WeekOrder/],
   ['guildAid',/联盟互助|联盟求助|求助物资|单次互助|GuildAid|\/api\/guild\/(?:mutual|aid)/],

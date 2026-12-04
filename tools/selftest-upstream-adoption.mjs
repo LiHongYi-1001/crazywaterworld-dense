@@ -286,6 +286,10 @@ assert.equal(nextMap.previous,null);
 
 const status=vm.runInNewContext(stageUi.slice(stageUi.indexOf('function compactChallengeStatus'),stageUi.indexOf('function paintTrialTask'))+'\ncompactChallengeStatus');
 assert.match(status({stopping:true}),/战报与阵容复核/);
+const paintTask=vm.runInNewContext(stageUi.slice(stageUi.indexOf('function compactChallengeStatus'),stageUi.indexOf('async function refreshTrialTasks'))+'\npaintTrialTask');
+const heroRaid={row:{},status:{dataset:{heroRaidTask:'example'}},details:{querySelectorAll:()=>[]},manual:{querySelectorAll:()=>[]},start:{},stop:{},input:{}};
+paintTask(heroRaid,{reason:'第 8 关连续失败 90 次，已停止',wins:0,failures:90});
+assert.equal(heroRaid.status.textContent,'8关连败90次 · 已停止');
 new vm.Script(CHAT_ASSET.bytes.toString());
 assert(PAGE.includes(CHAT_ASSET.path)&&!PAGE.includes('const chatMessageList ='));
 console.log('通过：上游采纳专项，含原料优先级、挂机领取和升级防重、海兽分档、港口情报隔离、博物馆掉落预览及上次增量');

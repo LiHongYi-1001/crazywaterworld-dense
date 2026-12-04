@@ -693,7 +693,7 @@ dialog::backdrop { background:#102d398c }
 #logs-close { margin-left:auto; }
 #log-top-count { font-size:11px; }
 .log-category-label { display:flex; align-items:center; gap:6px; font-size:12px; }
-#log-category { max-width:170px; min-height:30px; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:4px; padding:3px 6px; }
+#log-category { flex:none; width:170px; max-width:100%; min-height:30px; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:4px; padding:3px 6px; }
 .log-toolbar { flex-wrap:wrap; justify-content:flex-start }
 .trial-run-controls { margin-top:8px; }
 .trial-run-controls label { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }

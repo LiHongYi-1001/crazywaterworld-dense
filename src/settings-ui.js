@@ -1105,7 +1105,7 @@ const configGroups = [
   {id:'guild-tech',title:'联盟科技',category:'daily',fields:[
     configField('guildTech.enabled','自动研究所选科技','switch'),
     configField('guildTech.targets','研究优先级与目标等级','crops',{catalog:'guildTechnologies',subject:'科技',unit:'级',wide:true,
-      help:'从上到下检查。每轮研究首项满足条件的科技一级，达到目标后跳至下一项。前置科技须单独加入清单。'}),
+      help:'拖动把手调整顺序，也可聚焦把手后按上下方向键。进度显示当前等级与本阶段上限。每轮研究首项符合条件的科技一级，前置科技须单独加入清单。'}),
     configField('guildTech.keepPoints','自动研究保留科技点','number',{unit:'点'}),
     configField('guildTech.keepTitlePoints','自动研究保留职级科技点','number',{unit:'点'}),
   ]},
@@ -2261,6 +2261,7 @@ function configActivateGroup(id, focus = false, writeHash = true, forcePreview =
     paintMenuStatus(configEditor.runtime);
   }
   if (visible && id === 'military-week') void $('config-military-ranking')?.loadRanking();
+  if (visible && id === 'guild-tech') void $('config-field-guildTech-targets')?.refreshProgress();
   if (visible && Object.hasOwn(configNativeWorkGroups, id)) void refreshConfigNativeWork();
   if (visible && id === 'treasure' && !configEditor.playerData && snapshot.connected &&
       !snapshot.paused && !disconnected.has(current) && configGet('treasure.followPlayerIds')?.length) void configRefreshPlayers();
@@ -3629,7 +3630,7 @@ function configMultiselect(spec, id) {
   panel.append(list, more, foot); root.append(panel); paintSummary(); return root;
 }
 
-function configOrderControls({ list, row, label, index, count, read, editable, move }) {
+function configOrderControls({ list, row, label, index, count, read, editable, move, showButtons = true }) {
   const handle = configButton('⠿', () => {}, 'config-dispatch-handle');
   handle.setAttribute('aria-label', '拖动排序 ' + label);
   handle.title = '拖动排序，或按上下方向键移动';
@@ -3665,7 +3666,7 @@ function configOrderControls({ list, row, label, index, count, read, editable, m
     const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
     if (offset) { event.preventDefault(); cancel(); move(index + offset); }
   };
-  const buttons = [[-1, '上移', 'config-order-up-icon'], [1, '下移', 'config-order-down-icon']].map(([offset, text, icon]) => {
+  const buttons = !showButtons ? [] : [[-1, '上移', 'config-order-up-icon'], [1, '下移', 'config-order-down-icon']].map(([offset, text, icon]) => {
     const position = index + offset;
     const button = configButton('', () => move(position), 'config-order-move');
     button.dataset.size = 'icon-xs';
@@ -4033,17 +4034,67 @@ function configCropEditor(spec, id) {
   const root = el('div'); root.id = id; root.tabIndex = -1; root.setAttribute('role', 'group'); root.setAttribute('aria-label', spec.label);
   const options = configEditor.data.catalog[spec.catalog??'crops'] ?? [];
   const subject=spec.subject??'作物',unit=spec.unit??'件';
-  function paint() {
+  const guildTech = spec.catalog === 'guildTechnologies', owner = configEditor.owner;
+  let techLevels = new Map(), progressScope, readingProgress = false;
+  const sameEditor = () => root.isConnected && owner === current && owner === configEditor.owner;
+  const read = () => configGet(spec.key);
+  const editable = () => sameEditor() && !configEditor.busy && !configEditor.loading;
+  const moveTech = (id, position) => {
+    if (!editable()) return;
+    const next = [...read()], from = next.findIndex(item => item.id === id);
+    if (from < 0 || position < 0 || position >= next.length || position === from) return;
+    next.splice(position, 0, next.splice(from, 1)[0]);
+    configSet(spec.key, next);
+    paint(id);
+  };
+  const paintProgress = () => {
+    for (const badge of root.querySelectorAll('[data-tech-progress]')) {
+      const level = techLevels.get(badge.dataset.techProgress);
+      badge.textContent = level ? level.level + '/' + (level.maxLevel ?? '?') : '待同步';
+    }
+  };
+  if (guildTech) root.refreshProgress = async () => {
+    if (!sameEditor() || readingProgress) return;
+    const scope = activityAccountScope();
+    if (scope !== progressScope) { techLevels.clear(); paintProgress(); }
+    readingProgress = true;
+    try {
+      const data = await call('/api/guild/tech', undefined, { quiet:true });
+      if (!sameEditor() || scope !== activityAccountScope()) return;
+      techLevels = new Map(data.rows.map(row => [String(row.id), row]));
+      progressScope = scope;
+    } catch {
+      if (sameEditor()) techLevels.clear();
+    } finally {
+      readingProgress = false;
+      if (sameEditor()) paintProgress();
+    }
+  };
+  function paint(focusId) {
     clear(root); const values = configGet(spec.key); const list = el('ol', 'config-order-list');
+    let focusHandle;
     values.forEach((value, index) => {
       const name = options.find(item => item.value === value.id)?.label || value.id;
-      const row = el('li', spec.reorder === false ? 'config-order-row config-trial-target-row' : 'config-order-row'); row.append(el('span', 'config-order-num', String(index + 1)), el('span', 'config-order-name', name));
+      const row = el('li', guildTech ? 'config-dispatch-row config-dispatch-sortable config-guild-tech-target'
+        : spec.reorder === false ? 'config-order-row config-trial-target-row' : 'config-order-row');
+      const title = el('span', 'config-order-name', name);
+      if (guildTech) {
+        const { handle } = configOrderControls({ list, row, label:name, index, read, editable, showButtons:false,
+          move:position => moveTech(value.id, position) });
+        row.append(handle);
+        if (value.id === focusId) focusHandle = handle;
+        const progress = el('span', 'dim config-guild-tech-progress');
+        progress.dataset.techProgress = value.id;
+        progress.title = '当前等级 / 本阶段上限';
+        title.append(progress);
+      }
+      row.append(el('span', 'config-order-num', String(index + 1)), title);
       const tools = el('div', 'config-order-tools'); const quantity = el('label', 'config-crop-quantity');
       const input = el('input'); input.type = 'number'; input.min = '0'; input.max = '100000'; input.step = '1'; input.required = true; input.value = value.target == null ? '' : String(value.target); input.setAttribute('aria-label', name + (spec.subject?'目标':'备货数量'));
       input.oninput = () => { const next = configGet(spec.key).map(item => ({ ...item })); next[index].target = input.value === '' ? null : Number(input.value); configSet(spec.key, next); };
       quantity.append(input, el('span', 'config-help', unit));
       tools.append(quantity);
-      if (spec.reorder !== false) {
+      if (!guildTech && spec.reorder !== false) {
         const move = delta => { const next = [...configGet(spec.key)]; [next[index], next[index + delta]] = [next[index + delta], next[index]]; configSet(spec.key, next); paint(); };
         const up = configButton('上移', () => move(-1)); up.disabled = index === 0; up.setAttribute('aria-label', name + '上移');
         const down = configButton('下移', () => move(1)); down.disabled = index === values.length - 1; down.setAttribute('aria-label', name + '下移');
@@ -4060,6 +4111,8 @@ function configCropEditor(spec, id) {
     const button = configButton('添加'+subject, () => { if (select.value) { configSet(spec.key, [...configGet(spec.key), { id: select.value, target: 0 }]); paint(); } }); button.disabled = true;
     select.disabled = !available.length; select.onchange = () => { button.disabled = !select.value; };
     add.append(select, button); root.append(list, add);
+    if (guildTech) paintProgress();
+    focusHandle?.focus({ preventScroll:true });
   }
   paint(); return root;
 }
@@ -4425,20 +4478,31 @@ function renderMerchantRewardTiers(root, { profit, tiers, next }) {
 }
 
 function openMerchantTrades() {
-  const scope = activityAccountScope(), root = el('div'), toolbar = el('div','bar merchant-history-filters');
+  const scope = activityAccountScope(), dialog = $('modal'), viewport = window.visualViewport ?? window;
+  const root = el('div','merchant-trade-history'), toolbar = el('div','bar merchant-history-filters');
   const period = el('select','config-select'), side = el('select','config-select');
   period.setAttribute('aria-label','海商王期次');
   side.setAttribute('aria-label','成交类型');
   for (const [value,label] of [['','全部类型'],['buy','买入'],['sell','卖出']]) side.add(new Option(label,value));
-  const list = el('div'), pagination = el('div','bar'), count = el('span','dim');
+  const list = el('div','merchant-history-records'), pagination = el('div','bar merchant-history-pages'), count = el('span','dim');
   const prev = smallButton('上一页'), next = smallButton('下一页');
-  let page = 1, serial = 0;
+  pagination.setAttribute('role','group'); pagination.setAttribute('aria-label','成交记录分页');
+  count.setAttribute('role','status');
+  // 每行最多两行文字，预留标题、筛选、归档说明与底部操作的空间。
+  const fitPageSize = () => Math.max(1, Math.min(12, Math.floor(((viewport.height ?? window.innerHeight) * .9 - 190) / 42)));
+  let page = 1, pageSize = fitPageSize(), serial = 0;
+  const active = () => dialog.open && root.isConnected && activityAccountScope() === scope;
   const money = value => value == null ? '—' : value.toLocaleString('zh-CN');
   const labels = { confirmed:'已确认', unknown:'待确认', rejected:'被拒绝', notSent:'未发送' };
+  const line = (text, className = '') => {
+    const node = el('span', 'merchant-history-line ' + className, text);
+    node.title = text;
+    return node;
+  };
   async function load() {
     const token = ++serial;
-    const show = () => $('modal').open && root.isConnected && token === serial && activityAccountScope() === scope;
-    const params = new URLSearchParams({ view:'trades', page, kind:side.value });
+    const show = () => active() && token === serial;
+    const params = new URLSearchParams({ view:'trades', page, pageSize, kind:side.value });
     if (period.value) {
       const [start,id] = period.value.split(':'); params.set('period',id); params.set('start',start);
     }
@@ -4458,12 +4522,14 @@ function openMerchantTrades() {
       clear(list);
       if (!data.rows.length) list.append(el('p','config-help','本期暂无匹配的买卖记录'));
       else list.append(table(['时间 / 港口','商品 / 数量','商会币','状态'], data.rows.map(row => {
-        const place = el('div','',activityDateFormat.format(row.time*1000));
-        place.append(el('div','dim',row.city));
-        const item = (row.kind === 'buy' ? '买 ' : '卖 ') + row.goods + (row.quantity == null ? '' : ' ×' + money(row.quantity));
-        const amount = el('div','',money(row.amount));
-        if (row.profit != null) amount.append(el('div','dim','利润 ' + money(row.profit)));
-        const state = el('span','',row.verified ? '已成交' : row.status === 'confirmed' ? '成交待核实' : labels[row.status] ?? '待确认');
+        const place = el('div');
+        place.append(line(activityDateFormat.format(row.time*1000)), line(row.city, 'dim'));
+        const item = el('div','merchant-history-product');
+        item.append(line((row.kind === 'buy' ? '买 ' : '卖 ') + row.goods));
+        if (row.quantity != null) item.append(line('×' + money(row.quantity)));
+        const amount = el('div'); amount.append(line(money(row.amount)));
+        if (row.profit != null) amount.append(line('利润 ' + money(row.profit), 'dim'));
+        const state = line(row.verified ? '已成交' : row.status === 'confirmed' ? '成交待核实' : labels[row.status] ?? '待确认');
         if (row.reason) state.title = row.reason;
         return [place,item,amount,state];
       })));
@@ -4475,9 +4541,19 @@ function openMerchantTrades() {
   period.onchange = side.onchange = () => { page = 1; void load(); };
   prev.onclick = () => { page--; void load(); };
   next.onclick = () => { page++; void load(); };
+  const resizePage = () => {
+    const size = fitPageSize();
+    if (size === pageSize || !active()) return;
+    page = Math.floor((page - 1) * pageSize / size) + 1;
+    pageSize = size;
+    clear(list);
+    void load();
+  };
   toolbar.append(period,side); pagination.append(prev,count,next);
-  root.append(toolbar,list,pagination);
-  openConfirm('海商王成交记录',[root],null);
+  root.append(toolbar,list);
+  openConfirm('海商王成交记录',[root],null,undefined,{extraActions:pagination,cancelText:'关闭'});
+  viewport.addEventListener('resize', resizePage);
+  dialog.addEventListener('close', () => viewport.removeEventListener('resize', resizePage), {once:true});
   void load();
 }
 

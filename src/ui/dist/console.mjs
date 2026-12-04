@@ -522,6 +522,7 @@ var configMenu = {
 };
 
 // src/log-categories.mjs
+var shopLogCategories = shopCatalog.map(({ id, name }) => ({ id, key: "shop-" + id, label: name + "\u5546\u5E97" }));
 var categoriesByModule = {
   building: { building: "\u5EFA\u7B51" },
   factory: { production: "\u5DE5\u5382\u4E0E\u519C\u7530" },
@@ -550,6 +551,8 @@ var categoriesByModule = {
   "guild-mutual": { guildAid: "\u5E38\u9A7B\u8054\u76DF\u4E92\u52A9" },
   "guild-recruit": { guildRecruit: "\u8054\u76DF\u81EA\u52A9\u52DF\u5175" },
   "guild-fort": { guildFort: "\u8054\u76DF\u5DE5\u4E8B\u6350\u6599" },
+  "guild-tech": { guildTech: "\u8054\u76DF\u79D1\u6280" },
+  ...Object.fromEntries(shopLogCategories.map(({ id, key, label }) => [id + "-shop", { [key]: label }])),
   snap: { snap: "\u6C34\u4E16\u754C\u724C" },
   snowball: { snowball: "\u8D70\u6C5F\u8E0F\u6D6A" },
   ultra: { ultra: "\u6781\u9650\u8BD5\u70BC" },
@@ -574,7 +577,7 @@ var categoriesByModule = {
   "tasks-rewards": { taskRewards: "\u4EFB\u52A1\u6210\u5C31" },
   "shop-rewards": { shopRewards: "\u5546\u57CE\u5956\u52B1" }
 };
-var logOnlyCategories = { guild: { guildTech: "\u8054\u76DF\u79D1\u6280" }, "activity-limited": { activity: "\u5176\u4ED6\u9650\u65F6\u6D3B\u52A8" } };
+var logOnlyCategories = { "activity-limited": { activity: "\u5176\u4ED6\u9650\u65F6\u6D3B\u52A8" } };
 var sectionsFor = (families) => Object.fromEntries(families.map(({ id, title, groups }) => [title, Object.assign({}, ...groups.map((group) => categoriesByModule[group]), logOnlyCategories[id])]));
 var LOG_MENU = {
   \u57FA\u5730: sectionsFor(consoleMenu.base),
@@ -589,7 +592,7 @@ var LOG_SECTIONS = Object.fromEntries(Object.entries(sections).map(([name, categ
 var LOG_GROUPS = Object.fromEntries(Object.entries(LOG_MENU).map(([name, families]) => [name, Object.keys(families).flatMap((title) => LOG_SECTIONS[title])]));
 var tasksByCategory = {
   idle: ["loop.world", "loop.tasks", "loop.dailies", "resources.allowDiamonds"],
-  base: ["museum", "paidGold", "gold", "adSpeedUpMuseum"],
+  base: ["museum", "freeGold", "paidGold", "gold", "adSpeedUpMuseum"],
   resourceFields: ["resources.autoUpgradeFields", "resources.fieldUpgradeLoop"],
   building: ["build", "finishUpgrade", "buildSupply", "upgrade", "speedUp", "building.finish", "building.collect", "adSpeedUpBuilding"],
   production: ["collect", "startProduce", "nativeProduce", "factory", "farm", "factory.cooperateNative", "adSpeedUpProduce"],
@@ -620,7 +623,7 @@ var tasksByCategory = {
   antiqueTickets: ["antiqueTickets"],
   appoint: ["appoint"],
   homeland: ["homeland"],
-  arena: ["arena"],
+  arena: ["arena", "arenaTopBonus"],
   league: ["leagueBattle", "leagueCollect", "leaguePassRewards"],
   trials: ["trialAuto", "trialSweep", "trialPaidSweep", "trialAdSweep"],
   expedition: ["expedition"],
@@ -631,7 +634,7 @@ var tasksByCategory = {
   skin: ["welfareSkin", "welfareExtras.skinActivity"],
   churn: ["welfareChurn", "welfareExtras.churnTasks"],
   weekChip: ["welfareChip"],
-  ads: ["afkAd", "adShop"],
+  ads: ["afkAd"],
   weekPass: ["weekPass"],
   lottery: ["weekTimes", "weekGift"],
   weekHero: ["weekHeroStar"],
@@ -653,19 +656,13 @@ var tasksByCategory = {
   blindBox: ["blindBox"],
   merchant: ["merchant", "merchantTrade", "merchantRewards"],
   taskRewards: ["tasks", "main", "branch", "achievement"],
-  daily: [
-    "dailyRewards",
-    "chests",
-    "gift",
-    "mail",
-    "afk",
-    "battleReportRewards",
-    "freeGold",
-    "shop",
-    ...scheduledShops.map(({ id }) => "shopSweep." + id)
-  ]
+  daily: ["dailyRewards", "chests", "gift", "mail", "afk", "afkUpgrade", "battleReportRewards"],
+  ...Object.fromEntries(shopLogCategories.map(({ id, key }) => [key, ["shopSweep." + id]]))
 };
 var taskCategory = new Map(Object.entries(tasksByCategory).flatMap(([category, keys]) => keys.map((key) => [key, category])));
+taskCategory.set("shop", "shop-discount");
+taskCategory.set("discountShop", "shop-discount");
+taskCategory.set("adShop", "shop-ad");
 var activityRules = [
   ["edict", /酆都法旨|法旨战令|Edict/],
   ["fengdu", /酆都诡事|驱邪除祟|EvilExpel/],
@@ -688,6 +685,9 @@ var activityRules = [
 ];
 var rules = [
   ["homeland", /家园|\b(?:Homeland|DualCombine)\w*|工坊(?:体力|棋盘|棋子|订单|免费宝箱|奖励区)/],
+  ["shop-discount", /折扣(?:商店|店)|DiscountShop/i],
+  ["shop-ad", /广告商店|AdShop/i],
+  ...shopLogCategories.filter(({ id }) => id !== "discount" && id !== "ad").map(({ key, label }) => [key, new RegExp(label, "i")]),
   ...activityRules,
   ["idle", /^\s*(?:挂机第\s*\d+\s*轮结束|自动挂机(?:开始|结束|中止))/],
   ["codes", /礼包码|礼包兑换|GiftCode|\/api\/gift-codes/],
@@ -703,7 +703,7 @@ var rules = [
   ["welfare", /补充福利|成长助力|回归礼包|通关礼包|赛季卡|月卡|每日VIP|VIP每日|限购免费|赛季宝箱|Churn|PassStage/],
   ["recruit", /英雄(?:免费|免广告|广告|累计|券)?招募|用招募券补足|日常招募/],
   ["antiqueRecruit", /藏品(?:免费|免广告|广告|累计)?招募/],
-  ["ads", /广告商店|无权益广告|广告收益|广告加速|广告礼包|AdShop|UseAd/],
+  ["ads", /无权益广告|广告收益|广告加速|广告礼包|UseAd/],
   ["merchant", /海商王|走商|商会币|商船从港口|Trade(?:Move|Buy|Sell|Info|City)/],
   ["orders", /周订单|不差钱商人|WeekOrder/],
   ["guildAid", /联盟互助|联盟求助|求助物资|单次互助|GuildAid|\/api\/guild\/(?:mutual|aid)/],
@@ -771,7 +771,7 @@ function journal() {
   })))), /* @__PURE__ */ React9.createElement("div", { className: "log-filter", role: "group", "aria-label": "\u65E5\u5FD7\u7B5B\u9009" }, /* @__PURE__ */ React9.createElement(Button, { id: "log-all", size: "sm", variant: "outline", "aria-pressed": "true" }, "\u5168\u90E8"), /* @__PURE__ */ React9.createElement(Button, { id: "log-issues", size: "sm", variant: "outline", "aria-pressed": "false" }, "\u5F02\u5E38")), /* @__PURE__ */ React9.createElement(Button, { id: "log-clear", size: "sm", variant: "outline", disabled: true }, "\u6E05\u7A7A\u65E5\u5FD7")), /* @__PURE__ */ React9.createElement("div", { id: "log", role: "log", "aria-live": "polite", "aria-label": "\u64CD\u4F5C\u8BB0\u5F55" }), /* @__PURE__ */ React9.createElement("p", { id: "log-empty", role: "status" }, "\u8FD8\u6CA1\u6709\u8FD0\u884C\u8BB0\u5F55"), /* @__PURE__ */ React9.createElement("div", { id: "log-pages", className: "bar", role: "group", "aria-label": "\u65E5\u5FD7\u5206\u9875", hidden: true }, /* @__PURE__ */ React9.createElement(Button, { id: "log-latest", size: "sm", variant: "outline", hidden: true }, "\u8FD4\u56DE\u6700\u65B0"), /* @__PURE__ */ React9.createElement(Button, { id: "log-older", size: "sm", variant: "outline", hidden: true }, "\u52A0\u8F7D\u66F4\u65E9"), /* @__PURE__ */ React9.createElement(Button, { id: "log-retry", size: "sm", variant: "outline", hidden: true }, "\u91CD\u8BD5")))))));
 }
 function dialogs() {
-  return renderToStaticMarkup(/* @__PURE__ */ React9.createElement(React9.Fragment, null, /* @__PURE__ */ React9.createElement("dialog", { id: "console-search", "aria-labelledby": "console-search-title" }, /* @__PURE__ */ React9.createElement(Card, null, /* @__PURE__ */ React9.createElement(CardHeader, null, /* @__PURE__ */ React9.createElement("div", { className: "console-search-heading" }, /* @__PURE__ */ React9.createElement(CardTitle, { id: "console-search-title" }, "\u7AD9\u5185\u641C\u7D22"), /* @__PURE__ */ React9.createElement(Button, { id: "console-search-close", type: "button", size: "sm", variant: "outline" }, "\u5173\u95ED"))), /* @__PURE__ */ React9.createElement(CardContent, null, /* @__PURE__ */ React9.createElement(Input, { id: "console-search-query", type: "search", placeholder: "\u641C\u7D22\u529F\u80FD\u6216\u914D\u7F6E\u9879", "aria-label": "\u641C\u7D22\u529F\u80FD\u6216\u914D\u7F6E\u9879", "aria-controls": "console-search-results" }), /* @__PURE__ */ React9.createElement("div", { id: "console-search-results", "aria-live": "polite" })))), /* @__PURE__ */ React9.createElement("dialog", { id: "gear-detail-dialog", "aria-labelledby": "gear-detail-title" }, /* @__PURE__ */ React9.createElement("div", { id: "gear-detail-content" })), /* @__PURE__ */ React9.createElement("dialog", { id: "modal", "aria-labelledby": "m-title" }, /* @__PURE__ */ React9.createElement(Card, null, /* @__PURE__ */ React9.createElement(CardHeader, null, /* @__PURE__ */ React9.createElement(CardTitle, { id: "m-title" })), /* @__PURE__ */ React9.createElement(CardContent, null, /* @__PURE__ */ React9.createElement("div", { id: "m-body" }), /* @__PURE__ */ React9.createElement("div", { className: "bar dialog-actions" }, /* @__PURE__ */ React9.createElement(Button, { id: "m-ok" }, "\u786E\u8BA4"), /* @__PURE__ */ React9.createElement(Button, { id: "m-factory-auto", type: "button", variant: "outline", hidden: true }, "\u81EA\u52A8\u751F\u4EA7"), /* @__PURE__ */ React9.createElement(Button, { id: "m-cancel", variant: "outline" }, "\u53D6\u6D88"))))), /* @__PURE__ */ React9.createElement("dialog", { id: "account-dialog", "aria-labelledby": "account-title" }, /* @__PURE__ */ React9.createElement("form", { method: "dialog" }, /* @__PURE__ */ React9.createElement(Card, null, /* @__PURE__ */ React9.createElement(CardHeader, null, /* @__PURE__ */ React9.createElement(CardTitle, { id: "account-title" })), /* @__PURE__ */ React9.createElement(CardContent, null, /* @__PURE__ */ React9.createElement("p", { id: "account-message" }), /* @__PURE__ */ React9.createElement(Input, { id: "account-label-input", "aria-label": "\u8D26\u53F7\u5907\u6CE8" }), /* @__PURE__ */ React9.createElement("div", { className: "bar dialog-actions" }, /* @__PURE__ */ React9.createElement(Button, { value: "ok" }, "\u786E\u8BA4"), /* @__PURE__ */ React9.createElement(Button, { value: "cancel", variant: "outline" }, "\u53D6\u6D88")))))), /* @__PURE__ */ React9.createElement("div", { id: "ui-help-popover", className: "help-popover", role: "dialog", "aria-modal": "false", "aria-labelledby": "ui-help-title", tabIndex: -1, hidden: true }, /* @__PURE__ */ React9.createElement("div", { className: "help-popover-head" }, /* @__PURE__ */ React9.createElement("strong", { id: "ui-help-title" }, "\u8BF4\u660E"), /* @__PURE__ */ React9.createElement("button", { type: "button", id: "ui-help-close", "aria-label": "\u5173\u95ED\u8BF4\u660E" }, "\u5173\u95ED")), /* @__PURE__ */ React9.createElement("div", { id: "ui-help-body" }))));
+  return renderToStaticMarkup(/* @__PURE__ */ React9.createElement(React9.Fragment, null, /* @__PURE__ */ React9.createElement("dialog", { id: "console-search", "aria-labelledby": "console-search-title" }, /* @__PURE__ */ React9.createElement(Card, null, /* @__PURE__ */ React9.createElement(CardHeader, null, /* @__PURE__ */ React9.createElement("div", { className: "console-search-heading" }, /* @__PURE__ */ React9.createElement(CardTitle, { id: "console-search-title" }, "\u7AD9\u5185\u641C\u7D22"), /* @__PURE__ */ React9.createElement(Button, { id: "console-search-close", type: "button", size: "sm", variant: "outline" }, "\u5173\u95ED"))), /* @__PURE__ */ React9.createElement(CardContent, null, /* @__PURE__ */ React9.createElement(Input, { id: "console-search-query", type: "search", placeholder: "\u641C\u7D22\u529F\u80FD\u6216\u914D\u7F6E\u9879", "aria-label": "\u641C\u7D22\u529F\u80FD\u6216\u914D\u7F6E\u9879", "aria-controls": "console-search-results" }), /* @__PURE__ */ React9.createElement("div", { id: "console-search-results", "aria-live": "polite" })))), /* @__PURE__ */ React9.createElement("dialog", { id: "gear-detail-dialog", "aria-labelledby": "gear-detail-title" }, /* @__PURE__ */ React9.createElement("div", { id: "gear-detail-content" })), /* @__PURE__ */ React9.createElement("dialog", { id: "modal", "aria-labelledby": "m-title" }, /* @__PURE__ */ React9.createElement(Card, null, /* @__PURE__ */ React9.createElement(CardHeader, null, /* @__PURE__ */ React9.createElement(CardTitle, { id: "m-title" })), /* @__PURE__ */ React9.createElement(CardContent, null, /* @__PURE__ */ React9.createElement("div", { id: "m-body" }), /* @__PURE__ */ React9.createElement("div", { className: "bar dialog-actions" }, /* @__PURE__ */ React9.createElement(Button, { id: "m-ok" }, "\u786E\u8BA4"), /* @__PURE__ */ React9.createElement(Button, { id: "m-factory-auto", type: "button", variant: "outline", hidden: true }, "\u81EA\u52A8\u751F\u4EA7"), /* @__PURE__ */ React9.createElement("div", { id: "m-extra-actions", hidden: true }), /* @__PURE__ */ React9.createElement(Button, { id: "m-cancel", variant: "outline" }, "\u53D6\u6D88"))))), /* @__PURE__ */ React9.createElement("dialog", { id: "account-dialog", "aria-labelledby": "account-title" }, /* @__PURE__ */ React9.createElement("form", { method: "dialog" }, /* @__PURE__ */ React9.createElement(Card, null, /* @__PURE__ */ React9.createElement(CardHeader, null, /* @__PURE__ */ React9.createElement(CardTitle, { id: "account-title" })), /* @__PURE__ */ React9.createElement(CardContent, null, /* @__PURE__ */ React9.createElement("p", { id: "account-message" }), /* @__PURE__ */ React9.createElement(Input, { id: "account-label-input", "aria-label": "\u8D26\u53F7\u5907\u6CE8" }), /* @__PURE__ */ React9.createElement("div", { className: "bar dialog-actions" }, /* @__PURE__ */ React9.createElement(Button, { value: "ok" }, "\u786E\u8BA4"), /* @__PURE__ */ React9.createElement(Button, { value: "cancel", variant: "outline" }, "\u53D6\u6D88")))))), /* @__PURE__ */ React9.createElement("div", { id: "ui-help-popover", className: "help-popover", role: "dialog", "aria-modal": "false", "aria-labelledby": "ui-help-title", tabIndex: -1, hidden: true }, /* @__PURE__ */ React9.createElement("div", { className: "help-popover-head" }, /* @__PURE__ */ React9.createElement("strong", { id: "ui-help-title" }, "\u8BF4\u660E"), /* @__PURE__ */ React9.createElement("button", { type: "button", id: "ui-help-close", "aria-label": "\u5173\u95ED\u8BF4\u660E" }, "\u5173\u95ED")), /* @__PURE__ */ React9.createElement("div", { id: "ui-help-body" }))));
 }
 function templates() {
   return renderToStaticMarkup(/* @__PURE__ */ React9.createElement(React9.Fragment, null, /* @__PURE__ */ React9.createElement("template", { id: "ui-table" }, /* @__PURE__ */ React9.createElement(Table, null, /* @__PURE__ */ React9.createElement(TableHeader, null, /* @__PURE__ */ React9.createElement(TableRow, null, /* @__PURE__ */ React9.createElement(TableHead, null))), /* @__PURE__ */ React9.createElement(TableBody, null, /* @__PURE__ */ React9.createElement(TableRow, null, /* @__PURE__ */ React9.createElement(TableCell, null))))), /* @__PURE__ */ React9.createElement("template", { id: "ui-button" }, /* @__PURE__ */ React9.createElement(Button, { variant: "outline", size: "sm" })), /* @__PURE__ */ React9.createElement("template", { id: "ui-primary-button" }, /* @__PURE__ */ React9.createElement(Button, { size: "sm" })), /* @__PURE__ */ React9.createElement("template", { id: "ui-speed-up-icon" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", title: "\u52A0\u901F", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Zap, { className: "size-3.5", "aria-hidden": "true" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-factory-start" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-xs", title: "\u624B\u52A8\u6392\u4EA7", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(ListPlus, { className: "size-3.5", "aria-hidden": "true" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-factory-settings" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-xs", title: "\u6E38\u620F\u5185\u81EA\u52A8\u751F\u4EA7\u8BBE\u7F6E", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Settings, { className: "size-3.5", "aria-hidden": "true" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-select" }, /* @__PURE__ */ React9.createElement(NativeSelect, { size: "sm" })), /* @__PURE__ */ React9.createElement("template", { id: "ui-delete" }, /* @__PURE__ */ React9.createElement(Button, { variant: "destructive", size: "sm" })), /* @__PURE__ */ React9.createElement("template", { id: "ui-switch" }, /* @__PURE__ */ React9.createElement(Switch, { type: "button", className: "p-0" })), /* @__PURE__ */ React9.createElement("template", { id: "ui-account-switch" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", title: "\u5207\u6362\u5230\u5B83" }, /* @__PURE__ */ React9.createElement(ArrowLeftRight, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-account-management" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm" }, /* @__PURE__ */ React9.createElement(Play, { "aria-hidden": "true", className: "size-3.5", "data-management-icon": "play" }), /* @__PURE__ */ React9.createElement(Pause, { "aria-hidden": "true", className: "size-3.5", "data-management-icon": "pause" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-account-login-settings" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", title: "\u767B\u5F55\u8BBE\u7F6E", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Settings2, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-account-copy" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", title: "\u590D\u5236\u914D\u7F6E", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Copy, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-account-rename" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", title: "\u6539\u5907\u6CE8", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Pencil, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-account-delete" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "destructive", size: "icon-sm", title: "\u5220\u9664", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Trash2, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-fleet-view" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Eye, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-fleet-edit" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm", "aria-haspopup": "dialog" }, /* @__PURE__ */ React9.createElement(Pencil, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-fleet-save" }, /* @__PURE__ */ React9.createElement(Button, { type: "button", variant: "outline", size: "icon-sm" }, /* @__PURE__ */ React9.createElement(Save, { "aria-hidden": "true", className: "size-3.5" }))), /* @__PURE__ */ React9.createElement("template", { id: "ui-badge" }, /* @__PURE__ */ React9.createElement(Badge, { variant: "outline" }))));

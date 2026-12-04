@@ -2758,7 +2758,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           const {status,event}=sessionMerchantWindow(session,config,now);
           json(readMerchantTrades(config, usageFor(session), { event:status==='进行中'?event:null,
             period:Number(parsed.searchParams.get('period') ?? 0), startTime:Number(parsed.searchParams.get('start') ?? 0),
-            page:Number(parsed.searchParams.get('page') ?? 1), kind:parsed.searchParams.get('kind') ?? '',
+            page:Number(parsed.searchParams.get('page') ?? 1), pageSize:Number(parsed.searchParams.get('pageSize') ?? 20),
+            kind:parsed.searchParams.get('kind') ?? '',
             scenario:session.player?.scenarioId || 1 }));
           return;
         }
@@ -4467,7 +4468,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             getSettings,ledger,allowed,clientInfo:account.login?.eworldClientInfo,language:account.login?.language,
           }) : await reconcileShopTrades(client,config,player,payload.shop,ledger,allowed);
           if (trading) emit(session,result.status === 'confirmed' ? 'info' : 'warn',
-            result.label || ('商店 · '+(result.reason ?? '等待结果核对')));
+            result.label || ('商店 · '+(result.reason ?? '等待结果核对')), { taskKey:'shopSweep.'+payload.shop });
           return result;
         },{connectedOnly:true,manualShop:trading}));
         return;

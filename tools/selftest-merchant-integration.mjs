@@ -1000,6 +1000,11 @@ try {
     assert.deepEqual([first.rows[1].kind,first.rows[1].quantity,first.rows[1].amount,first.rows[1].profit],['sell',2,140,60]);
     assert.equal(get({kind:'sell'}).rows.length,1);
     assert.equal(get({kind:'buy',page:2}).rows.length,2);
+    const compact = get({pageSize:5,page:2});
+    assert.deepEqual([compact.page,compact.pages,compact.total],[2,5,23]);
+    assert.deepEqual(compact.rows, first.rows.slice(5,10));
+    assert.equal(get({pageSize:5,page:6}).rows.length,3);
+    assert.throws(()=>get({pageSize:21}),/筛选参数无效/);
     assert.equal(get({period:previous.period,startTime:previous.startTime}).total,1);
     assert.throws(()=>get({period,startTime:previous.startTime}),/未找到/);
     assert.equal(readMerchantTrades(f.config,createUsageLedger('另一个账号',{file:f.file})).total,0);

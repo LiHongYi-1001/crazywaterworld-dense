@@ -11,6 +11,7 @@ import { runTrialStages, createTrialTask } from '../src/trials.mjs';
 import { bindChallengePacing, createChallengePacing } from '../src/battle-pacing.mjs';
 import { classifyLog,LOG_CATEGORIES,LOG_GROUPS,LOG_MENU,LOG_SECTIONS,shouldJournalStep,isRoutineJournalRecord } from '../src/log-categories.mjs';
 import { consoleMenu } from '../src/menu-navigation.mjs';
+import { shopCatalog } from '../src/shop-types.mjs';
 import { runLoop } from '../src/loop.mjs';
 import { resolveLogFeature } from '../src/log-features.mjs';
 import { warForgeFixture } from './fixtures/war-forge.mjs';
@@ -174,6 +175,14 @@ try {
     assert.deepEqual(LOG_SECTIONS.周期性活动.filter(key=>['merchant','heroRaid','weekly','guildShip','tournament','seasonChest'].includes(key)),
       ['merchant','heroRaid','weekly','guildShip','tournament','seasonChest']);
     assert(!LOG_SECTIONS.联盟协作.includes('guildShip'));
+    assert(LOG_SECTIONS.联盟协作.includes('guildTech'));
+    assert.deepEqual(LOG_SECTIONS.商店扫货, shopCatalog.map(({id})=>'shop-'+id));
+    for (const {id,name} of shopCatalog) {
+      assert.equal(classifyLog('已确认',{taskKey:'shopSweep.'+id+'.enabled'}),'shop-'+id);
+      assert.equal(classifyLog(name+'商店 · 已确认'),'shop-'+id);
+    }
+    for (const [taskKey,category] of [['schedule.shop','shop-discount'],['schedule.adShop','shop-ad'],['afkUpgrade','daily'],['freeGold','base'],['arenaTopBonus','arena']])
+      assert.equal(classifyLog('任务已确认',{taskKey}),category);
     assert.equal(classifyLog('领取主线奖励', {request:'DrawMainTaskRewardRequest'}), 'taskRewards');
     assert.equal(classifyLog('领奖 · 支线 20803 建造3座训练营'), 'taskRewards');
     assert.equal(classifyLog('收取建筑产物：海兽训练营', {taskKey:'collect',request:'CollectBuildingProductRequest'}), 'building');
@@ -186,6 +195,7 @@ try {
     assert.match(logSelect, /value="group:基地">基地<\/option>[\s\S]*?value="building"[^>]*>　建设<\/option>[\s\S]*?value="section:生产">　生产<\/option>/);
     assert.match(logSelect, /value="group:英雄">英雄<\/option>[\s\S]*?value="appoint"[^>]*>　活动委任<\/option>/);
     assert.match(logSelect, /value="events"[^>]*>　事件<\/option>/);
+    assert.match(logSelect, /value="section:商店扫货">　商店扫货<\/option>[\s\S]*?value="shop-season"[^>]*>　　赛季商店<\/option>/);
     assert.doesNotMatch(logSelect, /<optgroup|· 全部|›|value="section:建设"|value="section:事件"/);
   });
   await check('内嵌页面语法、旧页面ID和日志弹窗结构完整', async () => {

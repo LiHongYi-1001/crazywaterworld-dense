@@ -289,10 +289,7 @@ function paintTrialTask(controls,state){
   controls.input.disabled=controls.pending||!!state.running;
   if (controls.lineup) controls.lineup.disabled=controls.pending||!!state.running;
   if(state.running&&Number.isSafeInteger(state.maxFailures))controls.input.value=String(state.maxFailures);
-  const text = controls.status.dataset.trialTask !== undefined
-    ? compactChallengeStatus(state, { pending:controls.pending })
-    : (controls.pending?'正在提交':state.running?state.stopping?'正在停止':'自动挑战中':state.reason&&state.reason!=='尚未开启'?state.reason:'未开启')
-      + (state.running||state.wins||state.failures?' · 已过 '+(state.wins??0)+' 关 / 连败 '+(state.failures??0)+' 次':'');
+  const text = compactChallengeStatus(state, { pending:controls.pending });
   if (controls.status.textContent !== text) controls.status.textContent = text;
 }
 
@@ -446,7 +443,6 @@ function renderHeroRaidProgress(box, rows, account) {
     };
     start.onclick=()=>command(true);stop.onclick=()=>command(false);
     status.dataset.heroRaidTask = row.raidId;
-    status.textContent = (row.task?.running ? '推进中 · ' : '未推进 · ') + (row.task?.reason || '尚未开启');
     const lineupLabel = el('label', 'challenge-lineup-choice', '挑战阵容'); lineupLabel.append(lineup);
     const lineupRow = el('div', 'bar challenge-lineup-row'); lineupRow.append(lineupLabel);
     item.heroRaidControls = { start, stop, input, row, account,status,details:body,manual,lineup,pending:false };
