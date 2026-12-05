@@ -109,6 +109,7 @@ import { resolveLogFeature } from './log-features.mjs';
 import { readTrialSweeps, readTrialSweepPreview, executeTrialSweep, readTrialSweepRecords } from './trial-sweeps.mjs';
 import { readHeroEquipment, equipHeroEmptySlots, enhanceHeroEquipment } from './hero-equipment.mjs';
 import { readGuild, readGuildMembers, readMyGuildAidView, claimGuildWelfare, cancelMyGuildAid } from './guild.mjs';
+import { createGuildRosterCache } from './guild-roster-cache.mjs';
 import { readWorldPlayerChoices } from './world-map-participants.mjs';
 import { guildShipSnapshot, boardGuildShipCabin } from './guild-ship.mjs';
 import { snowballView, planSnowballStep, describeSnowballAction, applySnowballAction, startSnowballSession, claimSnowballRewards, runSnowballSolve } from './snowball.mjs';
@@ -791,6 +792,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   }
 
   let logId = 0, closing = false, sceneLedgers, tenantLease;
+  const guildRosters = createGuildRosterCache();
+  let guildRosterTimer;
   const logAccountNames = new Map();
   const rememberLogName = account => logAccountNames.set(account.id, account.label || account.lastSeen?.nickname || '');
   const logCounts = new WeakMap();
@@ -1115,7 +1118,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   }
 
   // 仅限已经审计的不改变游戏状态的读取；换连接/暂停后不可复用旧时隙。
-  function readJob(session, work) {
+  function readJob(session, work, options) {
     const checkAuth = auth.requestCheck();
     const requestOwner = auth.activePrincipal();
     const expectedOwner = assertRunnableAccount(session.id, requestOwner);
@@ -1127,7 +1130,26 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       if (requestOwner !== null) ownership.assert(session.id, requestOwner);
       if (session.paused || session.disconnecting || generation !== session.generation || session.client !== client || !client.connected) throw new Error('账号连接已变化，请刷新后再试');
       return work();
-    });
+    }, options);
+  }
+
+  async function cachedGuildRoster(session, options = {}) {
+    const { client, player, generation } = session;
+    const world = exactAutomationId(player?.worldId), role = exactAutomationId(player?.playerId);
+    const guild = exactAutomationId(player?.guildId), epoch = client?.connectionEpoch;
+    if (options.background && (!guild || !stageFormationReady(session))) return;
+    if (!world || !role || !stageFormationReady(session)) throw Error('请先连接当前账号，再读取盟友名单');
+    const current = () => !closing && stageFormationReady(session) && session.client === client && session.player === player &&
+      session.generation === generation && client.connectionEpoch === epoch && exactAutomationId(player.worldId) === world &&
+      exactAutomationId(player.playerId) === role && exactAutomationId(player.guildId) === guild;
+    const scope = { key:JSON.stringify([world, role, guild]), client, epoch, generation, current };
+    const roster = await guildRosters.read(session, scope, () => readJob(session, () => {
+      if (!current()) throw Error('角色或联盟已变化，请重新读取盟友名单');
+      return readGuildMembers(client, loadConfigSafe(), player, { timeout:10_000, current });
+    }, { acquireTimeout:5_000 }), options);
+    if (!roster) return;
+    if (!current()) throw Error('角色或联盟已变化，请重新读取盟友名单');
+    return { ...roster, guildId:guild, reason:redactText(roster.reason ?? ''), refreshError:redactText(roster.refreshError) };
   }
 
   function queueManualAction(session, work, label) {
@@ -1240,12 +1262,12 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
 
   // Share identical clicks until this account's queued operation has finished.
   function progressionJob(session, account, key, label, action, { read = false, connectedOnly = false,
-    manualShop = false, manual = false, operationId, guildTech = false,
+    manualShop = false, manual = false, operationId, guildTech = false, readOptions,
   } = {}) {
     if (!session.progressionJobs.has(key)) {
       const generation = session.generation;
       const shortTech = guildTech && session.player && session.client?.connected && session.client.interleaveGuildTech;
-      const schedule = read ? work => readJob(session,work)
+      const schedule = read ? work => readJob(session,work,readOptions)
         : manual || manualShop || shortTech ? work => manualActionJob(session,work,label,operationId,shortTech)
         : work => enqueue(session,work,label);
       const clear = () => { if (session.progressionJobs.get(key) === job) session.progressionJobs.delete(key); };
@@ -1764,8 +1786,10 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         for (const stream of streams) if (stream.account === session.id) writeStream(stream,'event: guild-aid-changed\ndata: {}\n\n');
       }
       if (session.client === instance && session.player) {
-        if (name === 'SCJoinGuild') session.player.guildId = body.guildId;
-        if (name === 'SCLeaveGuild') session.player.guildId = 0;
+        if (name === 'SCJoinGuild' || name === 'SCLeaveGuild') {
+          session.player.guildId = name === 'SCJoinGuild' ? body.guildId : 0;
+          guildRosters.invalidate(session);
+        }
       }
       // The loop keeps a reference to this login's player object. Update it in place
       // so crossing an unlock level takes effect without restarting the console.
@@ -2136,7 +2160,10 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     try {
       return await connecting;
     } finally {
-      if (session.connecting === connecting) session.connecting = null;
+      if (session.connecting === connecting) {
+        session.connecting = null;
+        void cachedGuildRoster(session, { background:true }).catch(() => {});
+      }
     }
   }
 
@@ -2654,21 +2681,18 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           if (!current()) throw Error('请连接当前角色后读取玩家名单');
           const page=Number(parsed.searchParams.get('page')??1);
           if (!Number.isSafeInteger(page)||page<1||page>1000) throw Error('战力榜页码无效');
-          const data=await readJob(session, () => readWorldPlayerChoices(client, protocolFor(client), loadConfigSafe(), player, current,page));
+          const roster = page === 1 ? await cachedGuildRoster(session, { cachedOnly:true }) : null;
+          const readMembers = () => roster?.guildId === exactAutomationId(player.guildId) ? roster : null;
+          const data=await readJob(session, () => readWorldPlayerChoices(client, protocolFor(client), loadConfigSafe(), player, current,page,{readMembers}));
           if(!current())throw Error('账号已切换，请重新读取名单');
           try{updateSelectedPlayerLabels(session.id,player,settingsView(session).settings,data);}catch{/* 候选列表仍可使用 */}
           json(data);
           return;
         }
-        if (!current()) throw new Error('请先连接当前账号，再读取盟友名单');
-        const guildId=exactAutomationId(player.guildId);
-        const currentRoster=()=>current()&&exactAutomationId(player.guildId)===guildId;
-        const data = await enqueue(session, async () => {
-          if (!currentRoster()) throw new Error('账号连接或联盟已变化，请重新读取盟友名单');
-          return readGuildMembers(client, loadConfigSafe(), player);
-        });
-        if (!currentRoster()) throw new Error('账号连接或联盟已变化，请重新读取盟友名单');
-        try{updateSelectedPlayerLabels(session.id,player,settingsView(session).settings,data);}catch{/* 正式盟友名单仍可使用 */}
+        const roster = await cachedGuildRoster(session, { force:parsed.searchParams.get('refresh') === '1' });
+        if (!current() || roster.guildId !== exactAutomationId(player.guildId)) throw Error('账号连接或联盟已变化，请重新读取盟友名单');
+        const data = { ...roster, members:roster.members.map(member => ({ ...member })) };
+        try{updateSelectedPlayerLabels(session.id,player,effectiveConsoleSettings(session).settings,data);}catch{/* 正式盟友名单仍可使用 */}
         json(data);
         return;
       }
@@ -4565,28 +4589,41 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         json({settings:fresh.settings.appointments,revision:fresh.revision,baseRevision:fresh.baseRevision,
           options:APPOINTMENT_PRIORITIES.map(({id,label})=>({value:id,label}))});return;
       }
-      if(route==='GET /api/activity-ranks'||route==='GET /api/activity-ranks/view'){
-        const {account,session}=scoped_(parsed);
-        const rankKey = parsed.searchParams.get('key');
-        const openRank = ['orders','stages','pirate','war'].includes(rankKey);
-        if (route.endsWith('/view') && (rankKey === 'merchant' ||
-          (openRank || rankKey === 'week-cross') && parsed.searchParams.get('connectedOnly') === '1')) {
-          const { client, player, generation } = session;
-          const current = () => stageFormationReady(session) && session.client === client &&
-            session.player === player && session.generation === generation;
-          const name = rankKey === 'merchant' ? '海商王个人利润榜' : openRank ? '开服冲榜' : '军备竞赛排行';
-          if (!current()) throw Error('请先连接当前账号，再查看' + name);
-          const ranking = await readJob(session, async () => {
-            if (!current()) throw Error('账号连接已变化，请刷新' + name);
-            return readActivityRanking(client, loadConfigSafe(), player, rankKey,
-              rankKey === 'week-cross' ? 1 : Number(parsed.searchParams.get('page') || 1));
-          });
-          if (!current()) throw Error('账号连接已变化，请刷新' + name);
-          json(ranking);
+      if (route === 'GET /api/activity-ranks') {
+        const { session } = scoped_(parsed);
+        if (!stageFormationReady(session)) {
+          json({ tabs: [], reason: '连接账号后查看排行榜' });
           return;
         }
-        const result=await progressionJob(session,account,route+':'+(parsed.searchParams.get('key')||'catalog')+':'+(parsed.searchParams.get('page')||1),null,client=>route.endsWith('/view')?readActivityRanking(client,loadConfigSafe(),session.player,parsed.searchParams.get('key'),Number(parsed.searchParams.get('page')||1)):{tabs:activityRankCatalog(client,loadConfigSafe(),session.player).map(({key,label})=>({key,label}))});
-        json(result);return;
+        const tabs = activityRankCatalog(session.client, loadConfigSafe(), session.player);
+        json({ tabs: tabs.map(({ key, label }) => ({ key, label })) });
+        return;
+      }
+      if (route === 'GET /api/activity-ranks/view') {
+        const { account, session } = scoped_(parsed);
+        const rankKey = parsed.searchParams.get('key');
+        const openRank = ['orders','stages','pirate','war'].includes(rankKey);
+        const name = rankKey === 'merchant' ? '海商王个人利润榜' : openRank ? '开服冲榜'
+          : rankKey === 'week-cross' ? '军备竞赛排行' : '活动排行榜';
+        if (!stageFormationReady(session)) throw Error('请先连接当前账号，再查看' + name);
+        const { client, player, generation } = session;
+        const sameConnection = lineupConnection(session, client, player);
+        const current = () => stageFormationReady(session) && session.generation === generation && sameConnection();
+        const check = auth.requestCheck();
+        const page = rankKey === 'week-cross' && parsed.searchParams.get('connectedOnly') === '1'
+          ? 1 : Number(parsed.searchParams.get('page') || 1);
+        const key = JSON.stringify([route, generation, client.connectionEpoch, rankKey, String(page)]);
+        const changed = '账号连接已变化，请刷新' + name;
+        const ranking = await progressionJob(session, account, key, null, async (readyClient, enabled) => {
+          const beforeSend = () => enabled() && current();
+          if (!beforeSend()) throw Error(changed);
+          return readActivityRanking(readyClient, loadConfigSafe(), player, rankKey, page, { timeout: 10_000, beforeSend });
+        }, { read:true, connectedOnly:true, readOptions:{ acquireTimeout:5_000 } });
+        check();
+        ownership.assert(account.id, currentOwner());
+        if (!current()) throw Error(changed);
+        json(ranking);
+        return;
       }
       if (route === 'GET /api/season/view') {
         const { account, session } = scoped_(parsed);
@@ -5000,28 +5037,34 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         const requestedGuild = parsed.searchParams.get('guild');
         const guildChanged = '角色或联盟已变化，请刷新求助';
         if (supplemental && (!requestedGuild || requestedGuild !== exactAutomationId(session.player?.guildId))) throw Error(guildChanged);
+        if (section === 'roster') {
+          const roster = await cachedGuildRoster(session, { force:parsed.searchParams.get('refresh') === '1' });
+          if (roster.guildId !== requestedGuild) throw Error(guildChanged);
+          json({ ...roster, members:roster.members.map(({id,name,power})=>({id,name,power})) });
+          return;
+        }
         const key = route + ':' + section + (supplemental ? ':' + requestedGuild : '');
-        json(await progressionJob(session, account, key, null, async (client, enabled) => {
+        const data = await progressionJob(session, account, key, null, async (client, enabled) => {
           const config = loadConfigSafe(), player = session.player, epoch = client.connectionEpoch;
           const guildId = exactAutomationId(player.guildId), roleId = exactAutomationId(player.playerId), worldId = exactAutomationId(player.worldId);
           const current = () => enabled() && session.player === player && client.connectionEpoch === epoch &&
             exactAutomationId(player.guildId) === guildId && exactAutomationId(player.playerId) === roleId &&
             exactAutomationId(player.worldId) === worldId;
           if (supplemental && requestedGuild !== guildId) throw Error(guildChanged);
-          if (section === 'roster') {
-            const roster = await readGuildMembers(client, config, player);
-            if (!current()) throw Error(guildChanged);
-            if (roster.state !== 'member') throw Error(roster.reason);
-            return { guildId, onlineCount:roster.onlineCount, members:roster.members.map(({id,name,power})=>({id,name,power})) };
-          }
           const guild = section === 'personal' ? await readMyGuildAidView(client, config, player, guildId)
-            : await readGuild(client, config, player, {includeOnline:section === 'full', includeMyAid:section === 'full'});
+            : await readGuild(client, config, player, { includeMyAid:section === 'full' });
           if (!current()) throw Error(guildChanged);
           if (guild.aidError) emit(session, 'warn', '读取联盟求助失败：' + guild.aidError);
           if (guild.myAidError) emit(session, 'warn', '读取我的求助失败：' + guild.myAidError);
           if (section === 'personal') return { guildId, ...guild };
           return { ...guild, mutualAid:mutualView(session, account) };
-        }, { read:section !== 'full', connectedOnly:supplemental }));
+        }, { read:section !== 'full', connectedOnly:supplemental });
+        if (section === 'full' && data.state === 'member') {
+          const roster = await cachedGuildRoster(session).catch(() => null);
+          const usable = roster?.state === 'member' && roster.guildId === data.id;
+          json({ ...data, onlineCount:usable ? roster.onlineCount : null,
+            aidMembers:usable ? roster.members.map(({id,name,power})=>({id,name,power})) : null });
+        } else json(data);
         return;
       }
       if (route === 'GET /api/guild/tech' || route === 'GET /api/trials' || route === 'GET /api/equipment' || route === 'GET /api/pirates/hunt' || route === 'GET /api/fleets/formation') {
@@ -7375,6 +7418,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           resourceUpdates.start();
           giftLibrary.start();
           giftAutomation.start();
+          guildRosterTimer = setInterval(() => {
+            for (const session of sessions.values()) void cachedGuildRoster(session, { background:true }).catch(() => {});
+          }, 60_000).unref();
           if (captureRecovery.inspect().pending) emit(null, 'warn', '检测到上次采集残留，请在账号页由发起用户或管理员恢复');
           for (const account of loadStore().accounts) {
             if (!canResumeLoop(account) || account.automation.paused) continue;
@@ -7391,6 +7437,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     },
     close: () => {
       closing = true;
+      clearInterval(guildRosterTimer);
       clearTimeout(logSummaryTimer);
       pendingLogSummaries.clear();
       const resourceClosing = resourceUpdates.close();

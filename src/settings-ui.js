@@ -3287,7 +3287,7 @@ function configCheckForm(scope, activityKeys) {
   return true;
 }
 
-async function configRefreshPlayers(world = false, page = 1) {
+async function configRefreshPlayers(world = false, page = 1, force = false) {
   const account = configEditor.owner, serial = configEditor.serial;
   const prefix = world ? 'worldPlayer' : 'player';
   const requestKey = prefix + 'Request', dataKey = prefix + 'Data', errorKey = prefix + 'Error';
@@ -3298,7 +3298,8 @@ async function configRefreshPlayers(world = false, page = 1) {
   for (const paint of configEditor.playerWidgets) paint();
   job.promise = (async () => {
     try {
-      const data = await call('/api/settings/players' + (world ? '?scope=world&page='+page : ''));
+      const data = await call('/api/settings/players' + (world ? '?scope=world&page='+page : force ? '?refresh=1' : ''),
+        undefined, { quiet:!world });
       if (account !== current || account !== configEditor.owner || serial !== configEditor.serial) return;
       if (page>1) {
         const members=new Map((configEditor[dataKey]?.members??[]).map(row=>[row.id,row]));
@@ -3333,6 +3334,16 @@ function configPlayerPowerLabel(power) {
   return count === null ? '战力待同步' : '战力 ' + count.toLocaleString('zh-CN');
 }
 
+function guildRosterSyncText(data) {
+  const time = new Date(data?.updatedAt ?? data?.checkedAt ?? NaN);
+  const updated = Number.isFinite(time.getTime()) ? '更新 ' + time.toLocaleString('zh-CN', {
+    timeZone:'Asia/Shanghai', hour12:false, month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit',
+  }) : '';
+  if (data?.refreshError) return [data.state === 'member' ? '更新失败，沿用上次名单' : '名单读取失败',
+    updated, data.refreshError].filter(Boolean).join(' · ');
+  return [data?.reason, updated, data?.stale ? '显示上次名单' : ''].filter(Boolean).join(' · ');
+}
+
 function configPlayerPicker(spec, id, register = paint => configEditor.playerWidgets.push(paint)) {
   const root = el('div', 'config-player-picker'); root.id = id; root.tabIndex = -1; root.setAttribute('role', 'group'); root.setAttribute('aria-label', spec.label);
   const world = spec.worldPlayers === true, labelKind = world ? '玩家' : '盟友';
@@ -3343,7 +3354,9 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
   const panel = el('div', 'config-multi-panel'); const search = el('input', 'config-input'); search.type = 'search'; search.placeholder = '搜索昵称或角色 ID'; search.setAttribute('aria-label', '搜索' + spec.label);
   const status = el('p', 'config-help'); status.setAttribute('role', 'status');
   const list = el('div', 'config-option-list');
-  const refresh = configButton('刷新' + labelKind + '名单', () => { void configRefreshPlayers(world); }); refresh.setAttribute('aria-label', '刷新' + spec.label + labelKind + '名单');
+  const refreshLabel = world ? '刷新玩家名单' : '更新盟友名单';
+  const refresh = configButton(refreshLabel, () => { void configRefreshPlayers(world, 1, true); });
+  refresh.setAttribute('aria-label', world ? '刷新' + spec.label + '玩家名单' : refreshLabel);
   const nextRank = configButton('加载下一页战力榜',()=>{const page=currentList()?.rankPage;if(page)void configRefreshPlayers(true,page+1);});
   const manual = el('div', 'config-add'); const input = el('input', 'config-input'); input.type = 'text'; input.inputMode = 'numeric'; input.maxLength = 19; input.placeholder = '补充完整角色 ID'; input.setAttribute('aria-label', '补充' + spec.label + '角色ID');
   const manualError = el('p', 'config-field-error'); manualError.hidden = true;
@@ -3371,8 +3384,8 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
     const scrollTop = list.scrollTop;
     clear(list);
     const query = search.value.trim().toLocaleLowerCase(), values = selections();
-    const checkingAllies = !world && (configEditor.playerRequest || configEditor.playerError);
-    const matches = (checkingAllies ? [] : currentList()?.members ?? [])
+    const data = currentList();
+    const matches = (data?.members ?? [])
       .filter(member => [member.name,member.id,...(member.aliases??[])].join(' ').toLocaleLowerCase().includes(query));
     if (!world) matches.sort((a, b) => {
       const left = configPlayerPower(a.power) ?? -1n;
@@ -3390,7 +3403,7 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
       option.append(check, label); list.append(option);
       if (member.id === focusId) check.focus({ preventScroll: true });
     }
-    if (!checkingAllies && currentList() && !matches.length) list.append(el('p', 'config-help', world ?
+    if (data && (world || data.state === 'member') && !matches.length) list.append(el('p', 'config-help', world ?
       (query ? '没有匹配的玩家，可刷新名单或输入完整角色 ID。' : '当前未发现可选玩家。') : query ?
       spec.single ? '没有匹配的盟友，试试其他名称。' : '没有匹配的盟友，可改用完整角色 ID 或补充昵称。' : '当前没有可选择的盟友，已排除自己及联盟黑名单。'));
     list.scrollTop = scrollTop;
@@ -3404,7 +3417,7 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
       const member = candidate ?? labels.find(row => row.id === value);
       const duplicateName = member && [...members, ...labels].some(row => row.id !== value && row.name === member.name);
       const name = member ? member.name + (duplicateName ? ' · ' + configPlayerPowerLabel(member.power) : '')
-        : '昵称待同步' + (values.length > 1 ? ' · 第 ' + (index + 1) + ' 位' : '');
+        : '角色 ID ' + value;
       const historical = member && !candidate;
       const tag = el('span', 'config-player-tag');
       const text = el('span', '', name + (historical ? (!world && currentList()?.state === 'member' ? ' · 名单外' : ' · 上次同步') : ''));
@@ -3416,11 +3429,19 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
     selected.hidden = !values.length;
     summary.textContent = values.length ? spec.single ? '更换盟友' : '选择' + labelKind + ' · 已选 ' + values.length + ' 位' : '选择' + labelKind;
     const request = configEditor[prefix + 'Request'], data = currentList();
-    refresh.disabled = !!request; refresh.textContent = request ? '正在读取…' : '刷新' + labelKind + '名单';
+    refresh.disabled = !!request; refresh.textContent = request ? (world ? '正在读取…' : '更新中…') : refreshLabel;
     nextRank.hidden=!world || !(data?.rankPage>0 && data.rankPage<data.rankPages);
     nextRank.disabled=!!request;
-    status.textContent = configEditor[prefix + 'Error'] || (request ? '正在读取' + labelKind + '…' :
-      data?.reason || (data ? (world ? '当前世界' : data.guildName || '当前联盟') + ' · 可选 ' + members.length + ' 位' + labelKind : '尚未读取' + labelKind + '名单'));
+    const error = configEditor[prefix + 'Error'];
+    if (world) status.textContent = error || (request ? '正在读取玩家…' :
+      data?.reason || (data ? '当前世界 · 可选 ' + members.length + ' 位玩家' : '尚未读取玩家名单'));
+    else {
+      const count = data?.state === 'member' ? (data.guildName || '当前联盟') + ' · 可选 ' + members.length + ' 位盟友' : '';
+      const message = error ? (count ? '更新失败，沿用上次名单 · ' : '读取失败 · ') + error
+        : request ? (count ? '更新中，可继续选人' : '正在读取盟友…')
+        : guildRosterSyncText(data) || (!count ? '尚未读取盟友名单' : '');
+      status.textContent = [count, message].filter(Boolean).join(' · ');
+    }
     if (details.open) paintList();
   }
   search.oninput = paintList;

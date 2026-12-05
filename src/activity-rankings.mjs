@@ -33,10 +33,11 @@ export function activityRankCatalog(client,config,player){
  }
  return result;
 }
-export async function readActivityRanking(client,config,player,key,page=1){
+export async function readActivityRanking(client,config,player,key,page=1,{timeout,beforeSend}={}){
  if(!Number.isSafeInteger(page)||page<1||page>200)throw Error('排行榜页码无效');
  const tab=activityRankCatalog(client,config,player).find(t=>t.key===key);if(!tab)throw Error('该排行榜当前未开放或暂不支持');
- const ask=(name,body={})=>client.request(name+'Request',body,name+'Response').then(rewardData);
+ const request = (name, body = {}) => client.request(name+'Request', body, name+'Response', timeout, { beforeSend });
+ const ask = (name, body) => request(name, body).then(rewardData);
  const output={key,label:tab.label,scoreLabel:tab.scoreLabel,page,totalPages:1,rows:[],mine:null,reason:'',checkedAt:now(client)};
  let list,mine,scoreKey;
  if(tab.kind==='open'){
@@ -65,7 +66,7 @@ export async function readActivityRanking(client,config,player,key,page=1){
   const state=await ask('LeagueRank',{page});list=state.items;scoreKey='score';output.totalPages=Math.max(1,state.maxPage||1);
  }else if(tab.kind==='cross'){
   if(page!==1)throw Error('军备竞赛榜单没有分页');
-  const raw=await client.request('CrossRankInfoRequest',{},'CrossRankInfoResponse');
+  const raw=await request('CrossRankInfo');
   const positiveValue=value=>Number.isSafeInteger(value)&&value>0?value:null;
   const subjectId=positiveValue(raw?.subjectId),roomLevel=positiveValue(raw?.roomLevel),endTime=positiveValue(raw?.settleTime);
   const subjectName=config?.tables?.CrossRankSubjectCfg?.data?.find(row=>row.subjectId===subjectId)?.name;

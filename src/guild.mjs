@@ -21,7 +21,7 @@ function idText(value) {
 function notJoined() { return { state: 'notJoined', reason: '当前账号未加入联盟' }; }
 function isNoGuild(client, error) { return client.promptNames?.[error.prompt?.prompt] === 'NO_GUILD'; }
 
-async function guildStatus(client, config, player) {
+async function guildStatus(client, config, player, { timeout, beforeSend } = {}) {
   const required = config?.tables?.ModuleOpenCfg?.data?.find(row => row.moduleId === '联盟')?.playerLevel;
   if (!(required > 0 && player?.level > 0)) return { state: 'unknown', reason: '无法确认联盟开放条件' };
   if (player.level < required) return { state: 'locked', reason: '联盟在角色 ' + required + ' 级开放，当前 ' + player.level + ' 级' };
@@ -30,7 +30,7 @@ async function guildStatus(client, config, player) {
   if (id === null) return { state: 'unknown', reason: '无法确认当前账号的联盟身份' };
   let response;
   try {
-    response = await client.request('GuildInfoRequest', {}, 'GuildInfoResponse');
+    response = await client.request('GuildInfoRequest', {}, 'GuildInfoResponse', timeout, { beforeSend });
   } catch (error) {
     if (isNoGuild(client, error)) return notJoined();
     throw error;
@@ -82,16 +82,16 @@ export async function readGuild(client, config, player, { includeOnline = false,
 }
 
 // 用于配置页的真实盟友选择；只读取成员，不修改原有名单或触发联盟操作。
-export async function readGuildMembers(client, config, player, { status } = {}) {
+export async function readGuildMembers(client, config, player, { status, timeout, current = () => true } = {}) {
   const ownId = idText(player.playerId), worldId = idText(player.worldId);
   const guildId = idText(player.guildId), epoch = client.connectionEpoch;
-  const sameRoster = () => idText(player.guildId) === guildId && idText(player.playerId) === ownId
+  const sameRoster = () => current() && idText(player.guildId) === guildId && idText(player.playerId) === ownId
     && idText(player.worldId) === worldId && epoch === client.connectionEpoch;
-  status ??= await guildStatus(client, config, player);
+  status ??= await guildStatus(client, config, player, { timeout, beforeSend: sameRoster });
   if (!sameRoster()) throw new Error('角色或联盟已变化，请重新读取盟友名单');
   if (status.state !== 'member') return { state: status.state, reason: status.reason, members: [] };
   if (status.id !== guildId) throw new Error('角色或联盟已变化，请重新读取盟友名单');
-  const response = await client.request('GuildMemberRequest', {}, 'GuildMemberResponse');
+  const response = await client.request('GuildMemberRequest', {}, 'GuildMemberResponse', timeout, { beforeSend: sameRoster });
   if (!sameRoster()) throw new Error('角色或联盟已变化，请重新读取盟友名单');
   if (!Array.isArray(response?.titleList) || !Number.isSafeInteger(response.total) || response.total < 0) throw new Error('服务器未返回完整盟友名单');
   if (response.titleList.some(group => !Array.isArray(group?.members))) throw new Error('盟友分组数据不完整');

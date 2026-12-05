@@ -1,6 +1,9 @@
 process.on('uncaughtException',error=>{console.error(error.stack);process.exitCode=1;});
 // 排行榜仅查询专项：协议页码、活动窗口、精确ID和禁止写操作。
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {loadProtocol} from '../src/proto.mjs';
 import {activityRankCatalog,readActivityRanking} from '../src/activity-rankings.mjs';
 import {readActivityStatistics} from '../src/activity-statistics.mjs';
@@ -119,5 +122,84 @@ await test('军备免费补给和积分奖励任一可领即可标记，补给�
  ({activity}=await militaryDirectory(pointsAvailable,null));
  assert.deepEqual([activity.status,activity.welfare,activity.claimable],['进行中','免费补给未同步',true]);
  assert.match(activity.rewards,/可领 1 档/);
+});
+await test('榜单目录不等挂机队列，详情只在安全时隙查询并拒绝旧连接结果', async () => {
+ const dir = fs.mkdtempSync(path.join(os.tmpdir(),'cw-activity-rank-read-'));
+ process.env.CW_DATA_DIR = dir;
+ const { DATA_DIR, saveStore } = await import('../src/accounts.mjs');
+ const { bindConsoleFixtureGuests } = await import('./fixtures/console-guests.mjs');
+ const { createConsole } = await import('../src/server.mjs');
+ const { GameClient } = await import('../src/client.mjs');
+ assert.equal(fs.realpathSync(DATA_DIR),fs.realpathSync(dir));
+ const id = 'rank-read-fixture';
+ saveStore({ activeId:id, accounts:[{ id, label:'榜单验证', url:'ws://127.0.0.1:1', login:{}, automation:{ enabled:false } }] });
+ await bindConsoleFixtureGuests();
+ const originalConnect = GameClient.prototype.connect;
+ let logins = 0, releaseRound, slots = 0, reconnect = false;
+ GameClient.prototype.connect = async function() { logins++; throw Error('排行榜自测禁止登录游戏'); };
+ const app = createConsole({ port:0, resourceSync:async()=>null, resourceReleaseCheck:async()=>null,
+  giftCodeFetch:async()=>{throw Error('隔离验证');}, captureRecovery:{inspect:()=>({pending:false})} });
+ try {
+  const origin = await app.listen();
+  const get = async route => {
+   const r = await fetch(origin+route,{signal:AbortSignal.timeout(2200)});
+   return {status:r.status,data:await r.json()};
+  };
+  const view = '/api/activity-ranks/view?key=week-cross&page=1';
+  const offline = await get('/api/activity-ranks');
+  assert.deepEqual(offline,{status:200,data:{tabs:[],reason:'连接账号后查看排行榜'}});
+  assert.equal((await get(view)).status,400);
+  assert.equal(logins,0);
+  const session = app.sessions.get(id), c = new GameClient({protocol:p});
+  c.socket = {readyState:1};
+  c.stop = () => { c.socket = null; c.pending.length = 0; };
+  const originalWindow = c.interleaveRead.bind(c);
+  let queuedForRead;
+  c.interleaveRead = (work, options) => {
+   slots++;
+   assert.equal(options.acquireTimeout,5000);
+   queuedForRead?.();
+   return originalWindow(work,options);
+  };
+  const requests = [];
+  c.request = async (request, body, response, timeout, {beforeSend}) => {
+   assert(c.readGate, '榜单详情必须进入协议只读时隙');
+   assert(beforeSend());
+   assert.equal(timeout,10_000);
+   assert.deepEqual([request,body,response],['CrossRankInfoRequest',{},'CrossRankInfoResponse']);
+   requests.push(request);
+   if (reconnect) c.connectionEpoch++;
+   return militaryRankData;
+  };
+  const round = new Promise(resolve => { releaseRound = resolve; });
+  Object.assign(session,{client:c,player:{...player,worldId:'2002001',level:100},queueTail:round});
+  const catalog = await get('/api/activity-ranks');
+  assert.equal(catalog.status,200);
+  assert(catalog.data.tabs.some(tab=>tab.key==='week-cross'));
+  assert.deepEqual([slots,requests.length],[0,0]);
+  c.pending.push({name:'模拟在途游戏请求'});
+  const slotQueued = new Promise(resolve => { queuedForRead = resolve; });
+  const waiting = get(view);
+  await Promise.race([slotQueued, waiting]);
+  assert.deepEqual([slots,requests.length],[1,0]);
+  c.pending.length = 0;
+  const detail = await waiting;
+  assert.equal(detail.status,200,JSON.stringify(detail.data));
+  assert.equal(detail.data.mine.playerId,player.playerId);
+  assert.deepEqual([slots,requests.length],[1,1]);
+  assert.equal(session.queueTail,round);
+  reconnect = true;
+  assert.match((await get(view+'&connectedOnly=1')).data.error,/连接已变化/);
+  assert.equal(logins,0);
+ } finally {
+  releaseRound?.();
+  GameClient.prototype.connect = originalConnect;
+  app.server.closeAllConnections();
+  await app.close();
+  const resolved = fs.realpathSync(dir);
+  assert.equal(path.dirname(resolved),fs.realpathSync(os.tmpdir()));
+  assert(path.basename(resolved).startsWith('cw-activity-rank-read-'));
+  fs.rmSync(resolved,{recursive:true,force:true});
+ }
 });
 console.log('只读排行榜专项 '+count+'/'+count+' 通过');

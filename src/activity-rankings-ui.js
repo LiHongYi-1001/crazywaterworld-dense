@@ -18,6 +18,7 @@ function rankPaintTabs(){
 async function loadActivityRank(){
  if(!current||!rankKey||snapshot.paused||disconnected.has(current))return;
  const owner=current,key=rankKey,page=rankPage,serial=++rankSerial;
+ rankReadAt=Date.now();
  $('activity-rank-status').textContent='正在读取…';$('activity-rank-prev').disabled=$('activity-rank-next').disabled=true;const host=$('activity-rank-table'),identity=JSON.stringify([owner,key,page]);
  if(host.rankIdentity!==identity){clear(host);host.rankSignature=null;host.scrollTop=0;$('activity-rank-mine').textContent='';}
  host.rankIdentity=identity;
@@ -48,7 +49,18 @@ async function refreshActivityRanks(force=false){
  if(rankOwner!==owner){rankOwner=owner;rankTabs=[];rankKey=null;rankPage=1;rankCatalogAt=rankReadAt=0;++rankSerial;clear($('activity-rank-tabs'));delete $('activity-rank-tabs').tabKey;clear($('activity-rank-table'));$('activity-rank-mine').textContent='';}
  if(!force&&Date.now()-rankCatalogAt<60000){if(Date.now()-rankReadAt>=60000)await loadActivityRank();return;}
  rankCatalogBusy=true;
- try{const data=await call('/api/activity-ranks');if(owner!==current)return;rankTabs=data.tabs;rankCatalogAt=Date.now();if(!rankTabs.some(t=>t.key===rankKey)){rankKey=rankTabs[0]?.key??null;rankPage=1;}rankPaintTabs();if(rankKey)await loadActivityRank();else $('activity-rank-status').textContent='当前没有可查询的榜单';}
+ try{
+  const data=await call('/api/activity-ranks');if(owner!==current)return;
+  rankTabs=data.tabs;rankCatalogAt=data.reason?0:Date.now();
+  if(!rankTabs.some(t=>t.key===rankKey)){rankKey=rankTabs[0]?.key??null;rankPage=1;}
+  rankPaintTabs();
+  if(rankKey)await loadActivityRank();
+  else {
+   for(const id of ['activity-rank-table','activity-rank-mine','activity-rank-page'])clear($(id));
+   $('activity-rank-prev').disabled=$('activity-rank-next').disabled=true;
+   $('activity-rank-status').textContent=data.reason||'当前没有可查询的榜单';
+  }
+ }
  catch(error){if(owner===current)$('activity-rank-status').textContent='榜单目录读取失败：'+error.message;}
  finally{rankCatalogBusy=false;}
 }

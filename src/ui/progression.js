@@ -1115,10 +1115,11 @@ async function refreshGuildMutualState({force = false} = {}) {
   }
 }
 setInterval(refreshGuildMutualState, 3000);
-function guildAidAllyFilter(ally, onSelect, readMembers, visible) {
+function guildAidAllyFilter(ally, onSelect, readRoster, visible) {
   const picker = el('details', 'config-multi'), summary = el('summary');
   const panel = el('div', 'config-multi-panel'), search = el('input', 'config-input'), list = el('div', 'config-option-list');
   const status = el('p', 'dim'); status.setAttribute('role', 'status'); status.hidden = true;
+  const refresh = smallButton('更新盟友名单');
   search.type = 'search'; search.placeholder = '搜索盟友昵称'; search.setAttribute('aria-label', '搜索盟友昵称');
   let options = [{text:'全部盟友'}], reading = false;
   const paintSummary = () => {
@@ -1140,14 +1141,17 @@ function guildAidAllyFilter(ally, onSelect, readMembers, visible) {
     if (matches.length === 1 && query) list.append(el('p', 'config-help', '没有匹配的盟友'));
   };
   search.oninput = paintList;
-  picker.ontoggle = async () => {
-    if (!picker.open || !visible()) return;
-    search.value = ''; paintList(); focusConfigSearch(search);
-    if (reading) return;
-    reading = true; status.hidden = false; status.textContent = '正在读取盟友名单…';
+  async function load(force = false) {
+    if (reading || !visible()) return;
+    reading = true; refresh.disabled = true; status.hidden = false;
+    status.textContent = options.length > 1 ? '更新中，可继续筛选' : '正在读取盟友名单…';
     try {
-      const members = await readMembers();
-      if (!visible() || !members) return;
+      const roster = await readRoster(force);
+      if (!visible()) return;
+      if (!roster) throw Error('联盟已变化，请刷新求助');
+      status.textContent = guildRosterSyncText(roster);
+      if (roster.state !== 'member') return;
+      const { members } = roster;
       const allies = [...members].sort((a,b) => {
         const left = configPlayerPower(a.power) ?? -1n, right = configPlayerPower(b.power) ?? -1n;
         return left === right ? a.name.localeCompare(b.name,'zh-CN') : left > right ? -1 : 1;
@@ -1160,16 +1164,22 @@ function guildAidAllyFilter(ally, onSelect, readMembers, visible) {
         return {member, text:label + (count > 1 ? ' · 第 ' + count + ' 位' : '')};
       })];
       if (ally && !members.some(member=>member.id === ally.id)) { ally = undefined; onSelect(undefined); }
-      status.hidden = true; status.textContent = '';
+      status.hidden = !status.textContent;
       paintSummary(); if (picker.open) paintList();
     } catch (error) {
-      if (visible()) status.textContent = '盟友名单读取失败：' + error.message;
-    } finally { reading = false; }
+      if (visible()) status.textContent = (options.length > 1 ? '更新失败，沿用上次名单 · ' : '盟友名单读取失败 · ') + error.message;
+    } finally { reading = false; refresh.disabled = false; }
+  }
+  refresh.onclick = () => void load(true);
+  picker.ontoggle = () => {
+    if (!picker.open || !visible()) return;
+    search.value = ''; paintList(); focusConfigSearch(search);
+    void load();
   };
   picker.onkeydown = event => {
     if (event.key === 'Escape') { picker.open = false; summary.focus(); event.stopPropagation(); }
   };
-  panel.append(search, status, list); picker.append(summary, panel); paintSummary(); return picker;
+  panel.append(search, status, list, refresh); picker.append(summary, panel); paintSummary(); return picker;
 }
 function renderGuild(box, data, account) {
   const welfareAction = clear($('guild-welfare-action'));
@@ -1203,7 +1213,8 @@ function createGuildAidPanel(box, data, account) {
   const widget = mutualWidgets.get(account);
   const visible = () => current === account && tabs.isConnected && !snapshot.paused && !disconnected.has(account) &&
     !$('tab-guild').classList.contains('hidden');
-  const read = section => call('/api/guild?section=' + section + '&guild=' + encodeURIComponent(guildId), {}, {quiet:true});
+  const read = (section, force = false) => call('/api/guild?section=' + section + '&guild=' + encodeURIComponent(guildId) +
+    (force ? '&refresh=1' : ''), {}, {quiet:true});
   let ally = guildAidFilters.get(filterKey);
   let selected = guildSelections.get(account) || 0;
   let onlineCount = null, paintOnline;
@@ -1215,11 +1226,11 @@ function createGuildAidPanel(box, data, account) {
     else guildAidFilters.delete(filterKey);
     guildPages.delete(memberPage);
     if (!selected) draw(0);
-  }, async () => {
-    const roster = await read('roster');
+  }, async force => {
+    const roster = await read('roster', force);
     if (!visible() || roster.guildId !== guildId) return null;
     onlineCount = roster.onlineCount; paintOnline(onlineCount);
-    return roster.members;
+    return roster;
   }, visible);
   filterBar.append(picker);
   panel.append(filterBar,rows);

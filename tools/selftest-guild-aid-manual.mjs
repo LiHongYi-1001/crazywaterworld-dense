@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createUsageLedger, defaultSettings, saveAutomationSettings } from '../src/automation-settings.mjs';
 import { manualGuildAid } from '../src/guild-aid-manual.mjs';
 import { cancelMyGuildAid, claimMyGuildAid, readGuild } from '../src/guild.mjs';
+import { createGuildRosterCache } from '../src/guild-roster-cache.mjs';
 import { exactAutomationId } from '../src/automation-policy.mjs';
 import { configuredSingleGuildMutual, mutualOptions, readMutualAid, runGuildMutual } from '../src/guild-mutual.mjs';
 import { readGuildMutualHistory, saveGuildMutualHistory } from '../src/guild-mutual-history.mjs';
@@ -17,6 +18,47 @@ const ledger = () => createUsageLedger('qa', { file: path.join(dir, 'usage-' + s
 const context = (f, l = ledger()) => ({ ...f, ledger: l, enabled: () => f.client.connected });
 const gift = f => ({ requestId: f.state.requests[0].reqId, memberId: f.friend, itemId: '橡胶圈' });
 async function check(name, work) { try { await work();results.push({name,passed:true});console.log('通过：' + name); } catch(error) { results.push({name,passed:false,error:error.stack});console.error(name, error); } }
+
+await check('盟友缓存每小时更新，合并手动刷新，失败保留名单并随角色和联盟变化隔离', async () => {
+  let now = 1, reads = 0, release;
+  const cache = createGuildRosterCache({ now:() => now });
+  const session = {}, client = {};
+  const first = { key:'world:role:old', client, epoch:1, generation:0, current:() => true };
+  const members = name => ({ state:'member', members:[{id:'2',name}] });
+  const initial = async () => { reads++; return members('原盟友'); };
+  assert.equal((await cache.read(session, first, initial)).members[0].name, '原盟友');
+  now += 59 * 60_000;
+  await cache.read(session, first, initial, { background:true });
+  assert.equal(reads, 1);
+  const load = async () => { reads++; await new Promise(resolve => { release = resolve; }); return members('新昵称'); };
+  now += 60_000;
+  const hourly = cache.read(session, first, load, { background:true });
+  const manual = cache.read(session, first, load, { force:true });
+  const during = await cache.read(session, first, initial);
+  assert.equal(during.members[0].name, '原盟友');
+  assert.equal(during.refreshing, true);
+  assert.equal(reads, 2);
+  release();
+  assert.equal((await hourly).members[0].name, '新昵称');
+  assert.equal((await manual).updatedAt, now);
+  const failed = await cache.read(session, first, async () => { reads++; throw Error('模拟回包超时'); }, { force:true });
+  assert.equal(failed.members[0].name, '新昵称');
+  assert.equal(failed.stale, true);
+  assert.equal(failed.refreshError, '模拟回包超时');
+  await cache.read(session, first, initial, { background:true });
+  assert.equal(reads, 3);
+
+  const late = cache.read(session, first, load, { force:true });
+  await Promise.resolve();
+  const second = { ...first, key:'world:role:new' };
+  assert.deepEqual((await cache.read(session, second, initial, { cachedOnly:true })).members, []);
+  release();
+  await assert.rejects(late, /角色或联盟已变化/);
+  assert.deepEqual((await cache.read({}, first, initial, { cachedOnly:true })).members, []);
+  assert.equal((await cache.read(session, second, async () => members('新联盟'))).members[0].name, '新联盟');
+  const reconnected = { ...second, epoch:2 };
+  assert.equal((await cache.read(session, reconnected, initial, { cachedOnly:true })).members[0].name, '新联盟');
+});
 
 function simulateCancel(f, {beforeSend = () => {}, remove = true, reclaimCount = false} = {}) {
   const send = f.client.sendWatch;
@@ -288,8 +330,15 @@ await check('求助首屏、个人求助、盟友筛选和今日计数分别通�
     assert.equal((await section('/api/guild/mutual?counter=refresh',['CounterInfoRequest'])).daily.askUsed,6);
     const roster = await section('/api/guild?section=roster'+scope,['GuildInfoRequest','GuildMemberRequest']);
     assert.deepEqual(roster.members.map(row=>row.id),[f.friend,f.other]);
+    const cached = await section('/api/settings/players',[]);
+    assert.deepEqual(cached.members.map(row=>row.id),[f.friend,f.other]);
+    assert.equal(cached.updatedAt, roster.updatedAt);
+    f.state.members[1].nickname = '刷新后盟友';
+    const refreshed = await section('/api/guild?section=roster&refresh=1'+scope,['GuildInfoRequest','GuildMemberRequest']);
+    assert.equal(refreshed.members.find(row=>row.id===f.friend).name,'刷新后盟友');
+    assert.equal((await section('/api/settings/players',[])).updatedAt, refreshed.updatedAt);
     assert.equal((await get('/api/guild?section=roster&guild=42')).status,400);
-    assert.equal(gates,4);
+    assert.equal(gates,5);
     assert.deepEqual(f.state.reads,[]);
     assert.deepEqual(f.state.writes,[]);
   } finally {

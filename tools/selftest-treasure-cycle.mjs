@@ -246,7 +246,7 @@ try {
     await bindConsoleFixtureGuests();
     const { createConsole } = await import('../src/server.mjs'); const app = createConsole({ port: 0 }); await app.listen();
     const base = 'http://127.0.0.1:' + app.server.address().port;
-    const api = async (account, route, body) => { const r = await fetch(base + route + '?account=' + account, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); return { status: r.status, body: await r.json() }; };
+    const api = async (account, route, body) => { const r = await fetch(base + route + (route.includes('?') ? '&' : '?') + 'account=' + account, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); return { status: r.status, body: await r.json() }; };
     try {
       const initial = (await api('cycle-a', '/api/settings')).body; await api('cycle-b', '/api/settings'); const a = treasureCycleFixture(), b = treasureCycleFixture();
       b.state.members.titleList = [{ guildTitle: 2, members: [{ playerId: '9007199254741099', nickname: '乙账号盟友', guildTitle: 2 }] }]; b.state.members.total = 1;
@@ -259,11 +259,11 @@ try {
       assert.equal((await api('cycle-a', '/api/settings/preview', {category:'world',settings:s})).body.actions.length,0,'没有跟随对象时不为其他货轮维修');
       const roster = a.state.members.titleList[0].members, followed = roster[1];
       followed.power = '9007199254741995';
-      const withPower = (await api('cycle-a', '/api/settings/players')).body;
+      const withPower = (await api('cycle-a', '/api/settings/players?refresh=1')).body;
       assert.equal(withPower.members.find(row => row.id === s.treasure.followPlayerIds[0])?.power, '9007199254741995');
       roster.splice(1, 1);
       try {
-        const removed = (await api('cycle-a', '/api/settings/players')).body;
+        const removed = (await api('cycle-a', '/api/settings/players?refresh=1')).body;
         assert.ok(removed.members.every(row => row.id !== s.treasure.followPlayerIds[0]));
         assert.deepEqual(removed.selectedLabels, [{ id:s.treasure.followPlayerIds[0], name:'同名盟友',
           aliases:[], power:'9007199254741995', source:'上次记录' }]);

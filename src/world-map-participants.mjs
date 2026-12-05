@@ -6,7 +6,8 @@ import { encodePublicChatChannel } from './chat-channel.mjs';
 const queues = new WeakMap();
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 
-export async function readWorldPlayerChoices(client, protocol, config, player, current, page = 1) {
+export async function readWorldPlayerChoices(client, protocol, config, player, current, page = 1,
+  { readMembers = () => readGuildMembers(client, config, player) } = {}) {
   const own = exactAutomationId(player.playerId);
   if (!own || !current()) throw Error('当前角色身份未同步');
   async function read(request, args, rows) {
@@ -27,7 +28,11 @@ export async function readWorldPlayerChoices(client, protocol, config, player, c
     });
   }]];
   if (page === 1) sources.unshift(
-    ['联盟成员',()=>readGuildMembers(client,config,player).then(data=>data.members??[])],
+    ['联盟成员',async () => {
+      const roster = await readMembers();
+      if (!roster || roster.state === 'unknown') throw Error('盟友名单未同步');
+      return roster.members;
+    }],
     ['世界舰队',()=>read('WorldInfoRequest',{screenCenter:{x:0,y:0}},data=>data.fleets?.map(fleet=>fleet.owner))],
     ['世界聊天',()=>read('ChatRecordRequest',{channel:encodePublicChatChannel(client.protocol ?? protocol, 1)},data=>data.message?.filter(row=>!row.content?.systemMsgId)
       .sort((a,b)=>b.timestamp-a.timestamp).map(row=>row.sender))],
