@@ -3,7 +3,7 @@ import {read,table,clock,natural,positive,moduleOpen,digest,waiting,hasReward} f
 import {automationWireId,exactAutomationId} from './automation-policy.mjs';
 import {expeditionBuffName,expeditionRaidName} from './config.mjs';
 import {advanceRoundBlocker,dailyAdvanceRound} from './advance-rounds.mjs';
-import {expeditionFormations,formationSignature} from './saved-lineups.mjs';
+import {expeditionFormations,formationSignature,readCurrentFleetLineup} from './saved-lineups.mjs';
 import {rewardData} from './missing-rewards.mjs';
 
 const liveHp=v=>typeof v==='number'?Number.isSafeInteger(v)&&v>0:typeof v==='string'&&/^[1-9]\d*$/.test(v);
@@ -32,6 +32,18 @@ function expeditionFormationKey(formation){
 function expeditionTeam(positions) {
  const ids=Array.isArray(positions)?positions.map(row=>row?.heroId):[];
  return ids.every(id=>typeof id==='string'&&id)&&new Set(ids).size===ids.length?ids:[];
+}
+
+async function readRecommendedExpeditionHeroes(client,config) {
+  // 游戏的 ExpeditionHeroChoose 空选时默认勾选这两队的现有编队，战力只用于排列候选列表。
+  const water=await client.request('OnWaterRequest',{},'OnWaterResponse');
+  if(!Array.isArray(water?.building))throw Error('舰队阵容尚未完整同步');
+  const ids=[];
+  for(const fleetId of ['1远征船','2远征船']){
+    const {formation}=await readCurrentFleetLineup(client,config,fleetId,water);
+    if(formation)ids.push(...formation.heroPositions.map(slot=>slot.heroId));
+  }
+  return ids;
 }
 
 function expeditionHealth(rows) {
@@ -185,7 +197,7 @@ export async function readExpedition(client,config,player,options,{reconcilePass
    const members=formations.flatMap(entry=>entry.formation.heroPositions.map(slot=>slot.heroId));
    const qualities=new Map(table(config,'HeroCfg').map(row=>[row.id,row.qualityIndex]));
    const owned=new Map(heroes.heroes.map(hero=>[hero.heroId,hero]));
-   const entryBlocker=(raid,heroIds)=>{
+   const entryBlocker=raid=>{
     if(!positive(raid.unlockLv)||player.level<raid.unlockLv)return '未达到副本开放等级';
     if(!positive(raid.heroCount)||!raidStages(config,raid.raidId).length)return '副本关卡或参战人数未同步';
     if(manualMode&&ordered.some(row=>row.raidId<raid.raidId&&!passed.has(row.raidId)))return '前置远征尚未通过';
@@ -193,19 +205,31 @@ export async function readExpedition(client,config,player,options,{reconcilePass
     if(!Array.isArray(req)||req.length!==2||!req.every(n=>natural(Number(n)))||
        [...owned.values()].filter(hero=>hero.star>=Number(req[1])&&(qualities.get(hero.heroId)??0)>=3).length<Number(req[0]))
      return '所需英雄星级条件未满足';
-    if(useFormations&&(!members.length||bound.length!==presetIds.length||members.some(id=>!heroIds.includes(id))))
-     return '新局名单须包含所选主力和后备的全部英雄';
-    if(heroIds.length!==raid.heroCount||new Set(heroIds).size!==heroIds.length||heroIds.some(id=>!owned.has(id)))
-     return '新远征必须明确选择 '+raid.heroCount+' 名已拥有英雄';
     return '';
    };
-   let firstReason='';
+   let firstReason='',recommendation;
    for(const raid of candidates){
-    const heroIds=members.length===raid.heroCount?members:options.heroIds??[];
-    const reason=entryBlocker(raid,heroIds);
+    const reason=entryBlocker(raid);
     if(reason){firstReason||=raidName(raid)+' · '+reason;continue;}
+    let heroIds=members.length===raid.heroCount?members:options.heroIds??[];
+    const recommended=!manualMode&&!heroIds.length;
+    if(recommended){
+     recommendation??=await readRecommendedExpeditionHeroes(client,config)
+      .then(ids=>({ids}),()=>({reason:'游戏推荐英雄待同步，无法核对第 1、2 支远征舰队的当前编队'}));
+     if(recommendation.reason){firstReason||=raidName(raid)+' · '+recommendation.reason;continue;}
+     heroIds=recommendation.ids;
+    }
+    if(useFormations&&(!members.length||bound.length!==presetIds.length||members.some(id=>!heroIds.includes(id)))){
+     firstReason||=raidName(raid)+' · '+(recommended?'游戏推荐名单不含所选主力或后备的全部英雄，请手选参战名单':'新局名单须包含所选主力和后备的全部英雄');
+     continue;
+    }
+    if(heroIds.length!==raid.heroCount||new Set(heroIds).size!==heroIds.length||heroIds.some(id=>!owned.has(id))){
+     firstReason||=raidName(raid)+' · '+(recommended?'游戏推荐须有 '+raid.heroCount+' 名不同的已拥有英雄，请核对第 1、2 支远征舰队或手选参战名单'
+      :'新远征必须明确选择 '+raid.heroCount+' 名已拥有英雄');
+     continue;
+    }
     actions.push({...base,kind:'start',raidId:raid.raidId,heroIds:[...heroIds],request:'ExpeditionChooseRaidRequest',
-     body:{raidId:raid.raidId,heroId:[...heroIds]},label:'挑战'+raidName(raid)+' · 开局'});
+     body:{raidId:raid.raidId,heroId:[...heroIds]},label:'挑战'+raidName(raid)+' · 开局'+(recommended?'（游戏推荐英雄）':'')});
     break;
    }
    if(firstReason)notes.push(firstReason);

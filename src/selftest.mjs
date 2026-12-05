@@ -336,6 +336,13 @@ assert.equal(
     JSON.parse(JSON.stringify(codec.decode(plain).body)),
     'lz4 frame: body matches uncompressed frame',
   );
+  const wrongSize = Buffer.from(lz4);
+  wrongSize.writeInt32BE(payload.length + 1, HEADER_PREFIX + nameLength + 1);
+  assert.throws(() => codec.decode(wrongSize), /解压长度不符/);
+  const tooLarge = Buffer.from(lz4);
+  tooLarge.writeInt32BE(32 * 1024 * 1024 + 1, HEADER_PREFIX + nameLength + 1);
+  assert.throws(() => codec.decode(tooLarge), /解压长度超限/);
+  assert.throws(() => decompressBlock(dst, new Uint8Array(payload.length - 1), 0, dstLength, 0), /LZ4/);
   checked += 1;
 }
 

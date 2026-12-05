@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { EventEmitter } from 'node:events';
 import { defaultSettings, newAccountSettings, hasExtraWork, validateSettings, saveAutomationSettings, loadAutomationSettings, exportAutomationSettings, importAutomationSettings, createUsageLedger, beijingDay, nativeTaskValues, applyNativeTask } from '../src/automation-settings.mjs';
 import { createActionGuard, budgetPreview, exactAutomationId, automationWireId, nativePreferenceEnabled } from '../src/automation-policy.mjs';
@@ -15,6 +16,7 @@ import { serviceCargo } from '../src/cargo.mjs';
 import { serviceBoats } from '../src/boats.mjs';
 import { loadProtocol } from '../src/proto.mjs';
 import { runLoop } from '../src/loop.mjs';
+import { settingsUiRules } from '../src/automation-settings.mjs';
 
 import { createTestArtifactDirectory } from './test-artifacts.mjs';
 const parent = createTestArtifactDirectory('parameter-test-runs');
@@ -477,6 +479,31 @@ try {
     snapshot.gold.info.paidTimes = 3; assert.ok(!planBaseAutomation(snapshot, config, settings).actions.some(a => a.kind === 'paidGold'));
     const driver = DAILY_DRIVERS[1006].evaluate({ task: { targetProgress: 5, progress: 0 }, probe: () => ({ info: { freeTimes: 1, paidTimes: 3, maxPaidTimes: 7 } }), config, ruby: 100, settings });
     assert.equal(driver.actions?.length ?? 0, 0);
+    settings.gold.times = 0;
+    assert.notEqual(settingsUiRules().numbers['gold.times'].zeroUnlimited,true);
+    snapshot.gold.info.paidTimes = 0;
+    assert(!planBaseAutomation(snapshot, config, settings).actions.some(a => a.kind === 'paidGold'));
+    const daily = freeTimes => DAILY_DRIVERS[1006].evaluate({task:{targetProgress:5,progress:0},
+      probe:()=>({info:{freeTimes,paidTimes:0,maxPaidTimes:7}}),config,ruby:100,settings});
+    assert.equal(daily(1).actions?.length ?? 0,0);
+    assert(daily(0).actions?.length > 0 && daily(0).actions.every(action=>action.body.free === true));
+  });
+
+  await check('数字帮助区分不限、停用、继承、自动分配和组合规则', () => {
+    const source=fs.readFileSync(new URL('../src/settings-ui.js',import.meta.url),'utf8');
+    const helper=runInNewContext(source.slice(source.indexOf('const configZeroHints='),source.indexOf('const configGroups = ['))
+      +'\nconfigNumericFieldHelp');
+    const help=(key,kind='number',options={})=>helper({key,kind,...options},settingsUiRules().numbers[key]);
+    assert.match(help('gold.times'),/0 表示不自动付费点金/);
+    const unlimited=help('resources.diamondDailyLimit','number',{help:'填 0 表示禁止自动花钻石。结果未知占用额度。'});
+    assert.match(unlimited,/0 表示不设此项上限/);
+    assert.doesNotMatch(unlimited,/禁止自动花钻石/);
+    assert.match(help('reconnect.intervalSeconds'),/至少 1 秒/);
+    assert.match(help('factory.refillRules','factoryRefillRules'),/补至 0 无效.*留空.*仓容/);
+    assert.match(help('discountShop.rules','shopRules'),/并非只买免费.*两项都留空不能保存/);
+    assert.match(help('heroTickets.targetTimes','choice',{numeric:true}),/0 对应「固定批次」/);
+    assert.match(help('guildMutual.singleStartMinute','time'),/00:00 是午夜/);
+    assert.match(help('shopSweep.arena','shopSweep'),/购买份数填 0 不设.*货币上限填 0 或留空/);
   });
 
   await check('博物馆与海兽汇总子动作，解锁原因与随机事件各归其位', () => {

@@ -170,7 +170,7 @@ async function eligibleItems(client,config,equipment,qualities,newIds,player,set
 export async function reconcileCleanup(client, ledger, kind, enabled) {
   if (!ledger || !enabled() || client.connected === false) return null;
   const equipment = kind === 'forge', prefix = equipment ? 'equip-dispose:' : 'pet-release:';
-  const pending = Object.entries(ledger.keyRecords()).filter(([key, record]) => key.startsWith(prefix) && !record.confirmed);
+  const pending = Object.entries(ledger.keyRecords({prefixes:[prefix],unconfirmedOnly:true})).filter(([key, record]) => key.startsWith(prefix) && !record.confirmed);
   if (!pending.length) return null;
   const label = equipment ? '装备自动分解' : '海兽自动放生';
   const epoch = client.connectionEpoch, inventory = equipment ? 'Equips' : 'AllPet';

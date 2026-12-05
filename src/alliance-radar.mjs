@@ -1,6 +1,6 @@
 import { radarEvents, radarKey, radarDispatchKey, radarDispatchRetryable, radarDispatchConfirmed, radarAvailableStock, settleFleetSnapshot, recordsInWorld } from './fleet-settlement.mjs';
 export { radarDispatchConfirmed } from './fleet-settlement.mjs';
-import { fleetRecordReason, miningFleetCanYield, recordDispatchDemand } from './fleet-availability.mjs';
+import { fleetRecordReason, miningFleetCanYield, readFleetOccupancyRecords, recordDispatchDemand } from './fleet-availability.mjs';
 import { runRadarRewards } from './radar-rewards.mjs';
 import { normalize } from './worlds.mjs';
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
@@ -64,7 +64,9 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
   if(!enabled()||settings!==getSettings()||!p.enabled)return;
   s.fuel=Math.min(s.fuel,fuelCeiling);
   for(const [id,cap]of stockCeiling)if(s.stock.has(id))s.stock.set(id,Math.min(s.stock.get(id),cap));
-  const records=recordsInWorld(ledger.keyRecords(),s.world);
+  const records=readFleetOccupancyRecords(ledger,s.world,p.fleetIds);
+  const names=events.map(e=>radarDispatchKey(s.world,e));
+  const previousEvents=recordsInWorld(ledger.keyRecords({names}),s.world);
   const fits=(f,yieldMine=false)=>p.fleetIds.includes(f.buildingId)&&canUseFleet(f.buildingId)&&!usedFleets.has(f.buildingId)&&
     (yieldMine?miningFleetCanYield(settings,'radar',f):f.state===1&&!f.curGridIdx&&!f.treasureLootUid&&!f.chipWar?.rewardTs)&&
     valid(f.maxDura,1)&&f.durability>0&&f.durability>=Math.ceil(f.maxDura*p.minDurabilityPercent/100)&&
@@ -75,7 +77,7 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
   let chosen;
   const materialNotes=new Set();
   for(const old of events){const e=s.events.find(x=>x.uid===old.uid&&x.eventId===old.eventId&&x.fixed===old.fixed&&x.state===1);if(!e)continue;
-   const key=radarDispatchKey(s.world,e),previous=records[key];
+   const key=radarDispatchKey(s.world,e),previous=previousEvents[key];
    if(attempted.has(key)||previous&&!radarDispatchRetryable(e,previous))continue;
    const {requirements,reason}=radarMaterialDecision(s,e,s.stock,settings);
    if(reason){materialNotes.add('情报 '+e.eventId+'：'+reason);continue;}
@@ -86,7 +88,7 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
   const pending=ledger.pendingCounters(),reserved=(pending.radarPetrol??0)+(pending.piratePetrol??0)+(pending.treasurePetrol??0)+(pending.cityWarPetrol??0) + (pending.worldBossPetrol ?? 0) + (pending.chipMinePetrol ?? 0) + (pending.limitedBossPetrol ?? 0) + (pending.resourceFieldPetrol ?? 0);
   const ownPending=[...sentCosts].reduce((sum,[key,cost])=>sum+(!ledger.keyRecord(key)?.confirmed?cost:0),0);
   if(s.fuel-Math.max(0,reserved-ownPending)-s.cost<p.petrolReserve){note('出征后汽油低于保留量');return;}
-  if(p.dailyPetrolLimit>0&&(ledger.snapshot().counters.radarPetrol??0)+s.cost>p.dailyPetrolLimit){note('每日情报汽油预算不足，停止新增派遣');return;}
+  if(p.dailyPetrolLimit>0&&(ledger.snapshot({includeFactoryTasks:false}).counters.radarPetrol??0)+s.cost>p.dailyPetrolLimit){note('每日情报汽油预算不足，停止新增派遣');return;}
   if (!fleet) {
     recordDispatchDemand(client,'radar',[miningFleet.buildingId]);
     note('已有符合条件的情报，等待 '+miningFleet.buildingId+' 从硅矿撤回');

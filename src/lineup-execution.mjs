@@ -19,13 +19,18 @@ export function trialLineupIds(settings, raidId) {
   return binding?.presetIds ?? (binding?.presetId?[binding.presetId]:[]);
 }
 
+export function mainlineLineupIds(settings) {
+  const lineups = settings?.lineups;
+  return lineups?.mainlinePresetIds ?? (lineups?.mainlinePresetId ? [lineups.mainlinePresetId] : []);
+}
+
 export function selectedSavedLineup(settings, { mode, raidId, presetId } = {}) {
   const lineups = settings?.lineups;
   let selected = presetId;
   if (selected === undefined) {
     selected = mode === 'trial'
       ? trialLineupIds(settings,raidId)[0] ?? ''
-      : lineups?.mainlinePresetId ?? '';
+      : mainlineLineupIds(settings)[0] ?? '';
   }
   if (typeof selected !== 'string') throw new Error('请选择有效的保存阵容');
   if (!selected) return null;

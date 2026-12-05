@@ -1,5 +1,6 @@
 // 点击式说明提示：只显示帮助文字，不改变表单值或执行任何操作。
 let activeHelpButton = null;
+let helpPlacement = null;
 
 function makeHelpTip(title, text) {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'help-tip';
@@ -13,7 +14,12 @@ function makeHelpTip(title, text) {
 function closeHelpTip(restoreFocus = true) {
   const button = activeHelpButton;
   activeHelpButton = null;
-  document.getElementById('ui-help-popover').hidden = true;
+  const placement = helpPlacement;
+  helpPlacement = null;
+  const panel = placement?.panel ?? document.getElementById('ui-help-popover');
+  if (panel) panel.hidden = true;
+  if (placement?.parent.isConnected)
+    placement.parent.insertBefore(panel, placement.next?.parentNode === placement.parent ? placement.next : null);
   if (button) { button.setAttribute('aria-expanded', 'false'); if (restoreFocus && button.isConnected) button.focus({ preventScroll: true }); }
 }
 
@@ -21,6 +27,11 @@ function showHelpTip(button) {
   if (activeHelpButton === button) { closeHelpTip(); return; }
   closeHelpTip(false);
   const panel = document.getElementById('ui-help-popover');
+  const dialog = button.closest('dialog[open]');
+  if (dialog && !dialog.contains(panel)) {
+    helpPlacement = { panel, parent:panel.parentNode, next:panel.nextSibling };
+    dialog.append(panel);
+  }
   document.getElementById('ui-help-title').textContent = button.dataset.helpTitle || '说明';
   document.getElementById('ui-help-body').textContent = button.dataset.helpText || '';
   activeHelpButton = button; button.setAttribute('aria-expanded', 'true');
@@ -46,12 +57,15 @@ document.addEventListener('click', event => {
 document.addEventListener('pointerdown', event => {
   if (!activeHelpButton || !(event.target instanceof Node)) return;
   const panel = document.getElementById('ui-help-popover');
-  if (!panel.contains(event.target) && !activeHelpButton.contains(event.target) && !(event.target instanceof Element && event.target.closest('button[data-help-text]'))) closeHelpTip(false);
+  if (!panel?.contains(event.target) && !activeHelpButton.contains(event.target) && !(event.target instanceof Element && event.target.closest('button[data-help-text]'))) closeHelpTip(false);
 });
 document.addEventListener('keydown', event => {
   if (activeHelpButton && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeHelpTip(); }
 });
 document.addEventListener('scroll', event => {
-  if (activeHelpButton && !document.getElementById('ui-help-popover').contains(event.target)) closeHelpTip(false);
+  if (activeHelpButton && !document.getElementById('ui-help-popover')?.contains(event.target)) closeHelpTip(false);
+}, true);
+document.addEventListener('close', event => {
+  if (activeHelpButton?.closest('dialog') === event.target) closeHelpTip(false);
 }, true);
 window.addEventListener('resize', () => closeHelpTip(false));

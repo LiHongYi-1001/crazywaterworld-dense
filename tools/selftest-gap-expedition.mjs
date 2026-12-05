@@ -102,7 +102,7 @@ await test('自动扫荡只取无序通关记录中的最高档，发包前开�
  await f.run();
  assert.deepEqual(f.writes.map(row=>[row.name,row.body.raidId]),[['ExpeditionSweepRequest',2001]]);
 });
-await test('新开远征必须明确英雄人数和星级条件',async()=>{const f=setup();f.state.raidId=0;f.state.endTime=0;f.state.passedStage=0;f.settings.expedition.autoStart=true;await f.run();assert.equal(f.writes.length,0);f.settings.expedition.heroIds=[f.hero.heroId];await f.run();assert.equal(f.writes[0].name,'ExpeditionChooseRaidRequest');assert.deepEqual(f.writes[0].body.heroId,[f.hero.heroId]);});
+await test('游戏推荐未同步时不开新局，手选完整名单仍可开局',async()=>{const f=setup();f.state.raidId=0;f.state.endTime=0;f.state.passedStage=0;f.settings.expedition.autoStart=true;await f.run();assert.equal(f.writes.length,0);assert.match(f.reports.at(-1).reason,/推荐英雄待同步/);f.settings.expedition.heroIds=[f.hero.heroId];await f.run();assert.equal(f.writes[0].name,'ExpeditionChooseRaidRequest');assert.deepEqual(f.writes[0].body.heroId,[f.hero.heroId]);});
 await test('读取门后撤销释放每日次数；预览不写账本',async()=>{const f=setup();await readExpedition(f.client,f.config,f.player,f.settings.expedition);assert.deepEqual(f.ledger.keyRecords(),{});f.hook(()=>f.settings.expedition={...f.settings.expedition});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.expeditionActions,0);});
 
 function formationFixture() {
@@ -128,6 +128,74 @@ function formationFixture() {
  const preview=(options=f.settings.expedition,manualMode)=>readExpedition(f.client,f.config,f.player,options,{presets:f.settings.lineups.presets,manualMode});
  return {...f,main,backup,preview};
 }
+
+function recommendedRosterFixture() {
+ const f=formationFixture(), third={...f.hero,heroId:'第三队高战力',power:f.hero.power*10};
+ Object.assign(f.state,{raidId:0,endTime:0,passedStage:0,hero:[{heroId:third.heroId,hp:100}]});
+ f.settings.expedition.presetIds=[];
+ const dock=(i,formation)=>({buildingId:i+'远征船',level:1,fleet:{formation}});
+ const thirdFormation={...f.main.formation,heroPositions:[{heroId:third.heroId,pos:{x:0,y:0}}]};
+ const docks=[dock(3,thirdFormation),dock(2,f.backup.formation),dock(1,f.main.formation)];
+ const request=f.client.request;
+ let waterReads=0;
+ f.client.request=async(name,...args)=>{
+  if(name==='OnWaterRequest'){
+   waterReads++;
+   return {building:docks};
+  }
+  if(name==='AllHeroRequest')return {heroes:[third,...(await request(name,...args)).heroes]};
+  return request(name,...args);
+ };
+ return {...f,docks,third,thirdFormation,waterReads:()=>waterReads};
+}
+
+await test('新局留空按游戏推荐采用第 1、2 队，第三队战力更高也不代替',async()=>{
+ const f=recommendedRosterFixture();
+ const next=(await f.preview()).actions[0];
+ const wanted=[f.hero.heroId,'后备英雄'];
+ assert.match(next.label,/游戏推荐英雄/);
+ assert.deepEqual(next.body.heroId,wanted);
+ assert.equal(f.waterReads(),1,'同次预览只读一次编队快照');
+ assert.deepEqual(f.writes,[]);
+ await f.run();
+ assert.deepEqual(f.writes,[{name:'ExpeditionChooseRaidRequest',body:{raidId:1001,heroId:wanted}}]);
+ assert.deepEqual(f.settings.expedition.heroIds,[],'不回写推荐为手选配置');
+ const reads=f.waterReads();
+ assert.equal((await f.preview()).actions[0].kind,'battle');
+ assert.equal(f.waterReads(),reads,'续接时不再读推荐');
+});
+
+await test('手选名单优先于推荐，推荐人数不足、重复或不包含指定主力时不开局',async()=>{
+ const explicit=recommendedRosterFixture();
+ explicit.settings.expedition.heroIds=[explicit.third.heroId,explicit.hero.heroId];
+ await explicit.run();
+ assert.deepEqual(explicit.writes[0].body.heroId,explicit.settings.expedition.heroIds);
+ assert.equal(explicit.waterReads(),0);
+ const blocked=recommendedRosterFixture();
+ blocked.docks[1].fleet.formation=null;
+ await blocked.run();
+ assert.equal(blocked.writes.length,0);
+ assert.match(blocked.reports.at(-1).reason,/游戏推荐须有 2 名/);
+ blocked.docks[1].fleet.formation=blocked.main.formation;
+ assert.equal((await blocked.preview()).actions.length,0);
+ blocked.docks[1].fleet.formation=blocked.backup.formation;
+ blocked.docks[2].fleet.formation=blocked.thirdFormation;
+ blocked.settings.expedition.presetIds=['main'];
+ assert.match((await blocked.preview()).notes.join(''),/推荐名单不含所选主力/);
+});
+
+await test('推荐名单在开局前回读变化，不发送旧名单也不预占额度',async()=>{
+ const f=recommendedRosterFixture(), request=f.client.request;
+ f.client.request=async(name,...args)=>{
+  if(name==='OnWaterRequest'&&f.waterReads()===1)f.docks[1].fleet.formation=f.thirdFormation;
+  return request(name,...args);
+ };
+ await f.run();
+ assert.equal(f.waterReads(),2);
+ assert.deepEqual(f.writes,[]);
+ assert.deepEqual(f.ledger.keyRecords(),{});
+ assert.match(f.reports.at(-1).reason,/阵容.*变化/);
+});
 
 await test('常驻与手动按同一主备顺序，阵亡只换完整存活后备，两队均失效时停止',async()=>{
  const f=formationFixture();

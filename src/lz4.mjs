@@ -12,23 +12,36 @@ export function decompressBlock(source, target, sourceOffset, blockLength, targe
   let end;
   let copyEnd;
   const sourceEnd = sourceOffset + blockLength;
+  if (![sourceOffset, blockLength, targetOffset].every(Number.isSafeInteger) ||
+      sourceOffset < 0 || blockLength < 0 || sourceEnd > source.length || targetOffset < 0 || targetOffset > target.length)
+    throw new Error('LZ4 输入或输出范围无效');
+  function extendedLength(n, maximum) {
+    for (;;) {
+      if (sourceOffset >= sourceEnd) throw new Error('LZ4 长度扩展不完整');
+      const extra = source[sourceOffset++];
+      n += extra;
+      if (n > maximum) throw new Error('LZ4 解压超出输出长度');
+      if (extra !== 255) return n;
+    }
+  }
   while (sourceOffset < sourceEnd) {
     token = source[sourceOffset++];
     literalLength = token >> 4;
     if (literalLength > 0) {
-      if (literalLength === 15) {
-        while ((literalLength += source[sourceOffset]), source[sourceOffset++] === 255);
-      }
+      if (literalLength === 15) literalLength = extendedLength(literalLength, target.length - targetOffset);
       copyEnd = sourceOffset + literalLength;
+      if (copyEnd > sourceEnd || literalLength > target.length - targetOffset)
+        throw new Error('LZ4 字面量超出范围');
       while (sourceOffset < copyEnd) target[targetOffset++] = source[sourceOffset++];
     }
     if (sourceOffset >= sourceEnd) break;
     matchLength = token & 15;
+    if (sourceEnd - sourceOffset < 2) throw new Error('LZ4 匹配偏移不完整');
     matchOffset = source[sourceOffset++] | (source[sourceOffset++] << 8);
-    if (matchLength === 15) {
-      while ((matchLength += source[sourceOffset]), source[sourceOffset++] === 255);
-    }
+    if (!matchOffset || matchOffset > targetOffset) throw new Error('LZ4 匹配偏移超出范围');
+    if (matchLength === 15) matchLength = extendedLength(matchLength, target.length - targetOffset - 4);
     matchLength += 4;
+    if (matchLength > target.length - targetOffset) throw new Error('LZ4 匹配超出输出长度');
     end = (copyEnd = targetOffset - matchOffset) + matchLength;
     while (copyEnd < end) target[targetOffset++] = target[copyEnd++];
   }

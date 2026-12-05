@@ -7,6 +7,7 @@ import { createUsageLedger, defaultSettings, hasExtraWork, importAutomationSetti
 import { advanceRoundsUsed } from '../src/advance-rounds.mjs';
 import { loadProtocol } from '../src/proto.mjs';
 import { bindChallengePacing, createChallengePacing } from '../src/battle-pacing.mjs';
+import { mainlineLineupIds } from '../src/lineup-execution.mjs';
 
 const BattleResponse = loadProtocol().ChallengeStageResponse;
 const reply = (stage, stats, rightTeams) => BattleResponse.decode(BattleResponse.encode({ initialData: { mainlineStage: stage, rightTeams }, stats }).finish());
@@ -68,6 +69,38 @@ await test('一次只挑战当前关，胜利清零，下一轮才挑战下一�
   assert.equal(f.player.mainlineStage, 42);
   await f.round(3);
   assert.deepEqual(f.requests, [41, 41, 42]);
+});
+
+await test('主线多阵容按已确认败场轮换，全部达上限才停，不增加每轮出战次数', async () => {
+  const f = fixture(), chosen = [];
+  const formation = {presetId:1,heroPositions:[{heroId:'试装英雄',pos:{x:1,y:1}}],petUid:'0'};
+  f.settings.lineups.presets = ['甲','乙'].map(id=>({id,name:id,formation}));
+  f.settings.lineups.mainlinePresetId = '乙';
+  assert.deepEqual(mainlineLineupIds(validateSettings(f.settings,{partial:true})),['乙']);
+  f.settings.lineups.mainlinePresetIds = ['甲','乙'];
+  const normalized = validateSettings(f.settings,{partial:true});
+  assert.deepEqual(mainlineLineupIds(normalized),['甲','乙']);
+  assert.equal(normalized.lineups.mainlinePresetId,'甲');
+  Object.assign(f.settings.mainlineAuto,{enabled:true,maxFailures:2});
+  f.gameResult = stage => reply(stage,{isLeftWin:false});
+  const runtime = {executeBattle(work,context) { chosen.push(context.presetId); return work(); }};
+  for(let round=1;round<=5;round++) await f.round(round,runtime);
+  assert.deepEqual(chosen,['甲','乙','甲','乙']);
+  assert.deepEqual(f.requests,[41,41,41,41]);
+  assert.match(f.results.at(-1).reason,/2 套阵容均达到战败上限/);
+  f.settings.lineups.mainlinePresetIds = [];
+  assert.deepEqual(mainlineLineupIds(validateSettings(f.settings,{partial:true})),[]);
+  f.gameResult=stage=>reply(stage,{isLeftWin:true});
+  await f.round(6,runtime);
+  assert.equal(chosen.at(-1),'');
+  assert.equal(f.player.mainlineStage,42);
+  f.settings.lineups.mainlinePresetIds = ['甲','乙'];
+  f.gameResult=stage=>reply(stage,{});
+  await f.round(7,runtime);
+  await f.round(8,runtime);
+  assert.equal(chosen.at(-1),'甲');
+  assert.equal(chosen.length,6,'结果未知时不能换阵容再次发送');
+  assert.equal(f.state.outcomeUnknown,true);
 });
 
 await test('主线轮次跨重开保留，明确未发释放，次日开始新一轮', async () => {

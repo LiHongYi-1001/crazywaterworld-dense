@@ -39,6 +39,11 @@ function rewardsInScope(snapshot, records) {
     Array.isArray(details.events) && details.events.length > 0);
 }
 
+export function readRadarRewardRecords(ledger, snapshot) {
+  return ledger.keyRecords({kinds:['radarBatchClaim'],names:snapshot.events
+    .filter(event=>event.state===4).map(event=>itemClaimKey(snapshot.world,radarKey(event)))});
+}
+
 export function planRadarRewards(client, snapshot, records, entitlement) {
   const ready = snapshot.events.filter(event => event.state === 4);
   const batchClaims = new Set(rewardsInScope(snapshot, records).flatMap(([, record]) => record.details.events));
@@ -83,11 +88,11 @@ export async function runRadarRewards(client, protocol, player, snapshot, { ledg
   const allowed = () => enabled() && client.connected !== false && client.connectionEpoch === epoch && sameRole(snapshot, player);
   const entitlement = await readRadarBatchEntitlement(client, protocol, player, snapshot);
   if (!allowed()) return;
-  const plan = planRadarRewards(client, snapshot, ledger.keyRecords(), entitlement);
+  const plan = planRadarRewards(client, snapshot, readRadarRewardRecords(ledger, snapshot), entitlement);
   if (plan.batch.length) {
     const fresh = await readEventList(client, snapshot);
     if (!allowed()) return;
-    const batch = planRadarRewards(client, fresh, ledger.keyRecords(), entitlement).batch;
+    const batch = planRadarRewards(client, fresh, readRadarRewardRecords(ledger, fresh), entitlement).batch;
     if (!batch.length || batch.join(',') !== plan.batch.join(',')) {
       report({ label: batchLabel, skipped: true, reason: '待领情报已变化，下一轮重新核对' });
       return;

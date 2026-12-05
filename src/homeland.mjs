@@ -33,6 +33,10 @@ const requests = {
   buyDecorations: ['HomelandShopBuyRequest'],
 };
 const arrangementKinds = ['settleHeroes','decorate','buyDecorations'];
+const defaultCoinPriority = ['clean','tech','upgrade','buyDecorations'];
+function homelandCoinOrder(order = defaultCoinPriority) {
+  return order.includes('buyDecorations') ? order : [...order, 'buyDecorations'];
+}
 const tables = {
   levels: ['HomelandLevelCfg', 'level'],
   floors: ['HomelandFloorCfg', 'floor'],
@@ -301,7 +305,7 @@ function confirmed(expected, state) {
 const pastDailyAction = (expected, state) => ['freeStamina', 'freeBox', 'buyStamina'].includes(expected.kind)
   && whole(expected.day) && expected.day < day(state.now);
 
-function pendingRecords(context, records = context.ledger?.keyRecords() ?? {}) {
+function pendingRecords(context, records = context.ledger?.keyRecords({prefixes:[context.scope],pendingOnly:true}) ?? {}) {
   return Object.entries(records).filter(([key, record]) =>
     key.startsWith(context.scope) && !record.confirmed && !record.expired && record.details?.kind === 'homeland');
 }
@@ -397,15 +401,16 @@ function supplyGuidance(supply, workshop, catalog, pending) {
   }
 }
 
-function nextHomelandAction(actions, focus, rewardSpaceStage, coinPriority = ['clean','tech','upgrade']) {
+function nextHomelandAction(actions, focus, rewardSpaceStage, coinPriority) {
   const available = actions.filter(action => !action.reason);
   const order = focus ? available.find(action => action.expected.order === focus.identity)
     ?? available.find(action => action.kind === 'submitOrders') : available.find(action => action.expected.order);
   const reward = rewardSpaceStage === 'claim' ? available.find(action => action.kind === 'takeRewards')
     : rewardSpaceStage === 'clear' ? available.find(action => action.expected.rewardSpace) : undefined;
   const fallback = available.find(action => !action.expected.order);
-  const upgrade = coinPriority.includes(fallback?.kind)
-    ? coinPriority.map(kind=>available.find(action=>action.kind===kind)).find(Boolean) : fallback;
+  const orderByCoins = homelandCoinOrder(coinPriority);
+  const growth = orderByCoins.includes(fallback?.kind)
+    ? orderByCoins.map(kind=>available.find(action=>action.kind===kind)).find(Boolean) : fallback;
   return reward
     ?? available.find(action => action.kind === 'freeStamina')
     ?? available.find(action => action.kind === 'freeBox')
@@ -413,7 +418,7 @@ function nextHomelandAction(actions, focus, rewardSpaceStage, coinPriority = ['c
     ?? order ?? available.find(action => action.expected.unlock)
     ?? available.find(action => action.expected.forSupply)
     ?? available.find(action => action.expected.spaceRecovery)
-    ?? upgrade;
+    ?? growth;
 }
 
 function buildPlan(context, state, automatic) {
@@ -421,7 +426,7 @@ function buildPlan(context, state, automatic) {
   const settings = context.settings(), pref = settings?.homeland ?? {};
   const { home, workshop } = state;
   if (!home.level) return { available: false, reason: '请先在游戏内完成家园开启引导', actions: [] };
-  const records = ledger?.keyRecords() ?? {};
+  const records = ledger?.keyRecords({prefixes:[context.scope]}) ?? {};
   const unresolved = pendingRecords(context, records);
   const pending = unresolved.filter(([, record]) =>
     !confirmed(record.details.expected, state) && !pastDailyAction(record.details.expected, state));
@@ -448,7 +453,7 @@ function buildPlan(context, state, automatic) {
     if (evidence.kind === 'submitOrders' || Array.isArray(evidence.retained)) continuations.delete(evidence.order);
     if (evidence.kind !== 'submitOrders' && Array.isArray(evidence.retained)) continuations.set(evidence.order, evidence.retained);
   }
-  const counters = ledger?.snapshot().counters ?? {};
+  const counters = ledger?.snapshot({includeFactoryTasks:false}).counters ?? {};
   const spentToday = counters.homelandCoins ?? 0, staminaUsed = counters.homelandStamina ?? 0;
   const actions = [];
   function add(kind, title, body, evidence, reason = '', cost = 0, signature = evidence) {
@@ -789,6 +794,7 @@ async function execute(context, state, action, automatic) {
   if (kind === 'buyStamina') Object.assign(expected, { diamondsBefore:before.diamonds, staminaBefore:before.stamina });
   const [request, response] = requests[kind];
   const { homeland:pref, resources } = context.settings();
+  const plannedCoinOrder = automatic && defaultCoinPriority.includes(kind) ? homelandCoinOrder(pref.coinPriority).join(',') : null;
   const details = { kind:'homeland', scope:context.scope, title:fresh.title, expected,
     ...(kind === 'buyStamina' ? { manual:true, label:fresh.title, request, quotedDiamonds:expected.diamondCost,
       worldId:exactAutomationId(context.player.worldId), playerId:exactAutomationId(context.player.playerId) } : {}) };
@@ -802,6 +808,8 @@ async function execute(context, state, action, automatic) {
   function beforeSend() {
     const latest = context.settings();
     if (!context.current() || automatic && !permits(latest, fresh)) throw notSent('家园开关或账号连接已变化');
+    if (plannedCoinOrder !== null && homelandCoinOrder(latest.homeland.coinPriority).join(',') !== plannedCoinOrder)
+      throw notSent('家园币使用与升级顺序已变化，请重新检查');
     if (arrangementKinds.includes(kind) && !arrangementEnabled(latest.homeland, kind)) throw notSent('入住或装扮授权已关闭');
     if (expected.day !== undefined && expected.day !== day(clock(client))) throw notSent('家园操作日期已变化');
     if (expected.expiresAt && expected.expiresAt <= clock(client)) throw notSent('工坊订单已到期');

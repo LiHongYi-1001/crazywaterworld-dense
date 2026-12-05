@@ -288,7 +288,10 @@ function accountView(query, account) {
     raw:found ? { ...metadata, counters:{ ...before.counters }, confirmed:{ ...before.confirmed }, pending:pending.rows,
       ...(found.key_shape === 'missing' ? {} : { keys:found.key_shape === 'null' ? null : keys.rows }) } : null,
     taskEntries() {
-      return query("SELECT name,payload FROM ledger_key WHERE account=? AND kind IN ('factoryDeferred','manualFactoryBatch','factoryRefill','baseSpend') ORDER BY rowid")
+      return query(`SELECT name,payload FROM ledger_key WHERE account=?
+        AND kind IN ('factoryDeferred','manualFactoryBatch','factoryRefill','baseSpend')
+        AND (kind<>'baseSpend' OR json_extract(payload,'$.details.evidence.request')='CancelFactoryProduceRequest')
+        ORDER BY rowid`)
         .all(account).map(row => [row.name, data(row.payload)]);
     },
     selectKeys(selection) {
@@ -362,6 +365,14 @@ export function sqliteUsageStorage(db) {
         const found = query('SELECT payload FROM ledger_account WHERE account=?').get(account);
         const counters = found && data(found.payload).day === day ? readCounters(query, account, day, 'counters') : {};
         return { day, counters };
+      });
+    },
+    hasManualFactoryBatch(marker, account, worldId, playerId) {
+      return usageSQLiteTransaction(db, false, () => {
+        checked(marker);
+        return Boolean(query(`SELECT 1 FROM ledger_key WHERE account=? AND kind='manualFactoryBatch'
+          AND json_extract(payload,'$.details.worldId')=? AND json_extract(payload,'$.details.playerId')=? LIMIT 1`)
+          .get(account, worldId, playerId));
       });
     },
     read(marker, account, visit) {

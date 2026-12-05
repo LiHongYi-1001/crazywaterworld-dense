@@ -470,7 +470,7 @@ export function planBaseAutomation(snapshot, config, settings, usage = {}, { led
     if (!info || !Number.isSafeInteger(price) || price < 1) note('gold', '付费点金：未能确认当天次数和单价');
     else {
       const recorded = Math.max(info.paidTimes ?? 0, usage.counters?.goldPaidTimes ?? 0);
-      const remaining = Math.max(0, Math.min(limitOrUnlimited(settings.gold.times), info.maxPaidTimes ?? 0) - recorded);
+      const remaining = Math.max(0, Math.min(settings.gold.times, info.maxPaidTimes ?? 0) - recorded);
       const budget = settings.resources.allowDiamonds ? Math.max(0, limitOrUnlimited(settings.resources.diamondDailyLimit) - (usage.counters?.diamonds ?? 0)) : 0;
       const count = Math.min(remaining, Math.floor(Math.max(0, free('RUBY')) / price), Math.floor(budget / price));
       if (count > 0) add({ kind: 'paidGold', setting: 'gold.enabled', scope: 'daily', request: 'ClickGoldRequest', response: 'ClickGoldResponse', body: { times: count, free: false },

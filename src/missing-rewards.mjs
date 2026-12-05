@@ -98,7 +98,7 @@ export async function claimReportRewards(client, config, { enabled, ledger, repo
   reportClaimsActive.add(client);
   try {
     let snapshot = await readReportSnapshot(client, enabled);
-    for (const [key, record] of Object.entries(ledger.keyRecords())) {
+    for (const [key, record] of Object.entries(ledger.keyRecords({unconfirmedOnly:true,details:{request}}))) {
       if (record.confirmed || record.details?.request !== request) continue;
       const ids = record.details.claimIds;
       if (!ids?.length || !ids.every(id => snapshot.reports.get(id)?.received === true)) {
@@ -149,7 +149,7 @@ export async function claimLeagueCollect(client,config,{enabled,ledger,report}){
   const readState=async()=>{const state=await read(client,'LeagueInfo');if(!integer(state.bonusItemNum)||!integer(state.settleTime)||state.settleTime<=0)throw Error('积分赛累计收集状态未确认');return state;};
   const state=await readState();
   // 旧版按金额生成的未确认记录也必须阻断，不能换一个金额或跨日就绕过。
-  for(const [saved,record]of Object.entries(ledger.keyRecords())){
+  for(const [saved,record]of Object.entries(ledger.keyRecords({unconfirmedOnly:true}))){
    if(record.confirmed||!(saved.startsWith('league-collect:')||record.details?.request===request))continue;
    const period=record.details?.settleTime??Number(saved.split(':')[1]);
    if(state.bonusItemNum===0&&period===state.settleTime){

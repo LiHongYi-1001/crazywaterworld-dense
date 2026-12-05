@@ -559,10 +559,23 @@ export function generalPage() {
     </div>
     </div>
     <div id="general-users" data-general-panel="users" role="tabpanel" aria-labelledby="general-tab-users" hidden>
-      <Panel title="系统用户管理"><div className="system-management" dangerouslySetInnerHTML={{__html: systemUsersMarkup}} /></Panel>
+      <Panel title="系统用户管理" titleAfter={
+        <div id="sys-users-actions" className="system-title-actions" hidden>
+          <Button id="sys-show-defaults" type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-controls="sys-defaults-dialog" disabled>默认资源限制</Button>
+          <Button id="sys-show-create" type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-controls="sys-create-dialog">新增用户</Button>
+        </div>
+      }>
+        <div className="system-management" dangerouslySetInnerHTML={{__html: systemUsersMarkup}} />
+      </Panel>
     </div>
     <div id="general-logs" data-general-panel="logs" role="tabpanel" aria-labelledby="general-tab-logs" hidden>
-      <Panel title="用户日志"><div className="system-management" dangerouslySetInnerHTML={{__html: systemAuditMarkup}} /></Panel>
+      <Panel title="用户日志" titleAfter={
+        <div id="sys-logs-actions" className="system-title-actions" hidden>
+          <Button id="sys-clear-audit" type="button" size="sm" variant="destructive" aria-haspopup="dialog" aria-controls="sys-clear-audit-dialog" disabled>清理日志</Button>
+        </div>
+      }>
+        <div className="system-management" dangerouslySetInnerHTML={{__html: systemAuditMarkup}} />
+      </Panel>
     </div>
   </div>)
 }

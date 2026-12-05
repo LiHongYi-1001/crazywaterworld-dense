@@ -289,8 +289,12 @@ export async function runLoop(client, protocol, {
   };
   const shopNextAt = () => isEnabled && !stop.aborted
     ? nextShopSweepAt(client,player,getSettings(),usageLedger) : Infinity;
-  const hasManualFactoryBatches = () => Boolean(isEnabled && usageLedger?.snapshot().factoryBatches?.some(row =>
-    row.worldId === exactAutomationId(player?.worldId) && row.playerId === exactAutomationId(player?.playerId)));
+  const hasManualFactoryBatches = () => {
+    if (!isEnabled || !usageLedger) return false;
+    const worldId = exactAutomationId(player?.worldId), playerId = exactAutomationId(player?.playerId);
+    return usageLedger.hasManualFactoryBatch?.(worldId, playerId)
+      ?? Boolean(usageLedger.snapshot().factoryBatches?.some(row => row.worldId === worldId && row.playerId === playerId));
+  };
   const continueManualFactories = async (summary, log, fail) => {
     if (!allowMutate || stop.aborted || !hasManualFactoryBatches()) return;
     try {

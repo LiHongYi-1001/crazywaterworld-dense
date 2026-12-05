@@ -88,7 +88,7 @@ export async function servicePetRoomTargets(client,config,{player,getSettings,le
   const scope=petRoomScope(player);if(!scope)return waiting({report,label:'海兽战备室'},'角色身份未确认');
   const allowed=()=>enabled()&&getSettings()===settings&&getSettings().petRoom===options&&options.enabled&&settings.loop.world&&scope===petRoomScope(player);
   const state=await readPetRoomTargets(client,config,player,options);
-  for(const[key,record]of Object.entries(ledger.keyRecords())){
+  for(const[key,record]of Object.entries(ledger.keyRecords({unconfirmedOnly:true,details:{scope}}))){
     if(record.confirmed||record.details?.scope!==scope)continue;
     const e=record.details.expected,pet=state.pets.find(p=>exactAutomationId(p.uid)===e.uid);
     if(matches(e,pet)){ledger.resolveKey(key,true);report({label:'海兽战备室',ok:true,reason:'已核实前次养成进度'});}

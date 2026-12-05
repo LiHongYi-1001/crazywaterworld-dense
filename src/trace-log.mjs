@@ -48,12 +48,69 @@ export function redactLog(value) {
   } catch { return '[日志细节无法序列化]'; }
 }
 
+function tracePreview(value) {
+  const limit = 400, chunks = [], ancestors = new WeakSet();
+  let written = 0, truncated = false;
+  const append = text => {
+    const left = limit - written;
+    chunks.push(text.slice(0, left));
+    written += Math.min(left, text.length);
+    if (text.length > left) truncated = true;
+  };
+  const omitted = item => item === undefined || typeof item === 'function' || typeof item === 'symbol';
+  function visit(item) {
+    if (omitted(item)) return append('null');
+    if (typeof item === 'string') {
+      // 不对半截原文脱敏，超长文本整段省略，避免截断凭据名称或值。
+      if (item.length > limit) { truncated = true; return append('"[长文本已省略]"'); }
+      return append(JSON.stringify(redactText(item)));
+    }
+    if (typeof item === 'bigint') return append(JSON.stringify(item.toString()));
+    if (item === null || typeof item !== 'object') return append(JSON.stringify(item));
+    if (item instanceof Date) return append(JSON.stringify(item.toJSON()));
+    if (item instanceof Error) return visit({ name:item.name, message:item.message, stack:item.stack });
+    if (ArrayBuffer.isView(item) && item.byteLength > limit) {
+      truncated = true;
+      return append('"[长字节串已省略]"');
+    }
+    if (Buffer.isBuffer(item)) return visit(item.toJSON());
+    if (ancestors.has(item)) return append('"[循环引用]"');
+    ancestors.add(item);
+    if (Array.isArray(item)) {
+      append('[');
+      for (let i = 0; i < item.length && written < limit; i++) {
+        if (i) append(',');
+        if (written < limit) visit(item[i]);
+      }
+      append(']');
+    } else {
+      append('{');
+      let first = true;
+      // protobuf 的 toJSON 会先转换完整回包。短日志只读实际要展示的自有字段。
+      for (const key of Object.keys(item)) {
+        if (written >= limit) { truncated = true; break; }
+        if (key.length > limit) { truncated = true; continue; }
+        const child = secretField.test(key.replace(/[_-]/g, '')) ? '[已脱敏]' : item[key];
+        if (omitted(child)) continue;
+        if (!first) append(',');
+        first = false;
+        append(JSON.stringify(key));
+        append(':');
+        if (written < limit) visit(child);
+      }
+      append('}');
+    }
+    ancestors.delete(item);
+  }
+  if (!omitted(value)) visit(value);
+  return chunks.join('') + (truncated ? ' [正文已截断]' : '');
+}
+
 export function formatTraceMessage(name, body) {
   if (name === 'LoginRequest' || name === 'LoginResponse') return '[登录正文已省略]';
   if (chatTrace.has(name)) return '[聊天或玩家资料正文已省略]';
   try {
-    const text = traceJson(body) ?? '';
-    return fullTrace.has(name) || text.length <= 400 ? text : text.slice(0, 400) + ' [正文已截断]';
+    return fullTrace.has(name) ? traceJson(body) ?? '' : tracePreview(body);
   } catch {
     return '[正文无法序列化]';
   }

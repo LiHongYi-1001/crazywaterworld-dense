@@ -97,6 +97,15 @@ for (const name of ['ChatRecordResponse', 'SCChatReceive', 'SCBatchChatReceive',
   assert.equal(formatTraceMessage(name, { text: '模拟聊天内容', nickname: '模拟资料' }), '[聊天或玩家资料正文已省略]');
 }
 assert.match(formatTraceMessage('OtherResponse', payload), /正文已截断/);
+assert.deepEqual(JSON.parse(formatTraceMessage('OtherResponse', { amount:2, active:false, auth_token:'fixture-secret' })),
+  { amount:2, active:false, auth_token:'[已脱敏]' });
+const longInventory = Array.from({length:1500},(_,i)=>({itemId:'测试库存'+i,num:1}));
+Object.defineProperty(longInventory, 1200, {get() { throw Error('短日志不应读取列表尾部'); }});
+const shortInventory = formatTraceMessage('AllItemResponse',{items:longInventory});
+assert.match(shortInventory,/测试库存0/);
+assert.match(shortInventory,/\[正文已截断\]$/);
+assert(shortInventory.length<=408);
+assert(!formatTraceMessage('OtherResponse', {note:'password='+'fixture-secret'.repeat(200)}).includes('fixture-secret'));
 
 process.env.CW_DATA_DIR = dir;
 const diagnosticDir = path.join(dir, 'protocol-errors');

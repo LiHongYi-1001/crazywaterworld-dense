@@ -6,6 +6,11 @@ function setup(){const uid='9007199254740993',player={playerId:'9007199254741001
  const client={connected:true,request:async(name)=>{if(name==='OnWaterRequest')return protocol.OnWaterResponse.decode(protocol.OnWaterResponse.encode({building:[building]}).finish());if(name==='AllPetRequest')return protocol.AllPetResponse.decode(protocol.AllPetResponse.encode({pets:[pet]}).finish());if(name==='AllItemRequest')return {items:Object.entries(stock).map(([itemId,num])=>({itemId,num}))};throw new Error('未声明读请求 '+name);},sendWatch:async(name,body,opts)=>{protocol[name].decode(protocol[name].encode(body).finish());hook?.();assert.equal(opts.beforeSend(),true);writes.push(name);if(unknown)throw new Error('未知');if(name==='PetLevelUpRequest'){pet.level++;stock.宠物经验-=config.tables.PetLevelCfg.data.find(r=>r.level===pet.level).cost[1];}if(name==='PetUpgradeFeedRequest'){stock.木材-=2;pet.profFeed=[{heroProf:'战士',attrFeed:[{attr:'ATK',times:60,value:0}]}];}if(name==='PetUpgradeRequest')pet.grade++;}};
  const ledger=createUsageLedger('qa',{file:path.join(dir,Math.random()+'.json')});return{uid,player,pet,building,settings,stock,client,ledger,writes,reports,unknown:v=>unknown=v,hook:v=>hook=v,run:()=>servicePetRoomTargets(client,config,{player,getSettings:()=>settings,ledger,enabled:()=>true,report:x=>reports.push(x)})};}
 await test('每个战备室独立目标，0和未列出的位置不参与',()=>{const f=setup();const water={building:[f.building,{...f.building,buildingId:'2宠物战备室'}]};let p=planPetRooms(config,water,[f.pet],f.player,f.settings.petRoom);assert.equal(p.actions.length,1);assert.equal(p.actions[0].buildingId,'1宠物战备室');f.settings.petRoom.levels[0].target=0;p=planPetRooms(config,water,[f.pet],f.player,f.settings.petRoom);assert.equal(p.actions.length,0);});
+await test('阶数目标 0 在海兽等级已满足时也不投喂、不进阶', async ()=>{
+ const f=setup();f.pet.level=5;f.settings.petRoom.levels[0].target=0;f.settings.petRoom.grades[0].target=0;
+ assert.equal(petRoomNeedsAdvance(f.building,[f.pet],f.settings.petRoom,config),false);
+ await f.run();assert.deepEqual(f.writes,[]);
+});
 await test('升级核对完整海兽编号，等级到目标后不继续',async()=>{const f=setup();await f.run();assert.equal(f.pet.level,2);await f.run();assert.deepEqual(f.writes,['PetLevelUpRequest']);assert.equal(f.ledger.snapshot().counters.petRoomActions,1);});
 await test('升级与投喂进阶分别使用等级和阶数目标', () => {
   const f = setup(), options = f.settings.petRoom;

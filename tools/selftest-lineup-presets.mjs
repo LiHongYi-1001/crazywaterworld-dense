@@ -274,8 +274,22 @@ try {
   assert.deepEqual(client.saved.slice(-2), [selected, original]);
   const current = ok(await request('lineup-presets'));
   assert.equal(current.mainlinePresetId, presetId);
-  assert.deepEqual(ok(await request('lineup-presets/delete', { id: presetId, revision: current.revision })).trialPresets, []);
-  assert.equal(ok(await request('lineup-presets')).mainlinePresetId, '');
+  const additionalMainlinePresetView = ok(await request('lineup-presets/save', { name:'后备推关队', formation:original,
+    revision:current.revision, baseRevision:current.baseRevision }));
+  const backupMainlineId = additionalMainlinePresetView.presets.find(row=>row.id!==presetId).id;
+  const multiMainlineSettings = ok(await request('settings'));
+  multiMainlineSettings.settings.lineups.mainlinePresetIds = [presetId,backupMainlineId];
+  ok(await request('settings',{settings:multiMainlineSettings.settings,revision:multiMainlineSettings.revision}));
+  const savedMainlineView = ok(await request('lineup-presets'));
+  assert.deepEqual(savedMainlineView.mainlinePresetIds,[presetId,backupMainlineId]);
+  assert.equal(savedMainlineView.mainlinePresetId,presetId);
+  const afterFirstRemoval = ok(await request('lineup-presets/delete',{id:presetId,revision:savedMainlineView.revision}));
+  assert.deepEqual(afterFirstRemoval.trialPresets,[]);
+  assert.deepEqual(afterFirstRemoval.mainlinePresetIds,[backupMainlineId]);
+  assert.equal(afterFirstRemoval.mainlinePresetId,backupMainlineId);
+  const afterFinalRemoval = ok(await request('lineup-presets/delete',{id:backupMainlineId,revision:afterFirstRemoval.revision}));
+  assert.deepEqual(afterFinalRemoval.mainlinePresetIds,[]);
+  assert.equal(afterFinalRemoval.mainlinePresetId,'');
 
   await assert.rejects(withTemporaryLineup(client, { accountId: 'a', role, formation: selected, canRestore: () => false }, async () => {}),
     error => error.lineupRestorePending);

@@ -308,8 +308,11 @@ function matchesPoolSnapshot(raw,expected,ids,inventory) {
   return true;
 }
 
+const antiqueKeys = { prefixes:['antique:'] };
+const readAntiqueUsage = ledger => ({ usage:ledger.snapshot({includeFactoryTasks:false}), keys:ledger.keyRecords(antiqueKeys) });
+
 function reconcile(snapshot, ledger, onStep) {
-  for (const [key, record] of Object.entries(ledger.keyRecords())) {
+  for (const [key, record] of Object.entries(ledger.keyRecords(antiqueKeys))) {
     if (!key.startsWith('antique:') || !record.details) continue;
     if (!confirmed(record.details, snapshot)) {
       if (record.confirmed) { try { ledger.releaseCompletedKey(key); } catch { /* 等下次读取再释放 */ } }
@@ -338,7 +341,7 @@ export async function runAntiqueUpgrade(client, protocol, config, player, { getS
     const snapshot = await read();
     const settings = getSettings();
     reconcile(snapshot, ledger, report);
-    const plan = planAntiqueUpgrade(snapshot, config, settings, { usage: ledger.snapshot(), keys: ledger.keyRecords() });
+    const plan = planAntiqueUpgrade(snapshot, config, settings, readAntiqueUsage(ledger));
     const pools = new Map(), visitedStars = new Set();
     let fragmentVersion=0, watchedPool;
     if (settings?.antique?.star && settings.antique.universal && settings.antique.smallGapFirst) {
@@ -375,7 +378,7 @@ export async function runAntiqueUpgrade(client, protocol, config, player, { getS
       const version=fragmentVersion;
       const fresh = await read();
       if (fresh.reason) { plan.notes.push(fresh.reason); break; }
-      const reviewed = planAntiqueUpgrade(fresh, config, settings, { usage: ledger.snapshot(), keys: ledger.keyRecords() });
+      const reviewed = planAntiqueUpgrade(fresh, config, settings, readAntiqueUsage(ledger));
       const step = reviewed.actions.find(row => row.uniqueKey === proposed.uniqueKey && row.kind === proposed.kind);
       if (!step || !enabled() || settings !== getSettings() || !client.connected) continue;
       if (pool) {

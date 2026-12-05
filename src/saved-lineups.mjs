@@ -72,7 +72,7 @@ export function expeditionFormations(presets, ids) {
 }
 
 export function validateLineupSettings(group = {}) {
-  fields(group, ['presets', 'mainlinePresetId', 'trialPresets'], '阵容设置');
+  fields(group, ['presets', 'mainlinePresetId', 'mainlinePresetIds', 'trialPresets'], '阵容设置');
   const source = group.presets === undefined ? [] : group.presets;
   if (!Array.isArray(source) || source.length > 100) throw new Error('最多保存 100 套阵容');
   const ids = new Set();
@@ -93,6 +93,10 @@ export function validateLineupSettings(group = {}) {
   if (typeof mainlinePresetId !== 'string' || mainlinePresetId.length > 120 || mainlinePresetId && !ids.has(mainlinePresetId)) {
     throw new Error('主线选择的阵容已不存在');
   }
+  const mainlinePresetIds = group.mainlinePresetIds;
+  if (mainlinePresetIds !== undefined && (!Array.isArray(mainlinePresetIds) || mainlinePresetIds.length > 100
+    || new Set(mainlinePresetIds).size !== mainlinePresetIds.length || mainlinePresetIds.some(id => !ids.has(id))))
+    throw new Error('请选择有效且不重复的主线阵容');
   const bindings = group.trialPresets === undefined ? [] : group.trialPresets;
   if (!Array.isArray(bindings) || bindings.length > 100) throw new Error('最多设置 100 个试炼阵容');
   const raids = new Set();
@@ -112,7 +116,8 @@ export function validateLineupSettings(group = {}) {
     if (!ids.has(presetId)) throw new Error('副本选择的阵容已不存在');
     return { raidId, presetId };
   });
-  return { presets, mainlinePresetId, trialPresets };
+  return { presets, mainlinePresetId:mainlinePresetIds === undefined ? mainlinePresetId : mainlinePresetIds[0] ?? '',
+    ...(mainlinePresetIds === undefined ? {} : {mainlinePresetIds:[...mainlinePresetIds]}), trialPresets };
 }
 
 function requireList(value, title) {

@@ -6860,6 +6860,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
               return presetIds.length ? [{...row,presetIds}] : [];
             });
             if (lineups.mainlinePresetId === payload.id) lineups.mainlinePresetId = '';
+            if (lineups.mainlinePresetIds) lineups.mainlinePresetIds = lineups.mainlinePresetIds.filter(id => id !== payload.id);
           }));
           return;
         }

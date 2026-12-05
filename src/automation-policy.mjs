@@ -213,7 +213,7 @@ export function usageLimits(settings) {
     ...(settings.cargo.dailyLoadLimit > 0 ? { cargoLoads: settings.cargo.dailyLoadLimit } : {}),
     ...(settings.pet?.dailyLimit > 0 ? { petBreedStarts: settings.pet.dailyLimit } : {}),
     museumGuides: limitOrUnlimited(settings.museum.dailyGuideLimit),
-    goldPaidTimes: limitOrUnlimited(settings.gold.times),
+    goldPaidTimes: settings.gold.times,
   };
 }
 

@@ -316,6 +316,7 @@ try {
   const deferredKey = 'base-material:deferral';
   const deferred = atomic.reserve({}, {}, {}, { uniqueKey:deferredKey, details:{ kind:'baseSpend',
     evidence:{ request:'CancelFactoryProduceRequest', body:{ buildingId:'1工厂' }, verify:{ productId:'布匹' } } } });
+  assert.equal(atomic.snapshot().factoryDeferrals?.[0].key, deferredKey, '待确认撤单仍参与排产保护');
   assert(atomic.resolveKey(deferredKey, true, undefined, { expectedRecordId:deferred.id, releaseCompleted:true }));
   assert.equal(atomic.keyRecord(deferredKey).details.kind, 'factoryDeferred');
   assert(!atomic.consumptionEvents().some(row=>row.operationId===deferred.id&&row.phase==='released'));
@@ -356,9 +357,13 @@ try {
     assert.deepEqual(bill.business.actualCost, observation === 'shop-state' ? shopDetails.price : null);
   }
 
+  assert.equal(ledger.hasManualFactoryBatch(actor.worldId, actor.playerId), false);
   const registration = ledger.reserve({}, {}, {}, { uniqueKey:'factory:batch',
-    details:{ kind:'manualFactoryBatch', buildingId:'1工厂', productId:'布匹', remaining:3, supply:true } });
+     details:{ kind:'manualFactoryBatch', ...actor, buildingId:'1工厂', productId:'布匹', remaining:3, restore:[], remove:[], supply:true } });
   ledger.confirm(registration);
+  assert.equal(ledger.hasManualFactoryBatch(actor.worldId, actor.playerId), true);
+  assert.equal(ledger.hasManualFactoryBatch(actor.worldId, '12'), false);
+  assert.equal(ledger.snapshot().factoryBatches?.[0].id, registration.id);
   const manufacture = ledger.reserve({}, {}, {}, { uniqueKey:'factory:product', details:{ kind:'baseSpend',
     factoryBatchId:registration.id, evidence:{ request:'StartFactoryProduceRequest', body:{ buildingId:'1工厂', productId:'布匹' } } } });
   assert(ledger.resolveKey('factory:product', true, { ...ledger.keyRecords()['factory:product'].details, observed:true }, { expectedPendingId:manufacture.id }));

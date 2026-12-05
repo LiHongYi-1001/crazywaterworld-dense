@@ -8,6 +8,23 @@ import { CITY_WAR_CONFIRM_MS, CITY_WAR_READ_MS, CITY_WAR_RETRY_MS, cityWarDeadli
 const watchers = new WeakMap();
 const sending = new WeakSet();
 const rejected = new WeakMap();
+const rejectionTimers = new WeakMap();
+function expireSpeedRejections(failures) {
+  if (rejectionTimers.has(failures)) return;
+  const now = Date.now();
+  let next = Infinity;
+  for (const [key, record] of failures) {
+    if (record.until <= now) failures.delete(key);
+    else next = Math.min(next, record.until);
+  }
+  if (!Number.isFinite(next)) return;
+  const timer = setTimeout(() => {
+    rejectionTimers.delete(failures);
+    expireSpeedRejections(failures);
+  }, Math.max(1, next - now));
+  timer.unref?.();
+  rejectionTimers.set(failures, timer);
+}
 const integer = (value, minimum = 0) => Number.isSafeInteger(value) && value >= minimum;
 const numberOf = id => /^([1-9]\d*)远征船$/.exec(id ?? '')?.[1];
 const zeroId = value => value == null || value === 0 || value === '0' || value.low === 0 && value.high === 0;
@@ -682,6 +699,7 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
     if (explicitlyRejected && step.activity === 'cityWar') {
       failures.set(step.uniqueKey, { end: step.end, until: Date.now() + 300000 });
       rejected.set(client, failures);
+      expireSpeedRejections(failures);
     }
     if (deferred && !explicitlyRejected) {
       onPending(waiting,verify);

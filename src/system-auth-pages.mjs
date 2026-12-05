@@ -144,13 +144,12 @@ const managementBody = `
 `;
 const usersBody = `
 <p id="users-denied" class="muted">请先在系统管理中登录管理员。</p><div id="users-admin" hidden>
-<div class="actions"><button id="show-create" type="button">新增用户</button></div>
-<details class="user-defaults"><summary>默认资源限制</summary><form id="resource-limits"><div class="fields">
-<div><label for="automation-concurrency">单游戏账号挂机并发</label><input id="automation-concurrency" type="number" min="1" step="1" required></div>
+<dialog id="defaults-dialog" aria-labelledby="defaults-title"><form id="resource-limits"><h2 id="defaults-title">默认资源限制</h2><div class="fields">
+<div><label for="automation-concurrency">单游戏账号挂机并发</label><input id="automation-concurrency" type="number" min="1" step="1" required autofocus></div>
 <div><label for="manual-concurrency">单游戏账号手动并发</label><input id="manual-concurrency" type="number" min="1" max="${MAX_MANUAL_CONCURRENCY}" step="1" required></div>
 <div><label for="default-account-limit">每个系统用户的默认游戏账号名额</label><input id="default-account-limit" type="number" min="0" step="1" required></div></div>
 <p class="muted">主动刷新和游戏操作共用 1 至 ${MAX_MANUAL_CONCURRENCY} 个手动名额，超额提示「操作频繁」。页面自动查询不占名额。调低并发后，在途操作先完成。账号名额填 0 可停止新增账号。</p>
-<button type="submit">保存默认值</button></form></details>
+<div class="actions"><button type="submit">保存默认值</button><button id="cancel-defaults" type="button" class="secondary">取消</button></div></form></dialog>
 <div class="table-scroll"><table aria-label="系统用户列表"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead><tbody id="users"></tbody></table></div>
 <div class="pager"><span id="users-page-info" role="status" aria-live="polite"></span><label for="users-page-size">每页</label><select id="users-page-size"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option></select><button id="users-prev" type="button">上一页</button><button id="users-next" type="button">下一页</button></div>
 <dialog id="edit-dialog" aria-labelledby="edit-title"><form id="edit"><h2 id="edit-title">编辑用户</h2><div class="fields"><div><label for="edit-role">角色</label><select id="edit-role"><option value="member">普通用户</option><option value="admin">管理员</option></select></div><div><label for="edit-password">重置密码（留空保留原密码）</label><input id="edit-password" type="password" autocomplete="new-password" minlength="12" maxlength="128"></div><div><label class="check"><input id="edit-enabled" type="checkbox">启用用户</label></div></div>
@@ -170,7 +169,7 @@ const usersBody = `
 </div>
 `;
 const auditBody = `
-<p id="logs-denied" class="muted">请先在系统管理中登录管理员。</p><div id="logs-admin" hidden><p class="muted">登录及用户管理操作记录，最多保留最近 200 条。</p><div class="actions"><button id="clear-audit" type="button" class="danger">清理日志</button></div><div class="table-scroll"><table aria-label="用户日志"><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>目标</th></tr></thead><tbody id="audit"></tbody></table></div>
+<p id="logs-denied" class="muted">请先在系统管理中登录管理员。</p><div id="logs-admin" hidden><p class="muted">登录及用户管理操作记录，最多保留最近 200 条。</p><div class="table-scroll"><table aria-label="用户日志"><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>目标</th></tr></thead><tbody id="audit"></tbody></table></div>
 <div class="pager"><span id="audit-page-info" role="status" aria-live="polite"></span><label for="audit-page-size">每页</label><select id="audit-page-size"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option></select><button id="audit-prev" type="button">上一页</button><button id="audit-next" type="button">下一页</button></div></div>
 <dialog id="clear-audit-dialog" aria-labelledby="clear-audit-title"><h2 id="clear-audit-title">清理用户日志</h2><p>确定清理全部用户日志吗？清理后无法恢复。</p><p class="muted">不会清理游戏运行日志，也不会停止挂机。</p><form id="clear-audit-form"><div class="actions"><button type="submit" class="danger">确认清理</button><button id="cancel-clear-audit" type="button" class="secondary">取消</button></div></form></dialog>
 `;
@@ -178,6 +177,19 @@ const managementScript = `
 let editing=null,allUsers=[],userPage=1,pageSize=10,allAudit=[],auditPage=1,auditSize=10,defaults={},countsRequest;
 const expandedUsers=new Set();
 const userFields=[['edit-automation','automationConcurrency','automationConcurrency'],['edit-manual','manualConcurrency','manualConcurrency'],['edit-quota','gameAccountLimit','accountsPerUser']];
+if(typeof makeHelpTip==='function')for(const [id,text] of [
+ ['automation-concurrency','同一游戏账号的挂机并发数，填写大于等于 1 的整数。0 不可用，默认值不能留空。'],
+ ['manual-concurrency','主动刷新与手动游戏操作共用。填写 1 至 ${MAX_MANUAL_CONCURRENCY} 的整数，0 不可用，默认值不能留空。'],
+ ['default-account-limit','填写非负整数，默认值不能留空。0 表示不允许新增关联，不会移除已经关联的账号。'],
+ ['edit-automation','填写大于等于 1 的整数，0 不可用；留空沿用系统默认挂机并发。'],
+ ['edit-manual','填写 1 至 ${MAX_MANUAL_CONCURRENCY} 的整数，0 不可用；留空沿用系统默认手动并发。'],
+ ['edit-quota','填写非负整数。0 表示禁止新增关联，不移除已有账号；留空沿用默认名额。'],
+]){
+ const input=$(id),label=input?.previousElementSibling;
+ if(!input||label?.htmlFor!==input.id)continue;
+ const heading=document.createElement('div');heading.className='config-label-line';
+ label.before(heading);heading.append(label,makeHelpTip(label.textContent,text));
+}
 function closeDialog(id){if($(id).open)$(id).close();}
 for(const id of ['create-dialog','edit-dialog','own','clear-audit-dialog']){$(id).addEventListener('close',()=>{for(const input of $(id).querySelectorAll('input[type=password]'))input.value='';});}
 $('show-password').onclick=()=>{$('password-form').reset();$('own').showModal();};$('cancel-password').onclick=()=>closeDialog('own');
@@ -251,6 +263,13 @@ function renderUsers(){
 }
 $('users-prev').onclick=()=>{userPage--;renderUsers();};$('users-next').onclick=()=>{userPage++;renderUsers();};$('users-page-size').onchange=()=>{pageSize=Number($('users-page-size').value);userPage=1;renderUsers();};
 $('show-create').onclick=()=>{closeDialog('edit-dialog');$('create').reset();$('create-dialog').showModal();};$('cancel-create').onclick=()=>closeDialog('create-dialog');
+$('show-defaults').onclick=()=>{
+ $('automation-concurrency').value=defaults.automationConcurrency;
+ $('manual-concurrency').value=defaults.manualConcurrency;
+ $('default-account-limit').value=defaults.accountsPerUser;
+ $('defaults-dialog').showModal();
+};
+$('cancel-defaults').onclick=()=>closeDialog('defaults-dialog');
 async function load(){
  state=await api('/api/auth/status');
  $('setup-form').hidden=state.initialized;
@@ -264,25 +283,27 @@ async function load(){
    resourcePanel.hidden=!canManage;
    if(revealed&&!document.getElementById('tab-general').classList.contains('hidden'))void refreshResourceVersion('read',true);
  }
- for(const kind of ['users','logs']){$(kind+'-admin').hidden=!canManage;$(kind+'-denied').hidden=canManage;$(kind+'-denied').textContent=state.authenticated?'仅管理员可查看此模块。':'请先在系统管理中登录管理员。';}
- if(!canManage){allUsers=[];expandedUsers.clear();userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;closeDialog('games-dialog');closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
+ for(const kind of ['users','logs']){
+   $(kind+'-admin').hidden=$(kind+'-actions').hidden=!canManage;
+   $(kind+'-denied').hidden=canManage;
+   $(kind+'-denied').textContent=state.authenticated?'仅管理员可查看此模块。':'请先在系统管理中登录管理员。';
+ }
+ if(!canManage){allUsers=[];expandedUsers.clear();userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;$('show-defaults').disabled=true;$('clear-audit').disabled=true;closeDialog('defaults-dialog');closeDialog('games-dialog');closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
  if(!state.authenticated){$('identity').textContent=state.initialized?'系统管理尚未登录':'尚未创建系统管理员';$('users').replaceChildren();$('audit').replaceChildren();return;}
  $('identity').textContent=state.user.displayName+' · '+(state.user.role==='admin'?'管理员':'普通用户')+' · 登录有效至 '+new Date(state.expiresAt).toLocaleString('zh-CN');
  $('admin').hidden=state.user.role!=='admin';if(state.user.role!=='admin')return;
  const [settings,list,history]=await Promise.all([api('/api/system/settings'),api('/api/system/users'),api('/api/system/audit')]);
- const limits=defaults=settings.resourceLimits;
+ defaults=settings.resourceLimits;
+ $('show-defaults').disabled=!defaults;
  $('enabled').checked=settings.enabled;allUsers=list.users;renderUsers();
- if(limits){
-   $('automation-concurrency').value=limits.automationConcurrency;
-   $('manual-concurrency').value=limits.manualConcurrency;
-   $('default-account-limit').value=limits.accountsPerUser;
- }
  allAudit=history.entries;renderAudit();
 }
 $('setup-command').textContent='node tools/system-admin.mjs setup-code '+location.origin;
 work($('resource-limits'),async()=>{
  const saved=await api('/api/system/resource-limits','POST',{automationConcurrency:$('automation-concurrency').valueAsNumber,
    manualConcurrency:$('manual-concurrency').valueAsNumber,accountsPerUser:$('default-account-limit').valueAsNumber});
+ defaults=saved.resourceLimits;
+ closeDialog('defaults-dialog');
  if(saved.manualPolicy)window.dispatchEvent(new CustomEvent('cw-manual-policy',{detail:saved.manualPolicy}));
  message('资源限制已生效');await load();
 });
@@ -377,6 +398,7 @@ export const systemManagementCss = `
 .system-management .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.system-management .actions:has(>button[hidden]:only-child){display:none}
 .system-management .table-scroll{overflow:auto}.system-management th,.system-management td{white-space:nowrap}.system-management [role=status]{overflow-wrap:anywhere}.system-management .error{color:#a22f25}.system-management [hidden]{display:none!important}
 .system-management .pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.system-management .pager label{margin:0}.system-management .pager select{width:auto}.system-management .pager>span{margin-right:auto}
-.system-management .user-defaults{margin:6px 0}.system-management .user-game-counts{padding:4px 8px}.user-defaults summary{cursor:pointer}.system-management .user-games-toggle{margin-left:4px;padding-inline:6px}.system-management .user-limits{grid-template-columns:repeat(auto-fit,minmax(min(100%,132px),1fr))}
+.system-title-actions:not([hidden]){display:flex;align-items:center;gap:4px;margin-inline-start:auto}
+.system-management .user-game-counts{padding:4px 8px}.system-management .user-games-toggle{margin-left:4px;padding-inline:6px}.system-management .user-limits{grid-template-columns:repeat(auto-fit,minmax(min(100%,132px),1fr))}
 @media(max-width:560px){.system-management .fields{grid-template-columns:1fr}}
 `;

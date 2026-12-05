@@ -161,6 +161,7 @@
 .config-trial-setting-row .config-crop-quantity input { width:64px; }
 .config-trial-picker summary { white-space:nowrap; }
 .config-trial-picker[open] { z-index:4; }
+.config-sheet:has(.config-trial-picker[open]) { overflow:visible; }
 .config-trial-picker .config-multi-panel { position:absolute; inset-inline-end:0; top:calc(100% + 3px); width:min(230px,calc(100vw - 48px)); background:#fff; border:1px solid #9db5b4; border-radius:5px; }
 .config-empty { padding:12px; color:var(--muted); font-size:13px; }
 .config-order-list>.config-empty { padding:10px 0; }

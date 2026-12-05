@@ -191,7 +191,7 @@ export async function serviceManualFactoryBatches(client, protocol, config, play
   const current = () => enabled() && client.connected !== false && client.connectionEpoch === epoch &&
     actor.worldId && actor.playerId && actor.worldId === exactAutomationId(player.worldId) && actor.playerId === exactAutomationId(player.playerId);
   if (!current() || !ledger || !protocol?.StartFactoryProduceRequest) return;
-  const queueRecords = Object.entries(ledger.keyRecords()).filter(([key, row]) => (!only || key === only) &&
+  const queueRecords = Object.entries(ledger.keyRecords(only ? {names:[only]} : {kinds:['manualFactoryBatch']})).filter(([key, row]) => (!only || key === only) &&
     row.details?.kind === 'manualFactoryBatch' && row.details.worldId === actor.worldId && row.details.playerId === actor.playerId);
   for (const [key, record] of queueRecords) {
     if (!current()) return;

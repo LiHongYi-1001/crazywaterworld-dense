@@ -87,7 +87,7 @@ export async function serviceAppointments(client,config,{player,getSettings,ledg
   const world=exactAutomationId(player?.worldId), actor=exactAutomationId(player?.playerId);
   if(!world||!actor)return;
   const activityScope='appoint:'+world+':'+actor;
-  const controlled=()=>Object.values(ledger.keyRecords()).some(row=>row.details?.scope===activityScope&&row.details.kind==='appointJournal'
+  const controlled=()=>Object.values(ledger.keyRecords({kinds:['appointJournal'],details:{scope:activityScope}})).some(row=>row.details?.scope===activityScope&&row.details.kind==='appointJournal'
     &&!['restored','released'].includes(row.details.phase));
   const wait=reason=>report({label:'常驻英雄委任',skipped:true,reason});
   if(controlled())return wait('活动委任正在接管、恢复或等待核对');

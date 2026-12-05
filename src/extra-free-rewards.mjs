@@ -72,7 +72,7 @@ export async function claimLimitedFree(client,config,{player,enabled,ledger,repo
    if(item.gotTimes!==0||!enabled())continue;
    const fresh=await read();const current=itemFor(fresh,item.id);
    if(!valid(current.gotTimes)||current.gotTimes!==0||fresh.resetTime!==state.resetTime)continue;
-   const prior=Object.entries(ledger.keyRecords()).filter(([key,r])=>key.startsWith('limited-free:'+type+':')&&key.endsWith(':'+item.id)&&!r.confirmed);
+   const prior=Object.entries(ledger.keyRecords({prefixes:['limited-free:'+type+':'],unconfirmedOnly:true})).filter(([key,r])=>key.startsWith('limited-free:'+type+':')&&key.endsWith(':'+item.id)&&!r.confirmed);
    if(prior.length){report({label:'限购商城 · '+typeNames[type],skipped:true,status:'pending',reason:'前次免费礼包结果未确认，重置时间变化也不重复领取'});continue;}
    const claimDay=dayOf(nowOf(client));
    await claimOnce(client,{ledger,key:'limited-free:'+type+':'+reset+':'+item.id,title:'限购商城 · '+typeNames[type]+'免费礼包',request:'LimitedShopGotFreeRequest',body:{type,id:item.id},enabled,report,

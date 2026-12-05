@@ -11,6 +11,7 @@ export const HEADER_PREFIX = 10;
 export const MAX_NAME_LENGTH = 127;
 export const FLAG_PLAIN = 0;
 export const FLAG_LZ4 = 1;
+const MAX_DECOMPRESSED_LENGTH = 32 * 1024 * 1024;
 
 export function createCodec(protocol, { optionalPush } = {}) {
   function typeOf(name) {
@@ -46,6 +47,7 @@ export function createCodec(protocol, { optionalPush } = {}) {
   }
 
   function decodeView(view) {
+    if (view.byteLength < HEADER_PREFIX + 1) throw new Error('游戏报文头不完整');
     const version = view.getInt8(4);
     if (version !== PROTOCOL_VERSION) throw new Error(`Unsupported protocol version: ${version}`);
     const declaredLength = view.getInt32(0);
@@ -53,7 +55,9 @@ export function createCodec(protocol, { optionalPush } = {}) {
       throw new Error(`Frame length mismatch: header says ${declaredLength}, got ${view.byteLength - 4}`);
     }
     const seq = view.getInt32(5);
-    const nameLength = view.getInt8(9);
+    const nameLength = view.getUint8(9);
+    if (!nameLength || nameLength > MAX_NAME_LENGTH || HEADER_PREFIX + nameLength >= view.byteLength)
+      throw new Error('游戏报文名称长度无效');
     const name = String.fromCharCode.apply(
       String,
       new Uint8Array(view.buffer, view.byteOffset + HEADER_PREFIX, nameLength),
@@ -62,12 +66,16 @@ export function createCodec(protocol, { optionalPush } = {}) {
     const flag = view.getInt8(flagOffset);
     let payload;
     if (flag) {
-      const decompressedLength = view.getInt32(flagOffset + 1);
       const sourceOffset = flagOffset + 5;
+      if (sourceOffset > view.byteLength) throw new Error('LZ4 报文缺少解压长度');
+      const decompressedLength = view.getInt32(flagOffset + 1);
+      if (decompressedLength < 0 || decompressedLength > MAX_DECOMPRESSED_LENGTH)
+        throw new Error('LZ4 报文解压长度超限');
       const sourceLength = view.byteLength - sourceOffset;
       const source = new Uint8Array(view.buffer, view.byteOffset + sourceOffset, sourceLength);
       payload = new Uint8Array(decompressedLength);
-      decompressBlock(source, payload, 0, sourceLength, 0);
+      if (decompressBlock(source, payload, 0, sourceLength, 0) !== decompressedLength)
+        throw new Error('LZ4 报文解压长度不符');
     } else {
       const payloadOffset = flagOffset + 1;
       payload = new Uint8Array(view.buffer, view.byteOffset + payloadOffset, view.byteLength - payloadOffset);

@@ -267,6 +267,11 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
         (storage, marker) => storage.todayCounters(marker, key, day));
     },
     snapshot: options => inspect((entry, taskEntries) => usageSnapshot(entry, taskEntries, options)),
+    hasManualFactoryBatch(worldId, playerId) {
+      return inspect(entry => Object.values(entry.keys).some(({ details }) =>
+        details?.kind === 'manualFactoryBatch' && details.worldId === worldId && details.playerId === playerId),
+        (storage, marker) => storage.hasManualFactoryBatch(marker, key, worldId, playerId));
+    },
     confirmedCounters() { return inspect(entry => copy(entry.confirmed)); },
     withReadView(work) {
       return inspect((entry, taskEntries, selectKeys) => work({

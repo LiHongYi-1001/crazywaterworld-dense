@@ -36,5 +36,5 @@ export function badgeGrowthMatched(action,state){return state?.items.some(b=>b.u
 // 登录和挂机开始时恢复未决金币屏障，不依赖新开关仍开启。
 export function restoreHeroBadgeGoldReservations(player,ledger){
  if(!player||typeof ledger?.keyRecords!=='function')return;const world=exactAutomationId(player.worldId),actor=exactAutomationId(player.playerId);if(!world||!actor)return;const scope='hero-extra:'+world+':'+actor;
- for(const record of Object.values(ledger.keyRecords())){const e=record.details?.expected;if(!record.confirmed&&record.details?.scope===scope&&e?.kind==='badge'&&positive(e.goldCost)&&natural(e.goldAfter))retainGoldBarrier(player,e.goldAfter,'EnhanceBadgeRequest');}
+ for(const record of Object.values(ledger.keyRecords({unconfirmedOnly:true,details:{scope,'expected.kind':'badge'}}))){const e=record.details?.expected;if(!record.confirmed&&record.details?.scope===scope&&e?.kind==='badge'&&positive(e.goldCost)&&natural(e.goldAfter))retainGoldBarrier(player,e.goldAfter,'EnhanceBadgeRequest');}
 }

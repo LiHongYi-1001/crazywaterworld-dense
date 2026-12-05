@@ -377,6 +377,49 @@ if (process.argv.includes('--serve')) {
     assert.equal((await view(f,true)).nextAction?.kind,'clean');
     assert.deepEqual(f.state.writes,[]);
   });
+  await check('家具可排到任一顺位，旧三项顺序原样保留',async()=>{
+    const f=arrangementFixture();
+    Object.assign(f.state.home,{level:2,floor:2});
+    f.state.furniture=[];
+    const legacy = ['tech','upgrade','clean'];
+    Object.assign(f.settings.homeland,{clean:true,tech:true,settleHeroes:false,maxActions:1,coinPriority:legacy});
+    assert.deepEqual(validateSettings(f.settings).homeland.coinPriority,legacy);
+    assert.equal((await view(f,true)).nextAction?.kind,'tech');
+    const furnitureFirst=['buyDecorations','tech','upgrade','clean'];
+    f.settings.homeland.coinPriority=furnitureFirst;
+    assert.deepEqual(validateSettings(f.settings).homeland.coinPriority,furnitureFirst);
+    const buying=await view(f,true);
+    assert.equal(buying.nextAction?.kind,'buyDecorations');
+    assert.equal(buying.nextAction?.cost,20);
+    assert.ok(buying.actions.some(row=>row.kind==='tech'&&!row.reason));
+    f.settings.homeland.dailyCoinLimit=19;
+    assert.equal((await view(f,true)).nextAction?.kind,'clean');
+    f.settings.homeland.dailyCoinLimit=60;
+    f.settings.homeland.buyDecorations=false;
+    assert.equal((await view(f,true)).nextAction?.kind,'tech');
+    f.settings.homeland.buyDecorations=true;
+    f.settings.homeland.freeStamina=true;
+    assert.equal((await view(f,true)).nextAction?.kind,'freeStamina');
+    f.settings.homeland.freeStamina=false;
+    assert.deepEqual(f.state.writes,[]);
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['HomelandShopBuyRequest']);
+    assert.equal(f.ledger.confirmedCounters().homelandCoins,20);
+  });
+  await check('排队后调整家园币顺序会撤回未发的购买预占',async()=>{
+    const f=arrangementFixture();
+    Object.assign(f.state.home,{level:2,floor:2});
+    f.state.furniture=[];
+    Object.assign(f.settings.homeland,{tech:true,settleHeroes:false,maxActions:1,
+      coinPriority:['buyDecorations','tech','upgrade','clean']});
+    f.state.beforeSend=()=>{
+      f.settings.homeland.coinPriority=['tech','upgrade','clean','buyDecorations'];
+    };
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,[]);
+    assert.equal(f.ledger.snapshot().counters.homelandCoins??0,0);
+    assert.equal((await view(f,true)).nextAction?.kind,'tech');
+  });
   const manual = async (f, kind) => {
     const action = (await view(f)).actions.find(row => row.kind === kind && !row.reason);
     assert.ok(action, kind);
@@ -388,6 +431,7 @@ if (process.argv.includes('--serve')) {
     const restored = validateSettings(f.settings).homeland;
     assert.equal(restored.enabled, false);
     assert.equal(restored.dailyCoinLimit, 0);
+    assert.deepEqual(restored.coinPriority,['clean','tech','upgrade','buyDecorations']);
     assert.ok(Object.values(restored).filter(value => typeof value === 'boolean').every(value => value === false));
     assert.equal(homelandResourceStatus(config).reason, undefined);
     assert.match((await readHomeland(f.client, { tables: {} }, f.options)).reason, /成套资源/);

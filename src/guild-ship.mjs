@@ -609,7 +609,7 @@ export async function readGuildShipPreview(client, config, player, settings, led
  const limit = guildShipBoardLimit(config, player), anchor=firstSeen.get((selfId||'unknown')+':'+view.period)||0;
  const planned = available ? planGuildShipBoard(view, available, p, anchor, limit, nextGuildShipWave(config, player, view.now))
    : { kind: 'wait', reason: '订单预留或库存未同步，等待确认后再上船' };
- const pending=Object.entries(ledger.keyRecords()).some(([key,r])=>key.startsWith('guild-ship:')&&!r.confirmed);if(pending)notes.push('前次占舱或船长申请结果待核实，预览不核销记录');
+ const pending=Object.entries(ledger.keyRecords({prefixes:['guild-ship:'],unconfirmedOnly:true})).some(([key,r])=>key.startsWith('guild-ship:')&&!r.confirmed);if(pending)notes.push('前次占舱或船长申请结果待核实，预览不核销记录');
  if(planned.kind==='wait')notes.unshift(planned.reason);
  notes.unshift('规则候选 ' + matching.reduce((sum,item)=>sum+item.cabins.length,0) + ' 个 · 材料齐全 ' + (available ? ready + ' 个' : '待同步'));
  if(p.reserveRedSeat)notes.push('红船留位只用本人已乘船实际到港时刻与下一波配置；未知到港按仍占用，新候选不估航程。');

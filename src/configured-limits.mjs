@@ -4,7 +4,7 @@ export const limitOrUnlimited = value => value === 0 ? Number.MAX_SAFE_INTEGER :
 const groups = {
   afk:'maxLevelsPerRound', building:'maxBuilds maxUpgrades', gather:'keyOpenPerRound',
   resident:'dailyCap', cargo:'dailyLoadLimit', pet:'dailyLimit', museum:'dailyGuideLimit maxDispatches',
-  resources:'diamondDailyLimit', gold:'times', dailies:'arenaDailyLimit arenaSweepLimit arenaMaxPowerPercent',
+  resources:'diamondDailyLimit', dailies:'arenaDailyLimit arenaSweepLimit arenaMaxPowerPercent',
   trials:'paidPerRaidLimit', radar:'dailyPetrolLimit',
   pirateHunt:'fuelBudget maxLevel typeFailureLimit', pirateSweep:'quota1 quota2 quota3',
   treasure:'maxProgress personalProgressLimit dailyDispatchLimit maxRepairCost dailyRepairPetrolLimit dailyDiamondLimit',

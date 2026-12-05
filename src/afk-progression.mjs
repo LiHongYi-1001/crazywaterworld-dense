@@ -41,7 +41,7 @@ export async function runAfkUpgrades(client, protocol, config, player, { ledger,
     const { afkInfo } = await readSpendState(client, 'AfkInfo');
     const level = afkInfo?.level;
     if (!Number.isSafeInteger(level) || level < 1) return;
-    for (const [key, record] of Object.entries(ledger.keyRecords())) {
+    for (const [key, record] of Object.entries(ledger.keyRecords({prefixes:[prefix]}))) {
       if (!key.startsWith(prefix)) continue;
       if (!Number.isSafeInteger(record.details?.target) || level < record.details.target) {
         report({ label:'升级挂机等级', skipped:true, reason:'上次挂机升级结果待核对' });

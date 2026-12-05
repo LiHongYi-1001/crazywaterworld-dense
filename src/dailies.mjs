@@ -332,7 +332,7 @@ export const DAILY_DRIVERS = {
       const price = param('点金价格');
       if (settings) {
         if (!settings.gold.enabled) return { status: 'blocked', reason: '付费点金已在设置中关闭' };
-        remaining = Math.min(remaining, Math.max(0, limitOrUnlimited(settings.gold.times) - (info.paidTimes ?? 0)));
+        remaining = Math.min(remaining, Math.max(0, settings.gold.times - (info.paidTimes ?? 0)));
         if (!remaining) return { status: 'done', reason: '已达到设置的付费点金次数' };
       }
       const paidLeft = Math.max(0, (info.maxPaidTimes ?? 0) - (info.paidTimes ?? 0));

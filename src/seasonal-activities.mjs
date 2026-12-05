@@ -123,7 +123,7 @@ export async function claimPass(client, ctx, { type, tiers, scope, allowed }) {
       };
     })
     .filter((t) => t.free || t.paid);
-  if (type === 11 && Object.entries(ctx.ledger?.keyRecords() ?? {}).some(([key, record]) => key.startsWith('event-pass:' + scope + ':' + type + ':') && !record.confirmed))
+  if (type === 11 && Object.entries(ctx.ledger?.keyRecords({prefixes:['event-pass:' + scope + ':' + type + ':'],unconfirmedOnly:true}) ?? {}).some(([key, record]) => key.startsWith('event-pass:' + scope + ':' + type + ':') && !record.confirmed))
     return waiting(ctx, '前次法旨战令结果未知，新增达标档位也不重复提交');
   if (!entitled.length) return waiting(ctx, '当前战令达成档位均已领取');
   await claimOnce(client, {

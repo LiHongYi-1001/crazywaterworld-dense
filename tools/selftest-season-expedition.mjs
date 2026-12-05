@@ -89,6 +89,9 @@ const client=Object.assign(new EventEmitter(),{protocol,connected:true,connectio
         formation:state.formation,hero:state.health,buff:state.buffs,stageBuff:state.choices};
     case 'AllHeroRequest':return {heroes:roster.map(heroId=>({heroId,level:30,star:5,power:1000,
       attributes:[{attr:protocol.BattleAttr.attri_healthPoint,value:1000}]}))};
+    case 'OnWaterRequest':
+      if(!state.expeditionDocks)throw Error('隔离夹具尚未同步远征舰队');
+      return {building:state.expeditionDocks};
     case 'BattlePassRequest':return {endTime,score:0,got:[],activePay:false};
     case 'ExpeditionChallengeRequest':
       state.writes.push(name);
@@ -294,7 +297,12 @@ if(serving) {
   protectionSettings.expedition.heroIds=[];
   const noRoster=(await preview()).data;
   assert.deepEqual(noRoster.actions,[]);
-  assert.match(noRoster.notes.join(''),/必须明确选择 10 名已拥有英雄/);
+  assert.match(noRoster.notes.join(''),/游戏推荐英雄待同步/);
+  state.expeditionDocks=[1,2].map(i=>({buildingId:i+'远征船',level:1,
+    fleet:{formation:{presetId:1,petUid:0,heroPositions:roster.slice((i-1)*5,i*5)
+      .map((heroId,x)=>({heroId,pos:{x,y:0}}))}}}));
+  assert.deepEqual((await preview()).data.actions.map(row=>[row.kind,row.label]),
+    [['start','挑战验证远征3 · 开局（游戏推荐英雄）']]);
   assert.equal(state.writes.length,beforeExpedition+5);
-  console.log('通过：预览自动选最高已通关扫荡或下一档挑战，挑战不能开局时也不扫荡');
+  console.log('通过：预览选最高已通关扫荡或下一档挑战，推荐未同步不扫荡，双队十人同步后只读列出开局');
 } finally { await app.close(); }

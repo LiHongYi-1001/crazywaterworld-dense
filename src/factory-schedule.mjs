@@ -62,10 +62,13 @@ export function watchFactorySchedule(client, { modes, residentsEnabled = () => f
     }
     return changed;
   };
+  const stockMessages = new Set(['OnWaterResponse','SCWorkerOrder','AllItemResponse','SCUpdateItem',
+    'SCUpdateResource','SCGuildOrder','SCUpdateWaterBuilding']);
   const onMessage = ({ name, body } = {}) => {
+    if (!stockMessages.has(name)) return;
     const residents = residentsEnabled();
-    if (!active() && !residents) return;
-    const { produce } = modes();
+    const { collect, produce } = modes();
+    if (!collect && !produce && !residents) return;
     if (stockEpoch !== client.connectionEpoch) {
       stockEpoch = client.connectionEpoch;
       stock.clear();

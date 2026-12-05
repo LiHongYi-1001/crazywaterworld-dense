@@ -4,6 +4,7 @@ import { toNumber } from './client.mjs';
 import { randomUUID } from 'node:crypto';
 import { dailyAdvanceRound } from './advance-rounds.mjs';
 import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
+import { mainlineLineupIds } from './lineup-execution.mjs';
 
 const mainlineReports = new WeakMap();
 
@@ -117,11 +118,15 @@ export async function runMainlineRound(client, player, config, {
   const authorized = () => active() && client.connected === true && preferences()?.enabled === true;
   if (!authorized() || state.inFlight || state.lastRound >= round) return;
   const settings = getSettings();
-  const presetId = settings.lineups?.mainlinePresetId;
-  const lineup = presetId ? settings.lineups.presets.find(preset => preset.id === presetId) : null;
-  const signature = JSON.stringify(lineup?.formation ?? null);
+  const presetIds = mainlineLineupIds(settings);
+  const lineups = (presetIds.length ? presetIds : ['']).map(presetId => ({
+    presetId, lineup:settings.lineups?.presets?.find(preset => preset.id === presetId),
+  }));
+  const signature = JSON.stringify(lineups.map(({ presetId, lineup }) => [presetId, lineup?.formation ?? null]));
+  const clearFailures = () => { state.failures = 0; state.lineupLosses = []; };
   if (!state.outcomeUnknown && state.lineupSignature !== undefined && state.lineupSignature !== signature) {
-    Object.assign(state, { halted: false, failures: 0 });
+    state.halted = false;
+    clearFailures();
   }
   state.lineupSignature = signature;
   const waiting = reason => {
@@ -132,13 +137,17 @@ export async function runMainlineRound(client, player, config, {
   try { daily = dailyAdvanceRound(ledger, advanceRounds, player, 'mainline', null, preferences()?.oncePerDay); }
   catch (error) { return waiting(error.message); }
   if (daily && state.advanceDay !== daily.day) {
-    if (state.advanceDay && preferences().oncePerDay && !state.outcomeUnknown)
-      Object.assign(state, { halted:false, failures:0 });
+    if (state.advanceDay && preferences().oncePerDay && !state.outcomeUnknown) {
+      state.halted = false;
+      clearFailures();
+    }
     state.advanceDay = daily.day;
   }
   try {
-    if ((await reconcileMainline(client,player,'挂机')).recovered && state.outcomeUnknown)
-      Object.assign(state,{halted:false,outcomeUnknown:false,failures:0});
+    if ((await reconcileMainline(client,player,'挂机')).recovered && state.outcomeUnknown) {
+      state.halted = state.outcomeUnknown = false;
+      clearFailures();
+    }
   } catch(error) { return waiting(error.message); }
   if (daily?.reason) return waiting(daily.reason);
   if (state.halted) return waiting(state.reason);
@@ -148,13 +157,22 @@ export async function runMainlineRound(client, player, config, {
   try { restriction = stageRestriction(stageRows(player, config), stage, player.level); }
   catch (error) { restriction = error.message; }
   if (restriction) return waiting(restriction);
-  if (state.stage !== stage) Object.assign(state, { stage, failures: 0 });
+  if (state.stage !== stage) { state.stage = stage; clearFailures(); }
   const stopText = '，本次挂机的主线挑战已停止';
   const initialLimit = preferences().maxFailures;
-  if (state.failures >= limitOrUnlimited(initialLimit)) {
+  const candidates = lineups.map((row, index) => ({ ...row, index,
+    losses:state.lineupLosses?.[index] ?? (lineups.length === 1 ? state.failures : 0) }));
+  const chosen = candidates.filter(row => row.losses < limitOrUnlimited(initialLimit)).sort((a,b)=>a.losses-b.losses)[0];
+  const stopped = limit => lineups.length > 1 ? `第 ${stage} 关所选 ${lineups.length} 套阵容均达到战败上限` + stopText
+    : `第 ${stage} 关连续战败 ${state.failures}/${limit} 次` + stopText;
+  if (!chosen) {
     state.halted = true;
-    return waiting(`第 ${stage} 关连续战败 ${state.failures}/${initialLimit} 次` + stopText);
+    return waiting(stopped(initialLimit));
   }
+  const recordLoss = () => {
+    const losses = state.lineupLosses ??= [];
+    return state.failures = losses[chosen.index] = chosen.losses + 1;
+  };
   const previousRound = state.lastRound;
   state.inFlight = true;
   state.lastRound = round;
@@ -180,18 +198,18 @@ export async function runMainlineRound(client, player, config, {
       } catch (error) { throw Object.assign(error,{notSent:true}); }
     });
     const won = await executeBattle(() => challengeStage(client, player, stage, { signal, enabled, prepare,source:'挂机' }),
-      { mode: 'mainline', enabled, signal });
+      { mode:'mainline', presetId:chosen.presetId, enabled, signal });
     finishRound(true);
     const limit = preferences()?.maxFailures ?? initialLimit;
     if (won) {
       player.mainlineStage = stage + 1;
       state.stage = stage + 1;
-      state.failures = 0;
+      clearFailures();
       state.reason = `第 ${stage} 关已通关，下轮继续`;
     } else {
-      state.failures++;
-      state.halted = state.failures >= limitOrUnlimited(limit);
-      state.reason = `第 ${stage} 关连续战败 ${state.failures}${limit ? '/' + limit : ''} 次` + (state.halted ? stopText : '，下轮继续');
+      const losses = recordLoss(), label = chosen.lineup && lineups.length > 1 ? ' · ' + chosen.lineup.name : '';
+      state.halted = candidates.every(row => (row.index === chosen.index ? losses : row.losses) >= limitOrUnlimited(limit));
+      state.reason = state.halted ? stopped(limit) : `第 ${stage} 关${label}连续战败 ${losses}${limit ? '/' + limit : ''} 次，下轮继续`;
     }
     outcome = { request: MAINLINE_CHALLENGE, ok: true, status: 'confirmed', reason: state.reason, note: state.reason };
   } catch (error) {
@@ -199,9 +217,10 @@ export async function runMainlineRound(client, player, config, {
     if (error.lineupRestorePending) {
       if (error.lineupBattleResult === true) {
         player.mainlineStage = Math.max(player.mainlineStage, stage + 1);
-        Object.assign(state, { stage: player.mainlineStage, failures: 0 });
+        state.stage = player.mainlineStage;
+        clearFailures();
       } else if (error.lineupBattleResult === false) {
-        state.failures++;
+        recordLoss();
       } else if (error.code === 'CHALLENGE_OUTCOME_UNKNOWN') {
         state.halted = state.outcomeUnknown = true;
       }

@@ -148,7 +148,7 @@ export const DEFAULT_SETTINGS = {
     settleHeroes:false, decorate:false, buyDecorations:false,
     unlockFloors:false, clean:false, tech:false, upgrade:false, checkEverySeconds:300,
     maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180,
-    coinPriority:['clean','tech','upgrade'] },
+    coinPriority:['clean','tech','upgrade','buyDecorations'] },
   merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'wholeCargo',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false,
     speedPeriodLimit:-1, speedUpMaxPerLeg:4, monitorSeconds:60, estimateDiscountPercent:10, minPurchaseReturnPercent:0, knownPortChains:false },
   guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', memberGiftLimits:{}, askPublishMode:'single', ...guildMutualOptions, ...guildMutualLaunch },
@@ -223,7 +223,7 @@ const constraints = {
   'homeland.checkEverySeconds':int(3600,30), 'homeland.maxActions':int(200,1),
   'homeland.dailyCoinLimit':int(), 'homeland.keepCoins':int(), 'homeland.targetLevel':int(1000), 'homeland.targetTech':int(1000),
   'homeland.dailyStaminaLimit':int(), 'homeland.keepStamina':int(),
-  'homeland.coinPriority':{...strings(3),values:['clean','tech','upgrade']},
+  'homeland.coinPriority':{...strings(4),values:DEFAULT_SETTINGS.homeland.coinPriority},
   'military.farmScore':int(), 'military.petScore':int(), 'military.antiqueScore':int(),
   'military.farmSpeedMode':{kind:'choice',values:['demand','all']},
   'military.orderScore':int(), 'military.forgeScore':int(), 'military.heroScore':int(), 'military.cityScore':int(),
@@ -526,7 +526,7 @@ function shopSweepError(value, shop) {
     || !Number.isSafeInteger(row.id) || row.id <= 0 || !itemId(row.itemId)
     || !Number.isSafeInteger(row.quantity) || row.quantity < 0 || row.quantity > 10000)
     || new Set(rules.map(row => row.id)).size !== rules.length)
-    return '商品不可重复，每日份数必须是 1–10000 之间的整数';
+    return '商品不可重复，每日份数必须是 0–10000 之间的整数，0 表示不限';
   return '';
 }
 
@@ -659,7 +659,9 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   if(output.heroRaidAuto.raidIds.some(v=>! /^[1-9]\d*$/.test(v))||output.heroRaidAuto.enabled&&!output.heroRaidAuto.raidIds.length)errors['heroRaidAuto.raidIds']='必须明确选择有效限时英雄活动';
   output.appointments.priorities=normalizeAppointmentPriorities(output.appointments.priorities);
   if(output.appoint.enabled&&!output.appoint.priority.length)errors['appoint.priority']='请选择活动优先顺序';
-  if(output.homeland.coinPriority.length!==3)errors['homeland.coinPriority']='请保留打扫楼层、科技升级和家园升级三项，调整顺序即可';
+  const coinPriority=output.homeland.coinPriority;
+  if(coinPriority.length!==4 && !(coinPriority.length===3 && !coinPriority.includes('buyDecorations')))
+    errors['homeland.coinPriority']='请保留打扫楼层、科技升级、家园升级和购买家具，只调整顺序';
   if(['petEffects','forgeEffects','farmEffects','weekOrderEffects'].some(k=>output.appoint[k].length!==7))errors['appoint.petEffects']='委任预设必须保留全部七类效果组，只调整顺序';
   if(output.expedition.buffIds.some(v=>! /^[1-9]\d{0,8}$/.test(v)))errors['expedition.buffIds']='请输入有效远征增益编号';
   try {
@@ -828,7 +830,7 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   return output;
 }
 
-// 折扣规则选择白名单，新增商品时填游戏实际物品 ID。英雄招募卡的 ID 为「抽卡券」。
+// 折扣规则的固定商品使用游戏实际物品 ID，工厂产物另从生产配置补充。
 const ALLOW_DISCOUNT = new Set([
   'GOLD', '抽卡券', '藏品券', '建筑蓝图',
   '宠物经验', '精铁', '蓝技能书', '紫技能书', '初级专武材料', '中级专武材料', '高级专武材料',
@@ -855,6 +857,8 @@ export function settingsCatalog(config, {guildAidSeason = 0, client} = {}) {
   const materials = unique([...rows('ItemCfg').map(r => option(r.id, r.show_name || r.showName || r.name || r.id)), ...rows('ResourceCfg').map(r => option(r.id, r.show_name || r.id))]);
   const materialLabels = new Map(materials.map(row=>[row.value,row.label]));
   const items = ids => unique(ids.filter(id=>typeof id==='string'&&id).map(id=>option(id,materialLabels.get(id)??id)));
+  const factoryProductIds = rows('BuildingProduceCfg').map(row=>row.itemId);
+  const discountProductIds = [...ALLOW_DISCOUNT].filter(id=>materialLabels.has(id)).concat(factoryProductIds);
   const recruitTiers = kind => recruitRewardTiers(config,kind,guildAidSeason).map(row => option(row.times,'第 '+row.id+' 档 · '+row.times+' 次'));
   return {
     heroRecruitTiers:recruitTiers('hero'), antiqueRecruitTiers:recruitTiers('antique'),
@@ -862,12 +866,12 @@ export function settingsCatalog(config, {guildAidSeason = 0, client} = {}) {
     buildings, factories: buildings.filter(r => factoryTypes.has(r.value)), refillFactories,
     collectionBuildings: buildings.filter(r => collectionTypes.has(r.value)),
     materials, treasureRewards: treasureRewardOptions(config, materials),
-    discountProducts:items([...ALLOW_DISCOUNT].filter(id=>materialLabels.has(id))),
+    discountProducts:items(discountProductIds),
     residentMaterials:items(rows('WorkerOrderCfg').map(r=>r.itemId)),
     heroRaidMaterials:items(rows('HeroRaidOrderCfg').flatMap(r=>(r.orderList??[]).map(item=>item[0]))),
     guildRecruitMaterials:items(rows('GuildOrderCfg').map(r=>r.itemId)),
     guildFortMaterials:items(rows('FortDonateMaterialCfg').map(r=>r.id)),
-    factoryProducts:items(rows('BuildingProduceCfg').map(r=>r.itemId)),
+    factoryProducts:items(factoryProductIds),
     merchantMaterials:items(observedMaterials(client,'weekMerchant')),
     guildShipMaterials:items(observedMaterials(client,'guildShip')),
     guildShipObservedRewards:items(observedMaterials(client,'guildShipRewards')),
