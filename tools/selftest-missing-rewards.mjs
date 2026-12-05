@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {EventEmitter} from 'node:events';
 import {automationWireId,nativePreferenceEnabled} from '../src/automation-policy.mjs';
 import {loadProtocol} from '../src/proto.mjs';
+import {createCodec} from '../src/codec.mjs';
+import {protocolFromWxapkgSchema} from '../src/wxapkg-protocol-schema.mjs';
 import {createUsageLedger,defaultSettings,importAutomationSettings,SETTINGS_FORMAT} from '../src/automation-settings.mjs';
 import {claimOpenRank,claimFestivalActive,claimReportRewards,claimLeagueCollect,claimLeaguePass,claimWeekSupply,readWeekCalendar,rewardData} from '../src/missing-rewards.mjs';
 import {runWorldBoss,claimWorldBossDamage,readWorldBoss,worldBossQuote} from '../src/world-boss.mjs';
@@ -16,6 +18,18 @@ import {reserveDispatch,fleetRecordReason,reconcileBossFleets,dispatchOrder} fro
 const protocol=loadProtocol(),root=fs.mkdtempSync(path.join(os.tmpdir(),'cw-missing-rewards-'));let total=0,serial=0;
 const reward={reward:{asset:[{id:'RUBY',num:20}]}},now=()=>Math.floor(Date.now()/1000),player={level:37,worldId:1001001};
 const test=async(name,fn)=>{await fn();total++;console.log('通过：'+name);};
+await test('上传协议的活动推送跳过 $type 并保留原型默认值',()=>{
+ const codec=createCodec(protocolFromWxapkgSchema({
+  SCAllActivity:{fields:{skinActive:{id:11,type:'DispSkinActive'}}},
+  DispSkinActive:{fields:{startTime:{id:2,type:'int32'},paid:{id:4,type:'bool'}}},
+ }));
+ const {body}=codec.decode(codec.encode('SCAllActivity',1,{skinActive:{}}));
+ const activity=body.skinActive;
+ assert.equal(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(activity),'$type')?.enumerable,true);
+ assert.equal(Object.hasOwn(activity,'startTime'),false);
+ assert.equal(Object.hasOwn(activity,'paid'),false);
+ assert.deepEqual(rewardData(body),{skinActive:{startTime:0,paid:false}});
+});
 function fixture(handler){const client=new EventEmitter();client.connected=true;client.writes=[];client.request=async(n,b={},r)=>{assert(protocol[n],n);protocol[n].decode(protocol[n].encode(b).finish());const value=await handler(n,b,client);return r?protocol[r].decode(protocol[r].encode(value??{}).finish()):value;};const ledger=createUsageLedger('isolation',{file:path.join(root,++serial+'.json')}),output=[];return {client,ledger,output,options:{player,ledger,enabled:()=>true,report:e=>output.push(e)}};}
 await test('剿匪榜和杀敌榜逐档领取，未达标不领，重复检查不重领',async()=>{
  for(const type of [3,4]){const got=[],f=fixture((n,b,c)=>{if(n==='OpenRankInfoRequest'){assert.equal(b.type,type);return {progress:200,endTime:now()+3600,gotRewardId:got};}assert.equal(n,'GotOpenRankRewardRequest');assert.equal(b.type,type);got.push(b.id);c.writes.push(n);return reward;});

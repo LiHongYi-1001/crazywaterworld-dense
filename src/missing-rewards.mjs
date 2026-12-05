@@ -10,12 +10,12 @@ const now=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
 const day=c=>Math.floor((now(c)+28800)/86400);
 const integer=n=>Number.isSafeInteger(n)&&n>=0;
 const season=p=>Math.floor(Number(exactAutomationId(p?.worldId))/1e6)%1000;
-// protobuf 默认的0/false位于原型上；保留这些值，编号始终保持精确字符串。
+// protobuf 默认的 0/false 位于原型上，反射元数据 $type 含循环引用。编号始终保持精确字符串。
 export function rewardData(value,key=''){
  if(value==null||typeof value!=='object')return value;
  if(typeof value.low==='number'&&typeof value.high==='number')return ['uid','activityId','worldId','playerId'].includes(key)?exactAutomationId(value):normalize(value);
  if(Array.isArray(value))return value.map(v=>rewardData(v));
- const out={};for(const k in value)if(typeof value[k]!=='function')out[k]=rewardData(value[k],k);return out;
+ const out={};for(const k in value)if(k!=='$type'&&typeof value[k]!=='function')out[k]=rewardData(value[k],k);return out;
 }
 const read=(c,name,body={})=>c.request(name+'Request',body,name+'Response').then(rewardData);
 const reward=r=>r?.reward?.asset?.some(a=>Number(a.num)>0)||['hero','antique','equipIds','badge','tickets','supply'].some(k=>r?.[k]?.length>0);
