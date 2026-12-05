@@ -128,7 +128,7 @@ await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟�
  const config={tables:{ModuleOpenCfg:table([{moduleId:'世界',playerLevel:18}]),GameplayOpenCfg:table([{gameplay:'芯片',openDays:[0,0,1,1]}]),
   ChipMineCfg:table([{qualityIndex:3,name:'初等硅矿'},{qualityIndex:5,name:'高等硅矿'}]),
   '1_CityCfg':table([{guildIndex:2,name:'出生主城'}])}};
- const requests=[];let concurrent=0, publicIndex=6, publicCount=1;
+ const requests=[];let concurrent=0, publicIndex=5, publicCount=1;
  const client={connected:true,async request(name,body){
   requests.push(name);
   if(name==='ChipMineListRequest')return {chipMines:[{gridId:23,color:5,positionNum:6,occupiedNum:publicCount},{gridId:21,color:3}]};
@@ -147,18 +147,18 @@ await test('硅矿概览独立读取全部矿区，逐矿串行，冲突联盟�
  }};
  const dispatch=(index,buildingId,confirmed,override={})=>({confirmed,details:{kind:'chipMine',world:player.worldId,
   player:player.playerId,active:true,grid:23,buildingId,expected:{index},...override}});
- const records={current:dispatch(1,'2远征船',true),pending:dispatch(6,'3远征船',false),
+ const records={current:dispatch(1,'2远征船',true),pending:dispatch(0,'3远征船',false),
   returned:dispatch(3,'3远征船',true),otherRole:dispatch(4,'2远征船',false,{player:'124'}),
   otherWorld:dispatch(5,'2远征船',false,{world:'2003001002'})};
  const view=await readChipMineOverview(client,config,player,()=>true,{keyRecords:()=>records});
  assert.deepEqual(view.dispatches,[
   {grid:23,index:1,fleetId:'2远征船',status:'已派遣'},
-  {grid:23,index:6,fleetId:'3远征船',status:'待确认'},
+  {grid:23,index:0,fleetId:'3远征船',status:'待确认'},
  ]);
  assert.deepEqual(view.mines.map(mine=>[mine.id,mine.capacity,mine.occupied]),[[21,3,1],[23,6,1]]);
- assert.deepEqual(view.mines[1].slotIndexes,[1,2,3,4,5,6]);
+ assert.deepEqual(view.mines[1].slotIndexes,[0,1,2,3,4,5]);
  assert.equal(view.mines[1].numberingVerified,true);
- assert.deepEqual([view.mines[1].slots[0].displayIndex,view.mines[1].slots[0].index],[5,6]);
+ assert.deepEqual([view.mines[1].slots[0].displayIndex,view.mines[1].slots[0].index],[5,5]);
  assert.equal(view.mines[1].slots[0].guild,'出生主城');
  assert.equal(view.mines[0].slots[0].power,'9007199254740993');
  assert.equal(view.fleets[0].times,2);

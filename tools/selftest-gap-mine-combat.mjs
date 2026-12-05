@@ -456,7 +456,7 @@ await test('配置零值不设限，派遣额度用尽时仍处理已授权撤�
   assert.deepEqual((await preview()).actions, []);
 });
 await test('手动抢占用实际协议位编号，选择一队只发一次且不打开自动抢占', async()=>{
- const f=fixture(), target={action:'occupy',grid:77,index:2,displayIndex:0};
+ const f=fixture(), target={action:'occupy',grid:77,index:2,displayIndex:2};
  f.positions[0].index=2; f.mine.positionNum=16;
  f.settings.chipMine.enabled=f.settings.chipMine.occupy=false;
  const opts={mapLoader:async()=>f.map,manual:target};

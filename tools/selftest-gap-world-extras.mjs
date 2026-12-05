@@ -202,10 +202,46 @@ await test('初等矿超过三个本人矿位时明确拦截，撤回后按本�
  assert.equal(f.writes[0]?.name,'ChipMineRetreatRequest');
  assert.equal(f.reports.at(-1)?.status,'confirmed');
 });
-await test('公共矿局部占位仍可读取，明细不全或编号没有证据时手动及自动均停派',async()=>{
+await test('中等矿明细只有索引 2 到 15 时识别两个空位，派遣前发现目标变化则停派',async()=>{
+ const f=setup(), request=f.client.request, gridId=70913, positionNum=16;
+ const occupant=index=>({index,player:{nickname:'占位角色 '+index,guildIdx:2}});
+ f.settings.chipMine.gridIds=[String(gridId)];
+ f.positions.push(...Array.from({length:14},(_,i)=>occupant(i+2)));
+ let changeOnReadback=false, reads=0;
+ f.client.request=async(name,body)=>{
+  if(name==='ChipMineListRequest')return {chipMines:[{gridId,color:4,positionNum,occupiedNum:f.positions.length}]};
+  if(name==='ChipMineRequest'){
+   assert.equal(body.gridId,gridId);
+   if(changeOnReadback && ++reads===2)f.positions.push(occupant(0));
+   return {...await request(name,body),positionNum};
+  }
+  return request(name,body);
+ };
+ const view=()=>readChipMine(f.client,f.config,f.player,f.settings,f.ledger);
+ const preview=await view(), mine=preview.mines[0];
+ assert.equal(mine.numberingVerified,true);
+ assert.equal(mine.occupancyComplete,true);
+ assert.deepEqual(mine.slotIndexes.filter(i=>!mine.occupiedPositions.some(row=>row.index===i)),[0,1]);
+ assert.deepEqual([preview.actions[0].index,preview.actions[0].grid], [0,gridId]);
+ assert.deepEqual(f.writes,[]);
+ changeOnReadback=true;
+ await f.run();
+ assert.equal(reads,2);
+ assert.deepEqual(f.writes,[]);
+ assert.equal(Object.keys(f.ledger.keyRecords()).length,0);
+ assert.match(f.reports.at(-1)?.reason,/派遣前目标或资源状态已变化/);
+ assert.equal((await view()).actions[0].index,1);
+});
+await test('没有任何已占位的公共矿从索引 0 开始排空位',async()=>{
+ const f=setup(), view=await readChipMine(f.client,f.config,f.player,f.settings,f.ledger);
+ assert.deepEqual(view.mines[0].slotIndexes,[0,1,2]);
+ assert.equal(view.actions[0].index,0);
+ assert.deepEqual(f.writes,[]);
+});
+await test('公共矿局部占位仍可读取，明细不全或索引越界时手动及自动均停派',async()=>{
  for (const [occupiedNum, indexes, message] of [[2,[0],/公共矿占用数为 2，矿位明细有 1 条/],
-   [0,[],/空位编号未同步/],[1,[1],/空位编号未同步/],[1,[92],/空位编号未同步/],[2,[0,3],/空位编号未同步/],
-   [2,[0,null],/部分公共矿位索引或占领者未同步/]]) {
+   [1,[92],/公共矿位索引 92 越界/],[2,[0,3],/公共矿位索引 3 越界/],
+   [2,[0,null],/部分公共矿位索引或占领者未同步/],[1,[-1],/部分公共矿位索引或占领者未同步/]]) {
   const f = setup(), request = f.client.request;
   f.positions.push(...indexes.map(index=>({index,player:{}})));
   f.client.request=async(name,...args)=>{
@@ -213,7 +249,8 @@ await test('公共矿局部占位仍可读取，明细不全或编号没有证�
    return name === 'ChipMineRequest' ? {...reply,occupiedNum} : reply;
   };
   const preview = await readChipMine(f.client,f.config,f.player,f.settings,f.ledger);
-   assert.equal(preview.mines[0].occupiedPositions.length,indexes.filter(Number.isSafeInteger).length);
+    assert.equal(preview.mines[0].occupiedPositions.length,indexes.filter(i=>Number.isSafeInteger(i) && i>=0).length);
+    assert.equal(preview.mines[0].occupancyComplete,false);
    assert.match(preview.notes.join(' '),/矿区 77/);
    assert.match(preview.notes.join(' '),message);
   assert.deepEqual(preview.actions,[]);
@@ -227,26 +264,27 @@ await test('公共矿局部占位仍可读取，明细不全或编号没有证�
   assert.equal(f.writes.length,0);
  }
 });
-await test('公共矿重复索引仍拦截，已确认的一基空位发原始编号',async()=>{
+await test('公共矿重复索引仍拦截，零基空位用原始编号并保留在途预占',async()=>{
  const f = setup();
- f.positions.push({index:3,player:{nickname:'现有占位',guildIdx:2}});
+ f.positions.push({index:2,player:{nickname:'现有占位',guildIdx:2}});
  const view = (manual) => readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{manual});
  const preview = await view();
- assert.deepEqual(preview.mines[0].slotIndexes,[1,2,3]);
- assert.equal(preview.actions[0].index,1);
+ assert.deepEqual(preview.mines[0].slotIndexes,[0,1,2]);
+ assert.equal(preview.actions[0].index,0);
  assert.equal(preview.mines[0].occupiedPositions[0].displayIndex,2);
- const manual = {action:'dispatch',grid:77,index:2,displayIndex:1};
- assert.equal((await view(manual)).actions[0].index,2);
- assert.match((await view({...manual,displayIndex:0})).reason,/索引待同步/);
+ const manual = {action:'dispatch',grid:77,index:0,displayIndex:0};
+ assert.equal((await view(manual)).actions[0].index,0);
+ assert.match((await view({...manual,displayIndex:1})).reason,/索引待同步/);
  f.positions.push({...f.positions[0]});
- assert.match((await view()).reason,/索引 3 重复/);
+ assert.match((await view()).reason,/索引 2 重复/);
  await f.run();
  assert.deepEqual(f.writes,[]);
  f.positions.pop();
  const eligible = (await view(manual)).actions[0];
  await serviceWorldExtra(f.client,f.config,f.player,{group:'chipMine',getSettings:()=>f.settings,ledger:f.ledger,
    enabled:()=>true,manual:{...manual,expected:eligible},report:row=>f.reports.push(row)});
- assert.deepEqual(f.writes[0],{name:'ChipMineSendFleetRequest',body:{gridId:77,index:2,fleetId:'1远征船'}});
+ assert.deepEqual(f.writes[0],{name:'ChipMineSendFleetRequest',body:{gridId:77,index:0,fleetId:'1远征船'}});
+ assert.match((await view(manual)).reason,/该矿位已预留/);
  await f.run();
  assert.deepEqual(f.writes[1],{name:'ChipMineSendFleetRequest',body:{gridId:77,index:1,fleetId:'2远征船'}});
 });

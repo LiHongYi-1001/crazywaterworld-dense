@@ -12,11 +12,14 @@ export function validateMineSlots(detail, personal, summary = null) {
   const capacity = detail.positionNum, count = detail.occupiedNum;
   if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 100) return { reason:'公共矿容量未确认' };
   const indexes = new Set(), occupiedPositions = [];
+  let outsideIndex;
   for (const row of raw) {
     const index = row?.index;
-    if (!Number.isSafeInteger(index) || index < 0 || index > 2147483647 || !Object.hasOwn(row, 'index')) continue;
+    if (!Number.isSafeInteger(index) || !Object.hasOwn(row, 'index')) continue;
+    if (index < 0 || index > 2147483647) { outsideIndex ??= index; continue; }
     if (indexes.has(index)) return { reason:`公共矿位索引 ${index} 重复` };
     indexes.add(index);
+    if (index >= capacity) outsideIndex ??= index;
     if (row.player && typeof row.player === 'object' && !Array.isArray(row.player)) occupiedPositions.push(row);
   }
   if (occupiedPositions.length > capacity) return { reason:`公共矿占位明细超过容量 ${capacity}` };
@@ -29,20 +32,19 @@ export function validateMineSlots(detail, personal, summary = null) {
   else if (raw.length !== occupiedPositions.length) vacancyReason = '部分公共矿位索引或占领者未同步';
   else if (!Number.isSafeInteger(count) || count < 0) vacancyReason = '公共矿占用数未确认';
   else if (count !== occupiedPositions.length) vacancyReason = `公共矿占用数为 ${count}，矿位明细有 ${occupiedPositions.length} 条占用`;
+  else if (outsideIndex !== undefined) vacancyReason = `公共矿位索引 ${outsideIndex} 越界，有效范围 0–${capacity - 1}`;
   const occupancyComplete = !vacancyReason;
 
-  // 只用明确的边界编号判断零基或一基。中间号和稀疏号只用于已确认占位。
-  const known = new Set(occupiedPositions.map(row => row.index));
-  const base = known.has(0) && [...known].every(index => index < capacity) ? 0
-    : known.has(capacity) && [...known].every(index => index >= 1 && index <= capacity) ? 1 : null;
-  const slots = Array.from({length:capacity}, (_, offset) => base === null ? null : offset + base);
+  // 游戏客户端按 0 到容量减 1 排公共矿位，不需要占位者占住边界。
+  // 越界时只展示原始占位，供核对已知舰队和撤回，不据此派遣或抢占。
+  const numberingVerified = outsideIndex === undefined;
+  const slots = Array.from({length:capacity}, (_, index) => numberingVerified ? index : null);
   const positions = occupiedPositions.sort((a,b) => a.index - b.index).map((row, offset) => {
-    const displayIndex = base === null ? offset : row.index - base;
-    slots[displayIndex] = row.index;
+    const displayIndex = numberingVerified ? row.index : offset;
+    if (!numberingVerified) slots[displayIndex] = row.index;
     return { ...row, displayIndex };
   });
-  if (!vacancyReason && base === null && positions.length < capacity) vacancyReason = '公共矿空位编号未同步';
-  return { capacity, slotIndexes:slots, occupiedPositions:positions, numberingVerified:base !== null, occupancyComplete, vacancyReason };
+  return { capacity, slotIndexes:slots, occupiedPositions:positions, numberingVerified, occupancyComplete, vacancyReason };
 }
 
 export function mineObservedFleets(mines) {
