@@ -286,7 +286,7 @@ const homelandPanel = (() => {
     content.append(floors);
   }
 
-  async function refresh(feedback = '') {
+  async function refresh(feedback = '', queryApi = call) {
     if (!visible() || busy) return;
     if (!current || snapshot.paused || !snapshot.connected) {
       status.textContent = snapshot.paused ? '账号已暂停' : '请连接当前账号后读取家园';
@@ -299,7 +299,7 @@ const homelandPanel = (() => {
     status.classList.remove('homeland-status-pending');
     status.textContent = '正在读取家园…';
     try {
-      const data = await call('/api/homeland', undefined, { quiet:true });
+      const data = await queryApi('/api/homeland', undefined, { quiet:true });
       if (version !== revision) return;
       render(data);
       if (feedback) status.textContent = [status.textContent, feedback].filter(Boolean).join(' · ');
@@ -317,6 +317,6 @@ const homelandPanel = (() => {
     }
   }
 
-  refreshButton.onclick = () => { void refresh(); };
+  refreshButton.onclick = () => { void refresh('', manualRefreshCall); };
   return { refresh, accountChanged };
 })();

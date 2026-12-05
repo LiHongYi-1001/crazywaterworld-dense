@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createUsageLedger, defaultSettings, validateSettings } from '../src/automation-settings.mjs';
+import { createUsageLedger, defaultSettings, settingsCatalog, validateSettings } from '../src/automation-settings.mjs';
 import { executeShopTrade, nextShopSweepAt, planDiscountShop, planShopSweep, readShopTradingView, reconcileShopTrades,
   runDiscountShop, runShopSweeps } from '../src/shop-trades.mjs';
 import { readShopCatalog } from '../src/shop-catalog.mjs';
@@ -307,6 +307,27 @@ try {
     const discounted=setAutomationControl(settings,'discountShop.enabled',true);
     assert.equal(discounted.discountShop.enabled,true);assert.equal(discounted.schedule.shop,true);
     assert.equal(setAutomationControl(settings,'schedule.adShop',true).schedule.adShop,true);
+  });
+  await test('折扣选项只用白名单，未上架可预设，真实货架和旧规则不受影响', async()=>{
+    const f=fixture(), {tables}=f.config;
+    tables.ItemCfg={data:[{id:'精铁',show_name:'强化石'},{id:'抽卡券',show_name:'招募卡'},{id:'原料自选包'},{id:'玉米'},{id:'日礼包'}]};
+    tables.ResourceCfg={data:[{id:'GOLD',show_name:'金币'}]};
+    tables.ItemJumpCfg={data:[{id:'日礼包',accessList:['折扣商店']}]};
+    const request=f.client.request;
+    f.client.request=async (name,...args)=>{
+      const result=await request(name,...args);
+      if(name==='DiscountShopRequest') result.shopItem[0].reward={asset:[{id:'玉米',num:1}]};
+      return result;
+    };
+    const initial=[{value:'GOLD',label:'金币'},{value:'抽卡券',label:'招募卡'},{value:'精铁',label:'强化石'}];
+    assert.deepEqual(settingsCatalog(f.config).discountProducts,initial);
+    const shelf=await readShopCatalog(f.client,f.config,f.player,'discount');
+    assert.deepEqual(shelf.products.flatMap(item=>item.rewards.map(reward=>reward.id)),['玉米']);
+    const catalog=settingsCatalog(f.config,{client:f.client});
+    assert.deepEqual(catalog.discountProducts,initial);
+    f.settings.discountShop.rules=[{id:'玉米',maxPercent:50,maxDiamonds:null}];
+    assert.deepEqual(validateSettings(f.settings,{catalog}).discountShop.rules,f.settings.discountShop.rules);
+    assert.deepEqual(f.state.writes,[]);
   });
   await test('自动折扣规则、免费刷新和最后免费货架的兜底共享同一额度', async()=>{
     const f=fixture();

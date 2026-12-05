@@ -147,14 +147,14 @@ function appointmentsStartDrag(event, editor, id, row, handle) {
   handle.onpointercancel = handle.onlostpointercapture = () => appointmentsCancelDrag();
 }
 
-async function appointmentsLoad(force = false) {
+async function appointmentsLoad(force = false, queryApi = call) {
   const editor = appointmentsEditor();
   if (!editor || editor.loading || editor.saving || appointmentsDirty(editor) || (!force && editor.data)) return;
   editor.loading = true;
   editor.error = null;
   appointmentsRender();
   try {
-    const data = await call('/api/appointments/settings?account=' + encodeURIComponent(editor.owner));
+    const data = await queryApi('/api/appointments/settings?account=' + encodeURIComponent(editor.owner));
     editor.data = data;
     editor.draft = structuredClone(data.settings);
   } catch (error) {
@@ -211,7 +211,7 @@ $('appointments-reload').onclick = () => {
   const editor = appointmentsEditor();
   if (!editor || editor.saving || editor.loading) return;
   editor.draft = editor.data ? structuredClone(editor.data.settings) : null;
-  void appointmentsLoad(true);
+  void appointmentsLoad(true, manualRefreshCall);
 };
 window.addEventListener('beforeunload', event => {
   if ([...appointmentsEditors.values()].some(editor => editor.saving || appointmentsDirty(editor))) {

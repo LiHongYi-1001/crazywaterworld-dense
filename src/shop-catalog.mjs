@@ -2,6 +2,7 @@ import { RESOURCE } from './config.mjs';
 import { rewardData } from './missing-rewards.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { shopCatalog } from './shop-types.mjs';
+import { observeMaterials, observedMaterials } from './observed-materials.mjs';
 
 const amount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const resourceNames = { RUBY:'钻石', GOLD:'金币', ARENA_POINT:'竞技场积分', LEAGUE_POINT:'积分赛积分', EXP:'经验' };
@@ -113,6 +114,7 @@ export async function readShopCatalog(client, config, player, shopId) {
   const nextRefreshTime = amount(shopId === 'discount' ? response.refreshTime : response.nextRefreshTime);
   const refreshCount = shopId === 'discount' ? amount(response.refreshCount) : null;
   const products = items.map(row => itemRow(config, row, shop, halfPriceUntil !== null, stock, player.vip?.vipLevel));
+  if (shopId === 'discount') observeMaterials(client,'discount',products.filter(row=>row.rewardKnown).flatMap(row=>row.rewards.map(x=>x.id)));
   const currencies = new Map();
   if (shopId === 'discount') currencies.set('RUBY', { id:'RUBY', name:resourceNames.RUBY, count:stock?.get('RUBY') ?? null });
   for (const product of products) {
@@ -123,6 +125,7 @@ export async function readShopCatalog(client, config, player, shopId) {
   const view = { shop, checkedAt:now, halfPriceUntil, nextRefreshTime, refreshCount,
     refresh:shopId === 'discount' ? await gameRefresh(config,player,{ read,clock,count:refreshCount,resetAt:nextRefreshTime }) : null,
     products, currencies:[...currencies.values()],
+    ...(shopId === 'discount' ? { ruleOptions:observedMaterials(client,'discount').map(value=>({value,label:nameOf(config,value)})) } : {}),
   };
   Object.defineProperty(view, 'stock', { value: stock });
   return view;

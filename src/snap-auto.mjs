@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {read,table,clock,dayOf,natural,positive,digest,itemBalance,waiting} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {rewardData} from './missing-rewards.mjs';
@@ -99,9 +100,9 @@ export async function snapBoardView(client,config,options={enabled:false,pve:fal
  const state=await info(client);let plan;
  try{plan=await readSnapPlan(client,config,options,state);}catch(error){plan={event:snapWindow(client),state,actions:[],notes:[error.message]};}
  const catalog=table(config,'GameCardCfg').map(c=>({heroId:c.heroId,cost:c.cost,power:c.power}));
- if(options.enabled&&!positive(options.dailyActions))plan.notes.push('每日对局操作上限为0，单步不会发送');
- const action=plan.actions[0],used=usage.counters?.snapActions??0;if(options.enabled&&positive(options.dailyActions)&&used>=options.dailyActions)plan.notes.push('今日对局操作额度已用完');
- return{...plan,state,catalog,moduleEnabled:options.enabled===true,executionReady:options.enabled===true&&options.dailyActions>used&&!!action,actionKey:action?digest([options,plan.event,state,action]):null,usage,checkedAt:clock(client)};
+ if(options.enabled&&!positive(limitOrUnlimited(options.dailyActions)))plan.notes.push('每日对局操作上限为0，单步不会发送');
+ const action=plan.actions[0],used=usage.counters?.snapActions??0;if(options.enabled&&positive(limitOrUnlimited(options.dailyActions))&&used>=limitOrUnlimited(options.dailyActions))plan.notes.push('今日对局操作额度已用完');
+ return{...plan,state,catalog,moduleEnabled:options.enabled===true,executionReady:options.enabled===true&&limitOrUnlimited(options.dailyActions)>used&&!!action,actionKey:action?digest([options,plan.event,state,action]):null,usage,checkedAt:clock(client)};
 }
 const confirmed=(e,plan)=>e.kind==='trustee'?plan.state?.pvpMatch?.matchId===e.match&&plan.state.pvpMatch.myTrustee===true:
  e.kind==='round'?false:
@@ -135,13 +136,13 @@ export async function serviceSnap(client,config,{player,getSettings,ledger,enabl
   return waiting(ctx,'前次水世界牌操作结果待核实，暂停新开局和匹配');
  }
  const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'当前无可执行对局动作');
- if(!options.dailyActions)return waiting(ctx,'每日对局操作上限为0');
- const counters={snapActions:1},limits={snapActions:options.dailyActions},pending=ledger.pendingCounters(),resources=settings.resources;
- if(['start','match'].includes(action.kind)){counters.snapStarts=1;limits.snapStarts=options.dailyStarts;if(!options.dailyStarts)return waiting(ctx,'每日开局上限为0');}
+ if(!limitOrUnlimited(options.dailyActions))return waiting(ctx,'每日对局操作上限为0');
+ const counters={snapActions:1},limits={snapActions:limitOrUnlimited(options.dailyActions)},pending=ledger.pendingCounters(),resources=settings.resources;
+ if(['start','match'].includes(action.kind)){counters.snapStarts=1;limits.snapStarts=limitOrUnlimited(options.dailyStarts);if(!limitOrUnlimited(options.dailyStarts))return waiting(ctx,'每日开局上限为0');}
  if(action.kind==='match'&&!action.body.useDiamond){const quota=snapFreeAllowance(ledger,scope,day,plan.state.pvpInfo.remainFree,table(config,'CardGameParamCfg')[0]?.freeMatchCount);if(!quota.remaining)return waiting(ctx,quota.reason);}
- if(action.kind==='match'&&action.body.useDiamond){if(!options.dailyPaidMatches)return waiting(ctx,'每日钻石匹配次数上限为0');counters.snapPaidMatches=1;limits.snapPaidMatches=options.dailyPaidMatches;}
- if(action.rate){counters.snapCards=action.rate;limits.snapCards=options.dailyCards;}
- if(action.diamonds){if(!resources.allowDiamonds||!options.dailyDiamondBudget)return waiting(ctx,'钻石总授权或专项预算未开启');const ruby=await diamondBalance(client);if(!natural(ruby)||ruby-(pending.diamonds??0)-action.diamonds<resources.diamondThreshold)return waiting(ctx,'钻石余额未确认或不足保留量');action.rubyAfter=ruby-action.diamonds;counters.diamonds=action.diamonds;counters.snapDiamonds=action.diamonds;limits.diamonds=resources.diamondDailyLimit;limits.snapDiamonds=options.dailyDiamondBudget;}
+ if(action.kind==='match'&&action.body.useDiamond){if(!limitOrUnlimited(options.dailyPaidMatches))return waiting(ctx,'每日钻石匹配次数上限为0');counters.snapPaidMatches=1;limits.snapPaidMatches=limitOrUnlimited(options.dailyPaidMatches);}
+ if(action.rate){counters.snapCards=action.rate;limits.snapCards=limitOrUnlimited(options.dailyCards);}
+ if(action.diamonds){if(!resources.allowDiamonds||!limitOrUnlimited(options.dailyDiamondBudget))return waiting(ctx,'钻石总授权或专项预算未开启');const ruby=await diamondBalance(client);if(!natural(ruby)||ruby-(pending.diamonds??0)-action.diamonds<resources.diamondThreshold)return waiting(ctx,'钻石余额未确认或不足保留量');action.rubyAfter=ruby-action.diamonds;counters.diamonds=action.diamonds;counters.snapDiamonds=action.diamonds;limits.diamonds=limitOrUnlimited(resources.diamondDailyLimit);limits.snapDiamonds=limitOrUnlimited(options.dailyDiamondBudget);}
  const fresh=await readSnapPlan(client,config,options),{rubyAfter,...comparison}=action;if(!allowed()||digest(fresh.actions[0])!==digest(comparison))return waiting(ctx,'棋盘、价格或开局条件已变化');
  const key=scope+':'+digest([day,action,ledger.snapshot().counters.snapActions??0]);let ticket;
  const details={scope,day,expected:action,...(action.diamonds?{worldId:actor[0],playerId:actor[1],

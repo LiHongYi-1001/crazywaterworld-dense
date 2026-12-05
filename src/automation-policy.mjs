@@ -5,6 +5,7 @@ import { activityTaskEnabled, activityProductionEnabled } from './activity-autom
 import { guildShipActivityBlocker } from './activity-directory.mjs';
 import { materialSpendRecords } from './order-material-spends.mjs';
 import { reviewEndedOrderHolds } from './order-material-check.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 
 export class AutomationSkip extends Error {
   constructor(message) { super(message); this.code = 'AUTOMATION_SKIP'; }
@@ -32,7 +33,7 @@ export function hasPendingHeroTicketRecruit(ledger, player) {
 }
 
 export function heroTicketDailyLimit(limit, counters) {
-  return Math.max(0, limit - (counters.militaryHeroRecruitCards ?? 0));
+  return Math.max(0, limitOrUnlimited(limit) - (counters.militaryHeroRecruitCards ?? 0));
 }
 
 export function automationWireId(value) {
@@ -207,12 +208,12 @@ export function residentFilter(order, survey, settings, usage = {}) {
 
 export function usageLimits(settings) {
   return {
-    diamonds: settings.resources.allowDiamonds ? settings.resources.diamondDailyLimit : 0,
+    diamonds: settings.resources.allowDiamonds ? limitOrUnlimited(settings.resources.diamondDailyLimit) : 0,
     ...(settings.resident.dailyCap > 0 ? { residentOrders: settings.resident.dailyCap } : {}),
     ...(settings.cargo.dailyLoadLimit > 0 ? { cargoLoads: settings.cargo.dailyLoadLimit } : {}),
     ...(settings.pet?.dailyLimit > 0 ? { petBreedStarts: settings.pet.dailyLimit } : {}),
-    museumGuides: settings.museum.dailyGuideLimit,
-    goldPaidTimes: settings.gold.times,
+    museumGuides: limitOrUnlimited(settings.museum.dailyGuideLimit),
+    goldPaidTimes: limitOrUnlimited(settings.gold.times),
   };
 }
 

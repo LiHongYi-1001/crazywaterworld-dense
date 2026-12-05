@@ -148,6 +148,77 @@ export function exportBusinessDocuments(db) {
   return records;
 }
 
+const transferGroups = { 'lineup-runtime.json':'accounts', 'guild-mutual-history.json':'accounts',
+  'guild-mutual-results.json':'results', 'daily-resource-stats.json':'roles' };
+
+// 只读指定角色的历史。系统用户自己的礼包码和其他账号的记录均不进入交接包。
+export function transferBusinessAccount(from, to, account, resourceHash, names) {
+  const anchor=directory=>path.join(directory,merchantLedgerName);
+  const source=route(anchor(from));
+  if (source.empty) return;
+  const parts=visit(source,false,db=>{
+    const docs=[];
+    for (const name of new Set(names)) {
+      const payload=documentText(db,name);
+      if (payload!==null) docs.push({name,value:JSON.parse(payload)});
+    }
+    for (const [name,group] of Object.entries(transferGroups)) {
+      const payload=documentText(db,name);
+      if (payload===null) continue;
+      const { [group]:rows,...header }=JSON.parse(payload);
+      const selected=Object.entries(rows).filter(([key])=>group==='accounts' ? key===account :
+        group==='roles' ? key.startsWith(resourceHash+':') : JSON.parse(key)[0]===account);
+      if (selected.length) docs.push({name,group,header,selected});
+    }
+    const merchant=db.prepare('SELECT 1 FROM merchant_account WHERE account=?').get(account)
+      ? db.prepare('SELECT event,payload FROM merchant_period WHERE account=? ORDER BY seq').all(account) : null;
+    return {account,docs,merchant};
+  });
+  if (!parts.docs.length && !parts.merchant) return;
+  for (const [directory,add] of [[to,true],[from,false]]) {
+    const file=anchor(directory), storage=route(file,true);
+    if (storage.managed) writeSQLiteSync(storage.source,'business-transfer',{file,parts,add});
+    else commitBusinessTransfer(file,parts,add);
+  }
+}
+
+export function commitBusinessTransfer(file, {account,docs,merchant}, add) {
+  const storage=route(file,true);
+  const conflict=()=>{throw Error('交接中的业务记录有差异，请核对后重试');};
+  visit(storage,true,db=>{
+    for (const part of docs) {
+      const raw=documentText(db,part.name);
+      const current=raw===null ? null : JSON.parse(raw);
+      if (!part.group) {
+        if (current!==null && !isDeepStrictEqual(current,part.value)) conflict();
+        if (add) setDocument(db,part.name,part.value);
+        else db.prepare('DELETE FROM business_document WHERE name=?').run(part.name);
+        continue;
+      }
+      const merged=current ?? {...part.header,[part.group]:{}}, rows=merged[part.group];
+      for (const [key,value] of part.selected) {
+        if (Object.hasOwn(rows,key) && !isDeepStrictEqual(rows[key],value)) conflict();
+        if (add) Object.defineProperty(rows,key,{value,enumerable:true,configurable:true,writable:true});
+        else delete rows[key];
+      }
+      setDocument(db,part.name,merged);
+    }
+    if (!merchant) return;
+    if (add) {
+      if (!usageSQLiteMetadata(db,'merchant-header')) usageSQLiteMetadata(db,'merchant-header',{version:1});
+      db.prepare('INSERT OR IGNORE INTO merchant_account(account) VALUES (?)').run(account);
+      for (const {event,payload} of merchant) {
+        const old=db.prepare('SELECT payload FROM merchant_period WHERE account=? AND event=?').get(account,event);
+        if (old && old.payload!==payload) conflict();
+        putMerchantPeriod(db,account,event,JSON.parse(payload));
+      }
+    } else {
+      db.prepare('DELETE FROM merchant_period WHERE account=?').run(account);
+      db.prepare('DELETE FROM merchant_account WHERE account=?').run(account);
+    }
+  });
+}
+
 export function checkedBusinessState(db) {
   const state = usageSQLiteMetadata(db, 'business-migration');
   if (state?.version !== 1 || !/^[a-f0-9-]{36}$/.test(state.id ?? '') ||

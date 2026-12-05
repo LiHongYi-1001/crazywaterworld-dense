@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { merchantExtras,merchantTargetReached,merchantFirstTrip,merchantShipmentKey,readMerchantEveningDeparture,readMerchantResourceAction } from './merchant-strategy.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { merchantActionSeconds, merchantClosingWindow, merchantFinalCargoWindow, merchantSettings, merchantTiming, planMerchant as optimizeMerchant } from './merchant-planner.mjs';
@@ -211,7 +212,7 @@ const merchantTradeBlocker = settings => !activityTaskEnabled(settings,'merchant
 const prioritizeClosingSale = (plan, options, timing, time) => plan.kind === 'sell'
   && (options?.eveningVoyage || options?.closeAndOvernight) && timing.tradeEndTime - time < timing.travelSeconds;
 const upgradeBeforeSale = settings => !!(settings.merchant.upgrade && isMerchantPresetMode(settings.merchant.mode)
-  && settings.resources.allowDiamonds && positive(settings.resources.diamondDailyLimit) && positive(settings.merchant.dailyDiamondBudget));
+  && settings.resources.allowDiamonds && positive(limitOrUnlimited(settings.resources.diamondDailyLimit)) && positive(limitOrUnlimited(settings.merchant.dailyDiamondBudget)));
 const tradingCadence = (settings, client, everyMs) => merchantActionSeconds(settings,isMerchantPresetMode(settings?.merchant?.mode)
   ? watchMerchant(client).cadenceSeconds : Math.floor(everyMs/1000));
 const REPORT_REQUEST = 'TradeCityReportRequest';
@@ -428,7 +429,7 @@ async function selectMerchantVoyage(client, config, event, state, market, radar,
       if (positive(perPointer) && positive(timing.travelSeconds) && time+timing.travelSeconds+3*actionSeconds>=timing.tradeEndTime) {
         const stock=await itemBalance(client,'海商王加速');
         const budget=merchantPointerBudget(ledger,event,settings,actor,time,stock);
-        const limit=Math.min(budget.remaining,Math.max(0,stock-settings.keepSpeed),settings.speedUpMaxPerLeg??4,
+        const limit=Math.min(budget.remaining,Math.max(0,stock-settings.keepSpeed),limitOrUnlimited(settings.speedUpMaxPerLeg)??4,
           Math.floor(timing.travelSeconds/perPointer));
         for(let pins=1;pins<=limit;pins++){
           const travel=Math.max(actionSeconds,timing.travelSeconds-pins*perPointer);

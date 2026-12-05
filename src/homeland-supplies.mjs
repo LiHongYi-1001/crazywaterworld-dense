@@ -20,7 +20,7 @@ function resourceMerge(def, reward, resources) {
     && next.reward.amount >= reward.amount * 2;
 }
 
-function planRewardSpace(workshop, catalog, orders, reservations, resources) {
+function planRewardSpace(workshop, catalog, orders, reservations, resources, policy) {
   const orderMaterials = new Set(orders.flatMap(order => order.requirements.map(item => item.id)));
   for (const { def } of [...resources.values()].sort((a, b) => b.def.level - a.def.level)) {
     if (orderMaterials.has(def.nextId)) orderMaterials.add(def.pieceId);
@@ -51,7 +51,8 @@ function planRewardSpace(workshop, catalog, orders, reservations, resources) {
         merges.push({ kind:'mergeForSpace', source, target, nextId:def.nextId });
       }
     }
-    return [...merges, ...claims];
+    const steps = [...merges, ...claims];
+    return policy?.allows ? steps.filter(step => policy.allows(step.kind)) : steps;
   }
 
   const firstSteps = candidates(workshop.cells, reservations);
@@ -61,13 +62,13 @@ function planRewardSpace(workshop, catalog, orders, reservations, resources) {
       if (cell === step.target) return { ...cell, piece:{ ...cell.piece, id:step.nextId } };
       return cell;
     });
-    const [second] = candidates(after, workshopReservations(orders, after));
+    const [second] = candidates(after, workshopReservations(orders, after, policy?.continuedReservation));
     if (second) return [step, second];
   }
   return firstSteps.slice(0, 1);
 }
 
-export function planWorkshopSupplies(workshop, catalog, orders, reservations, { take, now, needs }) {
+export function planWorkshopSupplies(workshop, catalog, orders, reservations, { take, now, needs, rewardSpacePolicy }) {
   const { free } = workshop;
   if (workshop.chestCount && free === null) return { reason:'工坊棋盘空位待同步' };
   if (workshop.chestCount && free >= 2 && catalog.pieces.has(workshop.newestPieceCfgId)) {
@@ -79,9 +80,22 @@ export function planWorkshopSupplies(workshop, catalog, orders, reservations, { 
     if (reward) resources.set(def.pieceId, { def, reward });
   }
   if (workshop.chestCount && free < 2) {
-    const clearance = planRewardSpace(workshop, catalog, orders, reservations, resources);
-    const [first] = clearance;
-    return { clearance, next:first?.kind === 'mergeForSpace' ? undefined : first };
+    let denied = false;
+    const policy = rewardSpacePolicy && { ...rewardSpacePolicy, allows(kind) {
+      const allowed = rewardSpacePolicy.allows(kind);
+      denied ||= !allowed;
+      return allowed;
+    } };
+    const planned = planRewardSpace(workshop, catalog, orders, reservations, resources, policy);
+    const [first] = planned;
+    // 满盘时先证明下一步仍可执行。手动预览仍只提示普通棋子的配对。
+    const canStart = first && (rewardSpacePolicy ? free === 1 || planned.length === 2 : first.kind !== 'mergeForSpace');
+    if (!canStart && denied) {
+      const clearance = planRewardSpace(workshop, catalog, orders, reservations, resources,
+        { continuedReservation:rewardSpacePolicy.continuedReservation });
+      return { clearance, reason:'奖励区腾位的自动授权或协议不满足' };
+    }
+    return { clearance:planned, next:canStart ? first : undefined };
   }
 
   const freeCells = availableCells(workshop.cells, reservations, -1);

@@ -226,7 +226,7 @@ function selectProductionPreviewTab(view) {
   if (!productionPreviewRun) paintProductionPreviewTab();
 }
 
-async function refreshProductionPreview(reuse = false) {
+async function refreshProductionPreview(reuse = false, queryApi = call) {
   if (!current || snapshot.paused || disconnected.has(current) || $('tab-manual').classList.contains('hidden') || productionPreviewRun) return;
   const account = current, ticket = {}, cached = productionPreviewData;
   productionPreviewRun = ticket;
@@ -235,7 +235,7 @@ async function refreshProductionPreview(reuse = false) {
   showFeedback('production-preview', '正在同步库存和队列…');
   try {
     const since = reuse ? cached?.snapshotRevision : null;
-    const reply = await call('/api/world/production-plan'+(since?'?since='+encodeURIComponent(since):''));
+    const reply = await queryApi('/api/world/production-plan'+(since?'?since='+encodeURIComponent(since):''));
     if (current === account && productionPreviewRun === ticket) {
       const data = reply.unchanged && reply.snapshotRevision === since ? cached : reply;
       productionPreviewData = data;
@@ -268,7 +268,7 @@ async function refreshProductionPreview(reuse = false) {
     }
   }
 }
-$('production-preview-run').onclick = () => refreshProductionPreview();
+$('production-preview-run').onclick = () => refreshProductionPreview(false, manualRefreshCall);
 $('production-day-picker').onchange = paintProductionDayFactory;
 const productionPreviewDetails = $('production-preview');
 productionPreviewDetails.ontoggle = () => { if (productionPreviewDetails.open) void refreshProductionPreview(true); };

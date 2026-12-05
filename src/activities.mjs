@@ -6,6 +6,7 @@ import { readInventoryReservations } from './inventory-reservations.mjs';
 import { orderSpendDetails } from './order-material-spends.mjs';
 import { merchantOrderScope, pendingWeekOrders, merchantOrderAdvanced, checkOrderMaterials, weekOrderKey, manualWeekKey } from './order-material-check.mjs';
 import { pendingRadarMaterials, radarStockVersion } from './radar-materials.mjs';
+import {observeMaterials} from './observed-materials.mjs';
 
 const weekNames = { 1: '勇士战令', 2: '累计充值', 3: '英雄升星', 4: '幸运转盘', 5: '周订单', 6: '芯片活动', 7: '周翻牌' };
 const serverNow = client => (Date.now() + (client.serverClockOffsetMs || 0)) / 1000;
@@ -141,6 +142,7 @@ export async function readWeekOrder(client, week, config) {
     needed.set(item.id, (needed.get(item.id) ?? 0) + item.num);
   }
   const orderKey = weekOrderKey(current,order.gotRwdId,needed);
+  observeMaterials(client,'weekMerchant',needed.keys());
   return { needed, finished: false, orderKey, progress, event:current, state:order };
 }
 

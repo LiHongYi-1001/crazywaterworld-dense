@@ -9,9 +9,10 @@ await test('品质和数额任务依据对应统计，不用总num999绕过参�
 await test('零元包严格限制当前赛季、VIP与price0，不读取付费购买入口',async()=>{const f=fixture();Object.assign(f.settings.welfareExtras,{churnTasks:false,passStage:false});await f.run();await f.run();assert.deepEqual(f.writes,[{name:'ChurnGotFreeRequest',body:{id:1000}}]);});
 await test('通关礼包门槛是mainlineStage严格大于needStage，不能提前领',async()=>{const f=fixture();Object.assign(f.settings.welfareExtras,{churnTasks:false,churnFreePacks:false});f.player.mainlineStage=10;await f.run();assert.equal(f.writes.length,0);f.player.mainlineStage=11;await f.run();assert.equal(f.writes.length,1);assert.deepEqual(f.passes[1].got,[{id:1,freeGot:true,payGot:false}]);});
 await test('已购通关档随现有领取接口一并领取，不发购买请求',async()=>{const f=fixture();Object.assign(f.settings.welfareExtras,{churnTasks:false,churnFreePacks:false});f.passes[1].activePay=true;await f.run();assert.equal(f.passes[1].got[0].payGot,true);assert.equal(f.writes[0].name,'PassStageGotRewardRequest');});
-await test('闯关达标结束后不读档位，每日上限为零时不领已达标奖励',async()=>{
+await test('闯关达标结束后不读档位，每日额度已用完时不领已达标奖励',async()=>{
  const f=fixture();
- Object.assign(f.settings.welfareExtras,{churnTasks:false,churnFreePacks:false,dailyLimit:0});
+ Object.assign(f.settings.welfareExtras,{churnTasks:false,churnFreePacks:false,dailyLimit:1});
+ f.ledger.confirm(f.ledger.reserve({welfareExtraActions:1}));
  const eligible=await readWelfareProgression(f.client,f.config,f.player,f.settings);
  assert.equal(eligible.actions.length,1);
  assert.match(eligible.notes[0],/达标未领 1 组/);

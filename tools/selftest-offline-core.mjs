@@ -12,6 +12,7 @@ import { idleAutomationControls } from '../src/automation-controls.mjs';
 
 process.env.CW_DATA_DIR = createTestArtifactDirectory('offline-core');
 const { PAGE } = await import('../src/page.mjs');
+const refreshHelpers = PAGE.slice(PAGE.indexOf('function manualRefreshCall('),PAGE.indexOf('async function call('));
 const { loadStore, saveStore, upsertAccount } = await import('../src/accounts.mjs');
 const { defaultSettings, newAccountSettings, nativeTaskValues, saveAutomationSettings, loadAutomationSettings } =
   await import('../src/automation-settings.mjs');
@@ -60,7 +61,8 @@ assert(!PAGE.includes('id="production-day-preview"'));
   const requests = [];
   const context = vm.createContext({
     URLSearchParams,
-    call: path => new Promise(resolve => requests.push({ query:new URL(path,'http://localhost').searchParams, resolve })),
+    call:(path,options,flags) => new Promise((resolve,reject) =>
+      requests.push({query:new URL(path,'http://localhost').searchParams, manual:flags?.manualRefresh===true, resolve, reject})),
   });
   const loader = PAGE.slice(PAGE.indexOf('const loopStatusReads ='), PAGE.indexOf('async function refreshLoop()'));
   const read = vm.runInContext(loader + '\nreadLoopStatus', context);
@@ -81,6 +83,28 @@ assert(!PAGE.includes('id="production-day-preview"'));
   assert.equal(requests[2].query.get('since'), 'snapshot-a');
   requests[2].resolve({ revision:'snapshot-a', unchanged:true });
   assert.equal(await next, stateA);
+  const marked=vm.runInContext(refreshHelpers+'\nmanualRefreshCall',context);
+  const poll=read('a'), button=read('a',marked), extra=read('a',marked);
+  assert.equal(read('a'),poll);
+  assert.deepEqual(requests.slice(3).map(row=>row.manual),[false,true,true]);
+  const refused=assert.rejects(extra,{code:'ACCOUNT_RESOURCE_BUSY'});
+  requests[5].reject(Object.assign(Error('操作频繁'),{code:'ACCOUNT_RESOURCE_BUSY'}));
+  await refused;
+  requests[4].resolve({revision:'new',state:stateB}); await button;
+  requests[3].resolve({revision:'older',state:stateA}); await poll;
+  const following=read('a');
+  assert.equal(requests[6].query.get('since'),'new','自动查询晚回时沿用较新的成功快照');
+  requests[6].resolve({revision:'new',unchanged:true}); await following;
+  const pair=vm.runInContext('pairedQueries',context);
+  let release, followUps=0;
+  const firstStep=()=>new Promise(resolve=>{release=resolve;});
+  const secondStep=async()=>{followUps++;};
+  const manualPair=pair(marked,firstStep,secondStep);
+  assert.equal(followUps,0); release(); await Promise.all(manualPair);
+  const deniedPair=await Promise.allSettled(pair(marked,()=>Promise.reject(Object.assign(Error('操作频繁'),{code:'ACCOUNT_RESOURCE_BUSY'})),secondStep));
+  assert(deniedPair.every(row=>row.status==='rejected')); assert.equal(followUps,1);
+  const displayPair=pair(context.call,firstStep,secondStep);
+  assert.equal(followUps,2); release(); await Promise.all(displayPair);
 }
 
 {
@@ -117,12 +141,13 @@ const previewRequests = [];
 const preview = vm.createContext({
   $: id => previewNodes.get(id), clear: node => node, el: () => ({ append() {} }), fmt: String,
   current:'a', snapshot:{}, disconnected:new Set(), showFeedback() {},
-  call:path => new Promise(resolve => previewRequests.push({ path, resolve })),
+  call:(path,options,flags) => new Promise(resolve => previewRequests.push({path,resolve,manual:flags?.manualRefresh===true})),
   table: (headers, rows) => {
     if (headers[0] === '优先级') priorityRows = rows;
     if (headers[0] === '需求') demandRows = rows;
   },
 });
+vm.runInContext(refreshHelpers,preview);
 vm.runInContext(readFileSync(new URL('../src/ui/production-preview.js', import.meta.url), 'utf8'), preview);
 const shortage = [{ name: '海洋球', quantity: 1 }];
 preview.data = {
@@ -181,6 +206,7 @@ await new Promise(setImmediate);
 assert.match(previewNodes.get('production-preview-state').textContent,/^快照 /);
 previewNodes.get('production-preview-run').onclick();
 assert.equal(previewRequests[2].path,'/api/world/production-plan');
+assert.deepEqual(previewRequests.map(row=>row.manual),[false,false,true]);
 previewRequests[2].resolve(preview.data);
 await new Promise(setImmediate);
 assert.equal(productionPreviewValidUntil({serverNow:100,buildings:[{factory:{factoryQ:[{finishTime:104}]}}],orders:[]}),103);

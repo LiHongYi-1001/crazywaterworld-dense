@@ -91,8 +91,8 @@ const context=vm.createContext({
   Option:function(text,value){this.text=text;this.value=value;},
   setTimeout:fn=>{timers.set(++timerId,fn);return timerId;},
   clearTimeout:id=>timers.delete(id),
-  call:async(url,options)=>{
-    requests.push({url,options});
+  call:async(url,options,feedback)=>{
+    requests.push({url,options,manualRefresh:feedback?.manualRefresh===true});
     if(url==='/api/gift-codes/library' && nextLibraryRead){
       const reply = nextLibraryRead; nextLibraryRead = null;
       return reply;
@@ -117,11 +117,13 @@ const context=vm.createContext({
   },
 });
 const pageSource=fs.readFileSync(new URL('../src/page.mjs',import.meta.url),'utf8');
+vm.runInContext(pageSource.slice(pageSource.indexOf('function manualRefreshCall('),pageSource.indexOf('async function call(')),context);
 vm.runInContext(pageSource.slice(pageSource.indexOf('function setTaskSwitch'),pageSource.indexOf('const pirateAdvanceErrors')),context);
 vm.runInContext(fs.readFileSync(new URL('../src/gift-codes-ui.js',import.meta.url),'utf8'),context);
 const refresh=()=>vm.runInContext('refreshGiftCodes()',context);
 const input=$('gift-code-input');
 await refresh();
+assert(!requests.some(request=>request.manualRefresh));
 assert(!requests.some(r=>r.url.startsWith('/api/gift-codes?')));
 assert.equal($('gift-selected-count').textContent,'本轮账号 1 / 3');
 assert.equal($('gift-account-list').children[2].firstChild.firstChild.disabled,true);
@@ -151,6 +153,7 @@ input.value='手填，其他';
 input.oninput();
 assert.equal($('gift-code-start').disabled,true);
 await $('gift-load-candidates').onclick();
+assert(requests.some(request=>request.url.startsWith('/api/gift-codes/candidates?') && request.manualRefresh));
 assert.equal(input.value,'手填，其他');
 assert.equal($('gift-plan-rows').children.length,4);
 assert.match($('gift-plan-summary').textContent,/7 次待提交 · 跳过 1 项/);

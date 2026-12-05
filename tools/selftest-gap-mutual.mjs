@@ -240,26 +240,38 @@ await test('指定三位盟友的份额合计等于游戏求助上限，余数�
    assert.equal((await f.preview()).actions.length,0);
  }
 });
-await test('逐盟友赠送可独立设置，0 停送，留空仍按原份额',async()=>{
+await test('逐盟友赠送 0 不限，有限额及留空按自动份额的盟友仍受限',async()=>{
  const f=setup(), giftedTo=prepareFairGifts(f,[[f.friend,4],[f.other,4]],{askLimit:2});
  f.s.guildMutual.memberGiftLimits={[f.friend]:3,[f.other]:0};
- for(let i=0;i<4;i++) await f.run();
- assert.deepEqual(giftedTo(),[f.friend,f.friend,f.friend]);
- assert.equal((await f.preview()).actions.length,0);
+ for(let i=0;i<7;i++) await f.run();
+ assert.equal(giftedTo().filter(id=>id===f.friend).length,3);
+ assert.equal(giftedTo().filter(id=>id===f.other).length,4);
+ const complete=await f.preview();
+ assert.equal(complete.actions.length,0);
+ assert.ok(complete.notes.some(note=>note.includes(' 4/不限')));
  delete f.s.guildMutual.memberGiftLimits[f.other];
- await f.run(f.reopen());await f.run(f.reopen());
- assert.deepEqual(giftedTo(),[f.friend,f.friend,f.friend,f.other]);
+ await f.run(f.reopen());
+ assert.equal(giftedTo().length,7);
  assert.equal((await f.preview()).actions.length,0);
 });
 await test('单个盟友显式额度覆盖旧额度，留空恢复原额度',async()=>{
  const f=setup(),giftedTo=prepareFairGifts(f,[[f.friend,3]],{target:2});
- f.s.guildMutual.memberGiftLimits={[f.friend]:0};
- await f.run();assert.deepEqual(giftedTo(),[]);
- f.s.guildMutual.memberGiftLimits[f.friend]=1;
+ f.s.guildMutual.memberGiftLimits={[f.friend]:1};
  delete f.config.tables.GuildParamCfg;
  await f.run();await f.run();assert.deepEqual(giftedTo(),[f.friend]);
  delete f.s.guildMutual.memberGiftLimits[f.friend];
  await f.run();await f.run();assert.deepEqual(giftedTo(),[f.friend,f.friend]);
+});
+await test('常驻求助上限 0 只取消配置上限，不突破游戏次数或开关',async()=>{
+ const f=setup();
+ Object.assign(f.s.guildMutual,{askEnabled:true,askTarget:0,askMode:'manual',askItems:['橡胶圈']});
+ f.state.askUsed=19;
+ assert.equal((await f.preview()).actions[0]?.kind,'guildAidAsk');
+ await f.run();
+ assert.equal(f.state.askUsed,20);
+ assert.equal((await f.preview()).actions.length,0);
+ f.s.guildMutual.askEnabled=false;
+ assert.equal((await f.preview()).actions.length,0);
 });
 await test('逐盟友额度可导入导出，旧配置留空，拒绝无效额度和角色 ID',()=>{
  const f=setup(),s=f.s;

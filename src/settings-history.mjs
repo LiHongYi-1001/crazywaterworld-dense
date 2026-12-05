@@ -3,9 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
 import { exportAutomationSettings, importAutomationSettings, validateSettings } from './automation-settings.mjs';
 
+export const settingsHistoryFile = (directory, owner, accountId) => path.join(directory, 'settings-history',
+  createHash('sha256').update(JSON.stringify([owner, accountId])).digest('hex') + '.json');
 export function createSettingsHistory(directory) {
-  const fileFor = (owner, accountId) => path.join(directory, 'settings-history',
-    createHash('sha256').update(JSON.stringify([owner, accountId])).digest('hex') + '.json');
+  const fileFor = (owner, accountId) => settingsHistoryFile(directory,owner,accountId);
   const read = file => {
     const data = readJson(file, { version:1, entries:[] });
     if (data?.version !== 1 || !Array.isArray(data.entries)) throw Error('配置历史无法读取');

@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { worldTimeWindow } from './world-strategy.mjs';
 
 export function pendingKickRecovery(value) {
@@ -21,7 +22,7 @@ export function createReconnectController({ getSettings, allowed, connect, repor
     if (v!==version) return;
     if (!permit()) { settle(false); return; }
     const pref=getSettings();
-    if (attempt>=pref.maxAttempts) { settle(false);report('重连次数已达上限，请检查连接后手动启动');return; }
+    if (attempt>=limitOrUnlimited(pref.maxAttempts)) { settle(false);report('重连次数已达上限，请检查连接后手动启动');return; }
     const currentTime = now();
     const waitingFrom = startedAt ?? currentTime;
     const inWindow = pref.windowEnabled && worldTimeWindow(waitingFrom / 1000, pref).open;
@@ -39,7 +40,7 @@ export function createReconnectController({ getSettings, allowed, connect, repor
       if(v!==version)return;
       timer=null;nextAt=null;
       if(!permit()){settle(false);return;}
-      if (attempt >= getSettings().maxAttempts) { arm(v); return; }
+      if (attempt >= limitOrUnlimited(getSettings().maxAttempts)) { arm(v); return; }
       attempt++;
       if (kind === 'kicked') save({ kind, attempt, waitStartedAt, nextAt });
       try {

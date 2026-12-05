@@ -767,7 +767,7 @@ try {
     Object.assign(f.settings.merchant,{upgrade:true,mode:'stable'});
     assert.match((await preview()).status.evaluation.text,/正常航行/);
     Object.assign(f.settings.merchant,{mode:'full',dailyDiamondBudget:0});
-    assert.match((await preview()).status.evaluation.text,/上限为 0/);
+    assert.match((await preview()).status.evaluation.text,/保留量/);
     f.settings.merchant.dailyDiamondBudget=1;
     assert.match((await preview()).status.evaluation.text,/保留量/);
     ruby++;

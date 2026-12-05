@@ -1,5 +1,6 @@
 import { displayMaterial } from './config.mjs';
 import { stageFailureLimit } from './stages.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { challengeRejected, requestChallenge, TRIAL_CHALLENGE, unknownChallengeResult } from './battle-pacing.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { boundUsageLedger,conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
@@ -249,22 +250,22 @@ export async function runTrialStages(client, player, config, raidId, { maxFailur
     lastStage = result.stage;
     if (result.won) { wins++; failures = 0; } else failures++;
     onBattle({ ...result, wins, failures });
-    if (failures >= maxFailures) return { wins, failures, reason: `第 ${result.level} 关连续失败 ${failures} 次，已停止` };
+    if (failures >= limitOrUnlimited(maxFailures)) return { wins, failures, reason: `第 ${result.level} 关连续失败 ${failures} 次，已停止` };
   }
 }
 
 export function createTrialTask(raidId) {
-  let controller = null;
+  let controller = null, job = null;
   let state = { raidId, running: false, stopping: false, wins: 0, failures: 0, stage: null, reason: '尚未开启' };
   const view = () => ({ ...state });
   return {
-    view,
+    view, settled:() => job,
     start(options, open, report) {
       if (controller) throw new Error('该试炼已在推关');
       const maxFailures = stageFailureLimit(options.maxFailures);
       controller = new AbortController(); const { signal } = controller;
       state = { raidId, running: true, stopping: false, wins: 0, failures: 0, stage: null, maxFailures, reason: '正在准备' };
-      (async () => {
+      job = (async () => {
         let unknown = false;
         try {
           const context = await open(); signal.throwIfAborted();
@@ -278,7 +279,7 @@ export function createTrialTask(raidId) {
           state.failed = unknown || !signal.aborted;
         } finally {
           if (signal.aborted && !unknown) state.reason = signal.reason.message;
-          controller = null; state.running = state.stopping = false; report?.(view());
+          controller = null; job = null; state.running = state.stopping = false; report?.(view());
         }
       })();
       return view();

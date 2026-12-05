@@ -43,6 +43,58 @@ export const ACTIVITY_DIRECTORY_CONTROLS = [...ACTIVITY_AUTOMATION,
 ];
 export const activityAutomationDefaults = Object.fromEntries(ACTIVITY_AUTOMATION.map(row=>[row.key,true]));
 const owners = new Map(ACTIVITY_AUTOMATION.filter(row=>row.key!=='adRewards').flatMap(row => row.tasks.map(task => [task, row])));
+const masters = new Map(ACTIVITY_AUTOMATION.map(row=>['activityAutomation.'+row.key,row]));
+const festivalTypes = new Map([
+  [7,["catcher.enabled","catcherPass","activityAutomation.catcher"]],
+  [22,["snap.enabled","snapPass","activityAutomation.snap"]],
+  [24,["blindBox.enabled","activityAutomation.blindBox"]],
+  [27,["snowball.enabled","snowballPlay","riverScore","riverPass","riverHelp","activityAutomation.river"]],
+  [28,["compassSpin","compassReward","compassDaily","compassAdGift"]],
+  [29,["edict","edictPass"]],
+  [30,["evilExpel"]],
+].flatMap(([type,tasks])=>tasks.map(task=>[task,type])));
+const rewardWindowTasks = new Set(['snapPass','catcherPass','riverScore','riverPass','compassReward','edictPass',
+  'activityAutomation.snap','activityAutomation.catcher','activityAutomation.river']);
+
+// 挂机只显示和执行已开放的限时入口。状态未知或仍可补领奖时保留。
+export function festivalTaskExpired(client, key, time=Math.floor((Date.now()+(client?.serverClockOffsetMs??0))/1000)) {
+  const task=String(key).replace(/^(?:schedule|welfareExtras)\./,'');
+  const type=festivalTypes.get(task), festivals=client?.festivals;
+  if(!type||!Array.isArray(festivals))return false;
+  let found=false;
+  for(const event of festivals){
+    if(!Array.isArray(event?.subActivity)||event.subActivity.some(sub=>!Number.isSafeInteger(sub?.subActivityType)))return false;
+    for(const sub of event.subActivity){
+      if(sub.subActivityType!==type)continue;
+      if(type===7&&!event.subActivity.some(row=>[22,24].includes(row.subActivityType)))continue;
+      found=true;
+      const start=sub.openTime||event.startTime, end=sub.closeTime||event.endTime;
+      if(!Number.isSafeInteger(start)||start<=0||!Number.isSafeInteger(end)||end<=start)return false;
+      const rewardEnd=rewardWindowTasks.has(task)?Math.max(sub.rwdEndTime||0,event.rwdEndTime||0):0;
+      if(time>=start&&time<Math.max(end,rewardEnd))return false;
+    }
+  }
+  return found||client.festivalPushDay===Math.floor((time+28800)/86400);
+}
+
+function directoryActivityClosed(entry, now) {
+  if(!entry||['待同步','未同步'].includes(entry.status)||entry.claimable===true)return false;
+  if(entry.periods?.some(({startTime,endTime,rewardEndTime})=>now>=startTime&&now<Math.max(endTime,rewardEndTime??0)))return false;
+  if(entry.children?.length)return entry.children.every(child=>directoryActivityClosed(child,now));
+  if(entry.periods?.length)return true;
+  return ['未开放','已结束','即将开始'].includes(entry.status);
+}
+
+export function limitedActivityControlClosed(client, key, now, directory) {
+  const task=String(key).replace(/^(?:schedule|welfareExtras)\./,'');
+  // 节日分项按自己的子活动和补领窗口判断，不用父活动的状态替代。
+  if(festivalTypes.has(task))return festivalTaskExpired(client,task,now);
+  const group=owners.get(task)??masters.get(task);
+  if(group?.category!=='activity-limited'||group.directory===false)return false;
+  const entry=group.parent ? directory[group.parent]?.children?.find(row=>row.id===group.id) : directory[group.id];
+  return directoryActivityClosed(entry,now);
+}
+
 export function activityTaskEnabled(settings, task) {
   if (adTasks.includes(task) && !adRewardsEnabled(settings)) return false;
   if(task==='weekSupplyFree') return ['weekLottery','weekChip','weekUnique'].some(key=>settings?.activityAutomation?.[key]!==false);

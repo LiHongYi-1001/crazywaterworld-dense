@@ -48,6 +48,7 @@ function read(id) {
   }
   return rows;
 }
+export const pendingGiftCodeJob = id => active.get(id)?.done;
 export function giftCodeStatus(id) {
   const job=active.get(id);
   return {running:!!job, rows:job?.rows??read(id)};
@@ -191,14 +192,20 @@ export function startGiftCodes(id,input,dispatch,shared={stop:''},{
   return job;
 }
 // 账号连接失败或结果未知只停该账号；限频才让同批尚未发送的账号一起停手。
-export function startGiftCodeBatch(targets,input,{ retryCodes = [], now = Date.now() } = {}) {
+export function startGiftCodeBatch(targets,input,{ retryCodes = [], now = Date.now(), enterAccount } = {}) {
   validatedRetryCodes(retryCodes, parseCodes(input));
   const shared={stop:''};
   return targets.map(({id,dispatch,blocked})=>{
+    let release;
     try {
       if(blocked)throw Error(blocked);
+      release = enterAccount?.(id);
       const job=startGiftCodes(id,input,dispatch,shared,{retryCodes,now});
-      return {id,accepted:job.planned>0,planned:job.planned,skipped:job.skipped,done:job.done};
-    }catch(error){return {id,accepted:false,error:error.message};}
+      const done = release ? job.done.finally(release) : job.done;
+      return {id,accepted:job.planned>0,planned:job.planned,skipped:job.skipped,done};
+    } catch(error) {
+      release?.();
+      return {id,accepted:false,error:error.message,...(error.code && {code:error.code})};
+    }
   });
 }

@@ -2,12 +2,13 @@ import {createHash} from 'node:crypto';
 import {exactAutomationId} from './automation-policy.mjs';
 import {DEFAULT_SETTINGS} from './automation-settings.mjs';
 import {sceneVerification} from './scene-verification.mjs';
-import {dispatchReservationReason,fleetRecordReason,readFleetOccupancyRecords} from './fleet-availability.mjs';
+import {dispatchReservationReason,fleetRecordReason,readFleetOccupancyRecords,miningFleetCanYield,recordDispatchDemand} from './fleet-availability.mjs';
 import {fleetAtHome,resourceFieldFleetActive,settleFleetSnapshot} from './fleet-settlement.mjs';
 import {pendingPetrol} from './dispatch-preview.mjs';
 import {loadMapAsset,planFieldGiveUp,planFieldOccupy} from './world.mjs';
 import {worldTimeWindow,mergeDispatchReason,readMergeDispatchPlan} from './world-strategy.mjs';
 import {normalize} from './worlds.mjs';
+import {matchResourceFieldSlots} from './resource-field-matching.mjs';
 const rows=(c,n)=>c?.tables?.[n]?.data??[];
 const fieldTypes = [
  { type:1, name:'工厂', resourceId:'公会科技点' },
@@ -364,9 +365,11 @@ export async function changeResourceFields(client,config,player,{grids,type,give
 const knownLevel = field => Number.isSafeInteger(field.level) && field.level > 0;
 const lowFirst = (a, b) => a.level - b.level || a.grid - b.grid;
 const highFirst = (a, b) => b.level - a.level || a.grid - b.grid;
+const fieldShares = ({fieldShares:weights}) => Array.isArray(weights)&&weights.length===3&&
+ weights.every(weight=>Number.isSafeInteger(weight)&&weight>=0&&weight<=10)&&weights.reduce((a,b)=>a+b,0)===10 ? weights : null;
 const releaseRatio = resources => resources.fieldReleaseRatio ?? DEFAULT_SETTINGS.resources.fieldReleaseRatio;
-const occupyRatio = resources => resources.fieldOccupyRatio ?? DEFAULT_SETTINGS.resources.fieldOccupyRatio;
-const ratioKey = resources => releaseRatio(resources).join(',') + '/' + occupyRatio(resources).join(',')+
+const occupyRatio = resources => fieldShares(resources) ?? resources.fieldOccupyRatio ?? DEFAULT_SETTINGS.resources.fieldOccupyRatio;
+const ratioKey = resources => (fieldShares(resources) ? 'shares-v2:'+fieldShares(resources).join(',') : releaseRatio(resources).join(',')+'/'+occupyRatio(resources).join(','))+
  (resources.manualSameType?'/same':'')+(resources.fieldRefillAfterLoss === false ? '/hold-loss' : '');
 const upgradeFleetIds = resources => resources.fieldUpgradeFleetIds ?? [];
 export const resourceFieldParallelism = (resources = {}) => Math.max(1, upgradeFleetIds(resources).length);
@@ -389,6 +392,21 @@ function balancedFields(choices, references, order, eligible, ratio, selected = 
  });
 }
 
+function planFieldShares(owned,available,invalid,free,shares,comparable,sameType) {
+ const total=owned.length+free, scaled=shares.map(weight=>weight*total/10);
+ const targets=scaled.map(Math.floor), order=[0,1,2].sort((a,b)=>(scaled[b]-targets[b])-(scaled[a]-targets[a]));
+ for(let left=total-targets.reduce((a,b)=>a+b,0),i=0;i<left;i++)targets[order[i]]++;
+ const invalidGrids=new Set(invalid.map(row=>row.grid));
+ const matched=matchResourceFieldSlots(owned,available.filter(row=>!invalidGrids.has(row.grid)),free,targets,
+   (from,to)=>comparable&&from.active!==null&&from.level<to.level&&(!sameType||from.type===to.type));
+ const fills=matched.filter(pair=>!pair.from).sort((a,b)=>highFirst(a.to,b.to));
+ const replacements=matched.filter(pair=>pair.from).sort((a,b)=>highFirst(a.to,b.to)||lowFirst(a.from,b.from))
+   .map(pair=>({...pair,sameType:pair.from.type===pair.to.type}));
+ const queue=[...invalid.map(from=>({from,to:null})),...fills,...replacements], low=replacements.map(pair=>pair.from);
+ return {candidates:available,low,invalid,queue,fallbackCount:0,
+  ...(!comparable&&!queue.length?{reason:'已占资源田等级待同步'}:{})};
+}
+
 export function planResourceFieldUpgrades({ ownedRows, fields, remaining, maxNum, reserved, heldLosses = 0 }, resources = {}) {
  const invalid = ownedRows.filter(row => row.active === false).sort((a,b) => a.grid - b.grid);
  const owned = ownedRows.filter(row => row.active !== false).sort(lowFirst);
@@ -399,6 +417,8 @@ export function planResourceFieldUpgrades({ ownedRows, fields, remaining, maxNum
  const low = owned.filter(row => row.active !== null && row.level < candidates[0]?.level && releases[row.type - 1] > 0);
  const free = validGrid(maxNum) && validGrid(reserved) ? Math.max(0, maxNum - owned.length - reserved - heldLosses)
   : Math.max(0, (remaining ?? 0) + invalid.length);
+ const shares=fieldShares(resources);
+ if(shares)return planFieldShares(owned,available,invalid,free,shares,comparable,resources.manualSameType);
  if(resources.manualSameType){
   const fills=balancedFields(available,Array(Math.min(free,available.length)).fill(null),highFirst,()=>true,occupies);
   const added=new Set(fills.map(row=>row.grid)),pairs=[];
@@ -511,7 +531,8 @@ function upgradeTarget(snapshot, pair, details, resources, released) {
   && valid(row) && (released || row.level === pair.to.level));
  if (!released && details.phase !== 'refill' || original && !failed.has(original.grid)) return original;
  const ratio = occupyRatio(resources);
- return snapshot.fields.find(row => valid(row) && ratio[row.type - 1] > 0 && !failed.has(row.grid));
+ return snapshot.fields.find(row => valid(row) && ratio[row.type - 1] > 0 && !failed.has(row.grid) &&
+  (!fieldShares(resources)||row.type===pair.to.type));
 }
 
 function upgradeStep(key, snapshot, details, resources) {
@@ -530,7 +551,7 @@ function upgradeStep(key, snapshot, details, resources) {
  const target = ownedTarget ?? (checking ? pair.to : upgradeTarget(snapshot, pair, details, resources, released));
  const stale = !ownedTarget && !checking && (!target || (!snapshot.remaining && !old) ||
   (pair.from && !released && (old?.type !== pair.from.type || old?.level !== pair.from.level)));
- const giveUp = !ownedTarget && old && !snapshot.remaining ? old : null;
+ const giveUp = !ownedTarget && old && (!snapshot.remaining || fieldShares(resources)) ? old : null;
  return { old, ownedTarget, released, target, giveUp, stale,
   actionKey: stale ? null : JSON.stringify([key, ratioKey(resources), details.phase, pair.from?.grid ?? null,
    giveUp?.grid ?? null, Boolean(ownedTarget), target.grid, target.type, target.level, upgradeFleetIds(resources)]) };
@@ -699,13 +720,13 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
   return { status:'pending', inProgress:true, dispatched:true, worldUpdated:true,
    reason:fleetId + '已派往' + fieldDescription(target) + '，等待占领结果' };
  };
- const dispatch = (target, fleets, release) => {
+ const dispatch = (target, fleets, release, yielding=[]) => {
   const settings = getSettings(), world = exactAutomationId(player.worldId);
   const records = readFleetOccupancyRecords(ledger,world,fleets.map(row=>row.buildingId));
   return planFieldOccupy({
    resFields: release ? { ...snapshot.info, fields: snapshot.info.fields.filter(row => row.gridIdx !== from.grid) } : snapshot.info,
     fleets: fleets.filter(fleet => (!fleetIds.length || fleetIds.includes(fleet.buildingId)) && availableFleet(fleet.buildingId, snapshot.review)
-     && !fleetRecordReason(records, fleet.buildingId, world)
+     && !fleetRecordReason(records, fleet.buildingId, world,{ignoreConfirmedMining:yielding.includes(fleet.buildingId)})
     && !dispatchReservationReason(client, settings, 'resField', fleet.buildingId)),
    player, worldOpenLevel: rows(config, 'ModuleOpenCfg').find(row => row.moduleId === '世界')?.playerLevel,
   }, target.grid);
@@ -783,9 +804,24 @@ export async function runResourceFieldUpgrade(client, config, player, { protocol
  const fleets = await readFieldFleets(client);
  let quote = await readFieldFuelQuote(client, config, ledger);
  if (!current()) return waiting('账号连接已变化，等待重新核对');
- const release = Boolean(old && !snapshot.remaining);
+ const release = Boolean(step.giveUp);
  let projected = dispatch(target, fleets, release);
- if (projected.error) return waiting(projected.error);
+ if (projected.error) {
+  if (!manual && inWindow() && policyCurrent()) {
+   const settings=getSettings(),ids=fleets.filter(f=>miningFleetCanYield(settings,'resField',f)).map(f=>f.buildingId);
+   if (ids.length) {
+    const after=dispatch(target,fleets.map(f=>ids.includes(f.buildingId)?{...f,state:1,curGridIdx:0,targetGridIdx:0,chipWar:null}:f),release,ids);
+    const fleetId=after.action?.body.fleetBuildingIds[0];
+    if(!after.error&&ids.includes(fleetId)&&!fieldFuelIssue(quote,after.action.body.fleetBuildingIds.length)&&
+      !mergeDispatchReason(await readMergeDispatchPlan(client),fieldClock(client))&&current()&&policyCurrent()&&inWindow()){
+     recordDispatchDemand(client,'resField',[fleetId]);
+     return waiting('已确认待占领资源田，等待 '+fleetId+' 从硅矿撤回');
+    }
+   }
+  }
+  return waiting(projected.error);
+ }
+ if(!manual)recordDispatchDemand(client,'resField',[]);
  const fuelIssue = fieldFuelIssue(quote, projected.action.body.fleetBuildingIds.length);
  if (fuelIssue) return waiting(fuelIssue);
  if (!inWindow()) return waiting('等待资源田更新执行时段');

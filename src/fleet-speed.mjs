@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { createHash } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { rewardData } from './missing-rewards.mjs';
@@ -390,22 +391,22 @@ export function planFleetSpeed(snapshot, fleet, origin, config, settings, {
     : { cost: marchCost, minimum: marchCost, exact: true };
   const cost = quote?.cost, diamonds = snapshot.diamonds;
   if (!integer(cost, 1)) return denied('未取得有效加速费用');
-  if (![diamonds, pendingDiamonds, resources.diamondThreshold, resources.diamondDailyLimit, used.diamonds ?? 0].every(value => integer(value)))
+  if (![diamonds, pendingDiamonds, resources.diamondThreshold, limitOrUnlimited(resources.diamondDailyLimit), used.diamonds ?? 0].every(value => integer(value)))
     return denied('钻石余额或额度未确认');
   if (diamonds - pendingDiamonds - plannedDiamonds - cost < resources.diamondThreshold)
     return denied('加速后钻石不足保留量', 'resources.diamondThreshold');
-  if ((used.diamonds ?? 0) + plannedDiamonds + cost > resources.diamondDailyLimit)
+  if ((used.diamonds ?? 0) + plannedDiamonds + cost > limitOrUnlimited(resources.diamondDailyLimit))
     return denied('加速超出每日钻石总额度', 'resources.diamondDailyLimit');
 
   const diamondCounter = activity + 'Diamonds';
-  if (!city && (!integer(policy.dailyDiamondLimit, 1) || !integer(used[diamondCounter] ?? 0)
-    || (used[diamondCounter] ?? 0) + plannedDiamonds + cost > policy.dailyDiamondLimit))
+  if (!city && (!integer(limitOrUnlimited(policy.dailyDiamondLimit), 1) || !integer(used[diamondCounter] ?? 0)
+    || (used[diamondCounter] ?? 0) + plannedDiamonds + cost > limitOrUnlimited(policy.dailyDiamondLimit)))
     return denied('巨轮今日钻石额度不足', 'treasure.dailyDiamondLimit');
   const fleetCounter = activity + 'Fleet' + number + (repair ? 'RepairDiamonds' : 'DispatchDiamonds');
   const limits = policy.fleetSpeedLimits?.[buildingId], singleLimit = limits?.[mode + 'Single'], fleetLimit = limits?.[mode];
-  if (singleLimit != null && cost > singleLimit)
+  if (singleLimit != null && cost > limitOrUnlimited(singleLimit))
     return denied('加速受本队单次额度限制', activity + '.fleetSpeedLimits');
-  if (!integer(used[fleetCounter] ?? 0) || fleetLimit != null && (used[fleetCounter] ?? 0) + cost > fleetLimit)
+  if (!integer(used[fleetCounter] ?? 0) || fleetLimit != null && (used[fleetCounter] ?? 0) + cost > limitOrUnlimited(fleetLimit))
     return denied('加速受本队每日额度限制', activity + '.fleetSpeedLimits');
   const target = repair ? { targetDurability: fleet.repairing.endDura } : city
     ? { fromCityId: fleet.startCityId || fleet.cityId, cityId: fleet.targetCityId }
@@ -415,7 +416,7 @@ export function planFleetSpeed(snapshot, fleet, origin, config, settings, {
     ...(origin.repairEvidence ? { repairEvidence:origin.repairEvidence } : {}),
     buildingId, playerId: snapshot.playerId, worldId: snapshot.worldId, repair, returning, start, end, remaining, uniqueKey,
     ...(city ? { warStartTime:details.warStartTime ?? snapshot.startTime, warEndTime:details.warEndTime ?? snapshot.endTime } : {}),
-    fleetCounter, fleetLimit, diamondCounter, quote, cost, rubyBefore: diamonds, costs: [{ id: 'RUBY', num: cost }],
+    fleetCounter, fleetLimit:limitOrUnlimited(fleetLimit), diamondCounter, quote, cost, rubyBefore: diamonds, costs: [{ id: 'RUBY', num: cost }],
     request: repair ? 'SpeedUpRepairRequest' : 'SpeedUpFleetRequest',
     body: { buildingId, ...(repair ? { speedUp: { type: 1, useNum: 0 } } : {}) },
   } };
@@ -442,7 +443,7 @@ export function planManualFleetSpeed(snapshot, config, settings, ledger, buildin
   const matches = snapshot.fleets.filter(fleet => fleet.buildingId === buildingId);
   const fleet = matches.length === 1 ? matches[0] : null;
   const { diamondDailyLimit, diamondThreshold } = settings.resources;
-  const diamondQuota = { used:ledger.snapshot({ includeFactoryTasks:false }).counters.diamonds ?? 0, limit:diamondDailyLimit };
+  const diamondQuota = { used:ledger.snapshot({ includeFactoryTasks:false }).counters.diamonds ?? 0, limit:limitOrUnlimited(diamondDailyLimit) };
   const denied = reason => ({ diamondQuota, reason });
   if (!number || !worldId || !playerId || !fleet || !sameOwner(fleet, playerId)) return denied('未确认当前角色的舰队');
   if (fleet.state !== 2 && fleet.state !== 4) return denied('舰队当前没有可加速的行军或维修');
@@ -625,11 +626,11 @@ export async function runFleetSpeed(client, step, { config, settings, snapshot, 
     const wait = deadline === Infinity ? requestTimeout : cityWarReadTimeout(deadline, CITY_WAR_READ_MS);
     const sendDeadline = Math.min(deadline, Date.now() + wait);
     if (deadline !== Infinity && wait <= 600) return retryTimeout('本轮加速复核时间不足，稍后重新核对');
-    const costs = { diamonds:step.cost }, limits = { diamonds:settings.resources.diamondDailyLimit };
+    const costs = { diamonds:step.cost }, limits = { diamonds:limitOrUnlimited(settings.resources.diamondDailyLimit) };
     if (!manual) {
       const count = step.activity + (step.repair ? 'RepairSpeedUps' : 'DispatchSpeedUps');
       Object.assign(costs, { [step.diamondCounter]:step.cost, [step.fleetCounter]:step.cost, [count]:1 });
-      limits[step.diamondCounter] = step.activity === 'treasure' ? settings.treasure.dailyDiamondLimit : undefined;
+      limits[step.diamondCounter] = step.activity === 'treasure' ? limitOrUnlimited(settings.treasure.dailyDiamondLimit) : undefined;
       limits[step.fleetCounter] = step.fleetLimit;
     }
     ticket = ledger.reserve(costs, limits, {}, { uniqueKey:step.uniqueKey, details });

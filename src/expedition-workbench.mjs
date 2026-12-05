@@ -15,14 +15,16 @@ export function expeditionWorkbenchStatus(task) {
 
 export async function readExpeditionWorkbench(client, config, player, settings, ledger) {
   const options = settings.expedition;
-  const {state, pass, notes} = await readExpedition(client,config,player,{...options,claimPass:true},{presets:settings.lineups?.presets});
+  const scope = 'expedition:' + exactAutomationId(player.worldId) + ':' + exactAutomationId(player.playerId);
+  const records = options.stopOnHeroDeath ? ledger.keyRecords({details:{scope,expeditionDeathStop:1}}) : undefined;
+  const {state, pass, notes} = await readExpedition(client,config,player,{...options,claimPass:true},
+    {presets:settings.lineups?.presets,records,manualMode:'push'});
   const configs = table(config,'ExpeditionRaidCfg');
   const buffs = table(config,'ExpeditionBuffsCfg');
   const stages = stagesOf(config,state.raidId).sort((a,b)=>a.stageId-b.stageId);
   const passed = stages.findIndex(row=>row.stageId===state.passedStage)+1;
   const heroNames = new Map(table(config,'HeroCfg').map(row=>[row.id,row.name||row.id]));
   const hero = heroId => ({id:heroId,name:heroNames.get(heroId)??heroId,icon:heroIcon(heroId)});
-  const scope = 'expedition:' + exactAutomationId(player.worldId) + ':' + exactAutomationId(player.playerId);
   const pending = Object.values(ledger.keyRecords({details:{scope},unconfirmedOnly:true})).some(row=>!row.expired);
   return {
     role:exactAutomationId(player.playerId), world:exactAutomationId(player.worldId), pending,
@@ -80,7 +82,7 @@ export function startExpeditionWorkbench(client,config,player,draft,{mode,ledger
           await serviceExpedition(client,config,{player,ledger,enabled:active,getSettings:()=>draft,manualMode:mode,
             report:entry=>{result=entry;receive(entry);}});
         });
-        if(!result?.ok || mode==='sweep')break;
+        if(!result?.ok || result.stop || mode==='sweep')break;
         await delay(1000);
       }
       if(task.stopping)task.status='已暂停手动远征';

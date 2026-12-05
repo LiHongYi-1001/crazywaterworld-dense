@@ -97,13 +97,19 @@ export function validateLineupSettings(group = {}) {
   if (!Array.isArray(bindings) || bindings.length > 100) throw new Error('最多设置 100 个试炼阵容');
   const raids = new Set();
   const trialPresets = bindings.map(binding => {
-    fields(binding, ['raidId', 'presetId'], '副本阵容绑定');
+    fields(binding, ['raidId', 'presetId', 'presetIds'], '副本阵容绑定');
     const raidId = text(binding.raidId, '副本编号');
-    const presetId = text(binding.presetId, '副本阵容编号');
     if (!/^[1-9]\d*$/.test(raidId) || !Number.isSafeInteger(Number(raidId))) throw new Error('副本编号无效');
     if (raids.has(raidId)) throw new Error('副本阵容配置重复');
-    if (!ids.has(presetId)) throw new Error('副本选择的阵容已不存在');
     raids.add(raidId);
+    if (Object.hasOwn(binding,'presetIds')) {
+      if (Object.hasOwn(binding,'presetId') || !Array.isArray(binding.presetIds) || !binding.presetIds.length
+        || binding.presetIds.length > 100 || new Set(binding.presetIds).size !== binding.presetIds.length
+        || binding.presetIds.some(id=>!ids.has(id))) throw new Error('请选择有效且不重复的试炼阵容');
+      return { raidId, presetIds:[...binding.presetIds] };
+    }
+    const presetId = text(binding.presetId, '副本阵容编号');
+    if (!ids.has(presetId)) throw new Error('副本选择的阵容已不存在');
     return { raidId, presetId };
   });
   return { presets, mainlinePresetId, trialPresets };
@@ -166,11 +172,18 @@ export function getLineupPets(config, petList) {
 
 export async function readCurrentFleetLineup(client, config, buildingId, snapshot) {
   const { building } = snapshot ?? await client.request('OnWaterRequest', {}, 'OnWaterResponse');
-  const docks = Array.isArray(building) ? building.filter(row => row.buildingId === buildingId && row.level > 0) : [];
-  if (docks.length !== 1 || !docks[0].fleet) throw Error('未确认当前舰队数据，请刷新后再查看');
-  const raw = docks[0].fleet.formation;
-  if (!raw || Array.isArray(raw.heroPositions) && !raw.heroPositions.length) return { formation:null };
-  const formation = normalizeFormation(raw);
+  if (!Array.isArray(building)) throw Error('舰队阵容读取失败，船坞列表未完整返回');
+  const docks = building.filter(row => row?.buildingId === buildingId);
+  if (docks.length > 1 || docks.some(row => !Number.isSafeInteger(row.level) || row.level < 0)) {
+    throw Error('舰队阵容读取失败，无法核对船坞');
+  }
+  const dock = docks[0];
+  if (!dock?.level) return { formation:null, state:'not-built', reason:'舰队尚未建造' };
+  if (dock.fleet != null && !object(dock.fleet)) throw Error('舰队阵容读取失败，舰队数据无效');
+  // 已确认建成的船坞可以没有 Fleet 子对象，空席位与整份回包缺失不同。
+  const raw = dock.fleet?.formation;
+  const formation = raw == null ? null : normalizeFormation(raw, { allowEmpty:true });
+  if (!formation?.heroPositions.length) return { formation:null, state:'unassigned', reason:'舰队已建，尚未编队' };
   if (snapshot) return { formation, preview:snapshot.preview };
   const reply = await client.request('AllHeroRequest', {}, 'AllHeroResponse').catch(() => null);
   return { formation, preview:getLineupCatalog(config, Array.isArray(reply?.heroes) ? reply.heroes : []) };

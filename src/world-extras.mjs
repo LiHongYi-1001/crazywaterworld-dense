@@ -1,11 +1,12 @@
-import { planMineCombat, reconcileMineCombat, executeMineCombat, mineChaseWindow, mineBudgetAllows, mineReturns, finishMineReturn, mineRoleName, mineMatchesFleet, watchMineCombat } from './chip-mine-combat.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
+import { planMineCombat, reconcileMineCombat, executeMineCombat, mineChaseWindow, mineMiningWindow, mineOccupyWindow, mineBudgetAllows, mineReturns, finishMineReturn, mineRoleName, mineMatchesFleet, watchMineCombat } from './chip-mine-combat.mjs';
 import {loadMapAsset} from './world.mjs';
 import {cityPetrolCost} from './city-war.mjs';
 import {mapPosition} from './world-map-geometry.mjs';
 import {read,table,clock,dayOf,natural,positive,moduleOpen,moduleUnlockLevel,waiting,waitingForOpening,digest} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {fleetAtHome, limitedBossDeparture} from './fleet-settlement.mjs';
-import {fleetRecordReason,readFleetPlanRecords,dispatchReservationReason,reserveDispatch} from './fleet-availability.mjs';
+import {fleetRecordReason,readFleetPlanRecords,dispatchReservationReason,reserveDispatch,higherDispatchDemand,dispatchLabels,miningFleetCanYield,recordDispatchDemand} from './fleet-availability.mjs';
 import {pendingPetrol} from './dispatch-preview.mjs';
 import {limitedBossEventName} from './activity-directory.mjs';
 import { gameplayOpenDay, seasonOf, worldOpenDays } from './reward-calendar.mjs';
@@ -27,13 +28,14 @@ async function fleetStock(client,config,player,settings,ledger,group,manual=fals
  const fleets = own.fleets.map(f => {
   const formed = water.building.some(b => b.buildingId === f.buildingId && b.level > 0 &&
     b.fleet?.formation?.heroPositions?.some(h => h.heroId));
-  const reason = (!manual && !p.fleetIds.includes(f.buildingId) ? '未选择此舰队' : '') ||
-    fleetRecordReason(records, f.buildingId, actor[0], { ignoreMineReturn: group === 'chipMine' }) ||
+  const reasonFor = (afterMine=false) => (!manual && !p.fleetIds.includes(f.buildingId) ? '未选择此舰队' : '') ||
+    fleetRecordReason(records, f.buildingId, actor[0], { ignoreMineReturn:group==='chipMine',ignoreConfirmedMining:afterMine }) ||
     dispatchReservationReason(client, settings, group, f.buildingId) ||
-    (!fleetAtHome(f) || (group === 'chipMine' && positive(f.targetGridIdx)) ? '舰队已有在途或驻守任务' :
+    (!afterMine && (!fleetAtHome(f) || (group === 'chipMine' && positive(f.targetGridIdx))) ? '舰队已有在途或驻守任务' :
       !positive(f.maxDura) || !positive(f.durability) || f.durability < f.maxDura * p.minDurabilityPercent / 100
         ? '耐久不足或未同步' : !formed ? '缺少已确认编队' : '');
-  return { ...f, formed, reason };
+  const canYieldFromMine = group==='limitedBoss' && miningFleetCanYield(settings,group,f) && !reasonFor(true);
+  return { ...f, formed, reason:reasonFor(), canYieldFromMine };
  });
  return{actor,world:actor[0],fuel,fleets,time:clock(client)};
 }
@@ -48,8 +50,8 @@ function settle(ledger,state,kind){
 function fuelNotes(state,p,ledger,counter){
  const notes=[];if(!p.enabled)notes.push('本模块未启用');
  const used=ledger.snapshot({includeFactoryTasks:false}).counters;
- if(!p.dailyDispatchLimit||(used[counter+'Dispatches']??0)>=p.dailyDispatchLimit)notes.push('今日派遣次数已达上限或上限为0');
- if(!p.dailyPetrolLimit||(used[counter+'Petrol']??0)+state.cost>p.dailyPetrolLimit)notes.push('今日汽油预算不足或预算为0');
+ if(!limitOrUnlimited(p.dailyDispatchLimit)||(used[counter+'Dispatches']??0)>=limitOrUnlimited(p.dailyDispatchLimit))notes.push('今日派遣次数已达上限或上限为0');
+ if(!limitOrUnlimited(p.dailyPetrolLimit)||(used[counter+'Petrol']??0)+state.cost>limitOrUnlimited(p.dailyPetrolLimit))notes.push('今日汽油预算不足或预算为0');
  if(state.fuel-pendingPetrol(ledger)-state.cost<p.petrolReserve)notes.push('汽油低于保留量，包含其他任务未决占用');
  return notes;
 }
@@ -96,29 +98,37 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
  const blocked = reason => ({ actor, world, time, reason, fleets: [], mines: [], actions: [], notes: [reason] });
  const opening = mineOpening(config, player, time);
  if (opening.reason) return { ...blocked(opening.reason), ...opening };
- const mergePlan = await readMergeDispatchPlan(client);
+ const retreatOnly = manual?.action === 'recall' || !manual&&!mineMiningWindow(settings.chipMine,time).open;
+ const mergePlan = retreatOnly ? null : await readMergeDispatchPlan(client);
  const mergeReason = mergeDispatchReason(mergePlan, clock(client));
- if (mergeReason) return blocked(mergeReason);
+ if (mergeReason && !retreatOnly) return blocked(mergeReason);
  const who = exactAutomationId(player.guildId), p = settings.chipMine;
+ const fleetsForRecall = async () => {
+  const own = await read(client,'MyFleets');
+  if (!Array.isArray(own?.fleets)) throw Error('本人舰队状态未完整返回');
+  assertActor(player,actor);
+  return { actor,world,time:clock(client),fleets:own.fleets,retreatOnly:true };
+ };
  const [state, list, shared] = await Promise.all([
-  fleetStock(client,config,player,settings,ledger,'chipMine',!!manual), read(client,'ChipMineList'), read(client,'ChipMineReward'),
+  retreatOnly ? fleetsForRecall() : fleetStock(client,config,player,settings,ledger,'chipMine',!!manual),
+  read(client,'ChipMineList'), retreatOnly ? null : read(client,'ChipMineReward'),
  ]);
  state.mergePlan = mergePlan;
- state.cost=table(config,'WorldParamCfg').find(r=>r.paramName==='采集硅矿消耗汽油')?.paramValue;if(!positive(state.cost))throw Error('硅矿派遣消耗未确认');
+ state.cost=table(config,'WorldParamCfg').find(r=>r.paramName==='采集硅矿消耗汽油')?.paramValue;if(!retreatOnly&&!positive(state.cost))throw Error('硅矿派遣消耗未确认');
  if(!Array.isArray(list?.chipMines)||list.chipMines.some(mine => !positive(mine?.gridId)) ||
      new Set(list.chipMines.map(mine => mine.gridId)).size !== list.chipMines.length) return blocked('矿区列表未完整同步');
  const reward = shared?.rewardInfo;
- if (!mineRewardValid(reward, clock(client))) return blocked('服务器硅矿奖励周期或剩余次数未同步');
- state.reward = { ...reward };
+ if (!retreatOnly&&!mineRewardValid(reward, clock(client))) return blocked('服务器硅矿奖励周期或剩余次数未同步');
+ state.reward = retreatOnly ? null : { ...reward };
  state.fightTimes = null;
  state.maxFightTimes = null;
- const notes=fuelNotes(state,p,ledger,'chipMine'),actions=[],mines=[];
+ const notes=retreatOnly?[]:fuelNotes(state,p,ledger,'chipMine'),actions=[],mines=[];
  const records=ledger.keyRecords({kinds:['chipMine','chipMineCombat','chipMineRecall']}), returns = mineReturns(records, state.world, state.actor[1]);
  const mineList = new Map(list.chipMines.map(mine => [String(mine.gridId), mine]));
  const inherited = p.fleetIds.some(id => (p.fleetMineQuality?.[id] ?? 'inherit') === 'inherit');
- const targetGrids = new Set(manual ? [String(manual.grid)] : inherited ? p.gridIds : []);
+ const targetGrids = new Set(manual ? [String(manual.grid)] : !retreatOnly&&inherited ? p.gridIds : []);
  for (const mine of [...mineList.values()].sort((a, b) => a.gridId - b.gridId)) {
-  if (!manual && p.fleetIds.some(id => mineMatchesFleet(mine, p, id))) targetGrids.add(String(mine.gridId));
+  if (!manual && !retreatOnly && p.fleetIds.some(id => mineMatchesFleet(mine, p, id))) targetGrids.add(String(mine.gridId));
  }
  const mineGrids = new Set([...targetGrids, ...returns.map(([, row]) => String(row.details.grid))]);
  for (const fleet of state.fleets) {
@@ -131,10 +141,12 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
   if (!mine) { if (p.gridIds.includes(grid)) notes.push('矿区 '+grid+' 当前未出现'); continue; }
   const personal = mine.color === 3;
   const detail = await read(client,'ChipMine',{gridId:mine.gridId});
-  if (!mineRewardValid(detail?.rewardInfo, clock(client)) || detail.rewardInfo.rewardResetTime !== reward.rewardResetTime)
-   return blocked('硅矿奖励周期在读取期间已变化，等待重新核对');
-  state.reward.myRewardTimes = Math.max(state.reward.myRewardTimes, detail.rewardInfo.myRewardTimes);
-  state.reward.maxRewardTimes = Math.min(state.reward.maxRewardTimes, detail.rewardInfo.maxRewardTimes);
+  if (!retreatOnly) {
+   if (!mineRewardValid(detail?.rewardInfo, clock(client)) || detail.rewardInfo.rewardResetTime !== reward.rewardResetTime)
+    return blocked('硅矿奖励周期在读取期间已变化，等待重新核对');
+   state.reward.myRewardTimes = Math.max(state.reward.myRewardTimes, detail.rewardInfo.myRewardTimes);
+   state.reward.maxRewardTimes = Math.min(state.reward.maxRewardTimes, detail.rewardInfo.maxRewardTimes);
+  }
   if (natural(detail.fightTimes) && natural(detail.maxFightTimes)) {
    state.fightTimes = Math.max(state.fightTimes ?? 0, detail.fightTimes);
    state.maxFightTimes = Math.min(state.maxFightTimes ?? detail.maxFightTimes, detail.maxFightTimes);
@@ -146,25 +158,39 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
  }
  assertActor(player, actor);
  if (exactAutomationId(player.guildId) !== who) return blocked('读取矿区时联盟身份已变化');
- if (clock(client) >= state.reward.rewardResetTime) return blocked('硅矿奖励周期已结束，等待重新读取');
+ if (!retreatOnly&&clock(client) >= state.reward.rewardResetTime) return blocked('硅矿奖励周期已结束，等待重新读取');
  if (!fightCounterComplete) state.maxFightTimes = null;
  state.slotReservations = mineSlotReservations(records, { world, playerId:actor[1], fleets:state.fleets,
   observedFleets:mineObservedFleets(mines) });
- if (manual) return planManualMineAction({ ...state, mines, mineList }, p, records, returns, ledger, settings, client, manual);
- if (state.reward.myRewardTimes >= state.reward.maxRewardTimes) notes.push('已达服务器本周期硅矿奖励上限');
+ if (manual) return planManualMineAction({ ...state, mines, mineList }, p, records, returns, ledger, settings, client, manual, config, player, mapLoader);
+ const inMiningWindow = mineMiningWindow(p,clock(client)).open;
+ if (!inMiningWindow) notes.unshift('不在硅矿时段，只撤回已确认的本人采矿舰队');
+ const release = [];
+ if (state.reward&&state.reward.myRewardTimes >= state.reward.maxRewardTimes) notes.push('已达服务器本周期硅矿奖励上限');
  for (const mine of mines) {
   const grid = String(mine.gridId);
-  // 已产奖且状态确认为本人的所选舰队才可撤回。
-  if (p.recall) for (const [id, pos] of mine.ownSlots) {
+  for (const [id, pos] of mine.ownSlots) {
+   const pending = returns.some(([, row]) => row.details.buildingId === id);
+   const candidate = state.fleets.filter(f => f.buildingId === id);
+   const own = candidate[0];
+   if (candidate.length !== 1 || pending || own?.curGridIdx !== mine.gridId || !positive(own.chipWar?.rewardTs)) continue;
+   const higher = p.recallForPriority && higherDispatchDemand(client,settings,'chipMine',id);
+   if ((!inMiningWindow || higher) && [1,5].includes(own.state)) {
+    const label = id + (!inMiningWindow ? ' 硅矿时段已结束，撤回' : ' 让位给' + dispatchLabels[higher] + '，撤回硅矿');
+    release.push({kind:'chipMineRecall',label,grid:mine.gridId,index:pos.index,buildingId:id,rewardTs:own.chipWar.rewardTs,
+      releaseMiningWindow:!inMiningWindow, ...(inMiningWindow&&higher ? { priorityDemand:higher } : {}),costs:[]});
+    continue;
+   }
+   if (!inMiningWindow || !p.recall) continue;
    const mode = p.fleetReturnModes?.[id] ?? 'inherit';
-   if (!p.fleetIds.includes(id) || returns.some(([, row]) => row.details.buildingId === id) ||
+   if (!p.fleetIds.includes(id) ||
        !positive(pos.player.rewardTimes) || !['inherit', 'afterReward'].includes(mode) ||
        (mode === 'inherit' && pos.player.rewardTimes < p.recallAfterRewards)) continue;
-   const own = state.fleets.find(f => f.buildingId === id);
    if (own?.curGridIdx === mine.gridId && (mode === 'inherit' || [1, 5].includes(own.state)) && positive(own.chipWar?.rewardTs) &&
        !dispatchReservationReason(client, settings, 'chipMine', id))
      actions.push({kind:'chipMineRecall',label:id+' 采矿已达目标，撤回',grid:mine.gridId,index:pos.index,buildingId:id,rewardTs:own.chipWar.rewardTs,costs:[]});
   }
+  if (!inMiningWindow) continue;
   if (!targetGrids.has(grid) || !p.enabled || state.reward.myRewardTimes >= state.reward.maxRewardTimes) continue;
   if(mine.color<p.minQuality){notes.push('矿区 '+grid+' 品质低于门槛');continue;}
   if (mine.vacancyReason) { notes.push('矿区 '+grid+' · '+mine.vacancyReason); continue; }
@@ -177,40 +203,51 @@ export async function readChipMine(client,config,player,settings,ledger,{mapLoad
     actions.push({kind:'chipMine',label:fleet.buildingId+' → 矿区 '+grid+' 空位 '+(mine.slotIndexes.indexOf(empty)+1),grid:mine.gridId,index:empty,buildingId:fleet.buildingId,costs:[{id:'汽油',num:state.cost}]});
   else if (p.enabled && returns.some(([, row]) => row.details.intent)) notes.push('剩余用油或派遣次数已预留给返航舰队');
  }
+ if (retreatOnly || !inMiningWindow || release.length) return {...state,mines,mineList,actions:release,notes};
  if (!list.chipMines.length) notes.push('当前没有服务器已同步的矿区');
  else if (p.enabled && !targetGrids.size) notes.push('没有符合逐队矿级设置的矿区');
  const combat = await planMineCombat(client, config, player, settings, ledger,
   { ...state, mines, targetMines: mines.filter(mine => mine.occupancyComplete && targetGrids.has(String(mine.gridId))) }, { mapLoader });
   notes.unshift(...combat.notes);
- actions.unshift(...combat.actions.filter(action => action.chase || action.intent));
- actions.push(...combat.actions.filter(action => !action.chase && !action.intent));
+ const named=(p.attackPlayerNames?.length??0)>0;
+ actions.unshift(...combat.actions.filter(action => action.chase || action.intent || named));
+ if(!named)actions.push(...combat.actions.filter(action => !action.chase && !action.intent));
  if (returns.length) notes.push('有撤回任务待核对。追踪返航期间保留目标、用油和次数。');
  if(Object.values(records).some(r=>r.details?.kind==='chipMineCombat'&&r.details.world===state.world&&r.details.player===state.actor[1]&&r.details.active!==false&&!['won','lost'].includes(r.details.outcome))){notes.push('前次矿战战果待唯一身份战报核实');actions.length=0;}
  if(Object.values(records).some(r=>!r.confirmed&&!r.expired&&r.details?.kind==='chipMine'&&r.details.world===state.world&&r.details.player===state.actor[1])){notes.push('前次采矿派遣待核实');actions.length=0;}
  return{...state,mines,mineList,actions,notes};
 }
 
-function planManualMineAction(state, policy, records, returns, ledger, settings, client, target) {
+async function planManualMineAction(state, policy, records, returns, ledger, settings, client, target, config, player, mapLoader) {
   const { world, actor, fleets, mines } = state;
   const stop = reason => ({ ...state, reason, actions: [], notes: [reason] });
   const mine = mines.find(row => row.gridId === target.grid);
   if (!mine) return stop('这个矿区已变化，请刷新');
-  if (Object.values(records).some(row => !row.confirmed && !row.expired && row.details?.world === world && row.details.player === actor[1] &&
-    ['chipMine', 'chipMineCombat', 'chipMineRecall'].includes(row.details.kind))) return stop('前次硅矿操作待核实');
-  if (Object.values(records).some(row => !row.expired && row.details?.world === world && row.details.player === actor[1] &&
-    row.details.kind === 'chipMineCombat' && row.details.active !== false && !['won','lost'].includes(row.details.outcome)))
-    return stop('前次矿战战果待战报确认');
   if (target.action === 'recall') {
     const own = mine.ownSlots.get(target.fleetId);
     const matching = fleets.filter(fleet => fleet.buildingId === target.fleetId);
     const fleet = matching[0];
     if (matching.length !== 1 || !own || fleet.curGridIdx !== target.grid || ![1, 5].includes(fleet.state) || !positive(fleet.chipWar?.rewardTs))
       return stop('本人舰队和矿位未能相互确认');
-    if (!positive(own.player.rewardTimes)) return stop('首轮产奖后可撤回');
-    if (returns.some(([, row]) => row.details.buildingId === fleet.buildingId) ||
-        dispatchReservationReason(client, settings, 'chipMine', fleet.buildingId)) return stop('该队已有待核对任务');
+    if (returns.some(([, row]) => row.details.buildingId === fleet.buildingId)) return stop('该队已有待核对的撤回');
     return { ...state, notes: [], actions: [{ kind: 'chipMineRecall', buildingId: fleet.buildingId, grid: mine.gridId,
       index: own.index, rewardTs: fleet.chipWar.rewardTs, costs: [], label: fleet.buildingId + ' 撤回硅矿舰队' }] };
+  }
+  if (!mineMiningWindow(policy,clock(client)).open) return stop('当前不在硅矿时段');
+  if (Object.values(records).some(row => !row.confirmed && !row.expired && row.details?.world === world && row.details.player === actor[1] &&
+    ['chipMine', 'chipMineCombat', 'chipMineRecall'].includes(row.details.kind))) return stop('前次硅矿操作待核实');
+  if (Object.values(records).some(row => !row.expired && row.details?.world === world && row.details.player === actor[1] &&
+    row.details.kind === 'chipMineCombat' && row.details.active !== false && !['won','lost'].includes(row.details.outcome)))
+    return stop('前次矿战战果待战报确认');
+  if (target.action === 'occupy') {
+    const slot = mine.occupiedPositions.find(row => row.index === target.index);
+    if (mine.color < 4 || !mine.occupancyComplete || !slot?.player || slot.player.fleetId)
+      return stop('不是已确认的公共矿对手槽位');
+    if (target.displayIndex != null && slot.displayIndex !== target.displayIndex) return stop('目标槽位已变化，请刷新');
+    const combat = await planMineCombat(client,config,player,settings,ledger,
+      { ...state, targetMines:[mine] }, { mapLoader, manual:target });
+    return { ...state, actions:combat.actions, notes:combat.notes.length ? combat.notes :
+      combat.actions.length ? [] : ['目标身份、保护名单或舰队条件未通过核对'] };
   }
   if (mine.vacancyReason) return stop(mine.vacancyReason);
   const displayIndex = mine.slotIndexes.indexOf(target.index);
@@ -275,15 +312,15 @@ async function planLimitedBossSpeed(client, config, state, settings, ledger, not
   }
   if (!candidate) return;
   const price = table(config, 'WorldParamCfg').find(row => row.paramName === '行军加速消耗')?.paramValue;
-  if (!settings.resources.allowDiamonds || !p.speedDailyLimit || !p.dailyDiamondBudget || !positive(price)) {
+  if (!settings.resources.allowDiamonds || !limitOrUnlimited(p.speedDailyLimit) || !limitOrUnlimited(p.dailyDiamondBudget) || !positive(price)) {
     notes.push('行军加速未获得钻石授权、限额为0或价格未确认');
     return;
   }
   const wallet = await read(client, 'AllResource'), ruby = wallet.list?.find(row => row.res === 4)?.amount;
   const used = ledger.snapshot().counters, pending = ledger.pendingCounters();
   if (!natural(ruby) || ruby - (pending.diamonds ?? 0) - price < settings.resources.diamondThreshold
-    || (used.limitedBossSpeed ?? 0) >= p.speedDailyLimit || (used.limitedBossDiamonds ?? 0) + price > p.dailyDiamondBudget
-    || (used.diamonds ?? 0) + price > settings.resources.diamondDailyLimit) {
+    || (used.limitedBossSpeed ?? 0) >= limitOrUnlimited(p.speedDailyLimit) || (used.limitedBossDiamonds ?? 0) + price > limitOrUnlimited(p.dailyDiamondBudget)
+    || (used.diamonds ?? 0) + price > limitOrUnlimited(settings.resources.diamondDailyLimit)) {
     notes.push('行军加速余额保留或全局/专项日限不足');
     return;
   }
@@ -338,8 +375,10 @@ export async function readLimitedBoss(client,config,player,settings,ledger,{mapL
  const tiers=rewardRows.filter(r=>r.season===tierSeason&&r.challengeTimes<=troops&&r.challengeTimes>got);
  if(p.claimRewards&&tiers.length)actions.push({kind:'limitedBossClaim',label:'领取'+activityName+'参与奖励',target:Math.max(...tiers.map(r=>r.challengeTimes)),costs:[]});
  const sceneRecords=Object.values(ledger.keyRecords()).filter(r=>!r.expired&&r.details?.kind==='limitedBoss'&&r.details.world===state.world&&r.details.player===state.actor[1]&&r.details.expected?.start===boss?.todayStartTs);
- if(p.mode==='repeat'&&(!p.perSceneLimit||!p.perFleetSceneLimit||sceneRecords.length>=p.perSceneLimit))notes.push('本场反复派遣上限为0或已耗尽');
- const fleet=state.fleets.find(f=>!f.reason&&(p.mode==='repeat'?sceneRecords.filter(r=>r.details.buildingId===f.buildingId).length<p.perFleetSceneLimit:!ledger.hasKey('limited-boss:'+state.world+':'+state.actor[1]+':'+boss?.todayStartTs+':'+digest(f.buildingId))));
+ if(p.mode==='repeat'&&(!limitOrUnlimited(p.perSceneLimit)||!limitOrUnlimited(p.perFleetSceneLimit)||sceneRecords.length>=limitOrUnlimited(p.perSceneLimit)))notes.push('本场反复派遣上限为0或已耗尽');
+ const unused=f=>p.mode==='repeat'?sceneRecords.filter(r=>r.details.buildingId===f.buildingId).length<limitOrUnlimited(p.perFleetSceneLimit):!ledger.hasKey('limited-boss:'+state.world+':'+state.actor[1]+':'+boss?.todayStartTs+':'+digest(f.buildingId));
+ const fleet=state.fleets.find(f=>!f.reason&&unused(f));
+ if(!fleet&&!notes.length)state.mineDemand=state.fleets.find(f=>f.canYieldFromMine&&unused(f))?.buildingId;
  if(!fleet)notes.push('所选舰队忙碌、被预留或本场已派遣');
  if(!notes.length&&fleet)actions.push({kind:'limitedBoss',label:fleet.buildingId+' → '+activityName,buildingId:fleet.buildingId,grid:boss.gridIdx,bossId:boss.bossId,start:boss.todayStartTs,costs:[{id:'汽油',num:state.cost}]});
  if(p.predeploy&&boss&&state.time>=open.activityStartTs&&state.time<open.activityEndTs&&state.time>=boss.todayStartTs-p.deployBeforeMinutes*60&&state.time<boss.todayStartTs){
@@ -348,7 +387,7 @@ export async function readLimitedBoss(client,config,player,settings,ledger,{mapL
   else{const map=await mapLoader(scenario,config?.resources),world=await read(client,'WorldInfo',{screenCenter:{x:0,y:0}}),point=mapPosition(map,boss.gridIdx);if(!point||!Array.isArray(world.cities))throw Error('入侵首领预部署地图或城市归属未完整返回');
    const home=table(config,scenario+'_CityCfg').find(c=>c.guildIndex===guildIdx),cities=world.cities.filter(c=>c.guildIdx===guildIdx).map(c=>({city:c,position:mapPosition(map,map.cityInfo?.[c.id]?.gridIdx)})).filter(r=>r.position).sort((a,b)=>Math.hypot(a.position.x-point.x,a.position.y-point.y)-Math.hypot(b.position.x-point.x,b.position.y-point.y)||a.city.id-b.city.id),target=cities[0];
    const fleet=state.fleets.find(f=>!f.reason&&f.cityId!==target?.city.id),cost=target&&fleet?cityPetrolCost(map,fleet.cityId||home?.id,target.city.id,table(config,scenario+'_AttackCityConsumeCfg')):null;
-   if(target&&fleet&&natural(cost)&&p.dailyDispatchLimit>(ledger.snapshot().counters.limitedBossDispatches??0)&&p.dailyPetrolLimit>0&&(ledger.snapshot().counters.limitedBossPetrol??0)+cost<=p.dailyPetrolLimit&&state.fuel-pendingPetrol(ledger)-cost>=p.petrolReserve)actions.unshift({kind:'limitedBossStage',label:fleet.buildingId+' 预部署到最近本盟城市 '+target.city.id,buildingId:fleet.buildingId,cityId:target.city.id,grid:map.cityInfo[target.city.id].gridIdx,start:boss.todayStartTs,petrol:cost,costs:cost?[{id:'汽油',num:cost}]:[]});
+   if(target&&fleet&&natural(cost)&&limitOrUnlimited(p.dailyDispatchLimit)>(ledger.snapshot().counters.limitedBossDispatches??0)&&limitOrUnlimited(p.dailyPetrolLimit)>0&&(ledger.snapshot().counters.limitedBossPetrol??0)+cost<=limitOrUnlimited(p.dailyPetrolLimit)&&state.fuel-pendingPetrol(ledger)-cost>=p.petrolReserve)actions.unshift({kind:'limitedBossStage',label:fleet.buildingId+' 预部署到最近本盟城市 '+target.city.id,buildingId:fleet.buildingId,cityId:target.city.id,grid:map.cityInfo[target.city.id].gridIdx,start:boss.todayStartTs,petrol:cost,costs:cost?[{id:'汽油',num:cost}]:[]});
    else notes.push(target?'所选舰队已在最近本盟城市、尚忙碌或预部署预算不足':'没有归属已确认的本盟城市');
   }
  }
@@ -360,7 +399,7 @@ export async function readLimitedBoss(client,config,player,settings,ledger,{mapL
   }
  }
  await planLimitedBossSpeed(client,config,state,settings,ledger,notes,actions);
- if(Object.values(ledger.keyRecords()).some(r=>!r.confirmed&&!r.expired&&['limitedBoss','limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(r.details?.kind)&&r.details.world===state.world&&r.details.player===state.actor[1])){notes.push('前次入侵首领派遣待核实');actions.length=0;}
+ if(Object.values(ledger.keyRecords()).some(r=>!r.confirmed&&!r.expired&&['limitedBoss','limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(r.details?.kind)&&r.details.world===state.world&&r.details.player===state.actor[1])){notes.push('前次入侵首领派遣待核实');actions.length=0;delete state.mineDemand;}
  return{...state,actions,notes};
 }
 const extraPolls=new WeakMap();
@@ -414,9 +453,13 @@ function settleMineReturns(state, ledger) {
 export async function serviceWorldExtra(client,config,player,{group,getSettings,ledger,enabled,report,mapLoader,manual,recheckOpening=false}){
  const settings=getSettings(),p=settings?.[group];if(!p||(!manual&&!p.enabled)||!enabled()||!ledger)return;
  if (group === 'chipMine' && !manual) {
-  if (!recheckOpening && chipMineCheckAt(client, p) > Date.now()) return;
+  const prior = extraPolls.get(client);
+  const demand = p.recallForPriority ? p.fleetIds.map(id=>[id,higherDispatchDemand(client,settings,'chipMine',id)]).filter(row=>row[1]) : [];
+  const demandKey = JSON.stringify(demand);
+  if (!(demand.length&&prior?.demandKey!==demandKey) && !recheckOpening && chipMineCheckAt(client, p) > Date.now()) return;
   const time = clock(client), interval = mineChaseWindow(client, p) ? p.chaseCheckEverySeconds : (p.checkEverySeconds ?? 600);
-  extraPolls.set(client, { settings: p, checkedAt: time, next: time + interval });
+  extraPolls.set(client, { settings: p, demandKey, checkedAt: time, next: Math.min(time + interval,
+    mineMiningWindow(p,time).nextAt??Infinity,mineOccupyWindow(p,time).nextAt??Infinity) });
  }
  const reader=group==='chipMine'?readChipMine:readLimitedBoss,kind=group==='chipMine'?'chipMine':'limitedBoss',ctx={report,label:group==='chipMine'?'硅矿采集':'限时入侵首领'},actor=actorOf(player);
  const epoch = client.connectionEpoch, guildId = exactAutomationId(player.guildId), preferences = JSON.stringify(p);
@@ -425,6 +468,7 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
    (group!=='chipMine'||guildId===exactAutomationId(player.guildId));
  let state=await reader(client,config,player,settings,ledger,{mapLoader,manual});
  if (!allowed()) return;
+ if (group==='limitedBoss'&&!manual) recordDispatchDemand(client,group,state.mineDemand?[state.mineDemand]:[]);
  settle(ledger,state,kind);
  if(state.activityName)ctx.label=state.activityName;
  if(group==='limitedBoss')for(const[key,r]of Object.entries(ledger.keyRecords())){const d=r.details,e=d?.expected;if(r.confirmed||d?.world!==state.world||d.player!==actor[1]||!['limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(d.kind))continue;const f=state.fleets.find(f=>f.buildingId===d.buildingId);let done=false;
@@ -448,20 +492,20 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
   if (!allowed()) return;
   if (!manual && state.unavailable) return waitingForOpening(ctx, state.reason, state.opensAt);
   if (state.reason) return waiting(ctx, state.reason);
-  if (!manual) {
+  if (!manual && !state.retreatOnly) {
    const outcome = await reconcileMineCombat(client,player,ledger,state,report);
    if (outcome === 'lost' && p.occupy && allowed()) wakeChipMineCheck(client, p);
-   if (outcome) return;
+   if (outcome && !state.actions.some(row=>row.releaseMiningWindow||row.priorityDemand)) return;
   }
   if (!manual && settleMineReturns(state,ledger)) return waiting(ctx, '已重新核对返航记录，下次检查按当前矿区重新选点');
  }
  // 未决派遣保留舰队及汽油。其他舰队也不绕过不明派遣继续本模块。
  const pendingKinds=group==='chipMine'?[kind]:[kind,'limitedBossStage','limitedBossSpeed','limitedBossRecall'];
- if(Object.values(ledger.keyRecords({kinds:pendingKinds,pendingOnly:true})).some(r=>!r.confirmed&&!r.expired&&pendingKinds.includes(r.details?.kind)&&r.details.world===state.world&&r.details.player===actor[1]))return waiting(ctx,'前次派遣结果待核实，暂停新增本模块动作');
+ if(!state.actions.some(row=>row.kind==='chipMineRecall'&&!row.intent)&&Object.values(ledger.keyRecords({kinds:pendingKinds,pendingOnly:true})).some(r=>!r.confirmed&&!r.expired&&pendingKinds.includes(r.details?.kind)&&r.details.world===state.world&&r.details.player===actor[1]))return waiting(ctx,'前次派遣结果待核实，暂停新增本模块动作');
  const action=manual?state.actions.find(row=>digest(row)===digest(manual.expected)):state.actions[0];
  if (!action && !manual && state.unavailable) return waitingForOpening(ctx, state.unavailable, state.open.activityStartTs);
  if(!action)return waiting(ctx,state.notes.join('；')||(manual?'预览费用或舰队状态已变化，请重新核对':'没有可执行目标'));
- if(action.kind==='chipMineCombat'){if(!allowed())return;return executeMineCombat(client,config,player,{action,state,getSettings,ledger,enabled,report,readState:()=>reader(client,config,player,settings,ledger,{mapLoader})});}
+ if(action.kind==='chipMineCombat'){if(!allowed())return;return executeMineCombat(client,config,player,{action,state,getSettings,ledger,enabled,report,readState:()=>reader(client,config,player,settings,ledger,{mapLoader,manual})});}
  const mineRevision = group === 'chipMine' ? watchMineCombat(client).revision : null;
  const fresh=await reader(client,config,player,settings,ledger,{mapLoader,manual});if(!allowed())return;
  if(!fresh.actions.some(a=>digest(a)===digest(action)))return waiting(ctx,'派遣前目标或资源状态已变化');
@@ -474,8 +518,8 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
  if(action.kind==='limitedBossRecall')key='limited-recall:'+state.world+':'+actor[1]+':'+action.start+':'+digest([action.buildingId,action.rewardTs]);
  if(action.kind==='chipMineRecall')key='mine-recall:'+state.world+':'+actor[1]+':'+digest(action.buildingId??'claim')+':'+action.rewardTs;
  if(ledger.hasKey(key))return waiting(ctx,'此目标已有执行记录，等待状态变化');
- const dispatch=action.kind===kind||action.kind==='limitedBossStage',counters=dispatch?{[group+'Dispatches']:1,[group+'Petrol']:action.petrol??fresh.cost}:{},limits=dispatch?{[group+'Dispatches']:p.dailyDispatchLimit,[group+'Petrol']:p.dailyPetrolLimit}:{};
- if(action.kind==='limitedBossSpeed'){Object.assign(counters,{diamonds:action.diamonds,limitedBossDiamonds:action.diamonds,limitedBossSpeed:1});Object.assign(limits,{diamonds:settings.resources.diamondDailyLimit,limitedBossDiamonds:p.dailyDiamondBudget,limitedBossSpeed:p.speedDailyLimit});}
+ const dispatch=action.kind===kind||action.kind==='limitedBossStage',counters=dispatch?{[group+'Dispatches']:1,[group+'Petrol']:action.petrol??fresh.cost}:{},limits=dispatch?{[group+'Dispatches']:limitOrUnlimited(p.dailyDispatchLimit),[group+'Petrol']:limitOrUnlimited(p.dailyPetrolLimit)}:{};
+ if(action.kind==='limitedBossSpeed'){Object.assign(counters,{diamonds:action.diamonds,limitedBossDiamonds:action.diamonds,limitedBossSpeed:1});Object.assign(limits,{diamonds:limitOrUnlimited(settings.resources.diamondDailyLimit),limitedBossDiamonds:limitOrUnlimited(p.dailyDiamondBudget),limitedBossSpeed:limitOrUnlimited(p.speedDailyLimit)});}
  let ticket;try{ticket=ledger.reserve(counters,limits,{},{uniqueKey:key,details:{kind:action.kind==='limitedBossStage'?'limitedBossStage':dispatch?kind:action.kind,cityId:action.cityId,world:state.world,player:actor[1],buildingId:action.buildingId,grid:action.grid,active:dispatch||action.kind==='chipMineRecall',observed:false,expected:action,
    ...(action.kind==='limitedBoss'?{sentAt:clock(client)}:{}),...(action.intent?{intent:action.intent,guildId}:{}),
    ...(action.kind==='limitedBossSpeed'?{request:'SpeedUpFleetRequest',origin:manual?'手动':'挂机',
@@ -483,8 +527,12 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
  const actionDay=dayOf(state.time),resources=settings.resources;
  const beforeSend=()=>{if(!allowed()||dayOf(clock(client))!==actionDay||
     (action.kind === 'chipMine' && mergeDispatchReason(fresh.mergePlan, clock(client)))||
-    (mineRevision !== null && (watchMineCombat(client).revision !== mineRevision || clock(client) >= fresh.reward.rewardResetTime ||
-      dispatchReservationReason(client,settings,group,action.buildingId)))||
+    (mineRevision !== null && (watchMineCombat(client).revision !== mineRevision || ((action.kind !== 'chipMineRecall' ||
+      !manual && !action.releaseMiningWindow && !action.priorityDemand) &&
+      (!mineMiningWindow(p,clock(client)).open || clock(client) >= fresh.reward.rewardResetTime ||
+      dispatchReservationReason(client,settings,group,action.buildingId)))))||
+    action.releaseMiningWindow&&mineMiningWindow(p,clock(client)).open||
+    action.priorityDemand&&action.priorityDemand!==higherDispatchDemand(client,settings,'chipMine',action.buildingId)||
     action.intent&&!mineChaseWindow(client,p)||group==='limitedBoss'&&!action.returning&&(clock(client)>=state.boss?.todayEndTs||clock(client)>=state.open.activityEndTs)||action.kind==='limitedBossStage'&&(!p.predeploy||clock(client)>=action.start)||action.kind==='limitedBoss'&&clock(client)<action.start
     ||action.kind==='limitedBossSpeed'&&(!getSettings().resources.allowDiamonds||getSettings().resources!==resources||action.beforeEnd-clock(client)<=action.targetSeconds))throw Object.assign(Error('世界专项设置已变化，未发送'),{notSent:true});return true;};let request;
  try{
@@ -513,6 +561,7 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
        !mineReturnObserved(fleets[0], action.grid, slots.occupiedPositions.some(pos => pos.player.fleetId === action.buildingId)))
     throw Error('本人舰队或原矿位尚未回读确认撤离');
    ledger.confirm(ticket);
+   if (!manual && (action.releaseMiningWindow || action.priorityDemand)) wakeChipMineCheck(client,p);
   }
   else if(action.kind==='limitedBossRecall'){const own=await read(client,'MyFleets'),f=own.fleets?.find(f=>f.buildingId===action.buildingId);if(!f||!(fleetAtHome(f)||f.state===2&&f.targetGridIdx!==action.grid))throw Error('本人采矿舰队尚未确认撤离');ledger.confirm(ticket);}
   else if(action.kind==='limitedBossSpeed'){

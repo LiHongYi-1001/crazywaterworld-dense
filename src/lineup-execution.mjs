@@ -14,12 +14,17 @@ export function lineupRole(player) {
   return role;
 }
 
+export function trialLineupIds(settings, raidId) {
+  const binding=settings?.lineups?.trialPresets?.find(row=>row.raidId===String(raidId));
+  return binding?.presetIds ?? (binding?.presetId?[binding.presetId]:[]);
+}
+
 export function selectedSavedLineup(settings, { mode, raidId, presetId } = {}) {
   const lineups = settings?.lineups;
   let selected = presetId;
   if (selected === undefined) {
     selected = mode === 'trial'
-      ? lineups?.trialPresets?.find(binding => binding.raidId === String(raidId))?.presetId ?? ''
+      ? trialLineupIds(settings,raidId)[0] ?? ''
       : lineups?.mainlinePresetId ?? '';
   }
   if (typeof selected !== 'string') throw new Error('请选择有效的保存阵容');
@@ -41,7 +46,7 @@ export function createLineupExecutor(client, {
       try { onPhase(event); } catch { /* Logs cannot interrupt cleanup. */ }
     };
     if (!current()) throw new Error('挑战已停止，未切换阵容');
-    const preset = selectedSavedLineup(getSettings(), { ...context, presetId });
+    const preset = selectedSavedLineup(getSettings(), { ...context, presetId:presetId ?? context.presetId });
     const player = getPlayer();
     if (!preset) {
       // Runtime checks pending recovery after acquiring account ownership. Even

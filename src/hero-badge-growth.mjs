@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {read,table,natural,positive,moduleOpen} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {retainGoldBarrier} from './gold-reservations.mjs';
@@ -24,7 +25,7 @@ export async function readWornBadgePlan(client,config,player,settings,heroes,{ba
   if(!natural(cost)||!positive(exp))throw Error('徽章强化费用超出安全范围');
   const action={kind:'badge',request:'EnhanceBadgeRequest',heroId:item.owner,pos:item.pos,uid:item.uid,badgeId:item.badgeId,before:item.level,target:item.level+1,expItemNum:exp,goldCost:cost,goldBefore:gold,goldAfter:gold-cost,stockAfter:expStock-exp,costs:[{id:'徽章经验',num:exp},...(cost?[{id:'GOLD',num:cost}]:[])],label:item.owner+' 当前佩戴'+definition.name+'强化至 '+(item.level+1)+' 级'};
   const reason=expStock-exp<Math.max(p.keepMaterials,p.keepBadgeExp)||gold-cost<p.keepBadgeGold?'徽章经验或金币不足保留量'
-   :cost>0&&(!p.badgeDailyGoldLimit||cost>p.badgeDailyGoldLimit)?'徽章金币日限为0或单次费用超过日限':'';
+   :cost>0&&(!limitOrUnlimited(p.badgeDailyGoldLimit)||cost>limitOrUnlimited(p.badgeDailyGoldLimit))?'徽章金币日限为0或单次费用超过日限':'';
   quotes.push({...action,reason});
   if(reason)notes.push(item.owner+' '+reason);
   else actions.push(action);

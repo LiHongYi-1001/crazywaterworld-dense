@@ -4,6 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { treasureRewardOptions } from './treasure-reward-filter.mjs';
+import { observedMaterials } from './observed-materials.mjs';
+import { zeroUnlimitedFields } from './configured-limits.mjs';
 import { taskSettings } from './automation.mjs';
 import { atomicJson, readJson, withFileLock } from './json-store.mjs';
 import { tenantDirectory, tenantLayout, tenantOwner } from './tenant-data.mjs';
@@ -79,9 +81,9 @@ export const DEFAULT_SETTINGS = {
     targetFragments:[],unlockCases:false,guideTargetOnly:true,guideMinMinutes:0 },
   resources: { keepAccelerators: 0, allowDiamonds: false, diamondThreshold: 0, diamondDailyLimit: 2000, autoUpgradeFields: false,
     fieldUpgradeLoop: true, fieldUpgradeStartMinute: 0, fieldUpgradeEndMinute: 0, fieldUpgradeFleetIds: [], fieldRefillAfterLoss:true,
-    fieldReleaseRatio: [40,30,30], fieldOccupyRatio: [40,30,30] },
+    fieldReleaseRatio: [40,30,30], fieldOccupyRatio: [40,30,30], fieldShares:[] },
   gold: { enabled: false, times: 3 },
-  ads: { noPrivilege: false, waitSeconds: 15 },
+  ads: { noPrivilege: false, waitSeconds: 15, heroRecruitConfirmed:'', antiqueRecruitConfirmed:'' },
   heroes: { enabled: true, level: true, star: true, skill: true, heroIds: [], universal: true, keepExp: 0, targetLevel: 0, targetStar: 0, levelOrder:'current' },
   dailies: { enabled: true, mailAttachmentsOnly: false, claimTasks: true, claimDailyChest: true, claimWeeklyChest: true, claimGift: true, vipRewardScope: 'current', arenaMode: 'daily', arenaTarget: 'weakest', arenaMaxPowerPercent: 0, arenaKeepTickets: 0, arenaDailyLimit: -1, arenaSweepLower:false,arenaSweepLimit:0,arenaFastClimb:false },
   tasks: { main: true, branch: true, achievements: true },
@@ -120,12 +122,12 @@ export const DEFAULT_SETTINGS = {
   blindBox:{enabled:false,autoStart:false,claimReward:true,keepCards:0,dailyStarts:0,dailyActions:0},
   ultra:{enabled:false,normalSwap:false,hardBalance:false,initializeEmpty:false,challenge:false,claimReward:true,formationOrder:'keep',restoreFormation:true,levels:['0','1','2'],dailyLimit:0,oncePerDay:false},
   snap:{enabled:false,pve:true,pvp:false,autoStart:false,rate:'0',keepCards:0,dailyCards:0,dailyStarts:0,dailyActions:0,paidMatch:false,dailyPaidMatches:0,dailyDiamondBudget:0},
-  expedition:{enabled:false,raidId:1001,targetStage:0,autoStart:false,heroIds:[],presetIds:[],sweep:false,claimReward:true,claimPass:false,buffIds:[],maxFailures:1,dailyLimit:0,oncePerDay:false},
+  expedition:{enabled:false,raidId:1001,targetStage:0,autoStart:false,heroIds:[],presetIds:[],sweep:false,claimReward:true,claimPass:false,buffIds:[],maxFailures:1,dailyLimit:0,oncePerDay:false,minTeamHpPercent:0,stopOnHeroDeath:false},
   weekMerchant:{enabled:false,claimReward:true,keepStock:0,allowedMaterials:[],blockedMaterials:[],dailyLimit:0},
   heroRaidAuto:{enabled:false,raidIds:[],challenge:false,targetStage:0,maxFailures:3,orders:false,draw:false,claimRewards:true,keepStock:0,blockedMaterials:[],keepTickets:0,dailyTickets:0,dailyLimit:0,oncePerDay:false},
   welfareExtras:{enabled:false,catcherPass:false,chipMilestones:false,churnTasks:false,churnFreePacks:false,passStage:false,monthCard:false,skinActivity:false,skinPaidDaily:false,seasonCard:false,snapPass:false,wheel:false,wheelKeep:0,wheelDailyCoins:0,dailyLimit:0},
   pirateRoutine:{enabled:false,mode:'checkin',fleetIds:[],types:[],level:0,minPowerPercent:100,minDurabilityPercent:80,petrolReserve:0,dailyLimit:0,dailyPetrolLimit:0,windowEnabled:false,startMinute:0,endMinute:1440},
-  chipMine:{enabled:false,occupy:false,chase:false,attackPlayerNames:[],chasePlayerNames:[],protectedPlayerNames:[],attackPlayerIds:[],chasePlayerIds:[],protectedPlayerIds:[],protectedGuildIndices:[],attackMinQuality:4,minPowerPercent:120,dailyAttackLimit:0,perTargetFailureLimit:1,perFleetFailureLimit:1,chaseCheckEverySeconds:120,chaseWindowEnabled:false,chaseStartMinute:0,chaseEndMinute:1440,checkEverySeconds:600,fleetIds:[],fleetModes:{},fleetReturnModes:{},fleetMineQuality:{},gridIds:[],minQuality:3,minDurabilityPercent:80,petrolReserve:0,dailyPetrolLimit:0,dailyDispatchLimit:0,recall:false,recallAfterRewards:1},
+  chipMine:{enabled:false,occupy:false,occupyStartMinute:1260,occupyEndMinute:1200,occupyWindows:[],chase:false,attackPlayerNames:[],chasePlayerNames:[],protectedPlayerNames:[],attackPlayerIds:[],chasePlayerIds:[],protectedPlayerIds:[],protectedGuildIndices:[],attackMinQuality:4,minPowerPercent:120,dailyAttackLimit:0,perTargetFailureLimit:1,perFleetFailureLimit:1,chaseCheckEverySeconds:120,chaseWindowEnabled:false,chaseStartMinute:0,chaseEndMinute:1440,checkEverySeconds:600,checkWindowEnabled:false,checkWindows:[],recallForPriority:false,fleetIds:[],fleetModes:{},fleetReturnModes:{},fleetMineQuality:{},gridIds:[],minQuality:3,minDurabilityPercent:80,petrolReserve:0,dailyPetrolLimit:0,dailyDispatchLimit:0,recall:false,recallAfterRewards:1},
   limitedBoss:{enabled:false,predeploy:false,perSceneLimit:0,perFleetSceneLimit:0,recallMines:false,speed:false,tailSpeed:false,speedAfterMinutes:15,
     speedTargetSeconds:0,returnSpeedUp:false,returnTargetSeconds:0,speedDailyLimit:0,dailyDiamondBudget:0,fleetIds:[],mode:'achievement',targetParticipations:5,deployBeforeMinutes:5,lastHpPercent:5,minDurabilityPercent:80,petrolReserve:0,dailyPetrolLimit:0,dailyDispatchLimit:0,claimRewards:true},
   heroExtra:{enabled:false,useHeroList:false,badge:false,badgeTarget:0,keepBadgeExp:0,keepBadgeGold:0,badgeDailyGoldLimit:0,heroIds:[],skillAdvance:false,skillTarget:0,exclusiveLevel:false,exclusiveLevelTarget:0,exclusiveStar:false,exclusiveStarTarget:0,equipment:false,equipmentTarget:0,keepMaterials:0,keepFragments:0,dailyLimit:0},
@@ -145,7 +147,8 @@ export const DEFAULT_SETTINGS = {
     warehouseBuffer:false, produceOrders:false, buildProducers:false, useSupplies:false,
     settleHeroes:false, decorate:false, buyDecorations:false,
     unlockFloors:false, clean:false, tech:false, upgrade:false, checkEverySeconds:300,
-    maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180 },
+    maxActions:20, dailyCoinLimit:0, keepCoins:0, dailyStaminaLimit:0, keepStamina:0, targetLevel:30, targetTech:180,
+    coinPriority:['clean','tech','upgrade'] },
   merchant: { enabled:false, shareFirstReport:false, shareOnArrival:false, packing:'wholeCargo',nightPrepare:false,nightStartMinute:1140, mode:'stable', firstTrip:'immediate', firstWaitMinutes:0, profitTarget:0, targetPeriod:'event', closeout:'sell', minDiscountPercent:0, allowSpeed:false, speedDailyLimit:0, keepSpeed:0, speedUpIntelPorts:0, eveningVoyage:false, closeAndOvernight:false, arrivalWindowMinutes:30, buySpeed:false, buySpeedDailyLimit:0, upgrade:false, targetLevel:1, dailyDiamondBudget:0, guardLastPointer:false,
     speedPeriodLimit:-1, speedUpMaxPerLeg:4, monitorSeconds:60, estimateDiscountPercent:10, minPurchaseReturnPercent:0, knownPortChains:false },
   guildMutual: { enabled:false, giftEnabled:false, claimEnabled:false, mutualMode:'custom', memberGiftLimits:{}, askPublishMode:'single', ...guildMutualOptions, ...guildMutualLaunch },
@@ -182,7 +185,10 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   'factory.blockedCollectionTypes', 'leagueBattle.allowAboveCapTie', 'guildFort.preferCompletable', 'dailies.mailAttachmentsOnly',
   'pirateSweep.allocateByType', 'pirateSweep.quota1', 'pirateSweep.quota2', 'pirateSweep.quota3',
   'pirateHunt.advanceOrder', 'pirateHunt.typeFailureLimit',
-  'expedition.presetIds', 'appoint.restoreOnGoal',
+  'expedition.presetIds', 'expedition.minTeamHpPercent', 'expedition.stopOnHeroDeath', 'appoint.restoreOnGoal',
+  'chipMine.checkWindowEnabled', 'chipMine.checkWindows', 'chipMine.recallForPriority',
+  'chipMine.occupyStartMinute', 'chipMine.occupyEndMinute', 'chipMine.occupyWindows',
+  'ads.heroRecruitConfirmed', 'ads.antiqueRecruitConfirmed',
   ...['pirateHunt','mainlineAuto','trialAuto','heroRaidAuto','ultra','expedition'].map(group => group + '.oncePerDay'),
   'merchant.guardLastPointer', 'merchant.speedUpIntelPorts', 'merchant.eveningVoyage', 'merchant.closeAndOvernight',
   'merchant.speedPeriodLimit', 'merchant.speedUpMaxPerLeg', 'merchant.monitorSeconds', 'merchant.estimateDiscountPercent',
@@ -208,7 +214,7 @@ const settingsWithNewDefaults = new Set(['heroes.levelOrder', 'treasure.checkWin
   ...Object.keys(activityAutomationDefaults).map(key => 'activityAutomation.' + key),
   'cityWar.defenceTakeover', 'cityWar.defenceTargetMode', 'cityWar.defenceTargetPriority', 'cityWar.defenceCityRefs', 'pet.dailyLimit', 'museum.collectRevenue', 'resources.autoUpgradeFields',
   'resources.fieldUpgradeLoop', 'resources.fieldUpgradeStartMinute', 'resources.fieldUpgradeEndMinute', 'resources.fieldUpgradeFleetIds', 'resources.fieldReleaseRatio', 'resources.fieldOccupyRatio',
-  'resources.fieldRefillAfterLoss', 'factory.refillRules', 'factory.refillSpeedUp',
+  'resources.fieldRefillAfterLoss', 'resources.fieldShares', 'factory.refillRules', 'factory.refillSpeedUp',
   'resident.skipCropIngredients', 'cargo.lastLoadCompleteOnly', 'antique.smallGapFirst', 'guildMutual.memberGiftLimits', 'guildMutual.askPublishMode',
   'guildShip.produceMissing', 'guildShip.checkEverySeconds', 'reconnect.intervalSeconds', 'reconnect.jitterSeconds', 'reconnect.windowEnabled', 'reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds']);
 const constraints = {
@@ -217,12 +223,15 @@ const constraints = {
   'homeland.checkEverySeconds':int(3600,30), 'homeland.maxActions':int(200,1),
   'homeland.dailyCoinLimit':int(), 'homeland.keepCoins':int(), 'homeland.targetLevel':int(1000), 'homeland.targetTech':int(1000),
   'homeland.dailyStaminaLimit':int(), 'homeland.keepStamina':int(),
+  'homeland.coinPriority':{...strings(3),values:['clean','tech','upgrade']},
   'military.farmScore':int(), 'military.petScore':int(), 'military.antiqueScore':int(),
   'military.farmSpeedMode':{kind:'choice',values:['demand','all']},
   'military.orderScore':int(), 'military.forgeScore':int(), 'military.heroScore':int(), 'military.cityScore':int(),
   'military.heroRecruitKeepTickets':int(), 'military.heroRecruitDailyLimit':int(1000),
   'appointments.priorities': {...strings(7),values:DEFAULT_APPOINTMENT_PRIORITIES},
   'chipMine.attackPlayerNames':strings(100),'chipMine.chasePlayerNames':strings(100),'chipMine.protectedPlayerNames':strings(100),
+  'chipMine.occupyStartMinute':int(1439),'chipMine.occupyEndMinute':int(1439),
+  'chipMine.occupyWindows':strings(12),
   'appoint.priority':{...strings(4),values:['pet','forge','farm','weekOrder']},'appoint.dailyLimit':int(100),
   'appoint.petEffects':{...strings(7),values:["生产时间","建造速度","贸易时间","训练产量","锻造时间","种田时间","宠物培育速度"]},'appoint.forgeEffects':{...strings(7),values:["生产时间","建造速度","贸易时间","训练产量","锻造时间","种田时间","宠物培育速度"]},'appoint.farmEffects':{...strings(7),values:["生产时间","建造速度","贸易时间","训练产量","锻造时间","种田时间","宠物培育速度"]},'appoint.weekOrderEffects':{...strings(7),values:["生产时间","建造速度","贸易时间","训练产量","锻造时间","种田时间","宠物培育速度"]},
   'catcher.playTargetStage':int(30),'catcher.playStars':int(3,1),
@@ -232,11 +241,12 @@ const constraints = {
   'ultra.levels':{...strings(3),values:['0','1','2']},'ultra.dailyLimit':int(1000),
   'snap.rate':{kind:'choice',values:['0','1','max']},'snap.keepCards':int(),'snap.dailyCards':int(),'snap.dailyStarts':int(1000),'snap.dailyActions':int(10000),'snap.dailyDiamondBudget':int(),'snap.dailyPaidMatches':int(1000),
   'expedition.raidId':int(100000,1),'expedition.targetStage':int(1000),'expedition.heroIds':strings(30),'expedition.presetIds':strings(2),'expedition.buffIds':strings(100),'expedition.maxFailures':int(10,1),'expedition.dailyLimit':int(1000),
+  'expedition.minTeamHpPercent':int(100),
   'weekMerchant.keepStock':int(),'weekMerchant.dailyLimit':int(1000),'weekMerchant.allowedMaterials':strings(300),'weekMerchant.blockedMaterials':strings(300),
   'heroRaidAuto.raidIds':strings(100),'heroRaidAuto.targetStage':int(1000),'heroRaidAuto.maxFailures':int(20,1),'heroRaidAuto.keepStock':int(),'heroRaidAuto.blockedMaterials':strings(300),'heroRaidAuto.keepTickets':int(),'heroRaidAuto.dailyTickets':int(1000),'heroRaidAuto.dailyLimit':int(1000),
   'welfareExtras.wheelKeep':int(),'welfareExtras.wheelDailyCoins':int(1000),'welfareExtras.dailyLimit':int(1000),
   'pirateRoutine.mode':{kind:'choice',values:['checkin','ranking']},'pirateRoutine.fleetIds':strings(10),'pirateRoutine.types':strings(20),'pirateRoutine.level':int(1000),'pirateRoutine.minPowerPercent':int(10000),'pirateRoutine.minDurabilityPercent':int(100),'pirateRoutine.petrolReserve':int(),'pirateRoutine.dailyLimit':int(1000),'pirateRoutine.dailyPetrolLimit':int(),'pirateRoutine.startMinute':int(1439),'pirateRoutine.endMinute':int(1440),
-  'chipMine.fleetIds':strings(10),'chipMine.gridIds':strings(100),'chipMine.minQuality':int(5,3),'chipMine.minDurabilityPercent':int(100),'chipMine.petrolReserve':int(),'chipMine.dailyPetrolLimit':int(),'chipMine.dailyDispatchLimit':int(1000),'chipMine.recallAfterRewards':int(1000,1),
+  'chipMine.fleetIds':strings(10),'chipMine.gridIds':strings(100),'chipMine.checkWindows':strings(12),'chipMine.minQuality':int(5,3),'chipMine.minDurabilityPercent':int(100),'chipMine.petrolReserve':int(),'chipMine.dailyPetrolLimit':int(),'chipMine.dailyDispatchLimit':int(1000),'chipMine.recallAfterRewards':int(1000,1),
   'chipMine.fleetModes': { kind: 'fleetChoices', values: ['inherit', 'empty', 'occupy', 'chase'] },
   'chipMine.fleetReturnModes': { kind: 'fleetChoices', values: ['inherit', 'never', 'afterReward', 'onTarget'] },
   'chipMine.fleetMineQuality': { kind: 'fleetChoices', values: ['inherit', '3', '4', '5'], multiple: true },
@@ -253,7 +263,7 @@ const constraints = {
   'guildFort.cityRefs':strings(100),'guildFort.materials':strings(),'guildFort.keepStock':int(),'guildFort.perRoundLimit':int(10000,1),'guildFort.dailyLimit':int(),
   'guildTech.targets':{kind:'crops'}, 'guildTech.keepPoints':int(), 'guildTech.keepTitlePoints':int(),
   'mainlineAuto.maxFailures': int(1_000_000_000, 1),
-  'trialAuto.targets':{kind:'crops'}, 'trialAuto.maxFailures':int(10,1), 'trialAuto.dailyLimit':int(1000),
+  'trialAuto.targets':{kind:'crops',min:-1}, 'trialAuto.maxFailures':int(10,1), 'trialAuto.dailyLimit':int(1000),
   'leagueBattle.keepPoints':int(), 'leagueBattle.dailyLimit':int(1000), 'leagueBattle.minPowerPercent':int(10000,1), 'leagueBattle.refreshDailyLimit':int(10),
   'petRoom.levels':{kind:'crops'}, 'petRoom.grades':{kind:'crops'}, 'petRoom.keepExp':int(), 'petRoom.keepMaterials':int(), 'petRoom.dailyLimit':int(1000),
   'merchant.packing':{kind:'choice',values:['wholeCargo','optimized']},'merchant.nightStartMinute':int(1439),
@@ -280,6 +290,7 @@ const constraints = {
   'guildMutualOnce.publishMode':{kind:'choice',values:['full','batch']},
   'guildMutualOnce.batchSize':int(20,1), 'guildMutualOnce.scanSeconds':int(3600,1), 'guildMutualOnce.timeoutMinutes':int(1440,1),
   'ads.waitSeconds': int(120, 5),
+  'ads.heroRecruitConfirmed': {kind:'text',max:64}, 'ads.antiqueRecruitConfirmed': {kind:'text',max:64},
   'dailies.arenaMode': { kind: 'choice', values: ['daily', 'reward'] },
   'dailies.arenaTarget': { kind: 'choice', values: ['weakest', 'rank'] },
   'dailies.arenaMaxPowerPercent': int(1000), 'dailies.arenaKeepTickets': int(), 'dailies.arenaDailyLimit': int(1000, -1),
@@ -318,6 +329,7 @@ const constraints = {
   'resources.fieldUpgradeStartMinute': int(1439), 'resources.fieldUpgradeEndMinute': int(1439),
   'resources.fieldUpgradeFleetIds': strings(10),
   'resources.fieldReleaseRatio': { kind:'fieldRatio' }, 'resources.fieldOccupyRatio': { kind:'fieldRatio' },
+  'resources.fieldShares': { kind:'fieldShares' },
   'resources.diamondDailyLimit': int(), 'gold.times': int(1000), 'heroes.heroIds': strings(), 'heroes.keepExp': int(),
   'heroes.targetLevel': int(10000), 'heroes.targetStar': int(1000),
   'heroes.levelOrder': { kind:'choice', values:['current','balanced'] },
@@ -379,6 +391,10 @@ const constraints = {
   'snowball.multiplier': int(10, 1), 'snowball.keepStamina': int(), 'snowball.maxSteps': int(500, 1),
   'snowball.width': { kind: 'choice', values: ['350', '2200', '9500'] },
 };
+for (const path of zeroUnlimitedFields) {
+  const rule = constraints[path];
+  if (rule?.kind === 'number') Object.assign(rule,{ min:Math.min(0,rule.min), zeroUnlimited:true });
+}
 for (const path of militaryFields) {
   if (constraints[path]) constraints['military.' + militaryOptionKey(path)] = constraints[path];
 }
@@ -508,7 +524,7 @@ function shopSweepError(value, shop) {
   if (!Array.isArray(rules) || rules.length > 100 || rules.some(row => !plain(row)
     || Object.keys(row).some(key => !['id','itemId','quantity'].includes(key))
     || !Number.isSafeInteger(row.id) || row.id <= 0 || !itemId(row.itemId)
-    || !Number.isSafeInteger(row.quantity) || row.quantity < 1 || row.quantity > 10000)
+    || !Number.isSafeInteger(row.quantity) || row.quantity < 0 || row.quantity > 10000)
     || new Set(rules.map(row => row.id)).size !== rules.length)
     return '商品不可重复，每日份数必须是 1–10000 之间的整数';
   return '';
@@ -516,7 +532,7 @@ function shopSweepError(value, shop) {
 
 export function settingsUiRules() {
   return { controlFields: idleControlFields, controlGroups: Object.fromEntries(automationControls.flatMap(c=>c.fields.map(path=>[path,c.idleGroup??c.group]))), mappedTasks: Object.keys(nativeFields),
-    numbers: Object.fromEntries(Object.entries(constraints).filter(([, rule]) => rule.kind === 'number').map(([key, rule]) => [key, { min: rule.min, max: rule.max }])) };
+    numbers: Object.fromEntries(Object.entries(constraints).filter(([, rule]) => rule.kind === 'number').map(([key, rule]) => [key, { min: rule.min, max: rule.max, ...(rule.zeroUnlimited ? {zeroUnlimited:true} : {}) }])) };
 }
 
 const canonicalMerchantPacking = value => value === 'single' || value === 'reference' ? 'wholeCargo' : value;
@@ -568,6 +584,11 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
         if (!Array.isArray(value) || value.length !== 3 || value.some(weight => !Number.isFinite(weight) || weight < 0 || weight > 100) || !value.some(Boolean))
           errors[name] = '工厂、绿洲、油罐的比例须在 0–100 之间，至少一项大于 0';
         else output[group][key] = [...value];
+      } else if (rule?.kind === 'fieldShares') {
+        if (!Array.isArray(value) || (value.length !== 0 && (value.length !== 3 ||
+          value.some(weight=>!Number.isSafeInteger(weight)||weight<0||weight>10) || value.reduce((a,b)=>a+b,0)!==10)))
+          errors[name]='工厂、绿洲、油罐须填 0–10 的整数，合计 10 份';
+        else output[group][key] = [...value];
       } else if (rule?.kind === 'choice') {
         if (!rule.values.includes(value) && !(typeof value === 'string' && rule.pattern?.test(value))) errors[name] = '请选择有效选项';
         else output[group][key] = value;
@@ -617,11 +638,12 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
           errors[name] = '商品不可重复，每项须填写折后百分比或单份钻石上限';
         else output[group][key] = copy(value);
       } else if (rule?.kind === 'crops') {
+        const minimum=rule.min??0;
         if (!Array.isArray(value) || value.length > 100) errors[name] = '作物列表不合法';
         else {
           const ids = new Set();
           for (const row of value) {
-            if (!plain(row) || Object.keys(row).some(k => !['id', 'target'].includes(k)) || typeof row.id !== 'string' || !row.id.trim() || row.id.length > 120 || ids.has(row.id) || !Number.isSafeInteger(row.target) || row.target < 0 || row.target > 100000) { errors[name] = '作物不能重复，备货数量必须是 0–100000 的整数'; break; }
+            if (!plain(row) || Object.keys(row).some(k => !['id', 'target'].includes(k)) || typeof row.id !== 'string' || !row.id.trim() || row.id.length > 120 || ids.has(row.id) || !Number.isSafeInteger(row.target) || row.target < minimum || row.target > 100000) { errors[name] = minimum<0 ? '副本不能重复，目标关数须为 -1–100000 的整数' : '作物不能重复，备货数量必须是 0–100000 的整数'; break; }
             ids.add(row.id);
           }
           if (!errors[name]) output[group][key] = copy(value);
@@ -637,6 +659,7 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   if(output.heroRaidAuto.raidIds.some(v=>! /^[1-9]\d*$/.test(v))||output.heroRaidAuto.enabled&&!output.heroRaidAuto.raidIds.length)errors['heroRaidAuto.raidIds']='必须明确选择有效限时英雄活动';
   output.appointments.priorities=normalizeAppointmentPriorities(output.appointments.priorities);
   if(output.appoint.enabled&&!output.appoint.priority.length)errors['appoint.priority']='请选择活动优先顺序';
+  if(output.homeland.coinPriority.length!==3)errors['homeland.coinPriority']='请保留打扫楼层、科技升级和家园升级三项，调整顺序即可';
   if(['petEffects','forgeEffects','farmEffects','weekOrderEffects'].some(k=>output.appoint[k].length!==7))errors['appoint.petEffects']='委任预设必须保留全部七类效果组，只调整顺序';
   if(output.expedition.buffIds.some(v=>! /^[1-9]\d{0,8}$/.test(v)))errors['expedition.buffIds']='请输入有效远征增益编号';
   try {
@@ -712,6 +735,9 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
     if (output.treasure[field].some(value => !dailyWindowPattern.test(value))) errors['treasure.' + field] = '每行一个北京时间时段，格式如 22:00-01:00';
   }
   if (output.treasure.checkWindowEnabled && !output.treasure.checkWindows.length) errors['treasure.checkWindows'] ||= '开启限时检查后请至少填写一个时段';
+  if (output.chipMine.checkWindows.some(value => !dailyWindowPattern.test(value))) errors['chipMine.checkWindows'] = '每行一个北京时间时段，格式如 22:00-01:00';
+  if (output.chipMine.occupyWindows.some(value => !dailyWindowPattern.test(value))) errors['chipMine.occupyWindows'] = '每行一个北京时间时段，格式如 22:00-01:00';
+  if (output.chipMine.checkWindowEnabled && !output.chipMine.checkWindows.length) errors['chipMine.checkWindows'] ||= '开启限定采矿时段后请至少填写一个时段';
   for (const field of ['followPlayerIds', 'avoidPlayerIds']) if (output.treasure[field].some(value => !/^[1-9]\d{0,18}$/.test(value) || BigInt(value) > (1n << 63n) - 1n)) errors['treasure.' + field] = '角色ID必须为完整的正整数文本，不能使用科学计数法';
   if (output.treasure.fleetIds.some(value => !/^[1-9]\d*远征船$/.test(value))) errors['treasure.fleetIds'] = '请选择有效的远征舰队';
   const war = output.cityWar;
@@ -763,7 +789,9 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
       if (limitWarCatalog && name === 'cityWar.cityRefs' && !needsGlobalAttack) continue;
       if (limitWarCatalog && name === 'cityWar.defenceCityRefs' && !needsGlobalDefence) continue;
       const [group, key] = name.split('.');
-      const options = collection === 'treasureRewards' ? catalog.treasureRewards ?? catalog.materials : catalog[collection];
+      // 收窄可选目录，不使已有的物资筛选配置失效。
+      const options = ['treasureRewards','guildShipRewards'].includes(collection)
+        ? [...(catalog[collection] ?? []),...(catalog.materials ?? [])] : catalog[collection];
       const allowed = new Set((options ?? []).map(v => String(v.value)));
       if (output[group][key].some(v => !allowed.has(v))) errors[name] = '包含当前游戏配置中不存在的选项，请重新选择';
     }
@@ -800,7 +828,15 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
   return output;
 }
 
-export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
+// 折扣规则选择白名单，新增商品时填游戏实际物品 ID。英雄招募卡的 ID 为「抽卡券」。
+const ALLOW_DISCOUNT = new Set([
+  'GOLD', '抽卡券', '藏品券', '建筑蓝图',
+  '宠物经验', '精铁', '蓝技能书', '紫技能书', '初级专武材料', '中级专武材料', '高级专武材料',
+  '蓝藏品经验', '紫藏品经验', '橙藏品经验', '保险箱钥匙', '加速器',
+  '红装备洗炼石', '红宠物洗炼石', '蓝卡万能碎片', '紫卡万能碎片',
+]);
+
+export function settingsCatalog(config, {guildAidSeason = 0, client} = {}) {
   const rows = name => config?.tables?.[name]?.data ?? [];
   const option = (value, label = value) => ({ value: String(value), label: String(label) });
   const unique = list => [...new Map(list.map(x => [x.value, x])).values()];
@@ -817,6 +853,8 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
   const collectionTypes = new Set([...factoryTypes, '农田']);
   for (const row of rows('BuildingUpgradeCfg')) if (row.product?.length) collectionTypes.add(row.buildingType);
   const materials = unique([...rows('ItemCfg').map(r => option(r.id, r.show_name || r.showName || r.name || r.id)), ...rows('ResourceCfg').map(r => option(r.id, r.show_name || r.id))]);
+  const materialLabels = new Map(materials.map(row=>[row.value,row.label]));
+  const items = ids => unique(ids.filter(id=>typeof id==='string'&&id).map(id=>option(id,materialLabels.get(id)??id)));
   const recruitTiers = kind => recruitRewardTiers(config,kind,guildAidSeason).map(row => option(row.times,'第 '+row.id+' 档 · '+row.times+' 次'));
   return {
     heroRecruitTiers:recruitTiers('hero'), antiqueRecruitTiers:recruitTiers('antique'),
@@ -824,6 +862,16 @@ export function settingsCatalog(config, {guildAidSeason = 0} = {}) {
     buildings, factories: buildings.filter(r => factoryTypes.has(r.value)), refillFactories,
     collectionBuildings: buildings.filter(r => collectionTypes.has(r.value)),
     materials, treasureRewards: treasureRewardOptions(config, materials),
+    discountProducts:items([...ALLOW_DISCOUNT].filter(id=>materialLabels.has(id))),
+    residentMaterials:items(rows('WorkerOrderCfg').map(r=>r.itemId)),
+    heroRaidMaterials:items(rows('HeroRaidOrderCfg').flatMap(r=>(r.orderList??[]).map(item=>item[0]))),
+    guildRecruitMaterials:items(rows('GuildOrderCfg').map(r=>r.itemId)),
+    guildFortMaterials:items(rows('FortDonateMaterialCfg').map(r=>r.id)),
+    factoryProducts:items(rows('BuildingProduceCfg').map(r=>r.itemId)),
+    merchantMaterials:items(observedMaterials(client,'weekMerchant')),
+    guildShipMaterials:items(observedMaterials(client,'guildShip')),
+    guildShipObservedRewards:items(observedMaterials(client,'guildShipRewards')),
+    museumMaterials:items(observedMaterials(client,'museum')),
     treasureShipTypes: [{value:'ORANGE',label:'万吨'},{value:'PURPLE',label:'中型'},{value:'BLUE',label:'小型'}],
     treasureFallbackTypes: [{value:'PURPLE',label:'中型'},{value:'BLUE',label:'小型'}],
     guildAidMaterials: guildAidMaterialOptions(config).map(row => ({

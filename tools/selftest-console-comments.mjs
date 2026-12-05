@@ -134,6 +134,11 @@ await check('个人求助读取失败显示未知，未知领取和暂停不重�
 fs.writeFileSync(path.join(process.env.CW_DATA_DIR, 'accounts.json'), JSON.stringify({ version: 1, activeId: 'a', accounts: ['a', 'b'].map(id => ({ id, label: '隔离验证' + id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: true } })) }));
 const { createConsole } = await import('../src/server.mjs');
 await bindConsoleFixtureGuests();
+const { openAuthStore } = await import('../src/system-auth-store.mjs');
+const importFixtureAuth = openAuthStore(process.env.CW_DATA_DIR);
+const importFixtureLimits = importFixtureAuth.resourceLimits();
+// 导入测试负责核对重复与暂存，账号名额本身另有专项测试。
+importFixtureAuth.update(data => { data.resourceLimits = {...importFixtureLimits,accountsPerUser:3}; });
 const app = createConsole({ port: 0 }); await app.listen();
 const base = 'http://127.0.0.1:' + app.server.address().port;
 const request = async (route, account = 'a', body) => {
@@ -180,8 +185,9 @@ try {
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), before);
 
     const added = await restore({ confirm: true, backup });
-    assert.equal(added.status, 200);
-    assert.deepEqual(await added.json(), { added: 1, skipped: 2 });
+    const addedBody = await added.json();
+    assert.equal(added.status, 200, addedBody.error);
+    assert.deepEqual(addedBody, { added: 1, skipped: 2 });
     const after = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.equal(after.activeId, before.activeId);
     assert.deepEqual(after.accounts, before.accounts);

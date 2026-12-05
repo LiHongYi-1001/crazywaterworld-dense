@@ -141,6 +141,14 @@ export function hasAccountRecord(id) {
   return Array.isArray(accounts) && accounts.some(account => account?.id === id && account.url && account.login);
 }
 
+// 用户统计与删除检查只需要已登记的账号键，不复制登录凭据或导入草稿。
+export function registeredAccountIds() {
+  const store = fs.existsSync(ACCOUNTS_PATH) ? readAccountsFile() : loadStore();
+  if (!Array.isArray(store?.accounts) || store.accounts.some(row => typeof row?.id !== 'string'))
+    throw Error('游戏账号清单不完整，请先核对账号档案');
+  return new Set(store.accounts.map(row => row.id));
+}
+
 function normalizeStore(raw) {
   const store = emptyStore();
   if (!raw || typeof raw !== 'object') return store;

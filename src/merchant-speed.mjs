@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { dayOf, natural, positive, table, windowOpen } from './activity-actions.mjs';
 import { merchantActionSeconds, merchantClosingWindow, merchantFinalTradingCutoff, merchantTiming } from './merchant-planner.mjs';
 import { merchantPortPressure, visibleMerchantArrivals } from './merchant-competition.mjs';
@@ -140,7 +141,7 @@ export function planMerchantSpeed(config, event, state, radar, stock, settings, 
   const threshold = settings.speedUpMinProfit ?? 1000;
   const keep = settings.keepPointers ?? 0;
   const maxAge = settings.quoteMaxAgeSeconds ?? 300;
-  const maxPerLeg = settings.speedUpMaxPerLeg ?? 4;
+  const maxPerLeg = limitOrUnlimited(settings.speedUpMaxPerLeg) ?? 4;
   const usedPointers = options.usedPointers ?? 0;
   const perPointer = Number(param(config, '海商王加速时长')) * 60;
   const guard = settings.guardLastPointer === true && positive(perPointer) && cargo.moveEndTime - time <= perPointer;

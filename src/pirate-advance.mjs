@@ -1,6 +1,7 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {powerRatioAllows,worldTimeWindow} from './world-strategy.mjs';
 import {recordsInWorld,checkFleetSettlement} from './fleet-settlement.mjs';
-import { fleetRecordReason, readFleetPlanRecords, reserveDispatch, dispatchReservationReason } from './fleet-availability.mjs';
+import { fleetRecordReason, readFleetPlanRecords, reserveDispatch, dispatchReservationReason, miningFleetCanYield, recordDispatchDemand } from './fleet-availability.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inspectHunt, startPirateHunt } from './pirates.mjs';
 import { normalize } from './worlds.mjs';
@@ -112,7 +113,7 @@ export function selectPirateAdvance(snapshot,options,{spent=0,pendingFuel=0,prog
   const rows=(view.typeProgress??[]).filter(row=>chosenType(row.type));
   if(!rows.length||rows.some(row=>!Number.isSafeInteger(row.cleared)||row.cleared<0))
    return{reason:'所选海盗类型的首杀进度或赛季上限未确认'};
-  const failureLimit=options.typeFailureLimit??3;
+  const failureLimit=limitOrUnlimited(options.typeFailureLimit)??3;
   currentType=rows.find(row=>row.type>=(progress?.currentType??0)
     && !(progress?.timedOutTypes??[]).includes(row.type)
     && row.cleared<Math.min(row.levelLimit,options.maxLevel||Infinity)
@@ -212,7 +213,7 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
      if(fleet?.state===1 && !fleet.curGridIdx && !fleet.treasureLootUid && !fleet.chipWar?.rewardTs){active=null;}
      else {
       state.reason=outcome==='won'?'已确认首杀，等待舰队回城'
-        :active.name+'连败 '+state.typeFailures[active.type]+'/'+(options.typeFailureLimit??3)+' 次，等待舰队回城';
+        :active.name+'连败 '+state.typeFailures[active.type]+'/'+(limitOrUnlimited(options.typeFailureLimit)??3)+' 次，等待舰队回城';
       return{wait:true};
      }
     } else if(active) {
@@ -228,6 +229,18 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
    if(fuelCeiling!==null && Number.isSafeInteger(snap.view.fuel))snap.view.fuel=Math.min(snap.view.fuel,fuelCeiling);
    for(const f of snap.view.fleets)f.reason ||= fleetRecordReason(records,f.buildingId,world) || dispatchReservationReason(client,getSettings(),'pirateHunt',f.buildingId);
    const picked=selectPirateAdvance(snap,options,{spent:state.spent,pendingFuel:pendingPetrol(ledger),progress:state});
+   if (picked.reason && !picked.waitForTarget) {
+    const settings=getSettings(), mining=snap.ownFleets.filter(f=>miningFleetCanYield(settings,'pirateHunt',f)&&
+      !fleetRecordReason(records,f.buildingId,world,{ignoreConfirmedMining:true})&&!dispatchReservationReason(client,settings,'pirateHunt',f.buildingId));
+    const need=mining.length&&selectPirateAdvance({...snap,view:{...snap.view,fleets:snap.view.fleets.map(f=>
+      mining.some(m=>m.buildingId===f.buildingId)&&/采矿|矿场|驻守|世界专项任务/.test(f.reason??'')?{...f,reason:''}:f)}},options,
+      {spent:state.spent,pendingFuel:pendingPetrol(ledger),progress:state});
+    if(need?.fleet&&mining.some(f=>f.buildingId===need.fleet.buildingId)){
+      recordDispatchDemand(client,'pirateHunt',[need.fleet.buildingId]);
+      state.reason='选定首杀目标，等待 '+need.fleet.buildingId+' 从硅矿撤回';return{wait:true};
+    }
+   }
+   recordDispatchDemand(client,'pirateHunt',[]);
    if(picked.waitForTarget){state.reason=picked.reason;reserveDispatch(client,'pirateHunt',[]);return{wait:true};}
    if(picked.reason)return{stop:picked.reason};
    if(maxCost!==undefined&&picked.cost!==maxCost)return{stop:'首杀油费已变化，请重新确认'};
@@ -274,16 +287,16 @@ export async function runPirateAdvance({client,config,player,options,ledger,getS
  }
  if(signal?.aborted)state.reason=signal.reason?.message||'已停止首杀推进';
  publish();return state;
- } finally { reserveDispatch(client,'pirateHunt',[]); }
+ } finally { reserveDispatch(client,'pirateHunt',[]); recordDispatchDemand(client,'pirateHunt',[]); }
 }
 export function createPirateAdvanceTask() {
- let controller=null;let state={running:false,stopping:false,wins:0,spent:0,target:null,reason:'尚未开启'};
+ let controller=null,job=null;let state={running:false,stopping:false,wins:0,spent:0,target:null,reason:'尚未开启'};
  const view=()=>({...state});
- return{view,start(options,open,report,source='manual'){
+ return{view,settled:()=>job,start(options,open,report,source='manual'){
   if(controller)throw Error('当前账号已在推进海盗首杀');
   if(!options.fleetIds.length)throw Error('请先在游戏配置中选择首杀舰队');
   controller=new AbortController();const signal=controller.signal;
   state={running:true,stopping:false,wins:0,spent:0,target:null,reason:'正在检查首杀条件',source};
-  (async()=>{try{const context=await open();await runPirateAdvance({...context,options:structuredClone(options),signal,onState:update=>{Object.assign(state,update);report?.(view());}});}catch(error){state.reason=signal.aborted?signal.reason.message:error.message;}finally{state.running=state.stopping=false;controller=null;report?.(view());}})();return view();
+  job=(async()=>{try{const context=await open();await runPirateAdvance({...context,options:structuredClone(options),signal,onState:update=>{Object.assign(state,update);report?.(view());}});}catch(error){state.reason=signal.aborted?signal.reason.message:error.message;}finally{state.running=state.stopping=false;controller=null;job=null;report?.(view());}})();return view();
  },stop(reason='已手动停止首杀推进'){if(controller){state.stopping=true;controller.abort(new Error(reason));}return view();}};
 }

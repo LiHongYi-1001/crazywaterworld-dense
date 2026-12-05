@@ -1,4 +1,5 @@
 import { ADMIN_SETUP_MINUTES, REMEMBER_LOGIN_DAYS } from './system-auth-store.mjs';
+import { MAX_MANUAL_CONCURRENCY } from './account-resource-limits.mjs';
 import { feedbackCss, feedbackScript } from './ui/feedback.mjs';
 
 const style = `
@@ -143,12 +144,28 @@ const managementBody = `
 `;
 const usersBody = `
 <p id="users-denied" class="muted">请先在系统管理中登录管理员。</p><div id="users-admin" hidden>
-<p class="muted">每个系统用户仅管理自己添加的游戏账号，可拥有多个账号。</p>
 <div class="actions"><button id="show-create" type="button">新增用户</button></div>
+<details class="user-defaults"><summary>默认资源限制</summary><form id="resource-limits"><div class="fields">
+<div><label for="automation-concurrency">单游戏账号挂机并发</label><input id="automation-concurrency" type="number" min="1" step="1" required></div>
+<div><label for="manual-concurrency">单游戏账号手动并发</label><input id="manual-concurrency" type="number" min="1" max="${MAX_MANUAL_CONCURRENCY}" step="1" required></div>
+<div><label for="default-account-limit">每个系统用户的默认游戏账号名额</label><input id="default-account-limit" type="number" min="0" step="1" required></div></div>
+<p class="muted">主动刷新和游戏操作共用 1 至 ${MAX_MANUAL_CONCURRENCY} 个手动名额，超额提示「操作频繁」。页面自动查询不占名额。调低并发后，在途操作先完成。账号名额填 0 可停止新增账号。</p>
+<button type="submit">保存默认值</button></form></details>
 <div class="table-scroll"><table aria-label="系统用户列表"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead><tbody id="users"></tbody></table></div>
 <div class="pager"><span id="users-page-info" role="status" aria-live="polite"></span><label for="users-page-size">每页</label><select id="users-page-size"><option value="10">10 条</option><option value="20">20 条</option><option value="50">50 条</option></select><button id="users-prev" type="button">上一页</button><button id="users-next" type="button">下一页</button></div>
 <dialog id="edit-dialog" aria-labelledby="edit-title"><form id="edit"><h2 id="edit-title">编辑用户</h2><div class="fields"><div><label for="edit-role">角色</label><select id="edit-role"><option value="member">普通用户</option><option value="admin">管理员</option></select></div><div><label for="edit-password">重置密码（留空保留原密码）</label><input id="edit-password" type="password" autocomplete="new-password" minlength="12" maxlength="128"></div><div><label class="check"><input id="edit-enabled" type="checkbox">启用用户</label></div></div>
-<p class="muted">保存修改或重置密码会使该用户的已有会话失效。</p><div class="actions"><button type="submit">保存用户</button><button id="revoke" type="button" class="secondary">强制退出全部会话</button><button id="delete" type="button" class="danger">删除用户</button><button id="cancel-edit" type="button" class="secondary">取消</button></div></form></dialog>
+<section><h2>资源限制</h2><div class="fields user-limits">
+<div><label for="edit-automation">单游戏账号挂机并发</label><input id="edit-automation" type="number" min="1" step="1"></div>
+<div><label for="edit-manual">单游戏账号手动并发</label><input id="edit-manual" type="number" min="1" max="${MAX_MANUAL_CONCURRENCY}" step="1"></div>
+<div><label for="edit-quota">关联游戏账号名额</label><input id="edit-quota" type="number" min="0" step="1"></div></div>
+<p class="muted">留空沿用默认值。名额填 0 可停止新增账号。</p></section>
+<p class="muted" id="delete-hint" role="status"></p>
+<div class="actions"><button type="submit">保存用户</button><button id="revoke" type="button" class="secondary">强制退出全部会话</button><button id="transfer" type="button" class="secondary" disabled>移交游戏账号</button><button id="delete" type="button" class="danger" disabled>删除用户</button><button id="cancel-edit" type="button" class="secondary">取消</button></div></form></dialog>
+<dialog id="games-dialog" aria-labelledby="games-title"><form id="games-form"><h2 id="games-title">处理关联游戏账号</h2>
+<p id="games-summary"></p><div class="fields">
+<div id="games-mode-wrap"><label for="games-mode">关联游戏账号处理方式</label><select id="games-mode"></select></div>
+<div id="games-target-wrap" hidden><label for="games-target">接收用户</label><select id="games-target"></select></div>
+</div><p id="games-note" class="muted" role="status"></p><div class="actions"><button type="submit" id="games-confirm" disabled>确认</button><button type="button" id="games-cancel">取消</button></div></form></dialog>
 <dialog id="create-dialog" aria-labelledby="create-title"><form id="create"><h2 id="create-title">新增用户</h2><div class="fields"><div><label for="new-user">用户名</label><input id="new-user" autocomplete="off" required pattern="[a-zA-Z0-9_.\\-]{3,40}" maxlength="40"><small>3 至 40 位字母、数字、点、下划线或短横线</small></div><div><label for="new-password">初始密码</label><input id="new-password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"><small>12 至 128 个字符</small></div><div><label for="new-role">角色</label><select id="new-role"><option value="member">普通用户</option><option value="admin">管理员</option></select></div></div><div class="actions"><button type="submit">创建用户</button><button id="cancel-create" type="button" class="secondary">取消</button></div></form></dialog>
 </div>
 `;
@@ -158,7 +175,9 @@ const auditBody = `
 <dialog id="clear-audit-dialog" aria-labelledby="clear-audit-title"><h2 id="clear-audit-title">清理用户日志</h2><p>确定清理全部用户日志吗？清理后无法恢复。</p><p class="muted">不会清理游戏运行日志，也不会停止挂机。</p><form id="clear-audit-form"><div class="actions"><button type="submit" class="danger">确认清理</button><button id="cancel-clear-audit" type="button" class="secondary">取消</button></div></form></dialog>
 `;
 const managementScript = `
-let editing=null,allUsers=[],userPage=1,pageSize=10,allAudit=[],auditPage=1,auditSize=10;
+let editing=null,allUsers=[],userPage=1,pageSize=10,allAudit=[],auditPage=1,auditSize=10,defaults={},countsRequest;
+const expandedUsers=new Set();
+const userFields=[['edit-automation','automationConcurrency','automationConcurrency'],['edit-manual','manualConcurrency','manualConcurrency'],['edit-quota','gameAccountLimit','accountsPerUser']];
 function closeDialog(id){if($(id).open)$(id).close();}
 for(const id of ['create-dialog','edit-dialog','own','clear-audit-dialog']){$(id).addEventListener('close',()=>{for(const input of $(id).querySelectorAll('input[type=password]'))input.value='';});}
 $('show-password').onclick=()=>{$('password-form').reset();$('own').showModal();};$('cancel-password').onclick=()=>closeDialog('own');
@@ -167,6 +186,7 @@ window.selectGeneralTab=name=>{
  if(!['system','users','logs'].includes(name))return;
  for(const tab of tabs){const selected=tab.dataset.generalTab===name;tab.setAttribute('aria-selected',String(selected));tab.setAttribute('aria-current',selected?'page':'false');tab.tabIndex=selected?0:-1;}
  for(const panel of document.querySelectorAll('[data-general-panel]'))panel.hidden=panel.dataset.generalPanel!==name;
+ if(name==='users' && expandedUsers.size && !$('users-admin').hidden)void refreshCounts();
 };
 for(const tab of tabs){tab.onclick=()=>{window.selectGeneralTab(tab.dataset.generalTab);history.replaceState(null,'','#general-'+tab.dataset.generalTab);};tab.onkeydown=event=>{let i=tabs.indexOf(tab);if(event.key==='ArrowRight')i=(i+1)%tabs.length;else if(event.key==='ArrowLeft')i=(i+tabs.length-1)%tabs.length;else if(event.key==='Home')i=0;else if(event.key==='End')i=tabs.length-1;else return;event.preventDefault();tabs[i].click();tabs[i].focus({preventScroll:true});};}
 function cells(row,values){for(const value of values){const td=document.createElement('td');td.textContent=value;row.append(td);}}
@@ -179,9 +199,53 @@ function renderAudit(){
 $('audit-prev').onclick=()=>{auditPage--;renderAudit();};$('audit-next').onclick=()=>{auditPage++;renderAudit();};$('audit-page-size').onchange=()=>{auditSize=Number($('audit-page-size').value);auditPage=1;renderAudit();};
 $('clear-audit').onclick=()=>{$('clear-audit-dialog').showModal();};$('cancel-clear-audit').onclick=()=>closeDialog('clear-audit-dialog');
 work($('clear-audit-form'),async()=>{const result=await api('/api/system/audit/clear','POST',{confirm:true});closeDialog('clear-audit-dialog');auditPage=1;message('已清理 '+result.removed+' 条用户日志');await load();});
+function displayCounts(count){return '已添加游戏账号 '+count.added+' 个 · 正在托管 '+count.hosting+' 个';}
+function refreshCounts(){
+ if(countsRequest)return countsRequest;
+ const requester=state?.user?.id;
+ countsRequest=api('/api/system/users?view=game-counts').then(({counts,handoff})=>{
+   if(state?.user?.id!==requester||$('users-admin').hidden)return;
+   for(const el of $('users').querySelectorAll('[data-count-owner]')){
+     const count=counts[el.dataset.countOwner];el.textContent=count?displayCounts(count):'用户已移除';
+   }
+   if(!$('edit-dialog').open)return;
+   const count=counts[editing];
+   const user=allUsers.find(u=>u.id===editing);
+   const lastAdmin=user?.role==='admin'&&user.enabled&&!allUsers.some(u=>u.id!==editing&&u.role==='admin'&&u.enabled);
+   $('delete').disabled=!count||lastAdmin;
+   const continuing=handoff?.source===editing;
+   $('transfer').disabled=!continuing&&(!count?.added||!allUsers.some(u=>u.id!==editing));
+   $('transfer').textContent=continuing?'继续上次交接':'移交游戏账号';
+   $('delete-hint').textContent=!count?'用户已移除':displayCounts(count)+(continuing?'。交接尚待完成。':lastAdmin?'。系统须保留一名启用的管理员。':'');
+ }).catch(error=>{
+   for(const el of $('users').querySelectorAll('[data-count-owner]'))el.textContent='统计读取失败，重新展开可重试';
+   if($('edit-dialog').open){$('delete').disabled=$('transfer').disabled=true;$('delete-hint').textContent='暂时无法核对账号归属，请重新打开后再试。';}
+   report(error);
+ }).finally(()=>{countsRequest=null;});
+ return countsRequest;
+}
+function openUser(user){
+ editing=user.id;closeDialog('create-dialog');$('edit-title').textContent='编辑用户 · '+user.username;
+ $('edit-role').value=user.role;$('edit-enabled').checked=user.enabled;$('edit-password').value='';
+ for(const [id,key,base] of userFields){$(id).value=user[key]??'';$(id).placeholder='默认 '+defaults[base];}
+ $('delete').disabled=$('transfer').disabled=true;$('delete-hint').textContent='正在核对关联账号…';
+ $('edit-dialog').showModal();void refreshCounts();
+}
 function renderUsers(){
  const pages=Math.max(1,Math.ceil(allUsers.length/pageSize));userPage=Math.min(Math.max(1,userPage),pages);$('users').replaceChildren();
- for(const user of allUsers.slice((userPage-1)*pageSize,userPage*pageSize)){const tr=document.createElement('tr');cells(tr,[user.username,user.role==='admin'?'管理员':'普通用户',user.enabled?'启用':'禁用',user.lastLoginAt?new Date(user.lastLoginAt).toLocaleString('zh-CN'):'尚未登录']);const td=document.createElement('td'),b=document.createElement('button');b.textContent='编辑';b.className='secondary';b.onclick=()=>{editing=user.id;closeDialog('create-dialog');$('edit-title').textContent='编辑用户 · '+user.username;$('edit-role').value=user.role;$('edit-enabled').checked=user.enabled;$('edit-password').value='';$('edit-dialog').showModal();};td.append(b);tr.append(td);$('users').append(tr);}
+ for(const user of allUsers.slice((userPage-1)*pageSize,userPage*pageSize)){
+   const tr=document.createElement('tr');cells(tr,[user.username,user.role==='admin'?'管理员':'普通用户',user.enabled?'启用':'禁用',user.lastLoginAt?new Date(user.lastLoginAt).toLocaleString('zh-CN'):'尚未登录']);
+   const td=document.createElement('td'),b=document.createElement('button');b.textContent='编辑';b.className='secondary';b.onclick=()=>openUser(user);td.append(b);tr.append(td);
+   const detailRow=document.createElement('tr'),cell=document.createElement('td'),toggle=document.createElement('button'),stats=document.createElement('span');
+   cell.colSpan=5;cell.className='user-game-counts';stats.dataset.countOwner=user.id;stats.setAttribute('role','status');stats.textContent='正在读取…';
+   detailRow.id='sys-games-'+user.id;toggle.type='button';toggle.className='user-games-toggle';toggle.setAttribute('aria-label',user.username+'的关联游戏账号');
+   toggle.setAttribute('aria-controls',detailRow.id);
+   function show(open){detailRow.hidden=!open;toggle.setAttribute('aria-expanded',String(open));toggle.textContent=open?'▾':'▸';toggle.title=open?'收起关联游戏账号':'展开关联游戏账号';}
+   show(expandedUsers.has(user.id));
+   toggle.onclick=()=>{const open=detailRow.hidden;show(open);if(open){expandedUsers.add(user.id);void refreshCounts();}else expandedUsers.delete(user.id);};
+   td.append(toggle);cell.append(stats);detailRow.append(cell);$('users').append(tr,detailRow);
+ }
+ if($('users').querySelector('[aria-expanded="true"]'))void refreshCounts();
  if(!allUsers.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=5;td.textContent='暂无系统用户';tr.append(td);$('users').append(tr);}
  $('users-page-info').textContent='第 '+userPage+' / '+pages+' 页，共 '+allUsers.length+' 个用户';$('users-prev').disabled=userPage===1;$('users-next').disabled=userPage===pages;
 }
@@ -201,15 +265,27 @@ async function load(){
    if(revealed&&!document.getElementById('tab-general').classList.contains('hidden'))void refreshResourceVersion('read',true);
  }
  for(const kind of ['users','logs']){$(kind+'-admin').hidden=!canManage;$(kind+'-denied').hidden=canManage;$(kind+'-denied').textContent=state.authenticated?'仅管理员可查看此模块。':'请先在系统管理中登录管理员。';}
- if(!canManage){allUsers=[];userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
+ if(!canManage){allUsers=[];expandedUsers.clear();userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;closeDialog('games-dialog');closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
  if(!state.authenticated){$('identity').textContent=state.initialized?'系统管理尚未登录':'尚未创建系统管理员';$('users').replaceChildren();$('audit').replaceChildren();return;}
  $('identity').textContent=state.user.displayName+' · '+(state.user.role==='admin'?'管理员':'普通用户')+' · 登录有效至 '+new Date(state.expiresAt).toLocaleString('zh-CN');
  $('admin').hidden=state.user.role!=='admin';if(state.user.role!=='admin')return;
  const [settings,list,history]=await Promise.all([api('/api/system/settings'),api('/api/system/users'),api('/api/system/audit')]);
+ const limits=defaults=settings.resourceLimits;
  $('enabled').checked=settings.enabled;allUsers=list.users;renderUsers();
+ if(limits){
+   $('automation-concurrency').value=limits.automationConcurrency;
+   $('manual-concurrency').value=limits.manualConcurrency;
+   $('default-account-limit').value=limits.accountsPerUser;
+ }
  allAudit=history.entries;renderAudit();
 }
 $('setup-command').textContent='node tools/system-admin.mjs setup-code '+location.origin;
+work($('resource-limits'),async()=>{
+ const saved=await api('/api/system/resource-limits','POST',{automationConcurrency:$('automation-concurrency').valueAsNumber,
+   manualConcurrency:$('manual-concurrency').valueAsNumber,accountsPerUser:$('default-account-limit').valueAsNumber});
+ if(saved.manualPolicy)window.dispatchEvent(new CustomEvent('cw-manual-policy',{detail:saved.manualPolicy}));
+ message('资源限制已生效');await load();
+});
 work($('setup-form'),async()=>{
  const username=$('setup-user').value,password=$('setup-password').value;
  await api('/api/auth/bootstrap','POST',{username,password,passwordConfirm:$('setup-confirm').value,setupCode:$('setup-code').value.trim()});
@@ -221,10 +297,63 @@ work($('setup-form'),async()=>{
 work($('inline-login'),async()=>{await api('/api/auth/login','POST',{username:$('login-user').value,password:$('login-password').value});window.systemAuth.changeIdentity();});
 work($('settings'),async()=>{if(!$('enabled').checked&&!confirm('关闭后，未登录访问者可以使用独立访客账号区，不能访问系统用户的游戏账号。确认关闭？'))return;await api('/api/system/settings','POST',{enabled:$('enabled').checked});message('登录设置已保存，立即生效');await load();});
 work($('create'),async()=>{await api('/api/system/users','POST',{username:$('new-user').value,password:$('new-password').value,role:$('new-role').value});$('create').reset();closeDialog('create-dialog');userPage=Number.MAX_SAFE_INTEGER;message('用户已创建');await load();});
-work($('edit'),async()=>{const body={role:$('edit-role').value,enabled:$('edit-enabled').checked};if($('edit-password').value)body.password=$('edit-password').value;await api('/api/system/users/'+editing,'PATCH',body);closeDialog('edit-dialog');message('用户已更新，原会话已失效');await load();});
+work($('edit'),async()=>{
+ const user=allUsers.find(u=>u.id===editing),body={};
+ if(user.role!==$('edit-role').value)body.role=$('edit-role').value;
+ if(user.enabled!==$('edit-enabled').checked)body.enabled=$('edit-enabled').checked;
+ if($('edit-password').value)body.password=$('edit-password').value;
+ for(const [id,key] of userFields){const value=$(id).value===''?null:$(id).valueAsNumber;if(value!==(user[key]??null))body[key]=value;}
+ if(!Object.keys(body).length){closeDialog('edit-dialog');return;}
+ const result=await api('/api/system/users/'+editing,'PATCH',body);
+ if(result.manualPolicy)window.dispatchEvent(new CustomEvent('cw-manual-policy',{detail:result.manualPolicy}));
+ closeDialog('edit-dialog');message(result.sessionsInvalidated?'用户已更新，原会话已失效':'用户资源限制已生效');await load();
+});
 $('cancel-edit').onclick=()=>closeDialog('edit-dialog');
 $('revoke').onclick=async()=>{try{await api('/api/system/users/'+editing+'/revoke','POST',{});closeDialog('edit-dialog');message('该用户全部会话已退出');await load();}catch(e){report(e);}};
-$('delete').onclick=async()=>{if(!confirm('确认删除这个系统用户？不会删除游戏账号。'))return;try{await api('/api/system/users/'+editing,'DELETE',{});closeDialog('edit-dialog');message('用户已删除');await load();}catch(e){report(e);}};
+let disposition,submittingGames=false;
+const gameModes={'transfer':'移交游戏账号','transfer-delete':'移交游戏账号并删除用户','remove-delete':'删除用户及控制台关联账号'};
+function showDisposition(){
+ const mode=$('games-mode').value, move=mode.startsWith('transfer'),target=$('games-target');
+ $('games-target-wrap').hidden=!move;target.required=move;
+ $('games-confirm').disabled=!mode||move&&!target.value;
+ $('games-confirm').textContent=mode?'确认'+gameModes[mode]:'确认';
+ $('games-confirm').classList.toggle('danger',mode.endsWith('delete'));
+ $('games-note').textContent=move?'交接时停止托管，接收方可按需恢复。移交可以超过接收方的账号名额。':mode==='remove-delete'&&disposition?.added?'将停止托管并移除这些游戏账号的控制台档案。游戏内角色保留。':'';
+}
+async function openDisposition(deleting){
+ const source=editing,user=allUsers.find(u=>u.id===source);
+ try{
+   const preview=await api('/api/system/users/'+source+'/game-accounts');
+   if(editing!==source||!$('edit-dialog').open||$('games-dialog').open)return;
+   disposition={...preview,source};
+   const pending=preview.pending, modes=pending?[pending.mode]:deleting?(preview.added?['','transfer-delete','remove-delete']:['remove-delete']):['transfer'];
+   const mode=$('games-mode'),target=$('games-target');
+   mode.replaceChildren(...modes.map(v=>new Option(v?gameModes[v]:'请选择处理方式',v)));mode.disabled=!!pending;
+   $('games-mode-wrap').hidden=modes.length===1;
+   target.replaceChildren(new Option('请选择接收用户',''),...allUsers.filter(u=>u.id!==source).map(u=>new Option(u.username+(u.enabled?'':'（已停用）'),u.id)));
+   target.value=pending?.target||'';target.disabled=!!pending;
+   $('games-title').textContent=pending?'继续上次交接':deleting?'删除系统用户':'移交游戏账号';
+   $('games-summary').textContent=user.username+' · 已关联 '+preview.added+' 个游戏账号';
+   showDisposition();$('games-dialog').showModal();
+ }catch(error){report(error);}
+}
+$('games-mode').onchange=$('games-target').onchange=showDisposition;
+$('transfer').onclick=()=>openDisposition(false);$('delete').onclick=()=>openDisposition(true);
+$('games-cancel').onclick=()=>closeDialog('games-dialog');
+$('games-dialog').addEventListener('cancel',event=>{if(submittingGames)event.preventDefault();});
+work($('games-form'),async()=>{
+ const {source,selection}=disposition,mode=$('games-mode').value,target=mode.startsWith('transfer')?$('games-target').value:null;
+ if(submittingGames||!mode||mode.startsWith('transfer')&&!target)return;
+ submittingGames=true;$('games-mode').disabled=$('games-target').disabled=$('games-cancel').disabled=true;
+ try {
+   const result=await api('/api/system/users/'+source+'/game-accounts','POST',{mode,target,selection,confirm:true});
+   expandedUsers.delete(source);closeDialog('games-dialog');closeDialog('edit-dialog');
+   message(result.mode==='remove-delete'?'用户已删除，已移除 '+result.count+' 个控制台账号':'已移交 '+result.count+' 个游戏账号'+(result.mode==='transfer-delete'?'，原系统用户已删除':''));
+   await load();
+ }finally{
+   submittingGames=false;$('games-cancel').disabled=false;$('games-mode').disabled=$('games-target').disabled=!!disposition.pending;
+ }
+});
 $('logout').onclick=async()=>{try{await api('/api/auth/logout','POST',{});if(state.enabled)window.systemAuth.expire();else window.systemAuth.changeIdentity();}catch(e){report(e);}};
 work($('password-form'),async()=>{await api('/api/auth/password','POST',{currentPassword:$('current-password').value,password:$('own-password').value});if(state.enabled)window.systemAuth.expire(true);else window.systemAuth.changeIdentity();});
 load().catch(e=>message(e.message,true));
@@ -248,5 +377,6 @@ export const systemManagementCss = `
 .system-management .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.system-management .actions:has(>button[hidden]:only-child){display:none}
 .system-management .table-scroll{overflow:auto}.system-management th,.system-management td{white-space:nowrap}.system-management [role=status]{overflow-wrap:anywhere}.system-management .error{color:#a22f25}.system-management [hidden]{display:none!important}
 .system-management .pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.system-management .pager label{margin:0}.system-management .pager select{width:auto}.system-management .pager>span{margin-right:auto}
+.system-management .user-defaults{margin:6px 0}.system-management .user-game-counts{padding:4px 8px}.user-defaults summary{cursor:pointer}.system-management .user-games-toggle{margin-left:4px;padding-inline:6px}.system-management .user-limits{grid-template-columns:repeat(auto-fit,minmax(min(100%,132px),1fr))}
 @media(max-width:560px){.system-management .fields{grid-template-columns:1fr}}
 `;

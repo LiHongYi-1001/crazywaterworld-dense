@@ -183,6 +183,27 @@ await test('资源田队列在数量较多的一侧平摊，严格升档，并�
  delete legacy.resources.autoUpgradeFields;
  assert.equal(validateSettings(legacy).resources.autoUpgradeFields, false);
 });
+await test('十份制按已有田计目标，失效先清、空位后补、只以高级换低级',()=>{
+ const ownedRows=[{grid:1,type:1,level:4},{grid:2,type:1,level:5},
+  {grid:3,type:2,level:5},{grid:4,type:3,level:6,active:false}];
+ const fields=[{grid:10,type:2,level:8},{grid:11,type:1,level:7},{grid:12,type:3,level:9},{grid:13,type:2,level:3}];
+ const plan=planResourceFieldUpgrades({ownedRows,fields,maxNum:4,reserved:0},{fieldShares:[5,5,0]});
+ assert.deepEqual(plan.queue.map(pair=>[pair.from?.grid??null,pair.to?.grid??null]),[[4,null],[null,10],[1,11]]);
+ const switchType=planResourceFieldUpgrades({ownedRows:[...ownedRows.slice(0,3),{grid:4,type:3,level:6}],fields,maxNum:4,reserved:0},{fieldShares:[5,5,0]});
+ assert.deepEqual(switchType.queue.map(pair=>[pair.from?.grid,pair.to?.grid]),[[4,10],[1,11]]);
+ assert(!planResourceFieldUpgrades({ownedRows:[...ownedRows.slice(0,3),{grid:4,type:3,level:9}],fields,maxNum:4,reserved:0},{fieldShares:[5,5,0]}).queue.some(pair=>pair.from?.grid===4));
+});
+
+await test('十份制整体配对保住两笔升档；同样的配比和总等级只做必要的替换',()=>{
+ const plan=(oldRows,newRows,fieldShares,maxNum=oldRows.length)=>planResourceFieldUpgrades({
+  ownedRows:oldRows.map(([grid,type,level])=>({grid,type,level,active:true})),
+  fields:newRows.map(([grid,type,level])=>({grid,type,level,active:true})),maxNum,reserved:0,
+ },{fieldShares});
+ const pairs=queue=>queue.map(({from,to})=>[from?.grid??null,to?.grid??null]);
+ assert.deepEqual(pairs(plan([[1,1,1],[2,1,8]],[[3,2,9],[4,3,2]],[0,5,5]).queue),[[2,3],[1,4]]);
+ assert.deepEqual(pairs(plan([[1,1,1],[2,1,2]],[[3,1,2],[4,1,3]],[10,0,0]).queue),[[1,4]]);
+ assert.deepEqual(pairs(plan([[1,1,1],[2,2,3]],[[3,1,8],[4,1,7]],[3,3,4],3).queue),[[1,3]]);
+});
 
 await test('资源田放弃和占领各用自己的比例，0 排除，旧账号开关与原值兼容', () => {
  const fields = (counts, level, first) => counts.flatMap((count, index) => Array.from({ length:count },
@@ -288,6 +309,24 @@ function fieldUpgradeFixture() {
   }),
  };
 }
+
+await test('十份制无足够候选时留空，执行升档仍按已核对的配对换田', async () => {
+ const f=fieldUpgradeFixture(), old=f.info.fields[0];
+ f.info.fields=[old];f.info.maxNum=10;
+ Object.assign(f.settings.resources,{autoUpgradeFields:true,fieldShares:[1,9,0]});
+ const first=await f.preview(),fills=first.queue.filter(pair=>!pair.from);
+ assert(fills.length>0&&fills.length+1<f.info.maxNum);
+ for(const {to} of fills) {
+  assert.equal(to.type,2);
+  assert.equal((await f.run()).status,'confirmed');
+ }
+ const next=await f.preview();
+ assert.equal(next.queue[0].from.grid,old.gridIdx);
+ assert.equal(next.queue[0].to.type,1);
+ assert.equal((await f.run()).status,'confirmed');
+ assert.deepEqual(f.writes.slice(-2).map(([name])=>name),['GiveUpResFieldRequest','ChallengeResFieldRequest']);
+ assert.equal(f.info.fields.filter(row=>row.type===1).length,1);
+});
 
 await test('合服预告可查看换田，进入暂停区间后不先放弃旧田', async () => {
  const f=fieldUpgradeFixture();

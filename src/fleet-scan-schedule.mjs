@@ -5,7 +5,7 @@ export function fleetScanView(client, key) {
   return currentSchedules.get(client)?.get(key)?.view() ?? null;
 }
 
-export function createFleetScanSchedule(client, { active, wake, now = Date.now, armTimer = setTimeout, clearTimer = clearTimeout }) {
+export function createFleetScanSchedule(client, { active, wake, scheduleObservation = work => work(), now = Date.now, armTimer = setTimeout, clearTimer = clearTimeout }) {
   const scans = new Map();
   currentSchedules.set(client, scans);
   const offset = () => client.serverClockOffsetMs || 0;
@@ -63,9 +63,9 @@ export function createFleetScanSchedule(client, { active, wake, now = Date.now, 
           && nextAt() <= now() && canRead();
         let result;
         try {
-          await client.interleaveRead(async () => {
+          await scheduleObservation(() => current() && client.interleaveRead(async () => {
             if (current()) result = await read(current);
-          }, { acquireTimeout: 2000, whileCurrent: current });
+          }, { acquireTimeout: 2000, whileCurrent: current }));
         } catch { /* 无安全读取时隙或回包失败，仍交给账号队列复核。 */ }
         if (!current()) return;
         const nextBoundary = boundary(result?.times, started);

@@ -1,4 +1,5 @@
 // 日常任务的自动完成：每个任务一个驱动，先只读探测前置条件，再给出可执行的动作。
+import { limitOrUnlimited } from './configured-limits.mjs';
 //
 // 只有客户端确实会发的请求才会被排进计划（request/body 与客户端调用点一致），
 // 服务端是否计数以 SCDailyTaskUpdate 推送和完成后的 DailyTaskInfoRequest 为准。
@@ -53,8 +54,8 @@ const arenaOptions = settings => ({
   target: settings?.dailies?.arenaTarget ?? 'weakest',
   maxPowerPercent: settings?.dailies?.arenaMaxPowerPercent ?? 0,
   keepTickets: settings?.dailies?.arenaKeepTickets ?? 0,
-  dailyLimit: settings?.dailies?.arenaDailyLimit ?? -1,
-  sweepLimit: settings?.dailies?.arenaSweepLower ? settings.dailies.arenaSweepLimit : 0,
+  dailyLimit: limitOrUnlimited(settings?.dailies?.arenaDailyLimit ?? -1),
+  sweepLimit: settings?.dailies?.arenaSweepLower ? limitOrUnlimited(settings.dailies.arenaSweepLimit) : 0,
 });
 
 export function describeDailyTask(task, config) {
@@ -331,7 +332,7 @@ export const DAILY_DRIVERS = {
       const price = param('点金价格');
       if (settings) {
         if (!settings.gold.enabled) return { status: 'blocked', reason: '付费点金已在设置中关闭' };
-        remaining = Math.min(remaining, Math.max(0, settings.gold.times - (info.paidTimes ?? 0)));
+        remaining = Math.min(remaining, Math.max(0, limitOrUnlimited(settings.gold.times) - (info.paidTimes ?? 0)));
         if (!remaining) return { status: 'done', reason: '已达到设置的付费点金次数' };
       }
       const paidLeft = Math.max(0, (info.maxPaidTimes ?? 0) - (info.paidTimes ?? 0));

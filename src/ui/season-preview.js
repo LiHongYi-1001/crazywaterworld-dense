@@ -3,7 +3,7 @@ const seasonTabs = [...document.querySelectorAll('[data-season-view]')];
 const seasonNumberText = amount => amount == null ? '—' : BigInt(amount).toLocaleString('zh-CN');
 const seasonRankingText = row => row?.status || (row ? '第 ' + row.rank + ' 名 · ' + seasonNumberText(row.score) : '未上榜');
 
-function refreshSeasonView() {
+function refreshSeasonView(queryApi = call) {
   const account = current, view = seasonSection, status = $('season-status'), result = $('season-result');
   const active = () => account === current && view === seasonSection && !$('tab-season').classList.contains('hidden');
   if (!active()) return;
@@ -18,7 +18,7 @@ function refreshSeasonView() {
   seasonRequest = request;
   status.textContent = '正在读取…';
   const params = new URLSearchParams({ account, view });
-  void call('/api/season/view?' + params, undefined, { quiet:true }).then(data => {
+  void queryApi('/api/season/view?' + params, undefined, { quiet:true }).then(data => {
     if (!active() || seasonRequest !== request) return;
     if (view === 'team') {
       status.textContent = data.status;
@@ -71,4 +71,4 @@ for (const [index,button] of seasonTabs.entries()) {
     selectSeasonView(tab);
   };
 }
-$('season-refresh').onclick = refreshSeasonView;
+$('season-refresh').onclick = () => refreshSeasonView(manualRefreshCall);

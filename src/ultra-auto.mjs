@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {serviceUltraTactics,ultraTacticsJournal} from './ultra-tactics.mjs';
 import {readUltraState,serviceUltraFormation,ultraFormationJournal} from './ultra-formations.mjs';
 import {read,table,clock,dayOf,natural,positive,digest,waiting,waitingForOpening} from './activity-actions.mjs';
@@ -78,7 +79,7 @@ export async function serviceUltra(client,config,{player,getSettings,ledger,enab
   if(r.details.scope===scope&&(records[key+':result']?.confirmed||matches(r.details.expected,plan))){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次极限试炼操作');}
   return waiting(ctx,'前次极限试炼结果待核实，暂停重复挑战');
  }
- if(!options.dailyLimit)return waiting(ctx,'每日极限试炼操作上限为0');const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；'));
+ if(!limitOrUnlimited(options.dailyLimit))return waiting(ctx,'每日极限试炼操作上限为0');const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；'));
  const fresh=await readUltraPlan(client,config,player,options,records);
  const verified=fresh.actions.find(row=>row.kind!=='battle'||!blockedLv(row.lv));
  if(!allowed()||digest(verified)!==digest(action)||digest(fresh.open)!==digest(plan.open))return waiting(ctx,'极限试炼活动、阵容或积分已变化');
@@ -86,7 +87,7 @@ export async function serviceUltra(client,config,{player,getSettings,ledger,enab
  const key=scope+':'+digest([action,ledger.snapshot().day,ledger.snapshot().counters.ultraActions??0]);let ticket;
  try{
   const reservation=daily?.reservation()??{};
-  ticket=ledger.reserve({ultraActions:1,...reservation.counters},{ultraActions:options.dailyLimit,...reservation.limits},
+  ticket=ledger.reserve({ultraActions:1,...reservation.counters},{ultraActions:limitOrUnlimited(options.dailyLimit),...reservation.limits},
    {},{uniqueKey:key,details:{scope,expected:action,...reservation.details}});
  }catch(error){return waiting(ctx,error.message);}
  const beforeSend=()=>{if(!allowed()||daily&&(!daily.current()||ticket.day!==daily.day))throw Object.assign(Error('极限试炼设置或活动窗口已变化'),{notSent:true});return true;};

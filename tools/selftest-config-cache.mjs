@@ -30,7 +30,7 @@ const check = async (name, run) => {
 try {
   fs.mkdirSync(path.join(directory, 'src'), { recursive: true });
   fs.mkdirSync(path.join(directory, 'tools'), { recursive: true });
-  for (const name of ['src/config.mjs', 'src/resource-store.mjs', 'tools/sync-config.mjs']) {
+  for (const name of ['src/config.mjs', 'src/resource-store.mjs', 'src/wechat-resource-paths.mjs', 'tools/sync-config.mjs']) {
     fs.copyFileSync(new URL('../' + name, import.meta.url), path.join(directory, name));
   }
   os.homedir = () => home;

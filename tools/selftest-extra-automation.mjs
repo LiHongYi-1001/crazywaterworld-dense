@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';import fs from'node:fs';import os from'n
 import{claimVipDaily,claimLimitedFree,claimWeekHeroStar,claimLinkageFree,recruitWithSkipAds,watchFreeRewardClock}from'../src/extra-free-rewards.mjs';
 import{createUsageLedger,defaultSettings}from'../src/automation-settings.mjs';import{loadProtocol}from'../src/proto.mjs';import{claimWeekly}from'../src/activities.mjs';import{runAllianceRadar}from'../src/alliance-radar.mjs';
 import{runLoop}from'../src/loop.mjs';
+import{adRecruitConfirmation,readAdMode}from'../src/ad-shop.mjs';
 import{planBaseAutomation,runBaseAutomation,watchBasePushes}from'../src/base-automation.mjs';import{pirateAdvanceFixture}from'./fixtures/pirate-advance.mjs';
 const p=loadProtocol(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-extra-'));let serial=0,total=0;
 const ledger=()=>createUsageLedger('test',{file:path.join(dir,String(++serial)+'.json')});
@@ -35,6 +36,72 @@ function adFixture(privilege=true){let counts={2:0,7:0},recruits={hero:0,antique
 await test('真实广告协议英雄与藏品各三次，无券钻回退且重复不超限',async()=>{const f=adFixture(),args={player:f.player,clientInfo:{appId:'14021170',channelId:'1400',originVersion:'74'},language:'zh_CN',enabled:()=>true,ledger:ledger(),report:()=>{}};await recruitWithSkipAds(f.c,f.config,args);await recruitWithSkipAds(f.c,f.config,args);assert.deepEqual(f.recruits,{hero:3,antique:3});assert.equal(f.c.writes.length,12);});
 await test('无免广告权益不发送广告或招募请求',async()=>{const f=adFixture(false);await recruitWithSkipAds(f.c,f.config,{player:f.player,clientInfo:{appId:'14021170',channelId:'1400',originVersion:'74'},language:'zh_CN',enabled:()=>true,ledger:ledger(),report:()=>{}});assert.equal(f.c.writes.length,0);});
 await test('广告准备后暂停保留记录，不能再扣一次广告次数',async()=>{const f=adFixture(),l=ledger();let allow=true;const old=f.c.request;f.c.request=async(...a)=>{const result=await old(...a);if(a[0]==='WatchAdvRequest')allow=false;return result;};const args={player:f.player,clientInfo:{appId:'14021170',channelId:'1400',originVersion:'74'},language:'zh_CN',enabled:k=>allow&&k==='heroAdRecruit',ledger:l,report:()=>{}};await recruitWithSkipAds(f.c,f.config,args);allow=true;await recruitWithSkipAds(f.c,f.config,args);assert.equal(f.c.writes.length,1);assert.equal(f.recruits.hero,0);});
+function entitledFixture(platform,privilege=true) {
+ const f=adFixture(privilege),app=platform==='APP';
+ const clientInfo=app?{channelId:'17001784',appId:'14021105',originVersion:'1.11.6.480'}
+  :{channelId:'1711',appId:'14021588',originVersion:''};
+ Object.assign(f.player,{worldId:'31',playerId:'101',...clientInfo});
+ const tables=f.config.tables;
+ tables.AdvChannelCfg.data.push({key:clientInfo.channelId,isOpen:true,minAppVersion:app?'1.11.6':''});
+ const settings=defaultSettings(),reports=[],language='zh_CN',storage=path.join(dir,'entitled-'+ ++serial+'.json');
+ settings.ads.noPrivilege=true;
+ const open=()=>createUsageLedger('test',{file:storage}), args={player:f.player,clientInfo,language,enabled:()=>true,
+  ledger:open(),getSettings:()=>settings,report:entry=>reports.push(entry)};
+ const confirm=kind=>{const token=adRecruitConfirmation(tables,f.player,clientInfo,language,kind);
+  assert(token);settings.ads[kind+'RecruitConfirmed']=token;return token;};
+ return {...f,settings,tables,reports,args,confirm,open,run:(override={})=>recruitWithSkipAds(f.c,f.config,{...args,...override})};
+}
+for(const platform of ['支付宝','APP']) {
+ await test(platform+'双入口仅有权益且分别确认时各完成至三次，重复检查不重领',async()=>{
+  const f=entitledFixture(platform);
+  await f.run();assert.deepEqual(f.c.writes,[]);
+  f.confirm('hero');await f.run();assert.deepEqual(f.recruits,{hero:3,antique:0});
+  f.confirm('antique');await f.run();await f.run({ledger:f.open()});
+  assert.deepEqual(f.recruits,{hero:3,antique:3});
+  assert.deepEqual(f.counts,{2:3,7:3});
+  assert.equal(f.c.writes.length,12);
+  const mode=await readAdMode(f.c,f.tables,{...f.args,settings:f.settings});
+  assert.match(mode.reason,/暂未确认此客户端/,'非招募广告不随之放开');
+ });
+ await test(platform+'确认后仍拦无权益、错误渠道身份和失效的角色确认',async()=>{
+  const no=entitledFixture(platform,false);
+  no.confirm('hero');no.confirm('antique');await no.run();
+  assert.deepEqual(no.c.writes,[]);
+  assert(no.reports.some(entry=>/没有已确认的免广告权益/.test(entry.reason)));
+  const f=entitledFixture(platform), hero=f.confirm('hero');
+  f.settings.ads.heroRecruitConfirmed='';
+  f.settings.ads.antiqueRecruitConfirmed=hero;
+  await f.run();assert.deepEqual(f.c.writes,[]);
+  f.confirm('hero');f.confirm('antique');f.player.playerId='102';
+  await f.run();assert.deepEqual(f.c.writes,[]);
+  f.player.playerId='101';
+  await f.run({clientInfo:{...f.args.clientInfo,appId:'wrong'}});
+  if(platform==='APP')await f.run({clientInfo:{...f.args.clientInfo,originVersion:'1.11.5'}});
+  assert.deepEqual(f.c.writes,[]);
+ });
+ await test(platform+'招募回包未知时隔离账本重开仍不重发，次数确认后仅补余额',async()=>{
+  const f=entitledFixture(platform);f.confirm('hero');
+  const normal=f.c.request;let unclear=true,attempts=0;
+  f.c.request=async (...params)=>{
+   if(params[0]==='RecruitStartRequest'){
+    attempts++;
+    if(unclear)throw Error('模拟请求结果未知');
+   }
+   return normal(...params);
+  };
+  const enabled=key=>key==='heroAdRecruit';
+  await f.run({enabled});
+  await f.run({enabled,ledger:f.open()});
+  assert.equal(attempts,1);
+  assert.deepEqual(f.counts,{2:1,7:0});
+  assert(Object.values(f.open().keyRecords()).some(record=>record.details?.kind==='adRecruit'&&!record.confirmed));
+  f.recruits.hero=1;unclear=false;
+  await f.run({enabled,ledger:f.open()});
+  assert.equal(attempts,3);
+  assert.equal(f.counts[2],3);
+  assert(Object.values(f.open().keyRecords()).filter(record=>record.details?.kind==='adRecruit').every(record=>record.confirmed));
+ });
+}
 await test('默认枚举省略时仍能识别勇士战令，档位须真实回读',async()=>{let taskGot=false,got=false;const c=client((n,b,c)=>{if(n==='WeekInfoRequest')return{activityTime:[{period:1,startTime:now()-100,endTime:now()+1000}]};if(n==='WeekBattlePassInfoRequest')return{score:taskGot?10:0,task:[{taskId:1,progress:1,isGot:taskGot}],got:got?[{stage:1,freeGot:true}]:[]};if(n==='WeekBattlePassFinishTaskRequest'){taskGot=true;c.writes.push(n);return{score:10};}assert.equal(n,'WeekBattlePassGotRewardRequest');got=true;c.writes.push(n);return{got:[{stage:1,freeGot:true}],...reward};});await claimWeekly(c,{tables:{WeekPassTaskCfg:{data:[{taskId:1,target:1,desc:'测试任务'}]},WeekBattlePassCfg:{data:[{periodId:1,rwdId:1,reqScore:10,freeReward:[['RUBY',1]]}]}}},k=>k==='weekPass',()=>{},37);assert.equal(c.writes.length,2);});
 await test('随机事件拓展并要求真实回执，未知结果不重复选择',async()=>{const cfg={tables:{EventChoiceCfg:{data:[{eventId:1007,title:'发现海上资源补给',option1:'私吞',option2:'建造居民房'},{eventId:1001,title:'淡水紧缺',option1:'淡水提取器',option2:'接雨水'}]}}};const settings=defaultSettings();settings.events.enabled=true;settings.loop.world=true;settings.museum.enabled=false;settings.pet.enabled=false;const c=client((n,b,c)=>{assert.equal(n,'SelectChoiceRequest');c.writes.push(b);if(b.optionIndex===1)throw Error('超时');return reward;});const snapshot={choices:[{uid:'9007199254740995',eventId:1007},{uid:'9007199254740996',eventId:1001}],choiceObserved:true,raids:[],notes:[],world:{stock:new Map(),buildings:[]},heroes:[],pets:[]};const plan=planBaseAutomation(snapshot,cfg,settings);const choices={...plan,actions:plan.actions.filter(a=>a.kind==='choiceEvent')};assert.equal(choices.actions.length,2);const l=ledger();await runBaseAutomation(c,p,cfg,choices,{getSettings:()=>settings,ledger:l});await runBaseAutomation(c,p,cfg,choices,{getSettings:()=>settings,ledger:l});assert.equal(c.writes.length,2);});
 await test('情报派遣及重复防护，未知派遣保留预算',async()=>{for(const unknown of [false,true]){const f=pirateAdvanceFixture(),s=f.settings;s.radar={enabled:true,fleetIds:['1远征船'],types:['pirate'],allowMaterials:false,minDurabilityPercent:80,petrolReserve:100,dailyPetrolLimit:1000,checkEverySeconds:30};f.player.guildId='1001007';f.config.tables.ModuleOpenCfg.data.push({moduleId:'联盟情报',playerLevel:18});f.config.tables.WorldParamCfg.data.push({paramName:'情报事件消耗汽油',paramValue:500});let state=1;const read=f.client.request;f.client.request=async(n,b,r)=>n==='RadarInfoRequest'?p.RadarInfoResponse.decode(p.RadarInfoResponse.encode({radarInfo:{events:[{uid:'9007199254740995',eventId:10001,state,createTime:10,reward:{asset:[]},pirate:{type:1,level:1}}]}}).finish()):read(n,b,r);f.client.sendWatch=async(n,b)=>{assert.equal(n,'RadarSendFleetsRequest');f.client.writes.push({n,b});if(unknown)throw Error('超时');state=3;};const l=ledger(),args={getSettings:()=>s,ledger:l,enabled:()=>true,report:()=>{}};await runAllianceRadar(f.client,f.config,f.player,args);await runAllianceRadar(f.client,f.config,f.player,args);assert.equal(f.client.writes.length,1);assert.equal(l.snapshot().counters.radarPetrol,500);assert.equal(l.snapshot().uncertain,unknown?1:0);}});

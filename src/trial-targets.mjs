@@ -1,7 +1,8 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import{read,table,natural,waiting}from './activity-actions.mjs';import{exactAutomationId}from './automation-policy.mjs';import{createHash}from 'node:crypto';
 import { challengeRejected, requestChallenge, TRIAL_CHALLENGE } from './battle-pacing.mjs';
 import { knownTrialProgress,reconcileTrialChallenge } from './trials.mjs';
-import { selectedSavedLineup } from './lineup-execution.mjs';
+import { selectedSavedLineup, trialLineupIds } from './lineup-execution.mjs';
 import { formationSignature } from './saved-lineups.mjs';
 import { dailyAdvanceRound } from './advance-rounds.mjs';
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
@@ -11,23 +12,40 @@ export function readTrialTargetRecords(ledger, player) {
  return actor.every(Boolean)?ledger.keyRecords({kinds:['battle','result'],details:{scope:'trial-auto:'+actor.join(':')}}):{};
 }
 export async function readTrialTargets(client,config,player,options,records={},settings=null){
+ const targets=options.targets.filter(row=>Number.isSafeInteger(row.target)&&row.target>=0);
+ if(!targets.length)return {actions:[],notes:['试炼副本均未开启']};
  const heroes=await read(client,'AllHero');if(!Array.isArray(heroes.heroes))throw new Error('试炼参战英雄状态未确认');
  const fingerprint=hash([player.power,heroes.heroes.map(h=>[h.heroId,h.level,h.star,h.power,h.skills]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])))]),actions=[],notes=[];
- for(const target of options.targets){
-  if(!target.target)continue;const raidId=Number(target.id),definition=table(config,'TrialRaidCfg').find(r=>r.raidId===raidId),stages=trialStages(config,raidId).sort((a,b)=>a.stageLevel-b.stageLevel);
+ const scope='trial-auto:'+exactAutomationId(player.worldId)+':'+exactAutomationId(player.playerId);
+ const losses=new Map();
+ for(const r of Object.values(records)){
+  const d=r.details;
+  if(!r.confirmed||d?.scope!==scope||d.kind!=='result'||d.won)continue;
+  const key=d.raidId+':'+d.stageId+':'+d.fingerprint;
+  losses.set(key,(losses.get(key)??0)+1);
+ }
+ for(const target of targets){
+  const raidId=Number(target.id),definition=table(config,'TrialRaidCfg').find(r=>r.raidId===raidId),stages=trialStages(config,raidId).sort((a,b)=>a.stageLevel-b.stageLevel);
   if(!definition||!stages.length){notes.push('副本'+target.id+'：当前配置未确认');continue;}if(player.level<stages[0].openLevel){notes.push(definition.title+'：等级尚未开放');continue;}
   const state=await read(client,'TrialRaidInfo',{raidId});const raid=state.raid;if(raid?.raidId!==raidId||!natural(raid.passedStage)||(raid.passedStage&&!stages.some(r=>r.stageId===raid.passedStage)))throw new Error('试炼当前关卡未能确认');
   try{await reconcileTrialChallenge(client,raidId,raid.passedStage,'挂机');}
   catch(error){if(error.code!=='VERIFICATION_PENDING')throw error;notes.push(definition.title+' '+error.message);continue;}
   const next=stages.find(r=>r.stageId>raid.passedStage);
-  if(!next||next.stageLevel>target.target){notes.push(definition.title+'：已达目标');continue;}if(player.level<next.openLevel){notes.push(definition.title+'：下一关角色等级不足');continue;}
-  const lineup = selectedSavedLineup(settings, { mode: 'trial', raidId });
-  const fightFingerprint = lineup ? hash([fingerprint, formationSignature(lineup.formation)]) : fingerprint;
-  actions.push({kind:'trialAuto',raidId,stageId:next.stageId,target:next.stageLevel,before:raid.passedStage,fingerprint:fightFingerprint,label:definition.title+' 第'+next.stageLevel+'关',costs:[]});
+  if(!next){notes.push(definition.title+'：当前配置无下一关');continue;}
+  if(target.target>0&&next.stageLevel>target.target){notes.push(definition.title+'：已达目标');continue;}if(player.level<next.openLevel){notes.push(definition.title+'：下一关角色等级不足');continue;}
+  const ids=trialLineupIds(settings,raidId);
+  const candidates=(ids.length?ids:['']).map(presetId=>{
+   const lineup=selectedSavedLineup(settings,{mode:'trial',raidId,presetId});
+   const key=lineup?hash([fingerprint,formationSignature(lineup.formation)]):fingerprint;
+   return {lineup,key,failures:losses.get(raidId+':'+next.stageId+':'+key)??0};
+  }).filter(row=>row.failures<limitOrUnlimited(options.maxFailures)).sort((a,b)=>a.failures-b.failures);
+  const chosen=candidates[0], label=definition.title+' 第'+next.stageLevel+'关';
+  if(!chosen){notes.push(label+'：已选阵容本战力失败达上限');continue;}
+  actions.push({kind:'trialAuto',raidId,stageId:next.stageId,target:next.stageLevel,before:raid.passedStage,
+    fingerprint:chosen.key,label:label+(chosen.lineup?' · '+chosen.lineup.name:''), costs:[],
+    ...(chosen.lineup?{presetId:chosen.lineup.id}:{})});
  }
- const scope='trial-auto:'+exactAutomationId(player.worldId)+':'+exactAutomationId(player.playerId);
- const allowed=actions.filter(action=>{const failures=Object.values(records).filter(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='result'&&!r.details.won&&r.details.raidId===action.raidId&&r.details.stageId===action.stageId&&r.details.fingerprint===action.fingerprint).length;if(failures>=options.maxFailures){notes.push(action.label+'：本战力失败已达上限');return false;}return true;});
- return{actions:allowed,notes};
+ return{actions,notes};
 }
 export async function serviceTrialTargets(client,config,{player,getSettings,ledger,enabled,manualRunning=()=>false,report,signal,executeBattle=work=>work(),advanceRounds}){
  const settings=getSettings(),options=settings.trialAuto;if(!options?.enabled||!ledger)return;
@@ -42,13 +60,13 @@ export async function serviceTrialTargets(client,config,{player,getSettings,ledg
   if(outcome?.confirmed||confirmed){ledger.resolveKey(key,true);report({label:ctx.label,ok:true,reason:'已核实前次试炼进度'});}else waiting(ctx,'前次挑战结果待核实，不重复推关');return;
  }
  const plan=await readTrialTargets(client,config,player,options,records,settings);
- if(!options.dailyLimit)return waiting(ctx,'每日推关上限为0');
+ if(!limitOrUnlimited(options.dailyLimit))return waiting(ctx,'每日推关上限为0');
  for(const action of plan.actions){
   if(manualRunning(action.raidId))continue;
   const daily=dailyAdvanceRound(ledger,advanceRounds,player,'trial',action.raidId,options.oncePerDay);
   if(daily?.reason){plan.notes.push(action.label+'：'+daily.reason);continue;}
   const failures=Object.values(records).filter(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='result'&&!r.details.won&&r.details.raidId===action.raidId&&r.details.stageId===action.stageId&&r.details.fingerprint===action.fingerprint).length;
-  if(failures>=options.maxFailures){plan.notes.push(action.label+'：本战力连续失败已达上限，等待战力变化');continue;}
+  if(failures>=limitOrUnlimited(options.maxFailures)){plan.notes.push(action.label+'：本战力连续失败已达上限，等待战力变化');continue;}
   let key, ticket, limitReason, battleReplied = false;
   const canSend = () => allowed() && !manualRunning(action.raidId) && (!daily || daily.current()) && (!ticket || ledger.snapshot().day === ticket.day);
   try {
@@ -63,7 +81,7 @@ export async function serviceTrialTargets(client,config,{player,getSettings,ledg
         if (ledger.hasKey(key)) return false;
         try {
           const reservation=daily?.reservation()??{};
-          ticket = ledger.reserve({ trialAutoChallenges: 1, ...reservation.counters }, { trialAutoChallenges: options.dailyLimit, ...reservation.limits }, {},
+          ticket = ledger.reserve({ trialAutoChallenges: 1, ...reservation.counters }, { trialAutoChallenges: limitOrUnlimited(options.dailyLimit), ...reservation.limits }, {},
             { uniqueKey: key, details: { scope, kind: 'battle', expected: action, ...reservation.details } });
         } catch (error) {
           limitReason = error.message;
@@ -85,8 +103,8 @@ export async function serviceTrialTargets(client,config,{player,getSettings,ledg
     ledger.confirm(result);
     ledger.confirm(ticket);
     report({ label: action.label, ok: true, status: 'confirmed',
-      reason: won ? '本关已通过' : '本关未通过，累计失败 ' + (failures + 1) + '/' + options.maxFailures });
-   }, { mode: 'trial', raidId: action.raidId, enabled: canSend, signal });
+      reason: won ? '本关已通过' : '本关未通过，阵容累计失败 ' + (failures + 1) + (options.maxFailures?'/'+options.maxFailures:' 次') });
+   }, { mode: 'trial', raidId: action.raidId, presetId:action.presetId ?? '', enabled: canSend, signal });
    if (limitReason) return waiting(ctx, limitReason);
    if (!ticket) continue;
   } catch (error) {

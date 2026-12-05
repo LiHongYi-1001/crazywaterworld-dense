@@ -1,6 +1,6 @@
 import { rewardData } from './missing-rewards.mjs';
 import { claimOnce } from './extra-free-rewards.mjs';
-import { fleetRecordReason, dispatchReservationReason, reserveDispatch, reconcileBossFleets } from './fleet-availability.mjs';
+import { fleetRecordReason, dispatchReservationReason, reserveDispatch, reconcileBossFleets, miningFleetCanYield, recordDispatchDemand } from './fleet-availability.mjs';
 import { pendingPetrol } from './dispatch-preview.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { prepareWorldBossLineups, markWorldBossLineupsDispatched, markWorldBossLineupsCancelled, recoverWorldBossLineups } from './world-boss-lineups.mjs';
@@ -38,19 +38,24 @@ export async function readWorldBoss(client,config,player,settings,ledger,{cityRe
  for(const key of ignoreLineupKeys)delete records[key];
  snapshot.availableFuel=integer(snapshot.fuel) ? Math.max(0,snapshot.fuel-pendingPetrol(ledger)-p.petrolReserve) : null;
  for(const fleet of own.fleets)counts.set(fleet.buildingId,(counts.get(fleet.buildingId)??0)+1);
- snapshot.fleets=own.fleets.map(f=>({...f,reason:
+ const reasonFor=(f,afterMine=false)=>
   (!manual&&p.fleetIds.length&&!p.fleetIds.includes(f.buildingId)?'未选择此舰队':'')||
-  fleetRecordReason(records,f.buildingId,worldId)||(cityReservedFleetIds?.includes(f.buildingId)?'城战时段预留':dispatchReservationReason(client,settings,'worldBoss',f.buildingId,{ignoreOwners:cityReservedFleetIds===null?[]:['cityWar']}))||
+  fleetRecordReason(records,f.buildingId,worldId,{ignoreConfirmedMining:afterMine})||(cityReservedFleetIds?.includes(f.buildingId)?'城战时段预留':dispatchReservationReason(client,settings,'worldBoss',f.buildingId,{ignoreOwners:cityReservedFleetIds===null?[]:['cityWar']}))||
   (!/^\d+远征船$/.test(f.buildingId)||counts.get(f.buildingId)!==1?'舰队编号未确认':
-   f.state!==1||f.curGridIdx||f.treasureLootUid&&f.treasureLootUid!=='0'||f.chipWar?.rewardTs?'舰队正在执行其他任务':
+   !afterMine&&(f.state!==1||f.curGridIdx||f.treasureLootUid&&f.treasureLootUid!=='0'||f.chipWar?.rewardTs)?'舰队正在执行其他任务':
    !integer(f.maxDura)||f.maxDura<1||!integer(f.durability)||f.durability<=0||
    !manual&&f.durability<f.maxDura*p.minDurabilityPercent/100?'耐久不足或未同步':
-   !water.building.some(b=>b.buildingId===f.buildingId&&b.level>0&&b.fleet?.formation?.heroPositions?.some(h=>h.heroId))?'缺少已保存的编队':'')}));
+   !water.building.some(b=>b.buildingId===f.buildingId&&b.level>0&&b.fleet?.formation?.heroPositions?.some(h=>h.heroId))?'缺少已保存的编队':'');
+ snapshot.fleets=own.fleets.map(f=>({...f,reason:reasonFor(f)}));
  if(!manual&&snapshot.count>0)snapshot.reason||='今日世界Boss首战已完成派遣';
  const key=dispatchKey(worldId,snapshot.checkedAt,manual?snapshot.count:0);
  if(records[key])snapshot.reason||=manual?'上次挑战状态待核对，请刷新后再试':'今日首战已提交，结果待核对，未重复派遣';
  if(!snapshot.reason&&snapshot.fuel-pendingPetrol(ledger)-snapshot.cost<p.petrolReserve)snapshot.reason='出征后汽油不足保留量';
- if(!snapshot.reason&&!snapshot.fleets.some(f=>!f.reason))snapshot.reason='没有空闲且符合条件的舰队';
+ if(!snapshot.reason&&!snapshot.fleets.some(f=>!f.reason)){
+  const needed=!manual&&own.fleets.find(f=>miningFleetCanYield(settings,'worldBoss',f)&&!reasonFor(f,true));
+  if(needed)snapshot.mineDemand=needed.buildingId;
+  snapshot.reason='没有空闲且符合条件的舰队';
+ }
  return snapshot;
 }
 export function worldBossQuote(state,player) {
@@ -66,6 +71,7 @@ export async function runWorldBoss(client,config,player,{getSettings,ledger,enab
  const inspect=async (preferences,ignoreLineupKeys=[])=>readWorldBoss(client,config,player,preferences,ledger,
   {manual,ignoreLineupKeys,cityReservedFleetIds:readCityReserved?await readCityReserved(preferences):null});
  const state=await inspect(settings);
+ if(!manual)recordDispatchDemand(client,'worldBoss',enabled()&&getSettings()===settings&&state.mineDemand?[state.mineDemand]:[]);
  reconcileBossFleets(ledger,state.fleets,worldId);
  for(const [key,record] of Object.entries(ledger.keyRecords())) {
   const step=record.details;

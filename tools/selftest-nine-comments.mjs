@@ -118,7 +118,7 @@ try {
   });
   await check('试炼等级门控、异常输入、未知回包不重试', async () => {
     const f = trialFixture(); f.player.level=10; await f.run(); assert.equal(f.state.calls.length,0);
-    await assert.rejects(f.run({maxFailures:0}),/失败次数/);
+    await assert.rejects(f.run({maxFailures:-1}),/失败上限/);
     for(const kind of ['badReply','afterUnknown']) {const g=trialFixture();g.state[kind]=true;await assert.rejects(g.run());assert.equal(g.state.calls.length,1);}
   });
   await check('试炼读状态期间暂停与等待期间停止不再战斗', async () => {

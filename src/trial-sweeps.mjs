@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 // 试炼钻石/免广告扫荡：只使用游戏正常请求，费用与权益在发送前再次核对。
 import { exactAutomationId } from './automation-policy.mjs';
 import { readAdMode, adAccess, adAccessValid, takeAdSlot, prepareAd, coolAd, AD_PACED_REASON } from './ad-shop.mjs';
@@ -93,11 +94,11 @@ export async function readTrialSweeps(client, protocol, config, player, settings
       const currency = resources.list.filter(r => r.res === protocol.Resource?.RUBY);
       state.ruby = currency.length === 1 ? quantity(currency[0].amount) : null;
       const used = usage.counters ?? {}, paidCount = used['trialPaid' + raidId] ?? 0, allSpent = used.diamonds ?? 0;
-      if (![state.ruby, paidCount, allSpent, pendingDiamonds, pref?.paidPerRaidLimit, settings?.resources?.diamondThreshold, settings?.resources?.diamondDailyLimit].every(valid)) throw new Error('钻石余额、扫荡次数或全局预算未确认');
+      if (![state.ruby, paidCount, allSpent, pendingDiamonds, limitOrUnlimited(pref?.paidPerRaidLimit), settings?.resources?.diamondThreshold, limitOrUnlimited(settings?.resources?.diamondDailyLimit)].every(valid)) throw new Error('钻石余额、扫荡次数或全局预算未确认');
       if (!state.normalLeft) state.paid.reason = '今日普通扫荡次数已用完';
       else if (!settings.resources.allowDiamonds) state.paid.reason = '钻石消耗总开关已关闭';
-      else if (paidCount >= pref.paidPerRaidLimit) state.paid.reason = '已达本工具每副本每日钻石扫荡上限';
-      else if (allSpent + price.costRuby > settings.resources.diamondDailyLimit) state.paid.reason = '本次费用超过全局每日钻石预算';
+      else if (paidCount >= limitOrUnlimited(pref.paidPerRaidLimit)) state.paid.reason = '已达本工具每副本每日钻石扫荡上限';
+      else if (allSpent + price.costRuby > limitOrUnlimited(settings.resources.diamondDailyLimit)) state.paid.reason = '本次费用超过全局每日钻石预算';
       else if (state.ruby - pendingDiamonds - price.costRuby < settings.resources.diamondThreshold) state.paid.reason = '钻石不足或会低于全局保留量';
       else state.paid.allowed = true;
     } catch (error) { state.paid.reason = error.message; }
@@ -138,7 +139,7 @@ export async function readTrialSweepPreview(client, protocol, config, player, se
     const scopeReason = selected.has(raidId) ? '' : '未选入自动额外扫荡';
     const adReason = !trials.ads ? '广告扫荡未开启' : scopeReason || state.ad.reason;
     let paidReason = !trials.paid ? '钻石扫荡未开启' : scopeReason || state.paid.reason;
-    if (!paidReason && (usage.counters.diamonds ?? 0) + plannedDiamonds + state.paid.cost > settings.resources.diamondDailyLimit)
+    if (!paidReason && (usage.counters.diamonds ?? 0) + plannedDiamonds + state.paid.cost > limitOrUnlimited(settings.resources.diamondDailyLimit))
       paidReason = '本次可排动作会超过全局每日钻石预算';
     if (!paidReason && state.ruby - pendingDiamonds - plannedDiamonds - state.paid.cost < settings.resources.diamondThreshold)
       paidReason = '本次可排动作会低于全局钻石保留量';
@@ -208,7 +209,7 @@ export async function executeTrialSweep(client, protocol, config, player, raidId
     const access = paid ? null : await adAccess(client,config.tables,{player,...channel,getSettings,ledger});
     const target='effect:'+fresh.effectId;
     if(!paid && !takeAdSlot(client,access,{target})) return {title,skipped:true,reason:access.reason||AD_PACED_REASON};
-    const ticket = ledger.reserve(paid ? { diamonds: cost, trialDiamonds: cost, [counter]: 1 } : {}, paid ? { diamonds: settings.resources.diamondDailyLimit, [counter]: settings.trials.paidPerRaidLimit } : {}, {},
+    const ticket = ledger.reserve(paid ? { diamonds: cost, trialDiamonds: cost, [counter]: 1 } : {}, paid ? { diamonds: limitOrUnlimited(settings.resources.diamondDailyLimit), [counter]: limitOrUnlimited(settings.trials.paidPerRaidLimit) } : {}, {},
       { uniqueKey: keyOf(fresh,mode), details: { kind:'trialSweep', mode, raidId, worldId:fresh.worldId,
         playerId:fresh.playerId, day:fresh.day, nextCount:(paid?fresh.buyUsed:fresh.adUsed)+1,
         request:'TrialRaidBuySweepRequest',origin:manual?'手动':'挂机',quotedDiamonds:paid?cost:undefined } });

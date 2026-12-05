@@ -50,7 +50,7 @@ for(const scenario of ['normal','zero','keep','unknown','cancel','locked'])await
  const ledger=createUsageLedger(scenario,{file:path.join(dir,scenario+'.json')});
  const ctx={player:{level:scenario==='locked'?1:20},getSettings:()=>settings,ledger,enabled:()=>true,report:()=>{}};
  await runAntiqueTicketRecruit(client,config,ctx);if(scenario!=='cancel')await runAntiqueTicketRecruit(client,config,ctx);
- assert.equal(writes,['normal','unknown'].includes(scenario)?1:0);assert.equal(ledger.snapshot().counters.antiqueTickets??0,['normal','unknown'].includes(scenario)?1:0);
+ assert.equal(writes,['normal','unknown','zero'].includes(scenario)?1:0);assert.equal(ledger.snapshot().counters.antiqueTickets??0,['normal','unknown','zero'].includes(scenario)?1:0);
  if(scenario==='unknown')assert.equal(ledger.snapshot().uncertain,1);
 });
 await test('法旨保留边界与优先续局',async()=>{

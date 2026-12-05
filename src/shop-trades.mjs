@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { exactAutomationId, resourceReserve } from './automation-policy.mjs';
 import { adAccess, adAccessValid, prepareAd, takeAdSlot, coolAd, isAdNotFinished, AD_MASTER_OFF } from './ad-shop.mjs';
@@ -113,8 +114,8 @@ function budgetIssue(view, player, trade, settings, ledger, automatic) {
   const resources = settings?.resources;
   if (!resources?.allowDiamonds) return '全局钻石消费权限已关闭';
   const used = ledger.snapshot().counters;
-  if ((used.diamonds ?? 0) + count > resources.diamondDailyLimit) return '超过全局每日钻石上限';
-  if (automatic && view.shop.id === 'discount' && (used.discountShopDiamonds ?? 0) + count > settings.discountShop.dailyDiamondLimit) return '超过折扣店自动购买钻石上限';
+  if ((used.diamonds ?? 0) + count > limitOrUnlimited(resources.diamondDailyLimit)) return '超过全局每日钻石上限';
+  if (automatic && view.shop.id === 'discount' && (used.discountShopDiamonds ?? 0) + count > limitOrUnlimited(settings.discountShop.dailyDiamondLimit)) return '超过折扣店自动购买钻石上限';
   return '';
 }
 
@@ -126,7 +127,7 @@ function purchaseLimit(view, role, product, settings, ledger, budget = Infinity)
   if (!count) return Math.min(stockLimit, rewardLimit);
   let spendable = Math.min(availableBalance(view,role,id,settings,ledger), budget);
   if (id === 'RUBY') spendable = settings.resources.allowDiamonds
-    ? Math.min(spendable, settings.resources.diamondDailyLimit - (ledger.snapshot().counters.diamonds ?? 0)) : 0;
+    ? Math.min(spendable, limitOrUnlimited(settings.resources.diamondDailyLimit) - (ledger.snapshot().counters.diamonds ?? 0)) : 0;
   return Math.max(0, Math.min(stockLimit, rewardLimit, Math.floor(spendable / count)));
 }
 
@@ -153,8 +154,8 @@ function sweepReservation(view, role, trade, settings, ledger) {
   const rule = policy?.rules.find(rule => matchingRule(rule,trade));
   if (!rule) throw Error('本次商品已不符合自动扫货规则');
   const units = quantityCounter(role,shop,rule), used = ledger.snapshot().counters;
-  if ((used[units] ?? 0) + trade.quantity > rule.quantity) throw Error('该商品超过每日设定份数');
-  const counters = { [units]:trade.quantity }, limits = { [units]:rule.quantity };
+  if ((used[units] ?? 0) + trade.quantity > limitOrUnlimited(rule.quantity)) throw Error('该商品超过每日设定份数');
+  const counters = { [units]:trade.quantity }, limits = { [units]:limitOrUnlimited(rule.quantity) };
   if (trade.price.count) {
     const currency = currencyCounter(role,shop,trade.price.id);
     const budget = shopCurrencyLimit(policy,trade.price.id);
@@ -243,7 +244,7 @@ export function planShopSweep(view, player, settings, ledger) {
       notes.push(rule.itemId + '已售罄');
       continue;
     }
-    const remaining = rule.quantity - (counters[quantityCounter(role,shop,rule)] ?? 0);
+    const remaining = limitOrUnlimited(rule.quantity) - (counters[quantityCounter(role,shop,rule)] ?? 0);
     if (remaining <= 0) continue;
     if (!product.price || !whole(product.used) || !whole(product.limit) || (!product.unlimited && product.remaining == null))
       return skip(rule.itemId + ' · 商品价格或限购未完整同步', true);
@@ -458,7 +459,7 @@ export async function executeShopTrade(client, config, player, input, { getSetti
     const diamonds = trade.price.id === 'RUBY' ? trade.price.count : 0;
     const counters = { ...sweep?.counters, ...(diamonds ? { diamonds, ...(automatic && !sweeping ? {discountShopDiamonds:diamonds} : {}) } : {}) };
     if (automatic && quote.fallback) counters.discountFallback = 1;
-    ticket = ledger.reserve(counters,{...sweep?.limits,diamonds:saved.resources.diamondDailyLimit,discountShopDiamonds:saved.discountShop?.dailyDiamondLimit,discountFallback:1},
+    ticket = ledger.reserve(counters,{...sweep?.limits,diamonds:limitOrUnlimited(saved.resources.diamondDailyLimit),discountShopDiamonds:limitOrUnlimited(saved.discountShop?.dailyDiamondLimit),discountFallback:1},
       {},{uniqueKey:quotaKey,details});
     // 底层可能多次调用校验。发送前只读授权，货架令牌在发送结束时一次作废。
     const beforeSend = () => current() && (!adGrant || adAccessValid(adGrant))
@@ -511,8 +512,9 @@ export function planDiscountShop(view, player, settings, ledger) {
   if (!p.rules.length) return skip('请先设置折扣商品购买规则');
   const role = roleOf(player), matchKey = 'shop-match:'+role+':'+dayOf(view.checkedAt);
   const matched = view.products.filter(row=>row.rewards.some(asset=>p.rules.some(rule=>rule.id===asset.id &&
-    (rule.maxPercent !== null && row.discountPercent !== null && row.discountPercent <= rule.maxPercent ||
-      rule.maxDiamonds !== null && row.price && row.price.count <= rule.maxDiamonds))));
+    (!(rule.maxPercent>0) && !(rule.maxDiamonds>0) ||
+      rule.maxPercent>0 && row.discountPercent !== null && row.discountPercent <= rule.maxPercent ||
+      rule.maxDiamonds>0 && row.price && row.price.count <= rule.maxDiamonds))));
   const picked = matched.filter(row=>!row.soldOut);
   let fallback = false;
   if (!matched.length && p.fallbackCheapest && view.refresh?.lastFreeShelf && !ledger.hasKey(matchKey)

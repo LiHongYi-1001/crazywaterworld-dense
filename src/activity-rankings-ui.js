@@ -15,7 +15,7 @@ function rankPaintTabs(){
  box.scrollLeft=scroll;
  if(rankKey)$('activity-rank-panel').setAttribute('aria-labelledby','rank-tab-'+encodeURIComponent(rankKey));
 }
-async function loadActivityRank(){
+async function loadActivityRank(queryApi=call){
  if(!current||!rankKey||snapshot.paused||disconnected.has(current))return;
  const owner=current,key=rankKey,page=rankPage,serial=++rankSerial;
  rankReadAt=Date.now();
@@ -23,7 +23,7 @@ async function loadActivityRank(){
  if(host.rankIdentity!==identity){clear(host);host.rankSignature=null;host.scrollTop=0;$('activity-rank-mine').textContent='';}
  host.rankIdentity=identity;
  try{
-  const data=await call('/api/activity-ranks/view?key='+encodeURIComponent(key)+'&page='+page);
+  const data=await queryApi('/api/activity-ranks/view?key='+encodeURIComponent(key)+'&page='+page);
   if(owner!==current||key!==rankKey||serial!==rankSerial)return;
   if(data.key!==key)throw Error('榜单响应与当前页签不一致，请刷新');
   rankPages=data.totalPages;rankReadAt=Date.now();
@@ -42,7 +42,7 @@ async function loadActivityRank(){
   $('activity-rank-prev').disabled=page<=1;$('activity-rank-next').disabled=page>=rankPages;
  }catch(error){if(owner===current&&serial===rankSerial){$('activity-rank-status').textContent='读取失败：'+error.message;$('activity-rank-page').textContent='';}}
 }
-async function refreshActivityRanks(force=false){
+async function refreshActivityRanks(force=false,queryApi=call){
  if(rankCatalogBusy||document.hidden||$('tab-overview').classList.contains('hidden'))return;
  if(!current||snapshot.paused||disconnected.has(current)){$('activity-rank-status').textContent='连接账号后查看';return;}
  const owner=current;
@@ -50,11 +50,11 @@ async function refreshActivityRanks(force=false){
  if(!force&&Date.now()-rankCatalogAt<60000){if(Date.now()-rankReadAt>=60000)await loadActivityRank();return;}
  rankCatalogBusy=true;
  try{
-  const data=await call('/api/activity-ranks');if(owner!==current)return;
+  const data=await queryApi('/api/activity-ranks');if(owner!==current)return;
   rankTabs=data.tabs;rankCatalogAt=data.reason?0:Date.now();
   if(!rankTabs.some(t=>t.key===rankKey)){rankKey=rankTabs[0]?.key??null;rankPage=1;}
   rankPaintTabs();
-  if(rankKey)await loadActivityRank();
+  if(rankKey)await loadActivityRank(queryApi);
   else {
    for(const id of ['activity-rank-table','activity-rank-mine','activity-rank-page'])clear($(id));
    $('activity-rank-prev').disabled=$('activity-rank-next').disabled=true;
@@ -64,6 +64,6 @@ async function refreshActivityRanks(force=false){
  catch(error){if(owner===current)$('activity-rank-status').textContent='榜单目录读取失败：'+error.message;}
  finally{rankCatalogBusy=false;}
 }
-$('activity-rank-refresh').onclick=()=>refreshActivityRanks(true);
+$('activity-rank-refresh').onclick=()=>refreshActivityRanks(true,manualRefreshCall);
 $('activity-rank-prev').onclick=()=>{if(rankPage>1){rankPage--;void loadActivityRank();}};
 $('activity-rank-next').onclick=()=>{if(rankPage<rankPages){rankPage++;void loadActivityRank();}};

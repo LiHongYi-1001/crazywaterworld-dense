@@ -1,4 +1,4 @@
-import {fleetRecordReason,readFleetPlanRecords} from './fleet-availability.mjs';
+import {fleetRecordReason,readFleetPlanRecords,miningFleetCanYield,recordDispatchDemand} from './fleet-availability.mjs';
 import { inDailyWindows, nextDailyWindowStart } from './daily-time-windows.mjs';
 import { readFleetSettlementRecords, recordsInWorld, settleFleetSnapshot, treasureDeparture } from './fleet-settlement.mjs';
 import { fleetRepairMinutes, fleetSpeedKeySelection, fleetSpeedOrigin, planFleetSpeed, runFleetSpeed, sameFleetSpeed, watchFleetSpeed } from './fleet-speed.mjs';
@@ -444,10 +444,9 @@ export function planTreasureLoot(snapshot, config, settings, { usage = { counter
     let reason = target.reason;
     const follow = following(target, p, snapshot.playerId, snapshot.nickname, snapshot);
     if (!reason && !integer(p.personalProgressLimit, 0, 100)) reason = '个人进度上限未确认，暂不派遣或备战维修';
-    if (!reason && p.personalProgressLimit === 0) reason = '个人进度上限为0，停止新派遣和备战维修';
     if (!reason && !integer(target.personalProgress, 0, 100)) reason = '本人实际占领进度未确认，等待重新核对';
-    if (!reason && target.personalProgress >= p.personalProgressLimit) reason = `个人进度已达上限（${target.personalProgress}% / ${p.personalProgressLimit}%），被打回后也不再派遣或为该货轮维修`;
-    if (!reason && target.progress >= p.maxProgress) reason = '占领进度已达到跳过阈值';
+    if (!reason && p.personalProgressLimit>0 && target.personalProgress >= p.personalProgressLimit) reason = `个人进度已达上限（${target.personalProgress}% / ${p.personalProgressLimit}%），被打回后也不再派遣或为该货轮维修`;
+    if (!reason && p.maxProgress>0 && target.progress >= p.maxProgress) reason = '占领进度已达到跳过阈值';
     if (!reason && !p.allowHostile && target.ownerGuildIdx !== 0 && target.ownerGuildIdx !== snapshot.guildIdx) reason = '其他联盟正在占领，未允许争夺';
     if (!reason && [...target.defenders, ...target.fighters].some(member => !member.isNpc && p.avoidNames.includes(member.name))) reason = '当前守军或战斗者命中避战名单';
     if (!reason && p.avoidPlayerIds?.length) {
@@ -648,21 +647,32 @@ export async function runTreasureLoot(client, protocol, config, player, { getSet
     const snapshot = await readTreasureLoot(client, protocol, config, player, { preferences: getSettings().treasure });
     if (integer(petrolCeiling)) snapshot.fuel = Math.min(snapshot.fuel, petrolCeiling);
     reconcileKeys(snapshot, ledger, baseline);
-    const planFor = (view, settings) => {
+    const planFor = (view, settings, yielding = []) => {
       const unavailable = repairSpeed => Object.fromEntries((settings?.treasure?.fleetIds ?? [])
         .filter(id => !canUseFleet(id, repairSpeed)).map(id => [id, '舰队已预留给其他任务']));
       const pending = ledger.pendingCounters?.() ?? {};
       const pendingFuel = (pending.treasurePetrol ?? 0) + (pending.cityWarPetrol ?? 0) + (pending.piratePetrol ?? 0) +
         (pending.radarPetrol ?? 0) + (pending.worldBossPetrol ?? 0) + (pending.chipMinePetrol ?? 0) +
         (pending.limitedBossPetrol ?? 0) + (pending.resourceFieldPetrol ?? 0);
+      let keys=readTreasurePlanRecords(ledger, view, settings);
+      if(yielding.length)keys=Object.fromEntries(Object.entries(keys).filter(([,r])=>
+        !(r.confirmed&&yielding.includes(r.details?.buildingId)&&['chipMine','chipMineCombat'].includes(r.details?.kind))));
       return planTreasureLoot(view, config, settings, {
-        usage: ledger.snapshot(), keys: readTreasurePlanRecords(ledger, view, settings), pendingFuel,
+        usage: ledger.snapshot(), keys, pendingFuel,
         pendingDiamonds: pending.diamonds ?? 0, reservedFleetIds,
         unavailableFleets: unavailable(false), unavailableRepairSpeedFleets: unavailable(true),
       });
     };
     const settings = getSettings();
     const plan = planFor(snapshot, settings);
+    const owner=settings.treasure.follow?'follow':'treasure';
+    const mining=snapshot.fleets.filter(f=>miningFleetCanYield(settings,owner,f)&&settings.treasure.fleetIds.includes(f.buildingId));
+    const need=!plan.actions.some(step=>step.kind==='treasureDispatch')&&mining.length
+      ? planFor({...snapshot,fleets:snapshot.fleets.map(f=>mining.includes(f)
+        ? {...f,state:1,curGridIdx:0,targetGridIdx:0,chipWar:null} : f)},settings,mining.map(f=>f.buildingId))
+        .actions.find(step=>step.kind==='treasureDispatch'&&mining.some(f=>f.buildingId===step.buildingId))
+      : null;
+    recordDispatchDemand(client,owner,need?[need.buildingId]:[]);
     check = { snapshot, plan, followEnabled: !!settings?.treasure?.follow, results, fleetBlocks: new Map(), interrupted: '' };
     onNotes?.(plan.notes);
     let remainingFuel = snapshot.fuel;

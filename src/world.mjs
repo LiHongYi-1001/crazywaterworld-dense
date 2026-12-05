@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 // 海面世界的只读探测与计划器：收成品、竣工、建造新建筑、交居民订单、按订单缺口排产、余料升级建筑。
 //
 // 所有事实都来自客户端自身的调用点与配置表，没有推测：
@@ -503,7 +504,7 @@ export function planWorld(survey, {
   const blockedBuilding = b => !!settings?.building.disabledTypes.some(id => id === b.type || id === b.buildingId);
   const blockedFactory = b => !!settings?.factory.disabledTypes.some(id => id === b.type || id === b.buildingId);
   const canCollect = makeCollectionRule(config, blockedCollectionTypes);
-  if (settings) maxUpgrades = settings.building.maxUpgrades;
+  if (settings) maxUpgrades = limitOrUnlimited(settings.building.maxUpgrades);
   const name = id => displayMaterial(config, id);
   const buildingName = b => displayBuilding(config, b);
   const actions = [];
@@ -707,7 +708,7 @@ export function planWorld(survey, {
   builds.sort((a, b) => Number(priorityPlots.has(b.building.buildingId)) - Number(priorityPlots.has(a.building.buildingId)));
   let buildCount = 0;
   for (const u of builds) {
-    if (settings && buildCount >= settings.building.maxBuilds) { notes.push('已达到每轮建造数量上限'); break; }
+    if (settings && buildCount >= limitOrUnlimited(settings.building.maxBuilds)) { notes.push('已达到每轮建造数量上限'); break; }
     if (u.gain && plannedPopulation + u.gain > survey.maxPopulation) {
       notes.push(`${buildingName(u.building)} 增加 ${u.gain} 人，需上限 ${plannedPopulation + u.gain}，当前上限 ${survey.maxPopulation}；先建指标建筑`);
       continue;
@@ -1090,7 +1091,7 @@ export function planWorld(survey, {
     for (const step of planned) for (const {id,num} of step.costs)
       stock.set(id, Math.max(0, (stock.get(id) ?? 0) - num));
     return { ...survey, stock, reservedConstruction:new Set(planned.map(step => step.body.buildingId)),
-      constructionBudget:{build:enabled('build') && settings ? Math.max(0, settings.building.maxBuilds - buildCount) : 0,
+      constructionBudget:{build:enabled('build') && settings ? Math.max(0, limitOrUnlimited(settings.building.maxBuilds) - buildCount) : 0,
         upgrade:enabled('upgrade') && settings ? Math.max(0, maxUpgrades - upgradeCount) : 0,
         population:Number.isSafeInteger(survey.maxPopulation) && Number.isSafeInteger(plannedPopulation)
           ? Math.max(0, survey.maxPopulation - plannedPopulation) : 0},
@@ -1536,7 +1537,7 @@ export function planWorld(survey, {
     let left = !scopedSpeedUp || scopedAccelerators ? Math.max(0, speeders - resourceReserve(settings, SPEED_UP_ITEM)) : 0;
     const ruby = scopedDiamonds ? have('RUBY') : 0, usedDiamonds = usage.counters?.diamonds ?? 0;
     let rubyLeft = scopedDiamonds && [ruby, usedDiamonds, pendingDiamonds].every(n => Number.isSafeInteger(n) && n >= 0)
-      ? Math.min(ruby - pendingDiamonds - resourceReserve(settings, 'RUBY'), settings.resources.diamondDailyLimit - usedDiamonds)
+      ? Math.min(ruby - pendingDiamonds - resourceReserve(settings, 'RUBY'), limitOrUnlimited(settings.resources.diamondDailyLimit) - usedDiamonds)
       : 0;
     const paymentFor = (remaining, rateField) => {
       const useNum = Math.min(Math.ceil(remaining / 60), left);

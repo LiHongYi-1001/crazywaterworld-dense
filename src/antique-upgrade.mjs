@@ -129,7 +129,7 @@ export function planAntiqueUpgrade(snapshot, config, settings, { usage = { count
   const suits = new Map(snapshot.suits.map(row => [row.id, { ...row }]));
   let masterLv = snapshot.masterLv;
   let totalStars = snapshot.antiques.reduce((sum, row) => sum + row.star, 0);
-  const maxActions = integer(p.maxActions, 1) ? p.maxActions : 20;
+  const maxActions = p.maxActions === 0 ? Infinity : integer(p.maxActions, 1) ? p.maxActions : 20;
   const starCap = maxStar(config) || 25;
   const baseRows = rows(config, 'AntiqueBaseCfg');
   const baseOrder = new Map(baseRows.map((row, index) => [row.antiqueId, index]));

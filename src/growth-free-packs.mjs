@@ -2,6 +2,7 @@ import { clock, dayOf, hasReward, natural, positive, table } from './activity-ac
 import { activityTaskEnabled } from './activity-automation.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { rewardData } from './missing-rewards.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 
 const validPack = pack => positive(pack?.chainId) && positive(pack.finishTime) && natural(pack.gotGiftId);
 const samePack = (pack, action) => pack.chainId === action.body.chainId && pack.finishTime === action.event.endTime;
@@ -96,14 +97,14 @@ export async function claimGrowthFreePack(client, config, { player, getSettings,
   const action = planGrowthFreePacks(client, config, settings).actions.find(candidate=>
     !growthBlocked(client,records,candidate) && !ledger.hasKey(growthKey(actor,candidate)));
   const limit = pref.dailyLimit;
-  if (!action || (ledger.snapshot().counters.welfareExtraActions??0) >= limit) return false;
+  if (!action || (ledger.snapshot().counters.welfareExtraActions??0) >= limitOrUnlimited(limit)) return false;
   const day = dayOf(clock(client));
   const allowed = () => enabled() && client.connected !== false && getSettings() === settings && pref.enabled && pref.dailyLimit === limit && dayOf(clock(client)) === day
     && growthActor(player).join(':') === actor.join(':') && planGrowthFreePacks(client,config,settings).actions.some(candidate=>
       candidate.body.chainId===action.body.chainId && candidate.event.endTime===action.event.endTime && candidate.target===action.target);
   if (!allowed()) return false;
   const key = growthKey(actor,action);
-  const ticket = ledger.reserve({welfareExtraActions:1},{welfareExtraActions:limit},{},
+  const ticket = ledger.reserve({welfareExtraActions:1},{welfareExtraActions:limitOrUnlimited(limit)},{},
     {uniqueKey:key,details:{kind:'growthFree',worldId:actor[0],playerId:actor[1],expected:action}});
   try {
     const reply = await client.request(action.request,action.body,action.response,15000,{beforeSend:allowed});

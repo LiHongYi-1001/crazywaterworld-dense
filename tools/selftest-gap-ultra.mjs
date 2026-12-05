@@ -17,6 +17,6 @@ await test('极限试炼开启每日限制后可在当前轮继续，同日重�
 });
 await test('未知战果不反复发送，随后分数已达候选才核销',async()=>{const f=setup();f.mode('unknown');await f.run();f.mode('');await f.run();assert.equal(f.writes.length,1);f.state.score=[{lv:0,score:1}];await f.run();assert.equal(Object.values(f.ledger.keyRecords()).some(r=>!r.confirmed),false);});
 await test('只领奖模式不挑战，按赛季及实际积分领取明确档位',async()=>{const f=setup();f.settings.ultra.challenge=false;f.settings.ultra.claimReward=true;f.state.score=[{lv:0,score:9}];await f.run();assert.deepEqual(f.writes[0].body.id,[1,2]);assert.equal(f.writes[0].name,'GotUltraScoreRewardRequest');});
-await test('无阵容、窗口结束、零日限均不挑战',async()=>{for(const kind of ['form','end','limit']){const f=setup();if(kind==='form')f.state.forms=[];if(kind==='end')f.open.endTime=1;if(kind==='limit')f.settings.ultra.dailyLimit=0;await f.run();assert.equal(f.writes.length,0);}});
+await test('无阵容、窗口结束、当日额度耗尽均不挑战',async()=>{for(const kind of ['form','end','limit']){const f=setup();if(kind==='form')f.state.forms=[];if(kind==='end')f.open.endTime=1;if(kind==='limit'){f.settings.ultra.dailyLimit=1;f.ledger.confirm(f.ledger.reserve({ultraActions:1}));}await f.run();assert.equal(f.writes.length,0);}});
 await test('只读预览不写账本；发送门后撤销释放次数',async()=>{const f=setup();await readUltraPlan(f.client,f.config,f.player,f.settings.ultra);assert.deepEqual(f.ledger.keyRecords(),{});f.hook(()=>f.settings.ultra={...f.settings.ultra});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.ultraActions,0);});
 console.log(total+'组极限试炼专项通过');

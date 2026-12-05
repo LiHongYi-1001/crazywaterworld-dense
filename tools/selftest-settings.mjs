@@ -776,7 +776,7 @@ try {
     assert.deepEqual(f.writes,[]);
   });
 
-  await check('满仓时正常挂机入口仍开一箱，配置为 0 或钥匙用尽时不发送', async () => {
+  await check('满仓时正常挂机入口仍开一箱，配置为 0 照常开，钥匙用尽不发送', async () => {
     const fullStock = { 海藻: 10800, 金属: 10800, 玻璃: 10800, 木材: 10800, 塑料: 10800, 碎布: 10800, 保险箱钥匙: 3 };
     const f = boatFixture(fullStock);
     const settings = quiet();
@@ -796,14 +796,13 @@ try {
     assert.equal(ledger.snapshot().uncertain, 0);
 
     settings.gather.keyOpenPerRound = 0;
-    assert.match(planBaseAutomation(extra(f.state), f.cfg, settings).moduleNotes.gather[0], /上限为 0/);
     await run();
-    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes.length, 2);
     settings.gather.keyOpenPerRound = 1;
     f.state.stock.set('保险箱钥匙', 0);
     assert.match(planBaseAutomation(extra(f.state), f.cfg, settings).moduleNotes.gather[0], /0 把/);
     await run();
-    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes.length, 2);
   });
 
   await check('开箱独立于潜水开关，旧计划超时不重发，最后一把钥匙扣除后可结清记录', async () => {
@@ -827,7 +826,7 @@ try {
     assert.equal(ledger.snapshot().uncertain, 0);
     assert.deepEqual(plan().actions, []);
     f.state.stock.set('保险箱钥匙', 1);
-    f.setBeforeOpen(() => { settings.gather.keyOpenPerRound = 0; });
+    f.setBeforeOpen(() => { settings.gather.keyOpen = false; });
     assert.equal((await run(plan().actions))[0].skipped, true);
     assert.equal(f.writes.length, 1);
     assert.equal(ledger.snapshot().uncertain, 0);
@@ -840,6 +839,7 @@ try {
       [0,'GuildTechCfg',{data:[1,2].map(techId=>({techId,name:'测试科技'+techId,type:'世界',season:2,
         effectId:'提高攻城移速',effectDesc:'效果',effectInit:0.1,effectGrowth:0.1,techPointCost:100,techPointCostGrowth:0}))}],
       [1,'TechUnlockCfg',{data:[1,2].map(techId=>({techId,openStage:1,maxLevel:3,preTech:0}))}],
+      [2,'1_CityCfg',{data:[{guildIndex:4,name:'远港'}]}],
     ]));
     const { saveStore, DATA_DIR } = await import('../src/accounts.mjs'); assert.equal(DATA_DIR, directory);
     saveStore({ activeId: 'qa-a', accounts: ['qa-a', 'qa-b'].map(id => ({ id, label: id, url: 'ws://127.0.0.1:1', login: {}, automation: { enabled: false, paused: true } })) });
@@ -852,6 +852,8 @@ try {
     try {
       const before = fs.readFileSync(path.join(directory, 'accounts.json'));
       const a = (await api('qa-a', '/api/settings')).body; a.settings.building.keepBlueprints = 123;
+      const previousProtections=['3','57','99'];
+      a.settings.chipMine.protectedGuildIndices = previousProtections;
       const save = await api('qa-a', '/api/settings', { settings: a.settings, revision: a.revision, baseRevision: a.baseRevision }); assert.equal(save.status, 200); assert.equal(save.body.revision, 1);
       assert.deepEqual(fs.readFileSync(path.join(directory, 'accounts.json')), before);
       assert.equal(app.sessions.get('qa-a').client, null); assert.equal(app.sessions.get('qa-a').loop.running, false);
@@ -871,7 +873,9 @@ try {
       const fleetA=api('qa-a','/api/settings/fleets'), fleetB=api('qa-a','/api/settings/fleets');
       try {
         await fleetStarted;
-        assert.equal((await api('qa-a','/api/settings')).body.settings.building.keepBlueprints,123);
+        const duringRead = await api('qa-a','/api/settings');
+        assert.equal(duringRead.status,200,duringRead.body?.error);
+        assert.equal(duringRead.body.settings.building.keepBlueprints,123);
         assert.deepEqual((await api('qa-b','/api/settings/fleets')).body,{known:false,ids:[]});
         settleFleetRead({fleets:[{buildingId:'1远征船'}]});
         for (const result of await Promise.all([fleetA,fleetB]))
@@ -882,6 +886,62 @@ try {
       } finally {
         settleFleetRead(null);await Promise.allSettled([fleetA,fleetB]);
         fleetSession.client=null;fleetSession.player=null;fleetSession.paused=true;
+      }
+      const protectionRoute='/api/settings/protection-guilds';
+      const ownGuildId=automationWireId('9007199254741003');
+      const guildFixture=loadProtocol().AllGuildAbstractionResponse;
+      const guildReply=guildFixture.decode(guildFixture.encode({guilds:[
+        {id:ownGuildId,name:'自己联盟'},
+        {id:automationWireId('9007199254741057'),name:'同名联盟'},
+        {id:automationWireId('9007199254741058'),name:'同名联盟'},
+        {id:automationWireId('9007199254741058'),name:'同名联盟'},
+        {id:automationWireId('9007199254741004')},
+        {id:automationWireId('9007199254741077')},
+        {id:automationWireId('9007199254741088'),name:'冲突甲'},
+        {id:automationWireId('9007199254742088'),name:'冲突乙'},
+      ]}).finish());
+      let guildReads=0, guildReadStarted, releaseGuildReply;
+      const readingGuild=new Promise(resolve=>{guildReadStarted=resolve;});
+      const delayedGuildReply=new Promise(resolve=>{releaseGuildReply=resolve;});
+      const guildClient={connected:true,connectionEpoch:3,stop(){},async request(name,body,response) {
+        assert.deepEqual([name,body,response],['AllGuildAbstractionRequest',{},'AllGuildAbstractionResponse']);
+        guildReads++;
+        if(guildReads===2){guildReadStarted();return delayedGuildReply;}
+        return guildReply;
+      }};
+      try{
+        assert.equal((await api('qa-b',protectionRoute)).status,400);
+        assert.equal(app.sessions.get('qa-b').client,null);
+        Object.assign(fleetSession,{client:guildClient,player:{worldId:'23',playerId:'101',guildId:ownGuildId,scenarioId:1},paused:false});
+        assert.equal((await api('qa-a','/api/settings')).body.catalog.chipMineOwnGuildIndex,'3');
+        const directories=await Promise.all([api('qa-a',protectionRoute),api('qa-a',protectionRoute)]);
+        assert.equal(guildReads,1);
+        for(const result of directories){
+          assert.equal(result.status,200);
+          assert.equal(result.body.ownIndex,'3');
+          assert.deepEqual(new Map(result.body.options.map(row=>[row.value,row.label])),new Map([
+            ['57','同名联盟（编号 57）'],['58','同名联盟（编号 58）'],['4','远港（编号 4 · 主城默认名）'],['77','联盟编号 77（名称待同步）'],
+          ]));
+          assert.match(result.body.reason,/部分联盟/);
+        }
+        guildClient.connectionEpoch++;
+        const stale=api('qa-a',protectionRoute);
+        await Promise.race([readingGuild,stale.then(()=>{throw Error('联盟读取未进入暂挂请求');})]);
+        fleetSession.player.guildId=automationWireId('9007199254741057');
+        releaseGuildReply(guildReply);
+        const outdated=await stale;
+        assert.equal(outdated.status,400);
+        assert.match(outdated.body.error,/角色或联盟已变化/);
+        const currentDirectory=(await api('qa-a',protectionRoute)).body;
+        assert.equal(currentDirectory.ownIndex,'57');
+        assert.deepEqual(new Set(currentDirectory.options.map(row=>row.value)),new Set(['3','4','58','77']));
+        assert.equal(guildReads,3);
+        const unchanged=(await api('qa-a','/api/settings')).body;
+        assert.equal(unchanged.revision,1);
+        assert.deepEqual(unchanged.settings.chipMine.protectedGuildIndices,previousProtections);
+      } finally {
+        releaseGuildReply(guildReply);
+        Object.assign(fleetSession,{client:null,player:null,paused:true});
       }
       const exported = (await api('qa-a', '/api/settings/export')).body; assert.deepEqual(Object.keys(exported), ['format', 'version', 'settings']);
       exported.settings.building.keepBlueprints = 200;

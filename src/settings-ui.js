@@ -40,7 +40,7 @@ const configLegacyGroups = new Map(Object.entries({
   'schedule-61': 'hero-recruit', 'schedule-62': 'hero-recruit',
   'schedule-63': 'daily-actions', 'schedule-64': 'daily-challenges',
 }));
-const defaultFoldedFields = ['guildMutual.giftEnabled', 'guildMutual.askEnabled',
+const defaultFoldedFields = ['guildMutual.giftEnabled', 'guildMutual.askEnabled', 'expedition.autoStart', 'cityWar.fleetSpeedLimits',
   'antique.activate', 'antique.star', 'antique.master', 'antique.suit'];
 const configFoldedFields = new Set(defaultFoldedFields);
 let menuActivitySnapshot = null;
@@ -157,11 +157,11 @@ async function refreshActivityHistory(force = false) {
 $('activity-history').ontoggle = () => void refreshActivityHistory();
 
 const activityHubDetails = {
-  'week-merchant': {refresh:'刷新材料需求', load:() => refreshWeekOrder()},
-  'merchant-week': {refresh:'刷新船况与只读计划', load:() => refreshMerchantActivity()},
-  'guild-ship': {refresh:'刷新商船', load:() => refreshGuildShipView(true)},
-  'week:6': {refresh:'刷新硅晶和本轮计划', load:() => refreshWeekChipActivity()},
-  'hero-raid-auto': {refresh:'刷新限时副本进度', load:() => refreshProgression('hero-raid', {interactive:true})},
+  'week-merchant': {refresh:'刷新材料需求', load:queryApi => refreshWeekOrder(queryApi)},
+  'merchant-week': {refresh:'刷新船况与只读计划', load:queryApi => refreshMerchantActivity(queryApi)},
+  'guild-ship': {refresh:'刷新商船', load:queryApi => refreshGuildShipView(true,queryApi)},
+  'week:6': {refresh:'刷新硅晶和本轮计划', load:queryApi => refreshWeekChipActivity(queryApi)},
+  'hero-raid-auto': {refresh:'刷新限时副本进度', load:queryApi => refreshProgression('hero-raid', {interactive:true,queryApi})},
 };
 const activityHubSelections = new Map();
 let merchantActivityRequest = null;
@@ -181,9 +181,9 @@ function activityHubContent(id) {
     ? $('activity-hub-data') : null;
 }
 
-function refreshSelectedActivity() {
+function refreshSelectedActivity(queryApi = call) {
   const id = $('activity-hub-detail').dataset.activity;
-  if (activityHubContent(id)) void activityHubDetails[id]?.load();
+  if (activityHubContent(id)) void activityHubDetails[id]?.load(queryApi);
 }
 
 const mineForecastClock = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
@@ -270,7 +270,7 @@ function paintWeekChipActivity(panel, data, visible) {
 }
 
 let weekChipActivityRead = null;
-async function refreshWeekChipActivity() {
+async function refreshWeekChipActivity(queryApi = call) {
   const panel=activityHubContent('week:6'), account=current;
   if (!panel || weekChipActivityRead?.account===account) return;
   if (!snapshot.connected || snapshot.paused) { panel.textContent='连接当前账号后可核对本轮硅晶库存和积分'; return; }
@@ -278,13 +278,13 @@ async function refreshWeekChipActivity() {
   const visible=()=>current===account && activityHubContent('week:6')===panel;
   panel.textContent='读取硅晶和本轮计划…';
   try {
-    const data=await call('/api/week-chip',undefined,{quiet:true});
+    const data=await queryApi('/api/week-chip',undefined,{quiet:true});
     if (visible()) paintWeekChipActivity(panel,data,visible);
   } catch(error) { if(visible()) panel.textContent=error.message; }
   finally { if(weekChipActivityRead===request) weekChipActivityRead=null; }
 }
 
-async function refreshMerchantActivity() {
+async function refreshMerchantActivity(queryApi = call) {
   const box = activityHubContent('merchant-week'), account = current;
   if (!box || !account) return;
   if (!snapshot.connected || snapshot.paused || disconnected.has(account)) {
@@ -297,7 +297,7 @@ async function refreshMerchantActivity() {
   if (!box.children.length) box.textContent = '正在读取船况与报价…';
   box.setAttribute('aria-busy', 'true');
   try {
-    const data = await call('/api/merchant');
+    const data = await queryApi('/api/merchant');
     if (!currentView()) return;
     const openPacking = box.querySelector('.merchant-packing-comparison')?.open;
     clear(box);
@@ -479,7 +479,7 @@ function paintActivityHubDetail(selected) {
     const link = consoleMenu.activityLinks[id];
     if (view) {
       const refresh = smallButton(view.refresh);
-      refresh.onclick = refreshSelectedActivity;
+      refresh.onclick = () => refreshSelectedActivity(manualRefreshCall);
       actions.append(refresh);
       refreshSelectedActivity();
     } else if (link && link[0] !== configRoute) {
@@ -730,7 +730,7 @@ function paintMenuActivities() {
   root.menuSignature = signature;
   clear(root);
   const toolbar = el('div', 'bar');
-  const refresh = configButton('同步活动状态', () => void syncMenuActivities());
+  const refresh = configButton('同步活动状态', () => void syncMenuActivities(false,manualRefreshCall));
   refresh.disabled = !current || !snapshot.connected || snapshot.paused || menuActivityRequest?.account === current;
   const directory = menuAction('活动目录', '#activity-hub');
   toolbar.append(refresh, directory);
@@ -739,14 +739,14 @@ function paintMenuActivities() {
   root.append(toolbar);
 }
 
-async function syncMenuActivities(refresh = false) {
+async function syncMenuActivities(refresh = false, queryApi = call) {
   const account = current, scope = activityAccountScope();
   if (!account || !snapshot.connected || snapshot.paused || menuActivityRequest?.scope === scope) return;
   const request = { account, scope };
   const viewIsCurrent = () => menuActivityRequest === request && activityAccountScope() === scope;
   menuActivityRequest = request; menuActivityMessage = '正在同步…'; paintMenuActivities();
   try {
-    if (menuActivitySnapshot?.scope !== scope) {
+    if (menuActivitySnapshot?.scope !== scope && queryApi !== manualRefreshCall) {
       const catalog = await call('/api/activity-statistics?directory=1&catalog=1').catch(()=>null);
       if (!viewIsCurrent()) return;
       if (catalog?.directory) {
@@ -754,10 +754,13 @@ async function syncMenuActivities(refresh = false) {
         paintMenuActivities();
       }
     }
-    const [statistics, heroRaids] = await Promise.allSettled([
-      call('/api/activity-statistics?directory=1' + (refresh ? '&refresh=1' : '')), call('/api/hero-raid'),
-    ]);
+    const [statistics, heroRaids] = await Promise.allSettled(pairedQueries(queryApi,
+      () => queryApi('/api/activity-statistics?directory=1' + (refresh ? '&refresh=1' : '')),
+      () => queryApi('/api/hero-raid')));
     if (!viewIsCurrent()) return;
+    if ([statistics,heroRaids].some(result=>result.reason?.code==='ACCOUNT_RESOURCE_BUSY')) {
+      menuActivityMessage = '操作频繁'; return;
+    }
     const previous = menuActivitySnapshot?.scope === scope ? menuActivitySnapshot : {};
     const fresh = statistics.value?.directory;
     menuActivitySnapshot = { ...previous, scope, ...(fresh ? {receivedAt:Date.now(), checkedAt:statistics.value.checkedAt,
@@ -773,6 +776,7 @@ async function syncMenuActivities(refresh = false) {
     }, Math.min(2147483647, Math.max(1000, (Math.min(...boundaries) - now) * 1000 + 250)));
     if (statistics.status === 'rejected' && heroRaids.status === 'rejected') menuActivityMessage = '活动状态读取失败，可重试';
     else menuActivityMessage = statistics.status === 'rejected' || heroRaids.status === 'rejected' || statistics.value?.notes?.length ? '部分活动数据读取不完整' : '';
+    return true;
   } finally {
     if (menuActivityRequest === request) {
       if (activityAccountScope() !== scope) menuActivityMessage = '';
@@ -886,6 +890,7 @@ const militaryAuthorizationLabels = {
 };
 const guildMutualMixed = draft => draft.guildMutual.automationMode === 'mixed';
 const guildMutualCustom = draft => guildMutualMixed(draft) && draft.guildMutual.mutualMode === 'custom';
+const expeditionChallengeEnabled = draft => draft.expedition.autoStart;
 const loginSettingsSections = [
   ['挂机与重连', ['loop.everySeconds', 'loop.unavailableCheckMinutes', 'reconnect.enabled', 'reconnect.reclaimAfterKick', 'reconnect.intervalSeconds', 'reconnect.jitterSeconds']],
   ['指定时段', ['reconnect.windowEnabled', 'reconnect.startMinute', 'reconnect.endMinute', 'reconnect.windowIntervalSeconds']],
@@ -912,6 +917,8 @@ const configFieldChildren = {
   'guildShip.perTypeJelly': ['guildShip.minRedJelly', 'guildShip.minOrangeJelly', 'guildShip.minPurpleJelly'],
   'snowball.enabled': ['snowball.autoStart', 'snowball.useIce', 'snowball.useFire', 'snowball.keepStamina', 'snowball.width', 'snowball.maxSteps', 'snowball.claimTiers'],
   'snowball.autoStart': ['snowball.multiplier'],
+  'expedition.autoStart': ['heroIds','presetIds','buffIds','oncePerDay','minTeamHpPercent','stopOnHeroDeath','maxFailures']
+    .map(key=>'expedition.'+key),
   'factory.speedUp': ['factory.speedUpItems'],
   'farm.customPlant': ['farm.crops'],
   'gather.fishing': ['gather.fishBook'],
@@ -932,6 +939,7 @@ const configFieldChildren = {
   'forge.universal': ['forge.universalReserve'],
   'museum.materialFactor': ['museum.factorMaterials', 'museum.stockThreshold', 'museum.matchedFactor'],
   'treasure.checkWindowEnabled': ['treasure.checkWindows'],
+  'chipMine.checkWindowEnabled': ['chipMine.checkWindows'],
   'treasure.follow': ['treasure.followMode', 'treasure.followPlayerIds', 'treasure.followNames'],
   'treasure.autoRepair': ['treasure.maxRepairCost', 'treasure.dailyRepairPetrolLimit'],
   'treasure.repairSpeedUp': ['treasure.repairSpeedUpWaitSeconds'],
@@ -962,11 +970,11 @@ const configZeroHints={
 };
 const configGroups = [
   {id:'week-merchant',title:'不差钱商人',category:'daily',fields:[
-    configField('weekMerchant.enabled','自动处理周订单','switch',{help:'每次提交已有材料的整单，按下方选项领取最终奖励。备料由工厂的“不差钱商人”需求源控制。'}),configField('weekMerchant.claimReward','全部订单集齐后领取最终奖励','switch'),configField('weekMerchant.dailyLimit','每日整单提交上限','number',{help:'0 禁止交单；未知结果跨重启保留。最终领奖不占用交单额度。'}),configField('weekMerchant.keepStock','每种材料保留量','number',{help:'与全局材料保留量取更大值。'}),configField('weekMerchant.allowedMaterials','允许消耗材料','multi',{catalog:'materials',help:'空名单允许库存内的非禁用材料。'}),configField('weekMerchant.blockedMaterials','禁止消耗材料','multi',{catalog:'materials'}),
+    configField('weekMerchant.enabled','自动处理周订单','switch',{help:'每次提交已有材料的整单，按下方选项领取最终奖励。备料由工厂的“不差钱商人”需求源控制。'}),configField('weekMerchant.claimReward','全部订单集齐后领取最终奖励','switch'),configField('weekMerchant.dailyLimit','每日整单提交上限','number',{help:'0 禁止交单；未知结果跨重启保留。最终领奖不占用交单额度。'}),configField('weekMerchant.keepStock','每种材料保留量','number',{help:'与全局材料保留量取更大值。'}),configField('weekMerchant.allowedMaterials','允许消耗材料','multi',{catalog:'merchantMaterials',help:'空名单允许库存内的非禁用材料。'}),configField('weekMerchant.blockedMaterials','禁止消耗材料','multi',{catalog:'merchantMaterials'}),
     configField('schedule.weekFactory','为周订单升级工厂','switch',{help:'同时需要开启基地运行和建筑自动升级。'}),
   ]},
   {id:'hero-raid-auto',title:'超凡英雄',category:'daily',fields:[
-    configField('heroRaidAuto.enabled','自动处理所选英雄活动','switch',{help:'按服务器开放的期次执行，每轮一步；已有手动副本任务时让位。'}),configField('heroRaidAuto.raidIds','指定活动','multi',{catalog:'heroRaidActivities',help:'必须明确选择；未开放的活动等待服务器推送。'}),configField('heroRaidAuto.claimRewards','领取已有招募和订单达标奖励','switch'),configField('heroRaidAuto.challenge','自动推进已有副本','switch'),configField('heroRaidAuto.targetStage','副本目标关数','number',{help:'0 不挑战；按每个活动实际关数计算。'}),configField('heroRaidAuto.maxFailures','同阵容同关失败上限','number'),configField('heroRaidAuto.orders','自动交当前已有材料订单','switch'),configField('heroRaidAuto.keepStock','订单每种材料保留量','number'),configField('heroRaidAuto.blockedMaterials','订单禁用材料','multi',{catalog:'materials'}),configField('heroRaidAuto.draw','消耗已有英雄副本抽卡券','switch'),configField('heroRaidAuto.keepTickets','保留英雄副本抽卡券','number'),configField('heroRaidAuto.dailyTickets','每日抽卡券消耗上限','number',{help:'0 禁止。逐张抽取，不购券。'}),configField('heroRaidAuto.dailyLimit','每日活动操作上限','number',{help:'0 禁止；挑战、交单、抽卡和达标领奖各计一次。未知结果先核实。'}),
+    configField('heroRaidAuto.enabled','自动处理所选英雄活动','switch',{help:'按服务器开放的期次执行，每轮一步；已有手动副本任务时让位。'}),configField('heroRaidAuto.raidIds','指定活动','multi',{catalog:'heroRaidActivities',help:'必须明确选择；未开放的活动等待服务器推送。'}),configField('heroRaidAuto.claimRewards','领取已有招募和订单达标奖励','switch'),configField('heroRaidAuto.challenge','自动推进已有副本','switch'),configField('heroRaidAuto.targetStage','副本目标关数','number',{help:'0 不挑战；按每个活动实际关数计算。'}),configField('heroRaidAuto.maxFailures','同阵容同关失败上限','number'),configField('heroRaidAuto.orders','自动交当前已有材料订单','switch'),configField('heroRaidAuto.keepStock','订单每种材料保留量','number'),configField('heroRaidAuto.blockedMaterials','订单禁用材料','multi',{catalog:'heroRaidMaterials'}),configField('heroRaidAuto.draw','消耗已有英雄副本抽卡券','switch'),configField('heroRaidAuto.keepTickets','保留英雄副本抽卡券','number'),configField('heroRaidAuto.dailyTickets','每日抽卡券消耗上限','number',{help:'0 禁止。逐张抽取，不购券。'}),configField('heroRaidAuto.dailyLimit','每日活动操作上限','number',{help:'0 禁止；挑战、交单、抽卡和达标领奖各计一次。未知结果先核实。'}),
     configField('heroRaidAuto.oncePerDay','各英雄副本每日最多推进一轮','switch',{when:d=>d.heroRaidAuto.challenge,help:'按活动副本记录挑战轮次，交单、抽卡和领奖各走已有额度。'}),
   ]},
   {id:'skin-event',title:'皮肤活动',category:'daily',fields:[
@@ -1022,20 +1030,18 @@ const configGroups = [
     configField('appoint.dailyLimit','每日活动预设切换上限','number',{help:'0 禁止应用新预设；恢复原快照不占用此额度。'}),
   ]},
   {id:'expedition',title:'远征',category:'daily',fields:[
-    configField('expedition.enabled','远征常驻总开关','switch',{help:'续接当前目标副本，每轮最多一步；不覆盖其他进行中的远征，不购买资源。'}),
-    configField('expedition.raidId','目标远征副本','choice',{numeric:true,options:()=>{
-      const current = String(configGet('expedition.raidId'));
-      const options = (configEditor.data.catalog.expeditionRaids ?? []).map(({value,label}) => [value,label]);
-      if (!options.some(([value]) => value === current)) options.unshift([current,'当前副本 · 名称待同步']);
-      return options;
-    }}),
-    configField('expedition.targetStage','目标通关关数','number',{help:'0 不挑战新关卡，仍可领取已有通关奖励。'}),
-    configField('expedition.oncePerDay','各远征副本每日最多推进一轮','switch',{when:d=>d.expedition.targetStage>0}),
-    configField('expedition.presetIds','远征主备阵容','expeditionLineups',{wide:true,help:'按主力、后备顺序选择全员存活的队伍。都无法出战时暂停推进。'}),
-    configField('expedition.autoStart','无进行中远征时自动开局','switch',{help:'所选主备队人数足够时用其英雄开局；人数不足时按新局名单补齐。'}),configField('expedition.heroIds','新远征参战英雄','multi',{catalog:'heroes',help:'使用名单开局时，须达到副本要求人数并包含所选主备队的全部英雄。'}),configField('expedition.sweep','已通过的目标副本优先扫荡','switch',{help:'仅在前次远征已结束并且服务器确认通关时使用。'}),
+    configField('expedition.enabled','远征常驻总开关','switch',{help:'按下方开关挑战、扫荡和领奖，每轮最多一步，不购买资源。'}),
+    configField('expedition.autoStart','自动挑战','switch',{help:'优先续接当前副本，目标为打完全部关卡。无进行中副本时自动选择可挑战的最高档。开启后不执行自动扫荡。'}),
+    configField('expedition.heroIds','新远征参战英雄','multi',{when:expeditionChallengeEnabled,catalog:'heroes',help:'主备阵容人数足够时按主备阵容开局，否则用本名单。名单须达到人数要求并包含所选主备英雄。'}),
+    configField('expedition.presetIds','远征主备阵容','expeditionLineups',{when:expeditionChallengeEnabled,wide:true,help:'按主力、后备顺序选择全员存活的队伍。都无法出战时暂停推进。'}),
+    configField('expedition.buffIds','增益优先级','multi',{when:expeditionChallengeEnabled,catalog:'expeditionBuffs',ordered:true,empty:'按服务器候选顺序',help:'按所选顺序优先采用本次提供且未满层的增益。'}),
+    configField('expedition.oncePerDay','各远征副本每日最多推进一轮','switch',{when:expeditionChallengeEnabled}),
+    configField('expedition.minTeamHpPercent','英雄最低血线','number',{when:expeditionChallengeEnabled,unit:'%',help:'按出战英雄各自的剩余血量百分比取平均，低于设定值就停止推进。0 不启用血线保护。'}),
+    configField('expedition.stopOnHeroDeath','英雄阵亡后停手','switch',{when:expeditionChallengeEnabled,help:'开启后，单局有上阵英雄阵亡就停止本期推关，不自动换后备继续打。不会挡住已达标的领奖。'}),
+    configField('expedition.maxFailures','同一阵容与战力每关最多失败','number',{when:expeditionChallengeEnabled}),
+    configField('expedition.sweep','自动扫荡','switch',{help:'仅在自动挑战关闭、没有进行中远征时，扫荡服务器确认已通关的最高级副本。'}),
     configField('expedition.claimReward','领取已通关最终奖励','switch'),
     configField('expedition.claimPass','领取远征战令奖励','switch',{help:'领取积分已达标的免费奖励和已经解锁的付费奖励。'}),
-    configField('expedition.buffIds','增益优先级','multi',{catalog:'expeditionBuffs',ordered:true,empty:'按服务器候选顺序',help:'按名称勾选并排序，优先选本次提供且未满层的增益。'}),configField('expedition.maxFailures','同一阵容与战力每关最多失败','number'),
   ]},
   {id:'chip-mine',title:'硅矿采集',category:'world',fields:[
     configField('chipMine.enabled','硅矿自动任务总开关','switch',{help:'默认只向选中矿区空位派遣。矿战和角色ID追踪另有独立授权；未知派遣保留舰队与预算。'}),
@@ -1052,13 +1058,25 @@ const configGroups = [
     configField('chipMine.fleetReturnModes','逐队撤回策略','fleetChoices',{fleets:'chipMine.fleetIds',wide:true,
       options:[['inherit','沿用全局'],['never','持续采集'],['afterReward','首次产奖后撤回'],['onTarget','发现追踪目标时撤回']],
       help:'撤回需先开启下方撤回开关，并且本舰已产奖。发现目标时才撤回的舰队会保留后续用油、次数和目标，返港后重新核对。'}),
-    configField('chipMine.occupy','允许抢占矿位','switch',{help:'默认关闭。优先采空位，抢占名单留空时按战力从低到高选敌。同一对手在原矿位确认战败后，当日跳过该组合；换槽位后重新筛选。'}),
-    configField('chipMine.attackPlayerNames','抢占玩家名称（可选）','names',{help:'每行填写一个游戏内的完整名称。填写名称时按名称匹配，名称留空时使用下方已选角色。'}),
-    configField('chipMine.chase','按玩家名称追踪指定目标','switch',{help:'默认关闭，在所选矿区范围和时段内优先追踪；目标不在可唯一关联快照中时等待，不扩展到其他人。进攻瞬间矿位可能换人；战报对手不匹配则暂停。'}),configField('chipMine.chasePlayerNames','追踪玩家名称优先顺序','names',{help:'每行一个完整名称，按填写顺序追踪。同名或无法核实身份时等待，空名单沿用原来保存的 ID。'}),configField('chipMine.protectedPlayerNames','禁止攻击的玩家名称','names',{help:'每行一个完整名称。该名称的同名玩家均受保护，已有 ID 保护名单也会生效。'}),configField('chipMine.protectedGuildIndices','额外保护阵营编号','names',{help:'本盟始终保护；此处为1至999阵营编号，每行一个。'}),configField('chipMine.attackMinQuality','矿战最低品质','choice',{numeric:true,options:[[4,'紫色'],[5,'橙色']],help:'不对蓝色初等矿主动抢占。'}),configField('chipMine.minPowerPercent','矿战最低战力比例','number',{unit:'%'}),configField('chipMine.dailyAttackLimit','每日矿战尝试上限','number',{help:'0 禁止。还需满足服务器全矿区共用的抢占次数，以及本地派遣和汽油预算。'}),
+    configField('chipMine.recallForPriority','高优先级任务需要时撤回','switch',{help:'按舰队调度顺序，只在更高优先级任务确认需要本队时撤回。仅在设置中勾选舰队不算实际需求。'}),
+    configField('chipMine.checkWindowEnabled','限定硅矿时段','switch',{help:'时段外不派遣、抢占或追踪，并撤回正在采矿的本人舰队。只读查询不受影响。'}),
+    configField('chipMine.checkWindows','硅矿时段（北京时间）','names',{when:d=>d.chipMine.checkWindowEnabled,placeholder:'08:00-10:00\n22:00-01:00',help:'每行一个时段，最多 12 个。支持跨午夜，起止相同表示全天。'}),
+    configField('chipMine.occupy','允许抢占矿位','switch',{help:'开启后，能核实的名单目标优先于采空位。名单留空时优先采空位。本盟始终不抢占。'}),
+    configField('chipMine.occupyWindows','自动抢占时段（北京时间）','names',{
+      fallback:d=>{
+        const hm=n=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
+        return [hm(d.chipMine.occupyStartMinute??1260)+'-'+hm(d.chipMine.occupyEndMinute??1200)];
+      },
+      placeholder:'21:00-20:00\n08:00-10:00',
+      help:'每行一个时段，最多 12 个。可跨午夜，起止相同为全天。默认 21:00-20:00，留空沿用原起止时间。仅限制自动抢占，还须在全局硅矿时段内。'}),
+    configField('chipMine.attackPlayerNames','抢占玩家名称（可选）','names',{help:'每行填写一个其他联盟玩家的完整昵称。填写时只匹配这些昵称，仍校验矿级、战力和本盟保护。'}),
+    configField('chipMine.chase','按玩家名称追踪指定目标','switch',{help:'默认关闭，在所选矿区范围和时段内优先追踪；目标不在可唯一关联快照中时等待，不扩展到其他人。进攻瞬间矿位可能换人；战报对手不匹配则暂停。'}),configField('chipMine.chasePlayerNames','追踪玩家名称优先顺序','names',{help:'每行一个完整名称，按填写顺序追踪。同名或无法核实身份时等待，空名单沿用原来保存的 ID。'}),configField('chipMine.protectedPlayerNames','禁止攻击的玩家名称','names',{help:'每行一个完整名称。该名称的同名玩家均受保护，已有 ID 保护名单也会生效。'}),
+    configField('chipMine.protectedGuildIndices','额外保护联盟','multi',{catalog:'chipMineProtectionGuilds',empty:'选择联盟',
+      help:'可按名称或编号搜索。抢占和追踪会跳过已选联盟。本盟默认保护，不需选择。未同步名称的旧编号仍保留。'}),
+    configField('chipMine.attackMinQuality','矿战最低品质','choice',{numeric:true,options:[[4,'紫色'],[5,'橙色']],help:'不对蓝色初等矿主动抢占。'}),configField('chipMine.minPowerPercent','矿战最低战力比例','number',{unit:'%'}),configField('chipMine.dailyAttackLimit','每日矿战尝试上限','number',{help:'0 禁止。还需满足服务器全矿区共用的抢占次数，以及本地派遣和汽油预算。'}),
     configField('chipMine.perTargetFailureLimit','每日同一对手失败上限','number',{help:'0 禁止矿战。追踪按对手累计失败；普通抢占按对手和矿位判定，当日在原矿位确认战败后跳过。'}),
     configField('chipMine.perFleetFailureLimit','每日每舰失败上限','number',{help:'达到上限的舰队当日停止矿战，由仍符合条件的舰队接续。'}),
     configField('chipMine.chaseCheckEverySeconds','追踪时自动检查间隔','number',{unit:'秒'}),configField('chipMine.chaseWindowEnabled','限制追踪执行时段','switch'),configField('chipMine.chaseStartMinute','追踪开始分钟（北京时间）','number'),configField('chipMine.chaseEndMinute','追踪结束分钟（北京时间）','number'),
-    configField('chipMine.attackPlayerIds','指定抢占角色（可选）','players',{worldPlayers:true,when:d=>d.chipMine.occupy,help:'当抢占玩家名称留空时使用此名单。两处都留空会按战力自动选敌。'}),
     configField('chipMine.chasePlayerIds','指定追踪角色','players',{worldPlayers:true,when:d=>d.chipMine.chase,help:'当已填写追踪昵称时，原昵称规则继续生效。留空昵称可按选中 ID 的顺序追踪。'}),
     configField('chipMine.protectedPlayerIds','指定保护角色','players',{worldPlayers:true}),
     configField('chipMine.checkEverySeconds','采矿自动检查间隔','number',{unit:'秒',help:'15至3600，默认600；预览按钮仍实时读取，不改变其他世界任务频率。'}),
@@ -1100,7 +1118,7 @@ const configGroups = [
     configField('guildRecruit.selectionMode','募兵选择规则','choice',{options:[['cycle','循环'],['lowest','最低']],
       help:'循环按当日完成次数轮换，已选城市按勾选顺序排列。最低选实时驻军数最少的城市，兵数相同时按候选顺序。'}),
     configField('guildRecruit.keepStock','每种材料保留量','number'),configField('guildRecruit.dailyLimit','每天募兵总上限','number',{unit:'次',help:'0 禁止，服务器已经完成的募兵也计入；按实际赛季等级上限取更小值。'}),
-    configField('guildRecruit.blockedMaterials','禁止消耗材料','multi',{catalog:'materials'}),
+    configField('guildRecruit.blockedMaterials','禁止消耗材料','multi',{catalog:'guildRecruitMaterials'}),
   ]},
   {id:'guild-tech',title:'联盟科技',category:'daily',fields:[
     configField('guildTech.enabled','自动研究所选科技','switch'),
@@ -1111,7 +1129,7 @@ const configGroups = [
   ]},
   {id:'guild-fort',title:'联盟工事捐料',category:'daily',fields:[
     configField('guildFort.enabled','自动向本盟在建工事捐料','switch',{help:'只捐库存，不开自选包、不购买材料，不创建、拆除或完成工事。'}),
-    configField('guildFort.cityRefs','允许捐料城市','multi',{catalog:'cityTargets'}),configField('guildFort.materials','允许捐献材料','multi',{catalog:'materials',help:'必须明确选择；每笔重新核对缺口。'}),
+    configField('guildFort.cityRefs','允许捐料城市','multi',{catalog:'cityTargets'}),configField('guildFort.materials','允许捐献材料','multi',{catalog:'guildFortMaterials',help:'必须明确选择；每笔重新核对缺口。'}),
     configField('guildFort.preferCompletable','优先凑齐一座','switch',{help:'库存扣除保留量后，优先捐给本轮额度内能补齐全部材料、剩余缺口较小的工事。其余按城市原顺序分配。'}),
     configField('guildFort.keepStock','每种材料保留量','number'),configField('guildFort.perRoundLimit','每轮最多捐料','number',{unit:'件'}),configField('guildFort.dailyLimit','每日捐料总上限','number',{unit:'件',help:'0 禁止，游戏记录的已捐材料和未决量都计入。'}),
   ]},
@@ -1122,10 +1140,8 @@ const configGroups = [
     configField('mainlineAuto.maxFailures','同一关连续战败停止次数','number',{unit:'次',help:'每轮挑战一次。通关后连败次数清零，挂机断线恢复会保留。战果未确认时停止本次挂机的主线挑战。'}),
   ]},
   {id:'trial-auto',title:'试炼推关',category:'daily',fields:[
-    configField('trialAuto.enabled','挂机时按目标推关','switch',{help:'独立于免费、钻石和广告扫荡；每轮最多推进一关，不购买挑战次数。手动推关运行时让位。'}),
     configField('trialAuto.oncePerDay','各副本每日最多一轮自动推进','switch',{help:'三个副本各自记轮次。一次推进可包含多关，重开挂机沿用今日记录。'}),
-    configField('trialAuto.targets','各副本目标关数','crops',{catalog:'trialRaids',subject:'副本',unit:'关',reorder:false,wide:true,help:'0或未列出的副本不自动推关。'}),
-    configField('lineups.trialPresets','各副本挂机阵容','trialLineups',{wide:true,help:'分别选择主线共用阵容的替换方案。保存的阵容在「手动 → 英雄与装备 → 我的阵容」管理。'}),
+    configField('trialAuto.targets','副本设定','trialSettings',{wide:true,help:'-1 关闭，0 不设目标关数，正数达到该关后停止。可勾选多套阵容，未选用当前阵容；仍遵守失败上限、每日次数和游戏开放条件。'}),
     configField('trialAuto.maxFailures','同一战力每关最多失败','number',{unit:'次',help:'失败上限跨重启保留，达到后等待英雄战力变化；未知结果先停下核实。'}),
     configField('trialAuto.dailyLimit','每日推关尝试上限','number',{unit:'次',help:'0 禁止新增挑战；战败和未知结果均计入尝试。'}),
   ]},
@@ -1163,6 +1179,9 @@ const configGroups = [
     configField('homeland.targetTech','目标科技等级','number',{unit:'级'}),
     configField('homeland.upgrade','自动升级家园','switch'),
     configField('homeland.targetLevel','目标家园等级','number',{unit:'级'}),
+    configField('homeland.coinPriority','家园币升级优先顺序','dispatchOrder',{wide:true,
+      labels:{clean:'打扫楼层',tech:'科技升级',upgrade:'家园升级'},
+      help:'从上到下选择已启用且满足条件的动作。不改变领奖、补给、订单和腾位的优先顺序。'}),
     configField('homeland.dailyCoinLimit','每日家园币预算','number',{unit:'币',help:'0 禁止消费。手动和挂机共用打扫、科技与装扮购买预算。'}),
     configField('homeland.keepCoins','保留家园币','number',{unit:'币'}),
     configField('homeland.checkEverySeconds','检查间隔','number',{unit:'秒',help:'无可执行动作或达到本轮上限后按此间隔检查。短批确认后可在下一秒接续。'}),
@@ -1195,19 +1214,19 @@ const configGroups = [
     configField('guildMutual.singleStartMinute','主动发起时间','time',{when:d=>!guildMutualMixed(d)&&d.guildMutual.singleTrigger==='active',help:'按北京时间在设定分钟启动当日互赠。暂停、离线或排队错过后等待次日。'}),
     configField('guildMutual.mutualMode','混合选材策略','choice',{options:[['custom','自定义'],['exchange','刷贡献互助']],when:guildMutualMixed,help:'刷贡献互助自动选材。S1～S2 用橡胶圈，S3 用珍珠胸针，S4 起用灭火器。赠送仍遵守禁止名单和库存保留。'}),
     configField('guildMutual.giftEnabled','自动赠送','switch',{when:guildMutualMixed,help:'按盟友、物品和库存条件响应求助。'}),
-    configField('guildMutual.target','每日赠送上限','number',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='all',unit:'次',help:'0 不赠送。今日已赠和仍占用额度的赠送都计入上限。'}),
+    configField('guildMutual.target','每日赠送上限','number',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='all',unit:'次',help:'0 表示不限，仍遵守游戏上限。今日已赠和仍占用额度的赠送都计入上限。'}),
     configField('guildMutual.allowedItems','允许赠送物品','multi',{catalog:'guildAidMaterials',empty:'未选择，不限可互助物品',when:guildMutualCustom}),
     configField('guildMutual.blockedItems','禁止赠送物品','multi',{when:guildMutualMixed,catalog:'guildAidMaterials',empty:'未选择，无额外禁用物品'}),
     configField('guildMutual.keepStock','赠送后每种库存保留量','number',{when:guildMutualMixed,unit:'件'}),
     configField('guildMutual.mode','赠送对象','choice',{when:guildMutualMixed,options:[['all','本盟成员'],['selected','指定盟友']]}),
     configField('guildMutual.memberIds','指定盟友','players',{when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected',help:'自动赠送仅处理所选盟友，优先补足当日赠送进度较少的盟友。'}),
-    configField('guildMutual.memberGiftLimits','逐盟友每日赠送上限','memberGiftLimits',{wide:true,when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected'&&d.guildMutual.memberIds.length>0,help:'填 0 停止向该盟友自动赠送。留空沿用原额度，选多位时按游戏每日求助上限自动均分。当天手动赠送和待确认赠送都占用该盟友额度。'}),
+    configField('guildMutual.memberGiftLimits','逐盟友每日赠送上限','memberGiftLimits',{wide:true,when:d=>guildMutualMixed(d)&&d.guildMutual.mode==='selected'&&d.guildMutual.memberIds.length>0,help:'填 0 不单独限制该盟友。留空沿用原额度，选多位时按游戏每日求助上限自动均分。当天手动赠送和待确认赠送都占用该盟友额度。'}),
     configField('guildMutual.blockedMemberIds','禁止赠送对象','players',{when:guildMutualMixed,help:'禁止名单优先于指定名单，按完整角色 ID 匹配。'}),
     configField('guildMutual.nameIncludes','昵称包含任一关键词','names',{when:guildMutualMixed,help:'留空不限，关键词匹配忽略大小写。'}),
     configField('guildMutual.nameExcludes','昵称排除关键词','names',{when:guildMutualMixed}),
     configField('guildMutual.askEnabled','自动发起求助','switch',{when:guildMutualMixed,help:'每轮先收、再送，最后按所选方式发起求助。'}),
     configField('guildMutual.askPublishMode','求助发起方式','choice',{options:[['single','每次 1 条'],['full','一次性发起']],when:guildMutualMixed,help:'每次 1 条时，同物品仍有有效求助就等待。一次性发起会逐条核对并补到当日目标，遇到未确认即停止。'}),
-    configField('guildMutual.askTarget','每日求助目标','number',{when:guildMutualMixed,unit:'次',help:'包含游戏内已发起的求助，受游戏上限约束。0 不发布新求助。'}),
+    configField('guildMutual.askTarget','每日求助上限','number',{when:guildMutualMixed,unit:'次',help:'包含游戏内已发起的求助。0 表示不限，仍遵守游戏上限。'}),
     configField('guildMutual.askItems','主动求助物品','multi',{catalog:'guildAidMaterials',empty:'未选择，优先约定物品',when:guildMutualCustom,help:'按选择顺序补发当前可求助的物品。留空时沿用允许赠送物品，再按已确认的订单缺料选择。'}),
     configField('guildMutual.claimEnabled','自动领取','switch',{when:guildMutualMixed,help:'每轮先领取已收到的个人求助材料，再检查赠送和求助。'}),
   ]},
@@ -1238,7 +1257,7 @@ const configGroups = [
     configField('seasonRewards.keepGears','精密齿轮保留量','number',{unit:'个',help:'兑换同时核对同类传说洗刷皂。两种都可换时，按可用齿轮分别安排。'}),
   ]},
   {id:'shop-rewards',title:'商城奖励',category:'daily',keepControlFields:true,fields:[
-    configField('welfareExtras.passStage','领取商城闯关达标奖励','switch',{help:'领取已通关档的免费奖励及已购奖励，与「每日任务与福利」共用补充福利总开关和每日上限。上限为 0 时暂停自动领取。'}),
+    configField('welfareExtras.passStage','领取商城闯关达标奖励','switch',{help:'领取已通关档的免费奖励及已购奖励，与「每日任务与福利」共用补充福利总开关和每日上限。上限为 0 时不设额外限制。'}),
   ]},
   {id:'military-week',title:'军备竞赛',category:'daily',fields:[
     configField('schedule.armsRaceRewards','达标奖励与免费补给','switch',{help:'按本人积分、房间等级与当日主题领取奖励。补给只领免费礼包。'}),
@@ -1367,8 +1386,8 @@ const configGroups = [
     configField('guildShip.minJelly','水姆币筛选','number',{unit:'枚',help:'0 表示不筛选；大于 0 时只上整船水姆币奖励达到该数量的船。'}),
     configField('guildShip.perTypeJelly','按船型筛选水姆币'),
     ...[['minRedJelly','红船'],['minOrangeJelly','橙船'],['minPurpleJelly','紫船']].map(([key,label])=>configField('guildShip.'+key,label+'最低水姆币','number',{unit:'枚',when:d=>d.guildShip.perTypeJelly,help:'0 不限制该船型；关闭分型筛选时仍使用原单一门槛。'})),
-    configField('guildShip.rewardIncludes','奖励筛选','multi',{catalog:'guildShipRewards',empty:'未选择，不筛选',help:'勾选后只上奖励包含所选物品之一的船。'}),
-    configField('guildShip.blockedMaterials','禁用材料','multi',{catalog:'materials',empty:'未选择，不限材料',help:'舱内订单含有所选材料的舱位不占。'}),
+    configField('guildShip.rewardIncludes','奖励筛选','multi',{catalog:'guildShipObservedRewards',empty:'未选择，不筛选',help:'勾选后只上奖励包含所选物品之一的船。'}),
+    configField('guildShip.blockedMaterials','禁用材料','multi',{catalog:'guildShipMaterials',empty:'未选择，不限材料',help:'舱内订单含有所选材料的舱位不占。'}),
   ]},
   { id: 'building', title: '建筑', category: 'base', fields: [
     configField('schedule.adSpeedUpBuilding','建筑升级广告加速','switch',{help:'仅加速已有任务。需要渠道支持，有免广告权益立即领取，无权益须允许等待领取。'}),
@@ -1394,7 +1413,7 @@ const configGroups = [
     configField('factory.demandFirst', '按需优先生产', 'switch', { help: '普通排产优先填补需求，再补备货水位。游戏自动目标由原生协同开关单独控制。' }),
     configField('factory.demandPriority', '需求优先级', 'priority', { wide: true, help: '按列表顺序优先补料，可拖动调整。勾选“加速”后，会加速该来源仍缺少的在产物品。移除的来源不会自动补回。' }),
     configField('factory.speedUp', '自动加速生产', 'switch', { help: '与按来源加速独立；两种方式都遵守加速器保留量。' }),
-    configField('factory.speedUpItems', '加速物品', 'multi', { catalog: 'materials', empty: '未选择，允许全部在产物品', when: d => d.factory.speedUp }),
+    configField('factory.speedUpItems', '加速物品', 'multi', { catalog:'factoryProducts', empty: '未选择，允许全部在产物品', when: d => d.factory.speedUp }),
   ] },
   { id: 'farm', title: '农田', category: 'base', fields: [
     configField('farm.enabled', '总开关'), configField('farm.harvest', '自动收割'),
@@ -1428,7 +1447,7 @@ const configGroups = [
   { id: 'resident', title: '居民需求', category: 'base', fields: [
     configField('resident.enabled', '自动满足'), configField('resident.skipCrops', '跳过农作物订单'), configField('resident.skipProduction', '跳过需生产的订单'),
     configField('resident.skipCropIngredients', '也跳过含农作物原料的加工品', 'switch', { when:d=>d.resident.skipCrops, help:'逐层核对配方，命中时整单退出备料，并按已设置的换单规则处理。' }),
-    configField('resident.blockedMaterials', '不准消耗', 'multi', { catalog: 'materials', empty: '未选择，允许消耗所有材料', help: '订单包含所选材料时，不自动交付。' }),
+    configField('resident.blockedMaterials', '不准消耗', 'multi', { catalog:'residentMaterials', empty: '未选择，允许消耗所有材料', help: '订单包含所选材料时，不自动交付。' }),
     configField('resident.minExp', '最低经验', 'number', { help: '奖励低于此值或无法确认奖励时跳过，0 表示不限制。' }),
     configField('resident.minGold', '最低金币', 'number', { unit: '金币', help: '0 表示不限制。' }),
     configField('resident.reroll', '不达最低经验或金币时自动换单', 'switch', { help: '任一最低奖励不满足时自动换单，也用于跳过农作物、需生产及禁用材料等不符合条件的订单；达到每日上限不会换单。角色12级起可用，关闭时只跳过并保留原订单。' }),
@@ -1485,7 +1504,7 @@ const configGroups = [
     configField('museum.partialRecommendedFactor','部分符合推荐倍率','number',{unit:'倍',when:d=>d.museum.factorMode==='recommended'}),
     configField('museum.noRecommendedFallback','允许无推荐英雄时派遣','switch',{when:d=>d.museum.factorMode==='recommended'}),
     configField('museum.noRecommendedFactor','无推荐英雄倍数','number',{unit:'倍',when:d=>d.museum.factorMode==='recommended'&&d.museum.noRecommendedFallback}),
-    configField('museum.factorMaterials', '命中材料名单', 'multi', { catalog: 'materials', empty: '未选择，仅检查库存阈值', when: d => d.museum.factorMode!=='recommended'&&d.museum.materialFactor }),
+    configField('museum.factorMaterials', '命中材料名单', 'multi', { catalog:'museumMaterials', empty: '未选择，仅检查库存阈值', when: d => d.museum.factorMode!=='recommended'&&d.museum.materialFactor }),
     configField('museum.stockThreshold', '库存阈值', 'number', { when: d => d.museum.factorMode!=='recommended'&&d.museum.materialFactor, help: '任一所需材料库存不高于此值时使用命中倍数；0 关闭库存条件。' }),
     configField('museum.matchedFactor', '命中时倍数', 'number', { unit: '倍', when: d => d.museum.factorMode!=='recommended'&&d.museum.materialFactor }),
     configField('museum.maps', '探宝地图', 'multi', { catalog: 'maps', empty: '未选择，不限制地图', help: '控制新派遣与指南使用；已经完成的探宝仍可领取。' }),
@@ -1548,7 +1567,7 @@ const configGroups = [
     configField('treasure.dailyDiamondLimit', '每日巨轮加速钻石额度', 'number', { unit:'钻石', when:d=>d.treasure.repairSpeedUp||d.treasure.marchSpeedUp||d.treasure.returnSpeedUp, help:'维修及往返行军共用，0 表示不使用钻石。使用量同时计入全局每日额度。' }),
     configField('treasure.fleetSpeedLimits', '逐队加速额度', 'fleetSpeedLimits', { wide:true,
       when:d=>d.treasure.fleetIds.length>0&&(d.treasure.repairSpeedUp||d.treasure.marchSpeedUp||d.treasure.returnSpeedUp),
-      help:'维修和派遣分别设单次、每日上限。去程和返航共用派遣额度。留空沿用总额度，0 禁止对应加速。' }),
+      help:'维修和派遣分别设单次、每日上限。去程和返航共用派遣额度。留空沿用总额度，0 不设本队上限。' }),
     configField('treasure.petrolReserve', '出征后保留汽油', 'number', { unit: '汽油', help: '每支舰队的出征费用读取游戏配置。结果未确认的派遣仍保留汽油预算。' }),
     configField('treasure.maxProgress', '巨轮整体进度阈值', 'number', { unit: '%', help: '货轮达到此占领进度后不再派遣，减少临近结束时白跑。' }),
     configField('treasure.personalProgressLimit', '个人进度上限', 'number', { unit: '%', help: '本人在单艘货轮的实际占领进度达到上限后，不再新派遣或为该货轮备战维修，反复攻占也不例外。0表示禁止新派遣。只读取实际个人进度，查询失败先等待核对；已出发、排队或驻守的舰队不会被强制召回。' }),
@@ -1630,9 +1649,9 @@ const configGroups = [
     configField('cityWar.returnSpeedUp', '回程加速', 'switch', { help: '用钻石加速所选舰队战后沿已确认路线的返航。' }),
     configField('cityWar.returnTargetSeconds', '回程保留秒数', 'number', { unit: '秒', when: d => d.cityWar.returnSpeedUp, help: '回程剩余时间达到此值时停止加速，默认 60 秒。' }),
     configField('cityWar.dispatchSpeedUpWaitSeconds', '行军省钻最多等待', 'number', { unit: '秒', when: d => d.cityWar.dispatchSpeedUp || d.cityWar.returnSpeedUp, help: '去程与回程共用。能在这段时间自然达到本段保留秒数时优先等待。0 表示关闭等待。' }),
-    configField('cityWar.fleetSpeedLimits', '逐队加速额度', 'fleetSpeedLimits', { wide: true,
-      when: d => d.cityWar.fleetIds.length > 0 && (d.cityWar.repairSpeedUp || d.cityWar.dispatchSpeedUp || d.cityWar.returnSpeedUp),
-      help: '维修和派遣分别设单次、每日上限。实际扣钻计入每日钻石总额度，留空沿用总额度，0 禁止对应加速。' }),
+    configField('cityWar.fleetSpeedLimits', '逐队加速额度', 'fleetSpeedLimits', { wide: true, foldControl: true,
+      when: d => d.cityWar.fleetIds.length > 0,
+      help: '每队分别设置维修加速和行军加速的每日钻石额度。去程、回程共用行军日额。留空沿用总额度，0 不设本队日上限。已保存的单次额度仍按原值生效。' }),
     configField('cityWar.petrolReserve', '出战或维修后保留汽油', 'number', { unit: '汽油' }),
     configField('cityWar.dailyPetrolLimit', '每日城战汽油预算', 'number', { unit: '汽油', help: '接续出战与工具维修共用，0表示不限额；未知请求继续占用，库存与保留量仍检查。' }),
     configField('cityWar.dailyDispatchLimit', '每日工具接续出战上限', 'number', { unit: '次', help: '至少1次，不包含游戏原生委任次数。原生额度按账号真实VIP规则读取，不固定为4。' }),
@@ -1653,7 +1672,10 @@ const configGroups = [
   ] },
   { id:'hero-recruit', title:'英雄招募', category:'daily', keepControlFields:true, fields:[
     configField('schedule.freeRecruit','英雄免费招募'),
-    configField('schedule.heroAdRecruit','英雄广告招募','switch',{help:'按今日剩余广告次数执行，遵守全局广告等待授权。'}),
+    configField('schedule.heroAdRecruit','英雄广告招募','switch',{help:'按今日剩余广告次数执行。支付宝、APP 仅使用已确认的免广告权益，不使用等待领取。'}),
+    configField('ads.heroRecruitConfirmed','官方端已确认可免广告招募','recruitConfirmation',{
+      recruit:'hero',when:()=>!!configEditor.data?.catalog?.adRecruitConfirmations?.hero,
+      help:'确认支付宝或 APP 官方客户端的英雄招募入口对当前角色支持免广告后勾选。仅绑定该入口、角色、渠道与客户端版本，运行时仍核对权益。'}),
     configField('heroTickets.enabled','使用已有英雄招募券自动招募','switch'),
     configField('heroTickets.targetTimes','耗券目标','choice',{numeric:true,options:()=>recruitTargetOptions('heroTickets','heroRecruitTiers'),help:'已完成的招募均计入本赛季进度，达到所选档后停止常规耗券。军备招募按军备积分目标执行。'}),
     configField('heroTickets.batchSize','每轮招募方式','choice',{numeric:true,options:ticketRecruitOptions,help:ticketRecruitHelp}),
@@ -1665,7 +1687,10 @@ const configGroups = [
   ]},
   { id:'antique-recruit', title:'藏品招募', category:'daily', keepControlFields:true, fields:[
     configField('schedule.freeAntiqueRecruit','藏品免费招募'),
-    configField('schedule.antiqueAdRecruit','藏品广告招募','switch',{help:'按今日剩余广告次数执行，遵守全局广告等待授权。'}),
+    configField('schedule.antiqueAdRecruit','藏品广告招募','switch',{help:'按今日剩余广告次数执行。支付宝、APP 仅使用已确认的免广告权益，不使用等待领取。'}),
+    configField('ads.antiqueRecruitConfirmed','官方端已确认可免广告招募','recruitConfirmation',{
+      recruit:'antique',when:()=>!!configEditor.data?.catalog?.adRecruitConfirmations?.antique,
+      help:'确认支付宝或 APP 官方客户端的藏品招募入口对当前角色支持免广告后勾选。仅绑定该入口、角色、渠道与客户端版本，运行时仍核对权益。'}),
     configField('antiqueTickets.enabled','使用已有藏品券自动招募','switch'),
     configField('antiqueTickets.targetTimes','耗券目标','choice',{numeric:true,options:()=>recruitTargetOptions('antiqueTickets','antiqueRecruitTiers'),help:'选择本赛季累计奖励档。已完成的免费、广告和耗券招募均以游戏进度为准，达标即停。'}),
     configField('antiqueTickets.batchSize','每轮招募方式','choice',{numeric:true,options:ticketRecruitOptions,help:ticketRecruitHelp}),
@@ -1760,8 +1785,7 @@ const configGroups = [
     configField('resources.fieldUpgradeStartMinute','执行开始（北京时间）','time'),
     configField('resources.fieldUpgradeEndMinute','执行结束（北京时间）','time',{help:'开始与结束相同表示全天，支持跨午夜。在时段内发起的同一笔替换可以收尾。'}),
     configField('resources.fieldUpgradeFleetIds','更新参与舰队','multi',{catalog:'expeditionFleets',empty:'自动选一支空闲舰队',help:'选择多支舰队后，各队可同时占领不同地块。只使用空闲且可调度的舰队，任务顺序在舰队调度中设置。'}),
-    configField('resources.fieldReleaseRatio','放弃比例','fieldRatio',{wide:true,help:'填写百分比，三类合计 100%。0 表示保留该类有效旧田。已确认失效的田单独放弃。'}),
-    configField('resources.fieldOccupyRatio','占领比例','fieldRatio',{wide:true,help:'填写百分比，三类合计 100%。0 表示跳过该类新田。空位按比例优先选择各类最高等级可占地块。'}),
+    configField('resources.fieldShares','资源地目标配比','fieldRatio',{wide:true,help:'三类合计 10 份，5 表示一半。补占和换田共用配比，只用高级田换低级田。已确认失效的田单独放弃。编辑并保存后使用新配比，旧配置不自动改写。'}),
   ]},
   { id:'fleet-dispatch',title:'舰队调度',category:'world',fields:[configField('fleetDispatch.priority','任务优先顺序','dispatchOrder',{wide:true,help:'从上到下检查，已出征舰队不抢占。有效城战时段预留优先；已启动首杀对较低优先级任务预留舰队，无目标后释放。巨轮跟随独立排序；当天世界Boss首战完成后释放舰队。'})]},
   { id: 'runtime', title: '运行安排', category: 'runtime', fields: [
@@ -2017,7 +2041,7 @@ function configMilitaryRanking(id = 'config-military-ranking', visible = () => c
   const account = current, root = el('section', 'config-military-ranking');
   root.id = id;
   const header = el('div', 'bar');
-  const button = configButton('刷新榜单', () => void root.loadRanking(true));
+  const button = configButton('刷新榜单', () => void root.loadRanking(true,manualRefreshCall));
   const status = el('p', 'dim', '等待查看榜单'); status.setAttribute('role', 'status');
   const body = el('div');
   header.append(el('strong', '', '军备竞赛排行'), button);
@@ -2028,7 +2052,7 @@ function configMilitaryRanking(id = 'config-military-ranking', visible = () => c
     delete root.dataset.hasMine;
     delete root.dataset.hasEndTime;
   };
-  root.loadRanking = async (force = false) => {
+  root.loadRanking = async (force = false, queryApi = call) => {
     const active = () => root.isConnected && account === current && visible();
     if (!active() || button.disabled) return;
     const readScope = activityAccountScope();
@@ -2041,7 +2065,7 @@ function configMilitaryRanking(id = 'config-military-ranking', visible = () => c
     nextRead = Date.now() + 30000;
     status.textContent = '正在读取榜单…';
     try {
-      const view = await call('/api/activity-ranks/view?key=week-cross&connectedOnly=1', undefined, {quiet:true});
+      const view = await queryApi('/api/activity-ranks/view?key=week-cross&connectedOnly=1', undefined, {quiet:true});
       if (!active() || readScope !== activityAccountScope() || !snapshot.connected || snapshot.paused) return;
       const goalsOpen = body.querySelector('[data-rank-goals]')?.open ?? false;
       const rowsOpen = body.querySelector('[data-rank-rows]')?.open ?? false;
@@ -2328,7 +2352,7 @@ function configUpdateVisibility() {
   const shopStatus=$('config-shop-rewards-status');
   if(shopStatus){
     const limit=configGet('welfareExtras.dailyLimit');
-    shopStatus.textContent='补充福利每日操作上限 '+limit+' 次'+(!configGet('welfareExtras.enabled')?' · 总开关已关闭':limit===0?' · 自动领取暂停':'');
+    shopStatus.textContent='补充福利每日操作上限 '+(limit===0?'不限':limit+' 次')+(!configGet('welfareExtras.enabled')?' · 总开关已关闭':'');
   }
 }
 
@@ -2355,7 +2379,6 @@ function paintCityWarSpeedNotice() {
     else if (!['attack','defence','follow'].some(mode => configCityWarUses(war,mode)))
       issues.push(['请设定全局或逐队城战模式', 'cityWar.mode']);
     if (!resources.allowDiamonds) issues.push(['全局钻石权限已关闭', 'resources.allowDiamonds']);
-    else if (!resources.diamondDailyLimit) issues.push(['全局每日钻石额度为 0', 'resources.diamondDailyLimit']);
   }
   const text = JSON.stringify(issues);
   if (notice.dataset.issues === text) return;
@@ -2371,12 +2394,21 @@ function configButton(text, onClick, extra = '') {
   const button = el('button', 'config-small-button ' + extra, text); button.type = 'button'; button.onclick = onClick; return button;
 }
 
+function configSetChipMineFold(group, open) {
+  const button = group.firstElementChild.querySelector('.config-fold-button');
+  const caption = open ? '收起' : '展开';
+  group.lastElementChild.hidden = !open;
+  button.textContent = caption;
+  button.setAttribute('aria-expanded', String(open));
+  button.setAttribute('aria-label', caption + '「' + group.dataset.title + '」参数');
+}
+
 function configPaintFolds() {
   // 子组先计算可见状态，父组才能判断有没有可展开的参数。
   for (const widget of [...configEditor.widgets.values()].reverse()) {
     if (!widget.fold) continue;
     const { panel, button, children } = widget.fold;
-    const available = children.some(child => !child.row.hidden || child.fold?.panel.hidden === false);
+    const available = children ? children.some(child => !child.row.hidden || child.fold?.panel.hidden === false) : !widget.row.hidden;
     const open = available && (widget.row.hidden || !configFoldedFields.has(widget.spec.key));
     button.hidden = !available;
     button.textContent = open ? '收起' : '展开';
@@ -2407,9 +2439,11 @@ function configRenderFields(host, fields) {
     container.append(row);
     const widget = configEditor.widgets.get(field.key);
     widget.parent = parent;
-    if (!children.has(field.key)) return widget;
+    const childFields = children.get(field.key);
+    if (!childFields && !field.foldControl) return widget;
 
-    const panel = el('div', 'config-child-fields');
+    const panel = field.foldControl ? row.lastElementChild : el('div', 'config-child-fields');
+    if (field.foldControl) panel.classList.add('config-child-fields');
     panel.id = 'config-children-' + field.key.replaceAll('.', '-');
     const button = configButton('收起', () => {
       closeHelpTip(false);
@@ -2426,8 +2460,8 @@ function configRenderFields(host, fields) {
         row.firstElementChild.append(menuAction(title, '#config-group-' + target, '配置' + title));
       }
     }
-    container.append(panel);
-    widget.fold = { panel, button, children: children.get(field.key).map(child => append(panel, child, widget)) };
+    if (!field.foldControl) container.append(panel);
+    widget.fold = { panel, button, children: childFields?.map(child => append(panel, child, widget)) };
     return widget;
   }
   for (const field of fields) if (!parents.has(field.key)) append(host, field, null);
@@ -2550,6 +2584,34 @@ function configMountGroup(group) {
     configRenderFields(section, supplements);
     section.append(el('h4', 'config-subsection-title', '广告奖励'));
     configRenderFields(section, ads);
+  } else if (group.id === 'chip-mine') {
+    const folds = [
+      ['selection','舰队与选矿',['fleetMineQuality','gridIds','fleetModes','minQuality','checkEverySeconds']],
+      ['combat','抢占与追踪',['occupy','occupyWindows','attackPlayerNames','chase','chasePlayerNames','attackMinQuality','minPowerPercent',
+        'chaseCheckEverySeconds','chaseWindowEnabled','chaseStartMinute','chaseEndMinute','chasePlayerIds']],
+      ['recall','撤回策略',['fleetReturnModes','recallForPriority','recall','recallAfterRewards']],
+      ['budget','预算与保护',['protectedPlayerNames','protectedGuildIndices','protectedPlayerIds','dailyAttackLimit','perTargetFailureLimit',
+        'perFleetFailureLimit','minDurabilityPercent','petrolReserve','dailyPetrolLimit','dailyDispatchLimit']],
+    ];
+    const foldedKeys=new Set(folds.flatMap(([, ,keys])=>keys.map(key=>'chipMine.'+key)));
+    configRenderFields(section,fields.filter(field=>!foldedKeys.has(field.key)));
+    for(const [key,title,keys] of folds){
+      const fold=el('div','config-row is-wide config-chip-mine-fold');
+      fold.dataset.title=title;
+      const header=el('div','config-label-line');
+      const body=el('div','config-child-fields');
+      body.id='config-chip-mine-fold-'+key;
+      const button=configButton('展开',()=>{
+        closeHelpTip(false);
+        configSetChipMineFold(fold, body.hidden);
+      },'config-fold-button');
+      button.setAttribute('aria-controls', body.id);
+      header.append(el('span','config-label',title),button);
+      configRenderFields(body,fields.filter(field=>keys.some(key=>field.key==='chipMine.'+key)));
+      fold.append(header,body);
+      configSetChipMineFold(fold,false);
+      section.append(fold);
+    }
   } else if (activityHubDefinitions.has(group.id)) {
     group.fieldHost = el('div', 'activity-config-fields');
     group.fieldHome = section;
@@ -2676,7 +2738,10 @@ function configRenderField(spec) {
   if(spec.kind==='number'){
     const rule=configEditor.data.rules?.numbers?.[spec.key];
     const meaning=rule?.min>0?'0不可用，最小值为'+rule.min+'。':configZeroHints[spec.key];
-    if(meaning&&!/0\s*(?:表示|禁止|时|关闭|不设)/.test(spec.help??''))spec={...spec,help:[spec.help,meaning].filter(Boolean).join(' ')};
+    if (rule?.zeroUnlimited) {
+      const help = (spec.help ?? '').replace(/0\s*(?:表示)?\s*(?:禁止|不自动|不开新局|不使用|暂停)[^。；，、,]*/g,'0 表示不限');
+      spec={...spec,help:[help,/0\s*(?:表示)?\s*不限/.test(help)?'':'0 表示不设此上限。'].filter(Boolean).join(' ')};
+    } else if(meaning&&!/0\s*(?:表示|禁止|时|关闭|不设)/.test(spec.help??''))spec={...spec,help:[spec.help,meaning].filter(Boolean).join(' ')};
   }
 
   const row = el('div', 'config-row' + (spec.wide ? ' is-wide' : '')); row.dataset.kind = spec.kind;
@@ -2690,6 +2755,18 @@ function configRenderField(spec) {
     control.setAttribute('aria-label', spec.label); configPaintSwitch(control, !!configGet(spec.key));
     control.onclick = () => { configSet(spec.key, !configGet(spec.key)); };
     box.append(control);
+  } else if (spec.kind === 'recruitConfirmation') {
+    control = $('config-switch-template').content.firstElementChild.cloneNode(true); control.id = id; control.type = 'button';
+    control.setAttribute('aria-label', spec.label);
+    const proof = () => configEditor.data?.catalog?.adRecruitConfirmations?.[spec.recruit];
+    refresh = () => configPaintSwitch(control, !!proof() && configGet(spec.key) === proof());
+    control.onclick = () => {
+      const confirmation=proof();
+      if(!confirmation)return;
+      configSet(spec.key, configGet(spec.key)===confirmation?'':confirmation);
+      refresh();
+    };
+    refresh(); box.append(control);
   } else if (spec.kind === 'number') {
     const line = el('div', 'config-number'); control = el('input'); control.type = 'number'; control.required = true; control.step = '1';
     const rule = configEditor.data.rules?.numbers?.[spec.key] ?? { min: 0, max: 1000000000 };
@@ -2706,33 +2783,29 @@ function configRenderField(spec) {
     control.setAttribute('role', 'group'); control.setAttribute('aria-label', spec.label);
     const inputs = ['工厂','绿洲','油罐'].map(type => {
       const label = el('label');
-      const input = el('input', 'config-input'); input.type = 'number'; input.min = '0'; input.max = '100'; input.step = '0.01';
+      const input = el('input', 'config-input'); input.type = 'number'; input.min = '0'; input.max = '10'; input.step = '1';
       input.setAttribute('aria-label', spec.label + ' · ' + type);
       input.oninput = () => {
         const values = inputs.map(field => field.value === '' ? null : field.valueAsNumber);
-        const complete = values.every(Number.isFinite) && values.reduce((sum, value) => sum + Math.round(value * 100), 0) === 10000;
-        for (const field of inputs) field.setCustomValidity(complete ? '' : '三类百分比须合计 100%');
+        const complete = values.every(Number.isSafeInteger) && values.reduce((sum, value) => sum + value, 0) === 10;
+        for (const field of inputs) field.setCustomValidity(complete ? '' : '三类比例须合计 10 份');
         configSet(spec.key, values);
       };
-      label.append(el('span', '', type + '（%）'), input); control.append(label);
+      label.append(el('span', '', type), input); control.append(label);
       return input;
     });
     refresh = () => {
-      const values = configGet(spec.key), saved = configEditor.baseline?.resources?.[spec.key.split('.')[1]];
-      const unchanged = Array.isArray(saved) && values.every((value, index) => value === saved[index]);
-      const sum = values.reduce((a, b) => a + b, 0);
-      let displayed = values;
-      if (unchanged && sum > 0 && Math.abs(sum - 100) > 1e-8) {
-        const scaled = values.map(value => value / sum * 10000);
-        const parts = scaled.map(Math.floor);
-        const order = scaled.map((_, index) => index).sort((a,b) => (scaled[b]-parts[b]) - (scaled[a]-parts[a]));
-        for (let rest = 10000 - parts.reduce((a,b) => a+b, 0), i = 0; i < rest; i++) parts[order[i]]++;
-        displayed = parts.map(value => value / 100);
-      }
+      const values = configGet(spec.key) ?? [];
+      const legacy = configGet('resources.fieldOccupyRatio') ?? [40,30,30];
+      const sum = legacy.reduce((a,b)=>a+b,0);
+      const scaled = sum>0?legacy.map(weight=>weight/sum*10):[4,3,3];
+      const parts=scaled.map(Math.floor), order=[0,1,2].sort((a,b)=>(scaled[b]-parts[b])-(scaled[a]-parts[a]));
+      for(let rest=10-parts.reduce((a,b)=>a+b,0),i=0;i<rest;i++)parts[order[i]]++;
+      const displayed=values.length?values:parts;
       inputs.forEach((input, index) => {
         if (input !== document.activeElement) input.value = displayed[index] ?? '';
-        const complete = values.every(Number.isFinite) && values.reduce((sum, value) => sum + Math.round(value * 100), 0) === 10000;
-        input.setCustomValidity(unchanged || complete ? '' : '三类百分比须合计 100%');
+        const complete = !values.length || values.every(Number.isSafeInteger) && values.reduce((a,b)=>a+b,0)===10;
+        input.setCustomValidity(complete ? '' : '三类比例须合计 10 份');
       });
     };
     refresh(); box.append(control);
@@ -2741,8 +2814,14 @@ function configRenderField(spec) {
     control.id = id; box.append(control);
   } else if (spec.kind === 'names') {
     control = el('textarea', 'config-input'); control.id = id; control.rows = 2; control.maxLength = 3600;
-    control.placeholder = spec.placeholder || '每行一项'; control.value = configGet(spec.key).join('\n'); control.spellcheck = false;
-    control.oninput = () => configSet(spec.key, control.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean)); box.append(control);
+    const displayed=()=>{const values=configGet(spec.key);return (values.length?values:spec.fallback?.(configEditor.draft)??values).join('\n');};
+    control.placeholder = spec.placeholder || '每行一项'; control.value = displayed(); control.spellcheck = false;
+    control.oninput = () => configSet(spec.key, control.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean));
+    if(spec.fallback){
+      refresh=()=>{if(control!==document.activeElement)control.value=displayed();};
+      control.onblur=refresh;
+    }
+    box.append(control);
   } else if (spec.kind === 'choice') {
     control = el('select', 'config-select'); control.id = id;
     let previousOptions = '';
@@ -2789,25 +2868,54 @@ function configRenderField(spec) {
       });
     };
     paint(); box.append(control);
-  } else if (spec.kind === 'trialLineups') {
-    control = el('div', 'config-fleet-choices'); control.id = id; control.tabIndex = -1;
-    const bindings = configGet(spec.key) ?? [];
-    const options = configLineupOptions();
-    const raids = configEditor.data.catalog.trialRaids ?? [];
-    if (!raids.length) control.append(el('span', 'dim', '副本配置未同步'));
-    for (const raid of raids) {
-      const raidId = String(raid.value), label = el('label', 'config-fleet-choice');
-      const select = el('select', 'config-select');
-      for (const [value, name] of options) select.add(new Option(name, value));
-      select.value = bindings.find(binding => binding.raidId === raidId)?.presetId ?? '';
-      select.onchange = () => {
-        const next = (configGet(spec.key) ?? []).filter(binding => binding.raidId !== raidId);
-        if (select.value) next.push({ raidId, presetId: select.value });
-        configSet(spec.key, next);
+  } else if (spec.kind === 'trialSettings') {
+    control = el('div', 'config-order-list config-trial-settings'); control.id = id; control.tabIndex = -1;
+    control.setAttribute('role','group');control.setAttribute('aria-label',spec.label);
+    const bindingsKey='lineups.trialPresets';
+    const options = configLineupOptions().slice(1);
+    const refreshRows=[];
+    for (const [raidId, name] of [['1','英雄经验'],['2','强化石'],['3','海兽经验']]) {
+      const raid = el('div','config-order-row config-trial-setting-row');
+      const target=el('input'); target.type='number'; target.step='1'; target.min='-1'; target.max='100000'; target.required=true;
+      target.setAttribute('aria-label',name+'目标关数');
+      target.oninput=()=>{
+        const value=target.value===''?null:target.valueAsNumber, before=configGet(spec.key)??[];
+        const next=before.some(row=>row.id===raidId)?before.map(row=>row.id===raidId?{id:raidId,target:value}:row):[...before,{id:raidId,target:value}];
+        configSet(spec.key,next);
       };
-      label.append(el('span', '', raid.label), select); control.append(label);
+      const quantity=el('label','config-crop-quantity');quantity.append(target,el('span','','关'));
+      const picker=el('details','config-multi config-trial-picker'), summary=el('summary'), panel=el('div','config-multi-panel'),
+        choices=el('div','config-option-list'), checks=[];
+      const selection=()=>{
+        const binding=(configGet(bindingsKey)??[]).find(row=>row.raidId===raidId);
+        return new Set(binding?.presetIds ?? (binding?.presetId?[binding.presetId]:[]));
+      };
+      summary.setAttribute('aria-label',name+'挂机阵容');
+      for (const [value, name] of options) {
+        const row=el('label','config-option'), input=el('input');input.type='checkbox';
+        input.onchange=()=>{
+          const selected=selection();
+          if(input.checked)selected.add(value);else selected.delete(value);
+          const next=(configGet(bindingsKey)??[]).filter(row=>row.raidId!==raidId);
+          if(selected.size===1)next.push({raidId,presetId:[...selected][0]});
+          else if(selected.size)next.push({raidId,presetIds:[...selected]});
+          configSet(bindingsKey,next); update();
+        };
+        checks.push([value,input]);row.append(input,el('span','',name));choices.append(row);
+      }
+      if(!options.length)choices.append(el('span','dim','暂无保存的阵容'));
+      const update=()=>{
+        const row=(configGet(spec.key)??[]).find(row=>row.id===raidId);
+        if(target!==document.activeElement)target.value=row?(row.target??''):-1;
+        const selected=selection();
+        summary.textContent=selected.size?'阵容 · '+selected.size+' 套':'当前阵容';
+        for(const [id,input] of checks)input.checked=selected.has(id);
+      };
+      refreshRows.push(update);
+      panel.append(choices);picker.append(summary,panel);
+      raid.append(el('span','config-order-name',name),quantity,picker);control.append(raid);
     }
-    box.append(control);
+    refresh=()=>refreshRows.forEach(update=>update());refresh();box.append(control);
   } else if (spec.kind === 'radio') {
     control = el('div', 'config-radio'); control.id = id; control.setAttribute('role', 'radiogroup'); control.setAttribute('aria-label', spec.label); control.tabIndex = -1;
     for (const [value, text] of spec.options) {
@@ -2874,26 +2982,31 @@ function configRenderField(spec) {
   } else if (spec.kind === 'fleetSpeedLimits') {
     control = el('div', 'config-fleet-choices'); control.id = id; control.tabIndex = -1;
     const group = spec.key.split('.')[0];
+    const compact = group === 'cityWar';
+    if (compact) { control.classList.add('config-war-daily-limits'); control.setAttribute('role', 'group'); control.setAttribute('aria-label', spec.label); }
     const dispatchKey = group === 'treasure' ? 'treasure.marchSpeedUp' : 'cityWar.dispatchSpeedUp';
     let shown = '';
     refresh = () => {
       const fleets = configGet(group + '.fleetIds');
       const limits = configGet(spec.key);
       const repair = configGet(group + '.repairSpeedUp'), dispatch = configGet(dispatchKey) || configGet(group + '.returnSpeedUp');
-      const enabledModes = [['repairSingle', '维修单次', repair], ['repair', '维修每日', repair],
-        ['dispatchSingle', '行军单次', dispatch], ['dispatch', '行军每日', dispatch]].filter(([, , enabled]) => enabled);
+      const enabledModes = (compact ? [['repair', '维修日额', true], ['dispatch', '行军日额', true]]
+        : [['repairSingle', '维修单次', repair], ['repair', '维修每日', repair],
+          ['dispatchSingle', '行军单次', dispatch], ['dispatch', '行军每日', dispatch]]).filter(([, , enabled]) => enabled);
       const signature = JSON.stringify([fleets, enabledModes]);
       if (signature !== shown) {
         shown = signature;
         clear(control);
         for (const fleetId of fleets) {
           const fleetName = configEditor.data.catalog.expeditionFleets?.find(item => item.value === fleetId)?.label ?? fleetId;
-          const row = el('div', 'config-fleet-plan'), fields = el('div', 'config-fleet-speed-limits');
+          const row = el('div', 'config-fleet-plan' + (compact ? ' config-war-limit-row' : '')), fields = el('div', 'config-fleet-speed-limits');
           for (const [mode, title, enabled] of enabledModes) {
             const label = el('label');
             const input = el('input', 'config-input'); input.type = 'number'; input.min = '0'; input.max = '1000000000'; input.step = '1';
             input.setAttribute('aria-label', fleetName + ' ' + title + '钻石额度');
-            input.placeholder = '沿用总额度'; input.disabled = !enabled;
+            input.placeholder = compact ? (mode === 'repair' ? '维修额度' : '行军额度') : '沿用总额度';
+            if (compact) input.title = fleetName + ' ' + title + '（钻石），留空沿用总额度';
+            input.disabled = !enabled;
             input.dataset.fleetId = fleetId; input.dataset.mode = mode;
             input.oninput = () => {
               const next = { ...configGet(spec.key) }, pair = { ...next[fleetId] };
@@ -2903,7 +3016,8 @@ function configRenderField(spec) {
               else delete next[fleetId];
               configSet(spec.key, next);
             };
-            label.append(el('span', '', title), input); fields.append(label);
+            if (!compact) label.append(el('span', '', title));
+            label.append(input); fields.append(label);
           }
           row.append(el('span', '', fleetName), fields); control.append(row);
         }
@@ -3029,7 +3143,7 @@ function configRenderUsage() {
   root.append(el('div','','任务类型：'+type),el('div','','进度：'+progress+previewCount),el('div','','受限：'+(reasons.length?reasons.slice(0,3).join('；')+more:usePreview?'无已报限制':'预览后核对')));
 }
 
-async function configLoad(force = false) {
+async function configLoad(force = false, queryApi = call) {
   if (!current) { configMessage('请先添加或选择账号。'); return; }
   if (configEditor.owner === current && configEditor.draft) {
     const selected = configEditor.selectedGroups[configEditor.category];
@@ -3042,7 +3156,7 @@ async function configLoad(force = false) {
   let loaded = false;
   configEditor.loading = true; configBusy(true); configMessage(''); configUpdateState();
   try {
-    const data = await call('/api/settings');
+    const data = await queryApi('/api/settings');
     if (account !== current || version !== configEditor.serial) return;
     loaded = true;
     if(!force&&configEditor.owner===account&&configEditor.draft&&
@@ -3261,9 +3375,12 @@ function configCityWarModePicker(id) {
 
 function configRevealField(widget) {
   for (let parent = widget.parent; parent; parent = parent.parent) configFoldedFields.delete(parent.spec.key);
+  if (widget.spec.foldControl) configFoldedFields.delete(widget.spec.key);
   if (widget.disclosure) widget.disclosure.open = true;
-  const merchantAdvanced = widget.row.closest('.config-merchant-advanced');
-  if (merchantAdvanced) merchantAdvanced.open = true;
+  const fold = widget.row.closest('.config-merchant-advanced');
+  if (fold) fold.open = true;
+  const mineFold = widget.row.closest('.config-chip-mine-fold');
+  if (mineFold) configSetChipMineFold(mineFold,true);
   configUpdateVisibility();
   if ($('activity-hub-fields').contains(widget.row)) return;
   configActivate(widget.spec.category); configActivateGroup(widget.spec.groupId);
@@ -3276,7 +3393,7 @@ function configCheckForm(scope, activityKeys) {
       if (!input.checkValidity()) {
         if (!configEditor.errors.revision) configEditor.errorScope = scope;
         configEditor.errors[key] = widget.spec.kind === 'fieldRatio'
-          ? '请输入 0–100 的百分比，三类合计 100%。' : '请填写有效整数，并遵守输入范围。';
+          ? '请输入 0–10 的整数，三类合计 10 份。' : '请填写有效整数，并遵守输入范围。';
         widget.row.hidden = false;
         widget.error.dataset.inputValidity = 'true';
         configRevealField(widget); widget.control?.setAttribute('aria-invalid', 'true'); widget.error.textContent = configEditor.errors[key]; widget.error.hidden = false;
@@ -3287,7 +3404,7 @@ function configCheckForm(scope, activityKeys) {
   return true;
 }
 
-async function configRefreshPlayers(world = false, page = 1, force = false) {
+async function configRefreshPlayers(world = false, page = 1, force = false, queryApi = call) {
   const account = configEditor.owner, serial = configEditor.serial;
   const prefix = world ? 'worldPlayer' : 'player';
   const requestKey = prefix + 'Request', dataKey = prefix + 'Data', errorKey = prefix + 'Error';
@@ -3298,7 +3415,7 @@ async function configRefreshPlayers(world = false, page = 1, force = false) {
   for (const paint of configEditor.playerWidgets) paint();
   job.promise = (async () => {
     try {
-      const data = await call('/api/settings/players' + (world ? '?scope=world&page='+page : force ? '?refresh=1' : ''),
+      const data = await queryApi('/api/settings/players' + (world ? '?scope=world&page='+page : force ? '?refresh=1' : ''),
         undefined, { quiet:!world });
       if (account !== current || account !== configEditor.owner || serial !== configEditor.serial) return;
       if (page>1) {
@@ -3355,7 +3472,7 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
   const status = el('p', 'config-help'); status.setAttribute('role', 'status');
   const list = el('div', 'config-option-list');
   const refreshLabel = world ? '刷新玩家名单' : '更新盟友名单';
-  const refresh = configButton(refreshLabel, () => { void configRefreshPlayers(world, 1, true); });
+  const refresh = configButton(refreshLabel, () => { void configRefreshPlayers(world, 1, true, manualRefreshCall); });
   refresh.setAttribute('aria-label', world ? '刷新' + spec.label + '玩家名单' : refreshLabel);
   const nextRank = configButton('加载下一页战力榜',()=>{const page=currentList()?.rankPage;if(page)void configRefreshPlayers(true,page+1);});
   const manual = el('div', 'config-add'); const input = el('input', 'config-input'); input.type = 'text'; input.inputMode = 'numeric'; input.maxLength = 19; input.placeholder = '补充完整角色 ID'; input.setAttribute('aria-label', '补充' + spec.label + '角色ID');
@@ -3528,21 +3645,26 @@ function configMultiselect(spec, id) {
   const petPicker = spec.catalog === 'ownedPetLevels';
   const rosterPicker = heroPicker || petPicker;
   const minePicker = spec.catalog === 'chipMineAreas';
+  const guildPicker = spec.catalog === 'chipMineProtectionGuilds';
   const fleetPicker = spec.catalog === 'expeditionFleets';
-  const livePicker = rosterPicker || minePicker;
+  const livePicker = rosterPicker || minePicker || guildPicker;
   const account = current;
-  let liveOptions = null, optionsStatus = '', optionsRequest;
+  let liveOptions = null, optionsStatus = '', optionsRequest, liveOwnGuildIndex;
+  if (guildPicker) search.placeholder = '搜索联盟名称或编号';
+  const ownGuildIndex = () => liveOwnGuildIndex ?? configEditor.data?.catalog?.chipMineOwnGuildIndex ?? '';
+  const listedValues = () => guildPicker ? selectedValues().filter(value=>value!==ownGuildIndex()) : selectedValues();
   const status = el('p', 'config-help');
   status.hidden = true;
   status.setAttribute('role', 'status');
   const fleetLabels = new Map();
   const all = () => {
     const catalog = configEditor.data.catalog[spec.catalog] ?? [];
-    const options = [...(livePicker ? liveOptions ?? [] : catalog)];
-    for (const value of selectedValues()) {
+    const available = livePicker ? liveOptions ?? [] : catalog;
+    const options = guildPicker ? available.filter(item=>item.value!==ownGuildIndex()) : [...available];
+    for (const value of listedValues()) {
       if (options.some(item => item.value === value)) continue;
-      const label = catalog.find(item => item.value === value)?.label ?? (minePicker ? '原矿区 ' + value : value);
-      const suffix = minePicker ? '（位置待同步）' : rosterPicker ? (liveOptions ? '（未拥有）' : '') : spec.single ? '（当前不可选）' : '（当前配置中未找到）';
+      const label = catalog.find(item => item.value === value)?.label ?? (guildPicker ? '联盟编号 ' + value : minePicker ? '原矿区 ' + value : value);
+      const suffix = guildPicker ? '（名称待同步）' : minePicker ? '（位置待同步）' : rosterPicker ? (liveOptions ? '（未拥有）' : '') : spec.single ? '（当前不可选）' : '（当前配置中未找到）';
       options.unshift({ value, label: label + suffix });
     }
     const owned = fleetPicker && configEditor.data.ownedFleets;
@@ -3550,7 +3672,7 @@ function configMultiselect(spec, id) {
       : {...item,label:item.label+'（未建成）'}) : options;
   };
   function paintSummary() {
-    const values = selectedValues(), options = all();
+    const values = listedValues(), options = all();
     if (minePicker && !liveOptions && values.length) {
       summary.textContent = '已选 ' + values.length + ' 个矿区';
       return;
@@ -3570,7 +3692,7 @@ function configMultiselect(spec, id) {
     fleetLabels.clear();
     const query = search.value.trim().toLocaleLowerCase();
     const matches = all().filter(item => [item.label, item.value, item.group].join(' ').toLocaleLowerCase().includes(query));
-    const selected = new Set(selectedValues());
+    const selected = new Set(listedValues());
     let group;
     for (const item of matches.slice(0, limit)) {
       if (item.group && item.group !== group) list.append(el('p', 'config-option-category', item.group));
@@ -3585,7 +3707,7 @@ function configMultiselect(spec, id) {
         const values = selectedValues();
           configSet(spec.key, input.checked ? [...values, item.value] : values.filter(value => value !== item.value));
           paintOrder();
-          paintSummary(); count.textContent = '已选 ' + selectedValues().length + ' 项 · 匹配 ' + matches.length + ' 项';
+          paintSummary(); count.textContent = '已选 ' + listedValues().length + ' 项 · 匹配 ' + matches.length + ' 项';
         };
       }
       const text = el('span', '', item.label);
@@ -3593,14 +3715,16 @@ function configMultiselect(spec, id) {
       label.append(input,text); list.append(label);
     }
     if (!matches.length && !optionsStatus) list.append(el('p', 'config-help',
-      rosterPicker && !query ? '当前角色暂无' + (heroPicker ? '英雄' : '海兽') : '没有匹配项，试试其他名称。'));
+      guildPicker && !query ? '当前没有可选联盟。' : rosterPicker && !query ? '当前角色暂无' + (heroPicker ? '英雄' : '海兽') : '没有匹配项，试试其他名称。'));
     count.textContent = '已选 ' + selected.size + ' 项 · 匹配 ' + matches.length + ' 项';
     more.hidden = matches.length <= limit; list.scrollTop = oldScroll;
   }
   async function refreshOptions() {
     if (optionsRequest) return;
     optionsRequest = true;
-    const kind = heroPicker ? '英雄' : petPicker ? '海兽' : '矿区';
+    const editorData = configEditor.data;
+    const active = () => root.isConnected && account === current && (!guildPicker || editorData === configEditor.data);
+    const kind = guildPicker ? '联盟' : heroPicker ? '英雄' : petPicker ? '海兽' : '矿区';
     optionsStatus = '正在读取' + (rosterPicker ? '已拥有' : '') + kind + '…';
     status.hidden = false;
     status.textContent = optionsStatus;
@@ -3608,12 +3732,14 @@ function configMultiselect(spec, id) {
     try {
       const data = heroPicker ? { options:await configOwnedHeroes(account) }
         : petPicker ? { options:(await call('/api/world/pet-level-roster')).pets }
+          : guildPicker ? await call('/api/settings/protection-guilds', {}, {quiet:true})
           : await call('/api/world/chip-mine?view=choices', {}, {quiet:true});
-      if (!root.isConnected || account !== current) return;
+      if (!active()) return;
       liveOptions = data.options;
+      if (guildPicker) liveOwnGuildIndex = data.ownIndex;
       optionsStatus = data.reason || '';
     } catch {
-      if (!root.isConnected || account !== current) return;
+      if (!active()) return;
       liveOptions = null;
       optionsStatus = kind + '名单未同步，连接账号后重新打开。';
     } finally { optionsRequest = false; }
@@ -3636,11 +3762,14 @@ function configMultiselect(spec, id) {
   root.onkeydown = event => { if (event.key === 'Escape') { root.open = false; summary.focus(); event.stopPropagation(); } };
   foot.append(count, configButton('清空选择', () => {
     if (spec.single) chooseSingle('');
-    else { configSet(spec.key, []); paintSummary(); paintOrder(); paintList(); }
+    else {
+      const values = guildPicker ? selectedValues().filter(value=>value===ownGuildIndex()) : [];
+      configSet(spec.key, values); paintSummary(); paintOrder(); paintList();
+    }
   }));
   if (orderBox) { panel.append(orderBox); paintOrder(); }
   panel.append(search);
-  if (heroPicker || minePicker) panel.append(status);
+  if (heroPicker || minePicker || guildPicker) panel.append(status);
   if (fleetPicker) root.refreshFleetLabels = () => {
     paintSummary();
     for (const item of all()) {
@@ -3786,8 +3915,8 @@ function configPriorityEditor(spec, id) {
 
 function configShopRules(spec, id) {
   const root=el('div');root.id=id;root.tabIndex=-1;root.setAttribute('role','group');root.setAttribute('aria-label',spec.label);
-  const catalog=configEditor.data.catalog.materials??[];
-  const name=id=>catalog.find(row=>row.value===id)?.label??id;
+  const catalog=new Map((configEditor.data.catalog.discountProducts??[]).map(row=>[row.value,row]));
+  const name=id=>catalog.get(id)?.label??configEditor.data.catalog.materials?.find(row=>row.value===id)?.label??id;
   function paint(){
     clear(root);
     const rules=configGet(spec.key)??[];
@@ -3808,14 +3937,34 @@ function configShopRules(spec, id) {
       tools.append(remove);list.append(row);
     }
     if(rules.length)root.append(list);
-    const select=el('select','config-select');select.setAttribute('aria-label','选择折扣商品');
-    const blank=el('option','','选择商品');blank.value='';select.append(blank);
-    for(const item of catalog.filter(item=>!rules.some(row=>row.id===item.value))){
-      const option=el('option','',item.label);option.value=item.value;select.append(option);
+    const picker=el('details','config-multi'), summary=el('summary','','选择折扣商品');
+    const panel=el('div','config-multi-panel'), search=el('input','config-input'), choices=el('div','config-option-list');
+    search.type='search'; search.placeholder='搜索商品'; search.setAttribute('aria-label','搜索折扣商品');
+    const pending=new Set(), status=el('p','config-help','白名单共 '+catalog.size+' 项，未上架也可添加。');
+    const add=configButton('添加商品',()=>{
+      if (!pending.size) return;
+      const rows=configGet(spec.key);
+      configSet(spec.key,[...rows,...[...pending].filter(id=>!rows.some(row=>row.id===id)).map(id=>({id,maxPercent:null,maxDiamonds:0}))]);
+      paint();
+    });
+    function paintOptions() {
+      clear(choices);
+      const input=search.value.trim().toLocaleLowerCase();
+      for(const row of catalog.values()){
+        if(rules.some(rule=>rule.id===row.value)||!((row.label+' '+row.value).toLocaleLowerCase().includes(input)))continue;
+        const label=el('label','config-option'), box=el('input');box.type='checkbox';box.checked=pending.has(row.value);
+        box.onchange=()=>{if(box.checked)pending.add(row.value);else pending.delete(row.value);updateSelection();};
+        label.append(box,el('span','',row.label));choices.append(label);
+      }
+      if(!choices.childElementCount)choices.append(el('div','dim',catalog.size?'没有匹配的未添加商品':'暂无可选折扣商品'));
+      updateSelection();
     }
-    const add=configButton('添加商品',()=>{if(select.value){configSet(spec.key,[...configGet(spec.key),{id:select.value,maxPercent:null,maxDiamonds:0}]);paint();}});
-    add.disabled=true;select.onchange=()=>{add.disabled=!select.value;};
-    const line=el('div','config-add');line.append(select,add);root.append(line);
+    function updateSelection(){summary.textContent=pending.size?'已选 '+pending.size+' 项':'选择折扣商品';add.disabled=!pending.size;}
+    picker.ontoggle=()=>{if(picker.open)paintOptions();};
+    search.oninput=paintOptions;
+    panel.append(search,choices,status);picker.append(summary,panel);
+    updateSelection();
+    const line=el('div','config-add');line.append(picker,add);root.append(line);
   }
   paint();return root;
 }
@@ -3953,7 +4102,8 @@ function configShopSweep(spec, id) {
       if (rule.id === focusId) focusHandle = handle;
       const tools = el('div','config-order-tools');
       const input = el('input','config-input config-shop-count');
-      input.type = 'number'; input.min = '1'; input.max = '10000'; input.step = '1'; input.required = true;
+      input.type = 'number'; input.min = '0'; input.max = '10000'; input.step = '1'; input.required = true;
+      input.title = '0 不设每日份数上限，仍遵守游戏限购';
       input.value = String(rule.quantity); input.setAttribute('aria-label',label+'每日份数');
       input.oninput = () => update({ rules:configGet(spec.key).rules.map(entry => entry.id === rule.id
         ? { ...entry, quantity:input.value === '' ? null : input.valueAsNumber } : entry) });
@@ -4738,7 +4888,7 @@ function configGuildShipPreviewSyncLost(account) {
   invalidateGuildShipPreview(account, '商船状态同步已中断');
 }
 
-async function configPreview() {
+async function configPreview(queryApi = call) {
   if (!configEditor.draft || configEditor.busy || !configCheckForm()) return;
   const account = current, original = JSON.stringify(configEditor.draft), category = configEditor.category, group = configEditor.selectedGroups[category], scope = $('config-preview-scope').value;
   const previewStreamEpoch = guildShipPreviewStreamEpoch;
@@ -4747,28 +4897,28 @@ async function configPreview() {
   try {
     const selected=scope.startsWith('module:')?configEditor.groups.get(scope.slice(7)):null;
     const dedicated={'season-chest':'seasonRewards','guild-ship':'guildShip','guild-mutual':'guildMutual','week-merchant':'weekMerchant','hero-raid-auto':'heroRaidAuto','shop-rewards':'passStage','discount-shop':'discountShop','merchant-week':'merchant',catcher:'catcher','blind-box':'blindBox',ultra:'ultra',snap:'snap','appoint-activity':'appoint',expedition:'expedition','chip-mine':'chipMine','limited-boss':'limitedBoss','hero-extra':'heroExtra','pet-room':'petRoom','trial-auto':'trialAuto','league-battle':'leagueBattle','guild-recruit':'guildRecruit','guild-fort':'guildFort','guild-tech':'guildTech',treasure:'world',radar:'radar','fleet-dispatch':'fleetDispatch','pirate-sweep':'pirateSweep','pirate-hunt':'pirateHunt',worldBoss:'worldBoss',cityWar:'cityWar',forge:'forge',antique:'antique',heroes:'heroes',runtime:'runtime',homeland:'homeland'};
-    const runtime=await readLoopStatus(account);
+    const runtime=await readLoopStatus(account,queryApi);
     const source=selected?.shop?'shopSweep':selected?.id==='resource-field-upgrade'?'resourceFieldUpgrade':selected?.id==='military-week'?'military':selected?.id==='return-event'?'welfareExtras':selected?dedicated[selected.id]:scope;
     let data;
     if(source){
-      data=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:source,shop:selected?.shop,welfareScope:selected?.id==='return-event'?'churn':undefined})});
+      data=await queryApi('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:source,shop:selected?.shop,welfareScope:selected?.id==='return-event'?'churn':undefined})});
     }else{
       const controls=runtime.controls.filter(c=>selected.controlKeys.includes(c.key));
       data={groupRows:controls,fields:selected.fields,scopeLabel:selected.title,checkedAt:new Date().toISOString(),usage:configEditor.data.usage,viewOnly:true,actions:[],notes:[]};
       if(selected.id==='hero-recruit'||selected.id==='antique-recruit'){
         const category=selected.id==='hero-recruit'?'heroTickets':'antiqueTickets';
-        const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category})});
+        const plan=await queryApi('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category})});
         data={...data,...plan,moduleActions:plan.actions,moduleNotes:plan.notes,viewOnly:false};
       }
       if (selected.id==='daily-weekly') {
-        const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'weekRotation'})});
+        const plan=await queryApi('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'weekRotation'})});
         const open=plan.weekRotation.filter(row=>row.status==='进行中').length;
         const incomplete=plan.weekRotation.some(row=>row.status==='待同步'||row.status==='未同步'||row.progress==='未同步'&&row.status==='进行中');
         data={...data,...plan,groupRows:[],moduleNotes:plan.notes,
           progress:(open?'进行中 '+open+' 项':incomplete?'周活动日历待同步':'当前没有开放的周轮换活动')+(open&&incomplete?' · 部分进度待同步':'')};
       }
       if(selected.category==='base' && selected.id!=='resources'){
-        const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'base'})});
+        const plan=await queryApi('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'base'})});
         const bases={building:['build','upgrade','finishUpgrade','speedUpUpgrade','buildSupply','challengeField','giveUpField'],factory:['startProduce','gainFactory','collectProduct','speedUpProduce','nativeProduce'],farm:['farm'],resident:['finishOrder','denyOrder','checkResidentOrders'],cargo:['cargo','cargoLoad','cargoClaim'],gold:['paidGold'],gather:['autoDive','diveEnhance','autoSalvage','salvageEnhance','autoFish','fishEnhance','floaters','antiqueFloaters']};
         data.moduleActions=plan.actions.filter(a=>a.setting?.split('.')[0]===selected.id || bases[selected.id]?.includes(a.kind));
         if (selected.id==='museum') data.museumDrops=plan.museumDrops;
@@ -4787,7 +4937,7 @@ async function configPreview() {
         data.usage=plan.usage;
       }
       if(selected.id==='daily-challenges'){
-        const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'trialSweeps'})});
+        const plan=await queryApi('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'trialSweeps'})});
         data.trialSweeps=plan.trialSweeps;
         data.progress='今日已确认 '+plan.trialSweeps.paidConfirmed+' 次钻石扫荡 · 已用 '+plan.trialSweeps.diamonds+' 钻';
         data.moduleActions=plan.actions;
@@ -4795,12 +4945,12 @@ async function configPreview() {
       }
       if(['daily-actions','rewards'].includes(selected.id)){
         const dailyScope=selected.id==='daily-actions'?'arena':'rewards';
-        const plan=await call('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'daily',dailyScope})});
+        const plan=await queryApi('/api/settings/preview',{method:'POST',body:JSON.stringify({settings:JSON.parse(original),category:'daily',dailyScope})});
         data={...data,...plan,viewOnly:true,moduleActions:plan.actions,moduleNotes:plan.notes};
       }
       const activityNames={'merchant-week':['海商王'],'military-week':['军备竞赛'],'beauty-contest':['海上风采大赛'],'river-series':['走江踏浪','龙王罗盘','酆都法旨','酆都诡事','驱邪除祟']};
       if(activityNames[selected.id]){
-        const stats=await call('/api/activity-statistics?refresh=1');
+        const stats=await queryApi('/api/activity-statistics?refresh=1');
         data.moduleActivities=stats.items.filter(r=>activityNames[selected.id].includes(r.name));
       }
 
@@ -4889,7 +5039,6 @@ async function configPreview() {
         const allies = configEditor.playerData;
         const fleetOptions = f.kind === 'fleetChoices' && (typeof f.options === 'function' ? f.options() : f.options);
         const text = ['dailies.arenaMode','dailies.arenaTarget'].includes(f.key) ? f.options.find(([id]) => id === value)?.[1]
-          : f.key === 'expedition.raidId' ? f.options().find(([id]) => id === String(value))?.[1]
           : ['cityWar.mode','cityWar.followDefault'].includes(f.key) ? f.options().find(([id]) => id === (f.getChoiceValue?.() ?? value))?.[1]
           : f.key === 'cityWar.followPlayerId' ? (value ? [...(allies?.members ?? []), ...(allies?.selectedLabels ?? [])]
             .find(row => row.id === value)?.name ?? '盟友昵称待同步' : '未选')
@@ -5113,12 +5262,12 @@ $('config-import').onclick = () => { if (!configEditor.busy) $('config-file').cl
 $('config-file').onchange = configImportFile;
 $('config-export').onclick = configExport;
 $('config-history').onclick = openConfigHistory;
-$('config-preview').onclick = configPreview;
+$('config-preview').onclick = () => configPreview(manualRefreshCall);
 $('config-preview-scope').onchange = () => {const value=$('config-preview-scope').value;if(value.startsWith('module:')){const g=configEditor.groups.get(value.slice(7));if(g)configActivate(g.category,false,true,false,g.id);}configEditor.previewSummary=null;clear($('config-preview-result'));configRenderUsage();};
 $('config-reload').onclick = () => {
   if (configIsDirty() && !window.confirm('重新载入会丢弃当前未保存的配置草稿，是否继续？')) return;
   parkedConfigDrafts.delete(current);
-  void configLoad(true);
+  void configLoad(true,manualRefreshCall);
 };
 for (const tab of document.querySelectorAll('[data-config-tab]')) {
   tab.onclick = () => configActivate(tab.dataset.configTab, false, true, true);
@@ -5130,10 +5279,10 @@ for (const tab of document.querySelectorAll('[data-config-tab]')) {
   };
 }
 $('config-menu-search').oninput = configSearchMenu;
-$('activity-hub-refresh').onclick = () => {
-  void syncMenuActivities(true);
+$('activity-hub-refresh').onclick = async () => {
+  if (!await syncMenuActivities(true,manualRefreshCall)) return;
   void configLoad();
-  refreshSelectedActivity();
+  refreshSelectedActivity(manualRefreshCall);
 };
 $('activity-hub-save').onclick = event => {
   const scope = activitySettingsScope();

@@ -57,7 +57,7 @@ function resetChatView() {
   clear(chatProfileBody);
 }
 
-function syncChatView(refresh = false) {
+function syncChatView(refresh = false, manualRefresh = false) {
   if (chatPeerAccount !== current) chatPeer = null;
   if ($('tab-chat').classList.contains('hidden') || document.hidden) {
     if (chatView) resetChatView();
@@ -77,15 +77,21 @@ function syncChatView(refresh = false) {
     chatRefresh.disabled = Boolean(hint);
     refresh = true;
   }
-  if (refresh) requestChatRefresh();
+  if (refresh) requestChatRefresh(false, manualRefresh);
 }
 
 // 同一视图合并连续推送，读取期间到达的推送安排一次补读。
-function requestChatRefresh(force = false) {
+function requestChatRefresh(force = false, manualRefresh = false) {
   const view = chatView;
   if (!chatViewActive(view) || view.hint || document.hidden) return;
   if (force) view.forceRefresh = true;
   if (view.reading) { view.dirty = true; return; }
+  if (manualRefresh) {
+    clearTimeout(view.timer);
+    view.timer = null;
+    void readChatView(view, true);
+    return;
+  }
   if (view.timer != null) return;
   view.timer = setTimeout(() => {
     view.timer = null;
@@ -93,7 +99,7 @@ function requestChatRefresh(force = false) {
   }, 100);
 }
 
-async function readChatView(view) {
+async function readChatView(view, manualRefresh = false) {
   if (!chatViewActive(view) || chatUnavailable()) return;
   view.reading = true;
   chatRefresh.disabled = true;
@@ -102,7 +108,7 @@ async function readChatView(view) {
   if (view.forceRefresh) query.set('refresh', '1');
   view.forceRefresh = false;
   try {
-    const data = await call('/api/chat?' + query, { signal: view.controller.signal }, { quiet: true });
+    const data = await call('/api/chat?' + query, { signal: view.controller.signal }, { quiet:true, manualRefresh });
     if (!chatViewActive(view)) return;
     if (!Array.isArray(data.rows) || !data.scope || view.peer && view.peer.id !== data.peer?.id) throw Error('聊天记录与当前会话不符。');
     if (view.scope !== data.scope) {
@@ -417,7 +423,7 @@ async function sendChatMessage(view) {
 
 chatButtons.forEach(button => { button.onclick = () => selectChatChannel(button.dataset.chatChannel); });
 $('chat-back').onclick = () => selectChatChannel('private');
-chatRefresh.onclick = () => requestChatRefresh(true);
+chatRefresh.onclick = () => requestChatRefresh(true, true);
 chatEmojiToggle.onclick = () => {
   const view = chatView, open = chatEmojiPanel.hidden;
   showChatEmojiPanel(open);

@@ -16,7 +16,7 @@ export async function readPirateSweeps(client,config,player,settings,keyRecords=
  state.world=world;
  if(!world||!valid(level)||!(player?.level>=level))return {...state,reason:'尚未确认世界玩法开放'};
  const quotas=sweep.allocateByType
-   ? [1,2,3].map(type=>({type,quota:sweep['quota'+type]})).filter(row=>row.quota!==0)
+   ? [1,2,3].map(type=>({type,quota:sweep['quota'+type]===0?-1:sweep['quota'+type]}))
    : [{type:legacyType,quota:-1}];
  if(!quotas.length)return {...state,reason:'尚未分配免费扫荡次数'};
  if(quotas.some(row=>![1,2,3].includes(row.type)||!Number.isSafeInteger(row.quota)||row.quota< -1))

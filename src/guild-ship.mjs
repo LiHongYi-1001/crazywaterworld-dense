@@ -1,4 +1,5 @@
 import {rewardData} from './missing-rewards.mjs';
+import {observeMaterials} from './observed-materials.mjs';
 import { normalize } from './worlds.mjs';
 import { exactAutomationId, pendingBaseMaterialSpends, residentFilter, resourceReserve } from './automation-policy.mjs';
 import { natural, positive, table, clock, waiting, moduleOpen, moduleUnlockLevel } from './activity-actions.mjs';
@@ -163,6 +164,8 @@ export function guildShipView(reply, selfId, now, config = null) {
 
 function currentShipView(client, reply, selfId, config) {
   const view = guildShipView(reply, selfId, clock(client), config);
+  observeMaterials(client,'guildShip',view.ships.flatMap(ship=>[...ship.cabins,...ship.free].flatMap(cabin=>cabin.order.map(row=>row.id))));
+  observeMaterials(client,'guildShipRewards',view.ships.flatMap(ship=>ship.reward.map(row=>row.id)));
   const closed = closedResupply.get(client);
   if (closed?.period !== view.period) closedResupply.delete(client);
   else if (closed) for (const ship of view.ships) {

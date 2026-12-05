@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import{read,table,natural,positive,clock,dayOf,moduleOpen,itemBalance,hasReward,waiting}from './activity-actions.mjs';import{exactAutomationId}from './automation-policy.mjs';import{createHash}from 'node:crypto';
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 const season=player=>{const id=exactAutomationId(player.worldId);return id?Number(BigInt(id)/1000000n%1000n):0;};
@@ -41,7 +42,7 @@ export async function readGuildRecruit(client,config,player,options){
  const used=counts.length?counts[0].num:0;
  if(!natural(used)||!Array.isArray(order?.requirements)||!order.requirements.length||!positive(order.nextRefreshTime))throw new Error('募兵订单或次数未确认');
  const costs=order.requirements.map(r=>({id:r.id,num:r.num}));if(costs.some(r=>typeof r.id!=='string'||!positive(r.num)))throw new Error('募兵材料清单无效');
- const cap=limit<0?options.dailyLimit:Math.min(limit,options.dailyLimit),notes=[];
+ const cap=limit<0?limitOrUnlimited(options.dailyLimit):Math.min(limit,limitOrUnlimited(options.dailyLimit)),notes=[];
  const city = selectRecruitCity(cities.cities, options.selectionMode, used);
  if (used >= cap) notes.push('今日募兵已达到设置或游戏上限');
  if (!cities.cities.length) notes.push(options.cityRefs.length ? '所选城市不属于当前联盟或场景' : '游戏暂无可用的本盟推荐城市');
@@ -83,14 +84,14 @@ function fortRequirements(fort, config) {
  return missing;
 }
 
-export async function readGuildFort(client,config,player,options,{ledger,remaining=options.perRoundLimit}={}){
+export async function readGuildFort(client,config,player,options,{ledger,remaining=limitOrUnlimited(options.perRoundLimit)}={}){
  const day=dayOf(clock(client)),state=await readContributionCities(client,config,player,options.cityRefs);
  const scope='guild-fort:'+state.worldId+':'+exactAutomationId(player.playerId)+':'+state.guildId;
  const pending=ledger?Object.entries(ledger.keyRecords({prefixes:[scope+':'],details:{scope},unconfirmedOnly:true})):[];
  const actions=[],notes=[],view={...state,scope,pending,actions,notes};
  if(!options.enabled){notes.push('联盟工事捐料未开启');return view;}
  if(pending.length){notes.push('前次捐料结果待核实，不重复消耗');return view;}
- if(!options.dailyLimit){notes.push('工事每日捐料上限为0');return view;}
+ if(!limitOrUnlimited(options.dailyLimit)){notes.push('工事每日捐料上限为0');return view;}
  if(new Set(state.cities.map(c=>c.cityId)).size!==state.cities.length)throw Error('本盟工事城市列表重复，等待同步');
 
  const forts=[],allowedItems=new Set(options.materials);
@@ -103,7 +104,7 @@ export async function readGuildFort(client,config,player,options,{ledger,remaini
   const need=fortRequirements(fort,config);
   if(need?.some(row=>allowedItems.has(row.id)))forts.push({cityId:city.cityId,type:fort.type,used:detail.dailyDonateNum,need,total:need.reduce((sum,row)=>sum+row.num,0)});
  }
- let budget=Math.min(remaining,options.perRoundLimit,options.dailyLimit-used);
+ let budget=Math.min(remaining,limitOrUnlimited(options.perRoundLimit),limitOrUnlimited(options.dailyLimit)-used);
  if(!positive(budget)){notes.push('今日工事捐料额度已用完（'+used+'/'+options.dailyLimit+'）');return view;}
  if(!forts.length){notes.push('没有允许城市和材料范围内的在建缺料工事');return view;}
 
@@ -167,7 +168,7 @@ export async function serviceGuildFort(client,config,{player,getSettings,ledger,
  const selectedCities=new Set(options.cityRefs.filter(ref=>Number(ref.split(':')[0])===(player.scenarioId||1)).map(ref=>Number(ref.split(':')[1])));
  const ownedCities=new Set(state.cities.map(city=>city.cityId)),guildIndex=Number(BigInt(guildId)%1000n);
  const relevantCity=id=>!positive(id)||selectedCities.has(id);
- let remaining=options.perRoundLimit;
+ let remaining=limitOrUnlimited(options.perRoundLimit);
  for(const expected of state.actions){
   let changed=false;
   const onMessage=({name,body})=>{
@@ -186,7 +187,7 @@ export async function serviceGuildFort(client,config,{player,getSettings,ledger,
     return waiting(ctx,'工事、捐料顺序或可用材料已变化，等待重新计算');
    const key=state.scope+':'+day+':'+hash(action);if(ledger.hasKey(key))return waiting(ctx,'本次捐料已有记录，等待工事进度更新');
    let ticket;
-   try{ticket=ledger.reserve({guildFortMaterials:action.count},{guildFortMaterials:options.dailyLimit},{guildFortMaterials:action.used},
+   try{ticket=ledger.reserve({guildFortMaterials:action.count},{guildFortMaterials:limitOrUnlimited(options.dailyLimit)},{guildFortMaterials:action.used},
     {uniqueKey:key,details:{scope:state.scope,day,expected:action}});}
    catch(error){return waiting(ctx,error.message);}
    try{

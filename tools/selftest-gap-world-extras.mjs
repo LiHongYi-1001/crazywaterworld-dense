@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {loadProtocol} from '../src/proto.mjs';import {defaultSettings,createUsageLedger,validateSettings} from '../src/automation-settings.mjs';
 import {serviceWorldExtra,readChipMine,readLimitedBoss} from '../src/world-extras.mjs';import {pendingPetrol} from '../src/dispatch-preview.mjs';import {fleetRecordReason} from '../src/fleet-availability.mjs';import {settleFleetSnapshot} from '../src/fleet-settlement.mjs';
-import {capMinePreview} from '../src/chip-mine-combat.mjs';
+import {capMinePreview,mineMiningWindow} from '../src/chip-mine-combat.mjs';
+import {dispatchReservationReason,recordDispatchDemand,reserveDispatch} from '../src/fleet-availability.mjs';
 import {forecastChipMine} from '../src/chip-mine-forecast.mjs';
 import {runLoop,formatLoopStep} from '../src/loop.mjs';
 import {rewardSchedule} from '../src/reward-schedule.mjs';
@@ -118,15 +119,16 @@ await test('硅矿预览按候选顺序去重，矿区不同的同编号槽位�
  assert.deepEqual(f.ledger.keyRecords(),{});
  assert.deepEqual(f.writes,[]);
 });
-await test('无矿战额度的候选不预占预览舰队和矿位', () => {
+await test('服务器矿战次数耗尽不预占舰队，用户上限填零不另设上限', () => {
  const f=setup(), p=f.settings.chipMine;
  Object.assign(p,{dailyDispatchLimit:1,dailyPetrolLimit:500,dailyAttackLimit:0});
  const dispatch={kind:'chipMine',buildingId:'1远征船',grid:78,index:0};
  const state={world:f.player.worldId,actor:[f.player.worldId,f.player.playerId],cost:500,fuel:2000,
-  maxFightTimes:10,fightTimes:0,actions:[{...dispatch,kind:'chipMineCombat',grid:77},dispatch],notes:[]};
+  maxFightTimes:10,fightTimes:10,actions:[{...dispatch,kind:'chipMineCombat',grid:77},dispatch],notes:[]};
  const preview=capMinePreview(state,p,f.ledger);
  assert.deepEqual(preview.actions,[dispatch]);
  assert.deepEqual(preview.notes,['本次预览剩余矿战次数不足']);
+ assert.equal(capMinePreview({...state,fightTimes:0},p,f.ledger).actions[0].kind,'chipMineCombat');
  assert.deepEqual(f.writes,[]);
 });
 await test('追踪撤回的起点和意向矿位各只排一次，普通撤回仍可排入', () => {
@@ -248,11 +250,58 @@ await test('公共矿重复索引仍拦截，已确认的一基空位发原始�
  await f.run();
  assert.deepEqual(f.writes[1],{name:'ChipMineSendFleetRequest',body:{gridId:77,index:1,fleetId:'2远征船'}});
 });
-await test('满矿、奖励满、低品质、零日限均不派遣',async()=>{for(const kind of ['full','reward','quality','limit']){const f=kind==='full'?setup():zeroBasedMine();if(kind==='full')f.positions.push(...[0,1,2].map(index=>({index,player:{nickname:'敌人',guildIdx:2}})));if(kind==='reward')f.reward.myRewardTimes=3;if(kind==='quality')f.settings.chipMine.minQuality=5;if(kind==='limit')f.settings.chipMine.dailyDispatchLimit=0;await f.run();assert.equal(f.writes.length,0,kind);}});
+await test('满矿、游戏奖励满或低品质不派遣，配置零日限允许',async()=>{for(const kind of ['full','reward','quality','limit']){const f=kind==='full'?setup():zeroBasedMine();if(kind==='full')f.positions.push(...[0,1,2].map(index=>({index,player:{nickname:'敌人',guildIdx:2}})));if(kind==='reward')f.reward.myRewardTimes=3;if(kind==='quality')f.settings.chipMine.minQuality=5;if(kind==='limit')f.settings.chipMine.dailyDispatchLimit=0;await f.run();assert.equal(f.writes.length,kind==='limit'?1:0,kind);}});
 await test('未知派遣跨重建仍占用，不用另一舰队绕过',async()=>{const f=zeroBasedMine();f.mode('unknown');await f.run();f.mode('');await f.run();assert.equal(f.writes.length,1);assert.equal(pendingPetrol(f.ledger),500);assert.match(fleetRecordReason(f.ledger.keyRecords(),'1远征船',f.player.worldId),/待确认/);});
 await test('共用汽油同时扣除采矿与蛞蝓未决额',async()=>{const f=zeroBasedMine();f.fuel(1200);f.ledger.reserve({limitedBossPetrol:500});f.ledger.reserve({chipMinePetrol:300});await f.run();assert.equal(pendingPetrol(f.ledger),800);assert.equal(f.writes.length,0);});
 await test('读取门后撤销不发送并释放资源次数',async()=>{const f=zeroBasedMine();f.hook(()=>f.settings.chipMine={...f.settings.chipMine});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.chipMinePetrol,0);});
 await test('只撤回所选本人矿舰，敌人fleetId缺失不使用昵称匹配',async()=>{const f=setup();Object.assign(f.settings.chipMine,{recall:true,recallAfterRewards:1});Object.assign(f.fleets[0],{state:3,curGridIdx:77,chipWar:{rewardTs:123}});f.positions.push({index:0,player:{fleetId:'1远征船',rewardTimes:1}},{index:1,player:{nickname:'1远征船',rewardTimes:9}});await f.run();assert.ok(f.writes.length,JSON.stringify(f.reports));assert.equal(f.writes[0].name,'ChipMineRetreatRequest');assert.deepEqual(f.writes[0].body,{fleetId:'1远征船'});});
+const mineOccupied=f=>{
+ Object.assign(f.fleets[0],{state:5,curGridIdx:77,chipWar:{rewardTs:f.time+30}});
+ f.positions.push({index:0,player:{fleetId:'1远征船',rewardTimes:0}});
+ return f;
+};
+const minuteText=n=>[Math.floor(n%1440/60),n%60].map(x=>String(x).padStart(2,'0')).join(':');
+await test('多时段跨午夜和交叠按北京时钟触发，时段外未领首奖也只撤回',async()=>{
+ const time=Date.parse('2026-12-05T23:30:00+08:00')/1000;
+ const p={checkWindowEnabled:true,checkWindows:['22:00-01:00','00:45-02:00','10:00-12:00']};
+ assert.equal(mineMiningWindow(p,time).open,true);
+ assert.equal(mineMiningWindow(p,time).nextAt,Date.parse('2026-12-06T02:00:00+08:00')/1000);
+ const f=mineOccupied(setup()),m=Math.floor((f.time+28800)%86400/60);
+ Object.assign(f.settings.chipMine,{checkWindowEnabled:true,checkWindows:[minuteText(m+60)+'-'+minuteText(m+90)]});
+ await f.run();
+ assert.deepEqual(f.writes,[{name:'ChipMineRetreatRequest',body:{fleetId:'1远征船'}}]);
+});
+await test('只让位给有实际需求且排名更高的任务，配置预约不触发',async()=>{
+ for(const mode of ['hold','lower','need']){
+  const f=mineOccupied(setup());
+  f.settings.worldBoss.enabled=true;
+  f.settings.chipMine.fleetIds=['1远征船'];
+  f.settings.chipMine.recallForPriority=true;
+  f.settings.fleetDispatch.priority=mode==='lower'?['chipMine','worldBoss']:['worldBoss','chipMine'];
+  if(mode==='hold')reserveDispatch(f.client,'worldBoss',['1远征船']);
+  else recordDispatchDemand(f.client,'worldBoss',['1远征船']);
+  await f.run();
+  assert.equal(f.writes.length,mode==='need'?1:0,mode);
+  if(mode==='need'){
+   assert.equal(f.writes[0].name,'ChipMineRetreatRequest');
+   assert.match(dispatchReservationReason(f.client,f.settings,'chipMine','1远征船'),/让位/);
+   assert.equal(dispatchReservationReason(f.client,f.settings,'chipMine','2远征船'),'');
+   recordDispatchDemand(f.client,'worldBoss',[]);
+   assert.equal(dispatchReservationReason(f.client,f.settings,'chipMine','1远征船'),'');
+  }
+ }
+});
+await test('本人手动撤回不看首轮奖励、时段或维修预约，仍须确认本人矿位',async()=>{
+ const f=mineOccupied(setup()), target={action:'recall',grid:77,fleetId:'1远征船'};
+ f.settings.chipMine.enabled=false;
+ reserveDispatch(f.client,'maintenance',['1远征船']);
+ const view=await readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{manual:target});
+ assert.equal(view.actions[0]?.kind,'chipMineRecall');
+ assert.equal(f.writes.length,0);
+ await serviceWorldExtra(f.client,f.config,f.player,{group:'chipMine',getSettings:()=>f.settings,ledger:f.ledger,
+  enabled:()=>true,manual:{...target,expected:view.actions[0]},report:r=>f.reports.push(r)});
+ assert.deepEqual(f.writes,[{name:'ChipMineRetreatRequest',body:{fleetId:'1远征船'}}]);
+});
 await test('蛞蝓达五次停止新增，赛季奖励使用最近可用配置',async()=>{const f=setup('limitedBoss');f.bossReward.myTroopsNum=5;f.settings.limitedBoss.claimRewards=false;await f.run();assert.equal(f.writes.length,0);f.settings.limitedBoss.claimRewards=true;await f.run();assert.equal(f.writes[0].name,'LimitedBossGetRewardRequest');assert.equal(f.bossReward.myGotRewardLevel,5);});
 await test('蛞蝓预部署时间和64位血量阈值精确比较',async()=>{const f=setup('limitedBoss');Object.assign(f.settings.limitedBoss,{mode:'lastStrike',lastHpPercent:5});await f.run();assert.equal(f.writes.length,0);f.boss.leftHp='450359962737049650';await f.run();assert.equal(f.writes.length,1);assert.equal(f.writes[0].name,'LimitedBossSendFleetsRequest');});
 await test('蛞蝓尚未进入预部署时段与活动结束不派遣',async()=>{for(const kind of ['future','over']){const f=setup('limitedBoss');if(kind==='future'){f.boss.todayStartTs=f.time+600;f.boss.todayEndTs=f.time+3600;}else f.boss.todayEndTs=f.time-1;await f.run();assert.equal(f.writes.length,0);}});
@@ -307,10 +356,10 @@ await test('入侵首领往返独立保留秒数，回程核对原路且可在�
  assert.equal(f.ledger.confirmedCounters().limitedBossDiamonds,60);
 });
 await test('未知加速保留全局与专项钻石，下一轮不换舰绕过',async()=>{const f=readySpeed();f.mode('unknown');await f.run();f.mode('');await f.run();assert.equal(f.writes.length,1);assert.equal(f.ledger.pendingCounters().diamonds,30);});
-await test('加速必须同时获得总授权、专项额度、余额保留和本场派遣凭据',async()=>{for(const kind of ['global','budget','reserve','evidence']){const f=readySpeed();f.settings.limitedBoss.dailyDispatchLimit=0;if(kind==='global')f.settings.resources.allowDiamonds=false;if(kind==='budget')f.settings.limitedBoss.dailyDiamondBudget=29;if(kind==='reserve')f.settings.resources.diamondThreshold=980;if(kind==='evidence'){const key=Object.keys(f.ledger.keyRecords())[0];f.ledger.updateKeyDetails(key,{...f.ledger.keyRecords()[key].details,grid:999});}await f.run();assert.equal(f.writes.length,0,kind);}});
+await test('加速必须同时获得总授权、专项额度、余额保留和本场派遣凭据',async()=>{for(const kind of ['global','budget','reserve','evidence']){const f=readySpeed();f.settings.limitedBoss.dailyDispatchLimit=1;f.ledger.confirm(f.ledger.reserve({limitedBossDispatches:1}));if(kind==='global')f.settings.resources.allowDiamonds=false;if(kind==='budget')f.settings.limitedBoss.dailyDiamondBudget=29;if(kind==='reserve')f.settings.resources.diamondThreshold=980;if(kind==='evidence'){const key=Object.keys(f.ledger.keyRecords())[0];f.ledger.updateKeyDetails(key,{...f.ledger.keyRecords()[key].details,grid:999});}await f.run();assert.equal(f.writes.length,0,kind);}});
 await test('读取门后撤销钻石总权限不发加速并释放预留',async()=>{const f=readySpeed();f.hook(()=>f.settings.resources.allowDiamonds=false);await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.pendingCounters().diamonds??0,0);assert.equal(f.ledger.snapshot().counters.limitedBossSpeed,0);});
 await test('预部署窗口从硅矿只召回已获奖励的所选本人舰队',async()=>{const f=setup('limitedBoss');f.settings.limitedBoss.recallMines=true;f.boss.todayStartTs=f.time+120;Object.assign(f.fleets[0],{state:3,curGridIdx:77,chipWar:{rewardTs:123}});f.positions.push({index:0,player:{fleetId:'1远征船',rewardTimes:1}});await f.run();assert.equal(f.writes[0].name,'ChipMineRetreatRequest');assert.equal(f.writes[0].body.fleetId,'1远征船');const g=setup('limitedBoss');g.settings.limitedBoss.recallMines=true;g.boss.todayStartTs=g.time+120;Object.assign(g.fleets[0],{state:3,curGridIdx:77,chipWar:{rewardTs:123}});g.positions.push({index:0,player:{fleetId:'1远征船',rewardTimes:0}});g.settings.limitedBoss.dailyDispatchLimit=0;await g.run();assert.equal(g.writes.length,0);});
-await test('蛞蝓反复模式每场及每舰上限独立，返航后方可再次派遣',async()=>{const f=setup('limitedBoss');Object.assign(f.settings.limitedBoss,{mode:'repeat',perSceneLimit:2,perFleetSceneLimit:1,dailyDispatchLimit:10,dailyPetrolLimit:5000,claimRewards:false});await f.run();await f.run();assert.equal(f.writes.length,2);for(const fleet of f.fleets)Object.assign(fleet,{state:1,curGridIdx:0,targetGridIdx:0});await f.run();await f.run();assert.equal(f.writes.length,2);const g=setup('limitedBoss');g.settings.limitedBoss.mode='repeat';g.settings.limitedBoss.claimRewards=false;await g.run();assert.equal(g.writes.length,0);});
+await test('蛞蝓反复模式每场及每舰上限独立，零不额外设限',async()=>{const f=setup('limitedBoss');Object.assign(f.settings.limitedBoss,{mode:'repeat',perSceneLimit:2,perFleetSceneLimit:1,dailyDispatchLimit:10,dailyPetrolLimit:5000,claimRewards:false});await f.run();await f.run();assert.equal(f.writes.length,2);for(const fleet of f.fleets)Object.assign(fleet,{state:1,curGridIdx:0,targetGridIdx:0});await f.run();await f.run();assert.equal(f.writes.length,2);const g=setup('limitedBoss');g.settings.limitedBoss.mode='repeat';g.settings.limitedBoss.claimRewards=false;await g.run();assert.equal(g.writes.length,1);});
 await test('预部署只选实时本盟最近城并核算行军，不提前攻打BOSS',async()=>{const f=setup('limitedBoss');f.boss.todayStartTs=f.time+120;Object.assign(f.settings.limitedBoss,{predeploy:true,claimRewards:false});await f.run();assert.equal(f.writes[0].name,'MoveFleetsToCityRequest');assert.equal(f.writes[0].body.cityId,2);assert.equal(f.ledger.snapshot().counters.limitedBossPetrol,76);const key=Object.keys(f.ledger.keyRecords()).find(k=>k.startsWith('limited-stage:'));assert.equal(f.ledger.keyRecords()[key].details.active,true);Object.assign(f.fleets[0],{state:1,cityId:2,curGridIdx:0,targetGridIdx:0,targetCityId:0});settleFleetSnapshot(f.ledger,{worldId:f.player.worldId,fleets:f.fleets});assert.equal(f.ledger.keyRecords()[key].details.active,false);const g=setup('limitedBoss');g.boss.todayStartTs=g.time+120;await g.run();assert.equal(g.writes.length,0);});
 await test('预部署读取门跨过开战时刻取消移动，未发送才释放预算',async()=>{const f=setup('limitedBoss');f.boss.todayStartTs=f.time+120;f.settings.limitedBoss.predeploy=true;f.hook(()=>{f.client.serverClockOffsetMs=180000;});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.limitedBossPetrol,0);});
 await test('已实际加速但回包丢失，后续核对目标时刻和钻石实扣再写入 SQLite',async()=>{
@@ -342,14 +391,13 @@ await test('硅矿快捷派遣只按预览的空位和队伍，自动开关保�
   assert.equal(f.ledger.snapshot().counters.chipMinePetrol, 500);
   assert.equal(f.settings.chipMine.enabled, false);
 });
-await test('硅矿快捷撤回必须同队同矿且已拿到首奖', async () => {
+await test('硅矿快捷撤回必须同队同矿，尚无首奖也能撤回', async () => {
   const f = setup(), target = { action:'recall', grid:77, fleetId:'1远征船' };
   f.settings.chipMine.enabled = false;
   Object.assign(f.fleets[0], { state:5, curGridIdx:77, chipWar:{ rewardTs:f.time+100 } });
   f.positions.push({ index:0, player:{ fleetId:'1远征船', rewardTimes:0 } });
   const read = () => readChipMine(f.client,f.config,f.player,f.settings,f.ledger,{ manual:target });
-  assert.match((await read()).reason,/首轮产奖/);
-  f.positions[0].player.rewardTimes = 1;
+  assert.equal((await read()).actions.length,1);
   const ready = await read();
   assert.equal(ready.actions.length, 1);
   await serviceWorldExtra(f.client,f.config,f.player,{ group:'chipMine', getSettings:() => f.settings,

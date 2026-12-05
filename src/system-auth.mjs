@@ -1,9 +1,10 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { AuthError, REMEMBER_LOGIN_DAYS, openAuthStore, passwordMatches, passwordRecord, publicUser, usernameOf, displayNameOf, audit, initializeAdmin, canonicalHttpOrigin, verifyAdminSetup } from './system-auth-store.mjs';
+import { AuthError, REMEMBER_LOGIN_DAYS, openAuthStore, passwordMatches, passwordRecord, publicUser, usernameOf, displayNameOf, audit, initializeAdmin, canonicalHttpOrigin, verifyAdminSetup, userLimitFields, effectiveResourceLimits } from './system-auth-store.mjs';
 import { atomicJson, cachedFileReader, readJson, withFileLock } from './json-store.mjs';
 import { loginPage } from './system-auth-pages.mjs';
+import { MAX_MANUAL_CONCURRENCY, validResourceLimits } from './account-resource-limits.mjs';
 
 const COOKIE = 'cw_system_session';
 const LIFETIME = 12 * 60 * 60 * 1000;
@@ -39,7 +40,9 @@ async function readBody(req) {
   catch { throw new AuthError('请求格式错误'); }
 }
 
-export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser = () => {} } = {}) {
+export function createSystemAuth(directory, { now = Date.now, withUserDeletion = (_id, remove) => remove(),
+  gameAccountCounts = () => new Map(), resourceLimitsChanged = () => {}, previewUserGames, manageUserGames,
+  pendingDisposition = () => null } = {}) {
   const store = openAuthStore(directory), sessions = new Map(), attempts = new Map(), streams = new Map();
   const revocationWatches = new Set();
   let closed = false;
@@ -156,6 +159,14 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
   function activeAdmin(data) {
     if (!data.users.some(u => u.enabled && u.role === 'admin')) throw new AuthError('必须保留至少一个启用的管理员');
   }
+  function checkDispositionUsers(data, plan) {
+    const source=data.users.find(u=>u.id===plan.source);
+    if (!source) throw new AuthError('原系统用户已不存在',409);
+    if (plan.mode!=='transfer' && !data.users.some(u=>u.id!==plan.source && u.enabled && u.role==='admin'))
+      throw new AuthError('必须保留至少一个启用的管理员');
+    if (plan.target && (plan.target===plan.source || !data.users.some(u=>u.id===plan.target)))
+      throw new AuthError('请选择其他现有系统用户作为接收方');
+  }
   async function intercept(req, res) {
     try {
       const url = new URL(req.url, 'http://localhost'), route = req.method + ' ' + url.pathname;
@@ -230,8 +241,57 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
       if (route === 'GET /system') { authorize(req); res.writeHead(303, { location: '/#tab-general', 'cache-control': 'no-store' }); res.end(); return true; }
       if (url.pathname === '/api/system' || url.pathname.startsWith('/api/system/')) {
         const who = authorize(req, { admin: true });
-        if (route === 'GET /api/system/users') { json(res, { users: data.users.map(publicUser) }); return true; }
-        if (route === 'GET /api/system/settings') { json(res, { enabled: data.enabled, lifetimeHours: 12 }); return true; }
+        const games=url.pathname.match(/^\/api\/system\/users\/([a-zA-Z0-9-]+)\/game-accounts$/);
+        if (games && previewUserGames && manageUserGames) {
+          const source=games[1];
+          if (!data.users.some(u=>u.id===source)) throw new AuthError('用户不存在',404);
+          if (req.method==='GET') {json(res,previewUserGames(source));return true;}
+          if (req.method==='POST') {
+            const body=await readBody(req), actor=authorize(req,{admin:true}).user.username;
+            if (body.confirm!==true || !['transfer','transfer-delete','remove-delete'].includes(body.mode) ||
+                typeof body.selection!=='string' || (body.mode==='remove-delete' ? body.target!=null : typeof body.target!=='string' || !body.target))
+              throw new AuthError('请确认处理方式、游戏账号清单和接收用户');
+            const result=await manageUserGames({source,target:body.target ?? null,mode:body.mode,selection:body.selection,actor});
+            json(res,result);return true;
+          }
+        }
+        if (route === 'GET /api/system/users') {
+          if (url.searchParams.get('view') === 'game-counts') {
+            const counts = gameAccountCounts();
+            const pending=pendingDisposition();
+            json(res, {counts:Object.fromEntries(data.users.map(u => [u.id, counts.get(u.id) ?? {added:0,hosting:0}])),
+              ...(pending && {handoff:{source:pending.source,mode:pending.mode}})});
+          } else json(res, {users:data.users.map(publicUser)});
+          return true;
+        }
+        if (route === 'GET /api/system/settings') { json(res, { enabled: data.enabled, lifetimeHours: 12, resourceLimits:store.resourceLimits() }); return true; }
+        if (route === 'POST /api/system/resource-limits') {
+          const body = await readBody(req); authorize(req, { admin:true });
+          const limits = { automationConcurrency:body.automationConcurrency, manualConcurrency:body.manualConcurrency, accountsPerUser:body.accountsPerUser };
+          if (!validResourceLimits(limits)) throw new AuthError('挂机并发须为正整数，手动并发须为 1 至 '+MAX_MANUAL_CONCURRENCY+' 的整数，账号名额须为非负整数');
+          store.update(d => {
+            activeAdmin(d);
+            d.resourceLimits = limits;
+            audit(d, who.user.username, '修改资源限制', '挂机 '+limits.automationConcurrency+' · 手动 '+limits.manualConcurrency+' · 账号 '+limits.accountsPerUser);
+          });
+          const manualPolicy=resourceLimitsChanged(null,who.user.id);
+          json(res, { resourceLimits:limits, manualPolicy }); return true;
+        }
+        const quotaMatch = url.pathname.match(/^\/api\/system\/users\/([a-zA-Z0-9-]+)\/game-account-limit$/);
+        if (req.method === 'POST' && quotaMatch) {
+          const {gameAccountLimit} = await readBody(req); authorize(req, {admin:true});
+          if (gameAccountLimit !== null && (!Number.isSafeInteger(gameAccountLimit) || gameAccountLimit < 0))
+            throw new AuthError('账号名额须为非负整数，留空使用默认名额');
+          store.update(d => {
+            activeAdmin(d);
+            const user = d.users.find(u => u.id === quotaMatch[1]);
+            if (!user) throw new AuthError('用户不存在', 404);
+            if (gameAccountLimit === null) delete user.gameAccountLimit;
+            else user.gameAccountLimit = gameAccountLimit;
+            audit(d, who.user.username, '修改游戏账号名额', user.username+' · '+(gameAccountLimit ?? '默认'));
+          });
+          json(res, {gameAccountLimit}); return true;
+        }
         if (route === 'GET /api/system/audit') { json(res, { entries: data.audit.slice().reverse() }); return true; }
         if (route === 'POST /api/system/audit/clear') {
           const body = await readBody(req); authorize(req, { admin: true });
@@ -264,19 +324,38 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
           const body = await readBody(req);
           const password = body.password !== undefined ? await passwordRecord(body.password) : null;
           authorize(req, { admin: true });
-          store.update(d => {
+          const deleting = req.method === 'DELETE';
+          const fields = userLimitFields.filter(key => Object.hasOwn(body,key));
+          let limitsChanged = false, revokeSessions = deleting || Boolean(match[2]);
+          const commit = () => store.update(d => {
             const u = d.users.find(u => u.id === match[1]); if (!u) throw new AuthError('用户不存在', 404);
-            if (req.method === 'DELETE') { beforeDeleteUser(u.id); d.users = d.users.filter(v => v.id !== u.id); }
+            if (deleting) d.users = d.users.filter(v => v.id !== u.id);
             else if (match[2]) u.authVersion++;
             else {
+              revokeSessions = Boolean(password) || ['displayName','role','enabled'].some(key => body[key] !== undefined && body[key] !== u[key]);
               if (body.displayName !== undefined) u.displayName = displayNameOf(body.displayName);
               if (body.role !== undefined) { if (!['admin', 'member'].includes(body.role)) throw new AuthError('用户角色不合法'); u.role = body.role; }
               if (body.enabled !== undefined) { if (typeof body.enabled !== 'boolean') throw new AuthError('用户状态不合法'); u.enabled = body.enabled; }
               if (password) u.password = password;
-              u.authVersion++;
+              for (const field of fields) {
+                if ((u[field] ?? null) !== body[field]) limitsChanged = true;
+                if (body[field] === null) delete u[field];
+                else u[field] = body[field];
+              }
+              if (!validResourceLimits(effectiveResourceLimits(d.resourceLimits,u)))
+                throw new AuthError('挂机并发须为正整数，手动并发须为 1 至 '+MAX_MANUAL_CONCURRENCY+' 的整数，账号名额须为非负整数');
+              if (revokeSessions) u.authVersion++;
             }
-            activeAdmin(d); audit(d, who.user.username, req.method === 'DELETE' ? '删除用户' : match[2] ? '强制退出用户' : password ? '重置用户密码' : '修改用户', u.username);
-          }); invalidate(match[1]); json(res, { ok: true }); return true;
+            activeAdmin(d);
+            const pending=pendingDisposition();
+            if (pending && d.lastGameDisposition!==pending.id) checkDispositionUsers(d,pending);
+            audit(d, who.user.username, deleting ? '删除用户' : match[2] ? '强制退出用户' : password ? '重置用户密码' : limitsChanged && !revokeSessions ? '修改用户资源限制' : '修改用户', u.username);
+          });
+          if (deleting) withUserDeletion(match[1],commit);
+          else commit();
+          if (revokeSessions) invalidate(match[1]);
+          const manualPolicy = limitsChanged ? resourceLimitsChanged(match[1],who.user.id) : undefined;
+          json(res, {ok:true,sessionsInvalidated:revokeSessions,manualPolicy}); return true;
         }
         throw new AuthError('接口不存在', 404);
       }
@@ -286,7 +365,20 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
   }
   return {
     intercept, authorize, reject, checkStream,
-    userExists: id => store.read().users.some(user => user.id === id),
+    checkDisposition(plan) {checkDispositionUsers(store.read(),plan);},
+    finishDisposition(plan) {
+      store.update(d=>{
+        if (d.lastGameDisposition===plan.id) return;
+        checkDispositionUsers(d,plan);
+        const source=d.users.find(u=>u.id===plan.source), target=d.users.find(u=>u.id===plan.target);
+        if (plan.mode!=='transfer') d.users=d.users.filter(u=>u.id!==plan.source);
+        const action=plan.mode==='transfer'?'移交游戏账号':target?'移交游戏账号并删除用户':'删除用户及关联游戏账号';
+        audit(d,plan.actor,action,source.username+(target?' → '+target.username:'')+' · '+plan.ids.length+' 个');
+        d.lastGameDisposition=plan.id;
+      });
+      if (plan.mode!=='transfer') invalidate(plan.source);
+    },
+    userExists: store.hasUser, resourceLimits:store.resourceLimits, gameAccountLimit:store.gameAccountLimit,
     canRunFor(owner) {
       const data = store.read();
       return owner === '__guest__' ? !data.enabled : data.users.some(user => user.id === owner && user.enabled);
@@ -296,10 +388,21 @@ export function createSystemAuth(directory, { now = Date.now, beforeDeleteUser =
     activePrincipal() { const entry = context.getStore(); return entry?.active ? entry.owner : null; },
     bindStream(req, res) { streams.set(res, { req, authenticated: !!identity(req) }); res.once('close', () => streams.delete(res)); },
     run(req, res, work) {
-      const entry = { req, owner: authorize(req, { csrf: false })?.user.id ?? '__guest__', active: true }; res.once('finish', () => { entry.active = false; }); res.once('close', () => { entry.active = false; });
+      const entry = { req, owner: authorize(req, { csrf: false })?.user.id ?? '__guest__', active: true };
+      // 挂机会继承发起请求的异步上下文，响应结束后只需保留归属。
+      const release = () => { entry.active = false; entry.req = null; };
+      res.once('finish', release); res.once('close', release);
       return context.run(entry, work);
     },
-    requestCheck() { const entry = context.getStore(); return entry?.active ? () => { const who = authorize(entry.req); if ((who?.user.id ?? '__guest__') !== entry.owner) throw new AuthError('系统登录身份已变化，请重新操作', 401); } : () => {}; },
+    requestCheck() {
+      const entry = context.getStore();
+      if (!entry?.active) return () => {};
+      const { req, owner } = entry;
+      return () => {
+        const who = authorize(req);
+        if ((who?.user.id ?? '__guest__') !== owner) throw new AuthError('系统登录身份已变化，请重新操作', 401);
+      };
+    },
     captureSession() {
       const entry = context.getStore();
       if (closed || !entry?.active) throw new AuthError('请先登录系统', 401);

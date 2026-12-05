@@ -368,7 +368,7 @@ function paintGiftPlan(plan) {
   }
 }
 
-async function loadGiftPreview() {
+async function loadGiftPreview(queryApi = call) {
   const draft = giftDraft();
   if (giftStarting || giftPreviewRequest || giftCandidateRequest || draft.problem || !draft.codes.length || !draft.payload.accounts.length) return;
   const owner = current, request = {};
@@ -377,7 +377,7 @@ async function loadGiftPreview() {
   paintGiftControls();
   const active = () => current === owner && giftPreviewRequest === request && giftDraft().key === draft.key;
   try {
-    const data = await call('/api/gift-codes/preview',{method:'POST',body:JSON.stringify(draft.payload)},{quiet:true});
+    const data = await queryApi('/api/gift-codes/preview',{method:'POST',body:JSON.stringify(draft.payload)},{quiet:true});
     if (!active()) return;
     giftPlan = {key:draft.key,data};
     paintGiftPlan(data);
@@ -390,7 +390,7 @@ async function loadGiftPreview() {
     }
   }
 }
-async function loadGiftCandidates() {
+async function loadGiftCandidates(queryApi = call) {
   const targets = giftTargets();
   if (!targets.length || giftCandidateRequest || giftStarting) return;
   giftUseCandidates = true;
@@ -402,7 +402,7 @@ async function loadGiftCandidates() {
   showFeedback('gift-candidates','正在核对所选账号的候选码…');
   try {
     const query = targets.map(id=>'selected='+encodeURIComponent(id)).join('&');
-    const data = await call('/api/gift-codes/candidates?'+query,undefined,{quiet:true});
+    const data = await queryApi('/api/gift-codes/candidates?'+query,undefined,{quiet:true});
     if (!active()) return;
     const base = giftDraft().codes;
     const available = data.candidates.map(row=>row.code).filter(code=>!base.includes(code));
@@ -423,8 +423,8 @@ async function loadGiftCandidates() {
   }
 }
 
-$('gift-load-candidates').onclick = loadGiftCandidates;
-$('gift-check-plan').onclick = loadGiftPreview;
+$('gift-load-candidates').onclick = () => loadGiftCandidates(manualRefreshCall);
+$('gift-check-plan').onclick = () => loadGiftPreview(manualRefreshCall);
 $('gift-code-input').oninput = () => invalidateGiftPlan();
 $('gift-retry').onchange = () => { invalidateGiftPlan(false); void loadGiftPreview(); };
 $('gift-clear-picks').onclick = () => {

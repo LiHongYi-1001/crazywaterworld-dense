@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'cw-season-expedition-'));
 process.env.CW_DATA_DIR=directory;
@@ -11,10 +12,10 @@ process.env.CW_CONFIG_PACK=path.join(directory,'config.json');
 const roster=Array.from({length:10},(_,index)=>'英雄'+(index+1));
 const rows={
   FreeTeamParamCfg:[{createPower:20,applyPower:3,topLessPower:1000,topLessNum:40,time:4}],
-  ModuleOpenCfg:[{moduleId:'远征',playerLevel:1}],
+  ModuleOpenCfg:[{moduleId:'远征',playerLevel:30}],
   HeroCfg:roster.map(hero=>({id:hero,name:hero,qualityIndex:3})),
-  ExpeditionRaidCfg:[{raidId:1001,dungeonName:'验证远征',unlockLv:1,heroCount:10,oraRequir:[1,1]}],
-  ExpeditionStageCfg:[1,2,3].map(index=>({raidId:1001,stageId:100+index})),
+  ExpeditionRaidCfg:[1,2,3].map(tier=>({raidId:tier*1000+1,dungeonName:'验证远征{0}',dungeonParam:String(tier),unlockLv:1,heroCount:10,oraRequir:[1,1]})),
+  ExpeditionStageCfg:[1,2,3].flatMap(tier=>[1,2,3].map(index=>({raidId:tier*1000+1,stageId:tier*100+index}))),
   ExpeditionBuffsCfg:[{buffId:2001,buffName:'英雄生命',maxLayer:5},{buffId:2002,buffName:'英雄攻击',maxLayer:5}],
   ExpeditionBattlePassCfg:[{rwdId:1,reqScore:1,freeReward:[['金币',5]],payReward:[]}],
 };
@@ -29,17 +30,19 @@ const {createConsole}=await import('../src/server.mjs');
 const protocol=loadProtocol(), account='season-expedition-fixture', world='2002001001', role='9007199254740993';
 const other='9007199254740997', otherTeam='9007199254741003', newTeam='9007199254741011';
 const now=Math.floor(Date.now()/1000), endTime=now+7200;
+const serving=process.argv.includes('--serve');
 const seat=(start)=>({presetId:1,petUid:'0',heroPositions:roster.slice(start,start+5).map((heroId,index)=>({heroId,pos:{x:index,y:1}}))});
 const main=seat(0), backup=seat(5);
 const settings=defaultSettings();
 Object.assign(settings.resources,{allowDiamonds:true,diamondDailyLimit:1000});
 settings.lineups.presets=[{id:'main-team',name:'离线主力',formation:main},{id:'backup-team',name:'离线后备',formation:backup}];
+if(serving)Object.assign(settings.expedition,{enabled:true,sweep:true,heroIds:[...roster]});
 saveStore({activeId:account,accounts:[{id:account,label:'组队和远征离线夹具',url:'ws://127.0.0.1:1',login:{},automation:{enabled:false,paused:false}}]});
 createAccountOwnership(directory).bindLegacy(account,GUEST_OWNER);
 saveAutomationSettings(account,settings,{revision:0});
 
 let previousAsk;
-if (!process.argv.includes('--serve')) {
+if (!serving) {
   const previous=Date.now()-86400000, day=beijingDay(previous), key='guildAidAsk:'+world+':'+role+':'+day+':0';
   const ledger=createUsageLedger(account,{now:()=>previous});
   const ticket=ledger.reserve({guildAidAsks:1},{},{},{uniqueKey:key,details:{kind:'guildAidAsk',worldId:world,playerId:role,day}});
@@ -52,8 +55,10 @@ if (!process.argv.includes('--serve')) {
 const member=(playerId,name)=>({playerId:automationWireId(playerId),name,topPower:300,isVice:false});
 const externalTeam={teamId:automationWireId(otherTeam),teamSpec:{name:'海风战队',announcement:'欢迎',approvalRequired:true},
   memberCount:1,maxMemberCount:50,power:1000,creator:member(other,'队长'),members:[member(other,'队长')]};
-const state={ruby:1500,team:null,ended:false,season:10,teamPrompt:null,stage:0,buffs:[],choices:[2001,2002],formation:main,
+const state={ruby:1500,team:null,ended:false,season:10,teamPrompt:null,stage:0,buffs:[],choices:[2001,2002],formation:main,expeditionReads:0,
+  raidId:1001,expeditionEndTime:endTime,passedRaid:[],
   health:roster.map(heroId=>({heroId,hp:1000})),writes:[]};
+if(serving)Object.assign(state,{raidId:0,expeditionEndTime:0,passedRaid:[2001,1001],choices:[]});
 let readGate;
 const client=Object.assign(new EventEmitter(),{protocol,connected:true,connectionEpoch:1,serverClockOffsetMs:0,
   stop(){this.connected=false;},snapshot(){return {state:'READY'};},
@@ -78,9 +83,12 @@ const client=Object.assign(new EventEmitter(),{protocol,connected:true,connectio
     case 'UniteWorldsPlanRequest':return {executeTs:endTime,worldIds:[world]};
     case 'AllResourceRequest':return {list:[{res:4,amount:state.ruby}]};
     case 'ExpeditionInfoRequest':
+      state.expeditionReads++;
       await readGate?.();
-      return {raidId:1001,endTime,passedStage:state.stage,passedRaid:[],formation:state.formation,hero:state.health,buff:state.buffs,stageBuff:state.choices};
-    case 'AllHeroRequest':return {heroes:roster.map(heroId=>({heroId,level:30,star:5,power:1000}))};
+      return {raidId:state.raidId,endTime:state.expeditionEndTime,passedStage:state.stage,passedRaid:state.passedRaid,
+        formation:state.formation,hero:state.health,buff:state.buffs,stageBuff:state.choices};
+    case 'AllHeroRequest':return {heroes:roster.map(heroId=>({heroId,level:30,star:5,power:1000,
+      attributes:[{attr:protocol.BattleAttr.attri_healthPoint,value:1000}]}))};
     case 'BattlePassRequest':return {endTime,score:0,got:[],activePay:false};
     case 'ExpeditionChallengeRequest':
       state.writes.push(name);
@@ -118,11 +126,40 @@ await api('/api/settings');
 const session=app.sessions.get(account);
 Object.assign(session,{client,player:{worldId:world,playerId:role,level:50,nickname:'验收角色',power:300},paused:false});
 
-if(process.argv.includes('--serve')) {
+if(serving) {
   state.team={...externalTeam,teamId:automationWireId(newTeam),teamSpec:{name:'离线联合战队',announcement:'本周协作',approvalRequired:true},
     creator:member(role,'验收角色'),members:[member(role,'验收角色')]};
   console.log(JSON.stringify({url:root,pid:process.pid}));
 } else try {
+  const workbenchUi=fs.readFileSync(new URL('../src/ui/expedition-workbench.js',import.meta.url),'utf8');
+  const nodes={'tab-stages':{classList:{contains:()=>false}},'expedition-work-status':{},
+    'expedition-work-content':{dataset:{},childElementCount:0},'expedition-work-refresh':{}};
+  const requested=[];
+  const ui=vm.createContext({current:'low',snapshot:{connected:true,roleLevel:29},
+    $:id=>nodes[id],clear:()=>{},call:route=>{requested.push(route);return new Promise(()=>{});}});
+  vm.runInContext(workbenchUi.slice(0,workbenchUi.indexOf('function renderExpeditionWorkbench')),ui);
+  vm.runInContext("setExpeditionAccess('low',30);refreshExpeditionWorkbench(true);",ui);
+  assert.equal(nodes['expedition-work-refresh'].disabled,true);
+  assert.equal(nodes['expedition-work-status'].textContent,'远征 30 级开放 · 当前 29 级');
+  assert.deepEqual(requested,[]);
+  vm.runInContext("snapshot.roleLevel=30;refreshExpeditionWorkbench(true);refreshExpeditionWorkbench(true);",ui);
+  assert.deepEqual(requested,['/api/expedition/workbench']);
+  session.player.level=29;
+  assert.equal((await api('/api/accounts?view=status')).data.accounts[0].status.roleLevel,29);
+  assert.equal((await api('/api/stages')).data.expeditionRequiredLevel,30);
+  assert.deepEqual(await api('/api/expedition/workbench'),{status:200,data:{
+    locked:true,requiredLevel:30,playerLevel:29,reason:'远征 30 级开放 · 当前 29 级',
+  }});
+  assert.equal(state.expeditionReads,0);
+  assert.deepEqual(state.writes,[]);
+  session.player.level=30;
+  const opened=await api('/api/expedition/workbench');
+  assert.equal(opened.status,200,opened.data.error);
+  assert.equal(opened.data.task.running,false);
+  assert.equal(state.expeditionReads,1);
+  assert.deepEqual(state.writes,[]);
+  session.player.level=50;
+  console.log('通过：29 级工作台正常显示未开放且无游戏请求，30 级只读加载');
   const ledger=createUsageLedger(account);
   assert.equal(ledger.archiveGuildAidAsk(previousAsk.key,previousAsk.id,beijingDay(Date.now())),true);
   assert.equal(ledger.keyRecord(previousAsk.key).details.outcome,'unknown');
@@ -218,4 +255,46 @@ if(process.argv.includes('--serve')) {
   assert.equal(state.writes.length,beforeExpedition+4);
   assert.equal(session.expeditionWork.status,'已暂停手动远征');
   console.log('通过：远征只读工作台、按优先级选增益、阵亡后回读换队、达标停止和手动暂停');
+
+  state.stage=0;state.formation=main;state.choices=[];
+  for(const row of state.health)row.hp=700;
+  const protectionSettings=structuredClone(settings);
+  Object.assign(protectionSettings.expedition,{enabled:true,autoStart:true,targetStage:1,minTeamHpPercent:80,stopOnHeroDeath:true});
+  const preview=()=>api('/api/settings/preview',{category:'expedition',settings:protectionSettings});
+  const protectedPlan=await preview();
+  assert.equal(protectedPlan.status,200,protectedPlan.data.error);
+  assert.deepEqual(protectedPlan.data.actions,[]);
+  assert.match(protectedPlan.data.blockers?.[0],/70%.*80%/);
+  protectionSettings.expedition.minTeamHpPercent=70;
+  assert.deepEqual((await preview()).data.actions.map(row=>row.kind),['battle']);
+  assert.equal(state.writes.length,beforeExpedition+4);
+  const saved=await api('/api/settings');
+  saveAutomationSettings(account,protectionSettings,{revision:saved.data.revision});
+  await api('/api/settings');
+  assert.equal((await api('/api/expedition/workbench/start',{...push,targetStage:3})).data.running,true);
+  await session.expeditionWork.job;
+  assert.equal(session.expeditionWork.history.length,1);
+  assert.match(session.expeditionWork.status,/上阵英雄阵亡（英雄1）/);
+  assert.deepEqual(state.writes.slice(beforeExpedition+4),['ExpeditionChallengeRequest']);
+  const scope='expedition:'+world+':'+role;
+  assert.deepEqual(Object.values(createUsageLedger(account).keyRecords({details:{scope,expeditionDeathStop:1}}))
+    .map(row=>[row.confirmed,row.details.heroDeaths]),[[true,['英雄1']]]);
+  state.health[0].hp=700;state.formation=backup;
+  const blocked=await preview();
+  assert.deepEqual(blocked.data.actions,[]);
+  assert.match(blocked.data.blockers?.[0],/上阵英雄阵亡/);
+  assert.match((await api('/api/expedition/workbench')).data.notes.join(''),/本期远征/);
+  console.log('通过：挂机忽略旧目标但保留血线保护，SQLite 保留本期阵亡，工作台不换队继续打');
+
+  Object.assign(state,{raidId:0,expeditionEndTime:0,stage:0,passedRaid:[2001,1001]});
+  Object.assign(protectionSettings.expedition,{autoStart:false,sweep:true,heroIds:[...roster]});
+  assert.deepEqual((await preview()).data.actions.map(row=>[row.kind,row.label]),[['sweep','扫荡验证远征2']]);
+  protectionSettings.expedition.autoStart=true;
+  assert.deepEqual((await preview()).data.actions.map(row=>[row.kind,row.label]),[['start','挑战验证远征3 · 开局']]);
+  protectionSettings.expedition.heroIds=[];
+  const noRoster=(await preview()).data;
+  assert.deepEqual(noRoster.actions,[]);
+  assert.match(noRoster.notes.join(''),/必须明确选择 10 名已拥有英雄/);
+  assert.equal(state.writes.length,beforeExpedition+5);
+  console.log('通过：预览自动选最高已通关扫荡或下一档挑战，挑战不能开局时也不扫荡');
 } finally { await app.close(); }

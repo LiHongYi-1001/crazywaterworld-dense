@@ -118,25 +118,32 @@ await refreshCards();
 assert.equal(monthRequests.length, 1);
 const alphaMonthRequest = monthRequests.shift();
 assert.equal(alphaMonthRequest.route, '/api/accounts/month-cards?account=alpha');
-assert.deepEqual(cardValues(), ['核对中…', '核对中…']);
+assert.deepEqual(cardValues(), ['核对中…', '核对中…', '核对中…']);
 monthScope.current = beta.id;
 monthScope.accountRole = { id:'role-b', worldId:101 };
 const betaCards = refreshCards();
 const betaMonthRequest = monthRequests.shift();
 assert.equal(betaMonthRequest.route, '/api/accounts/month-cards?account=beta');
-betaMonthRequest.resolve({cards:[{name:'普通月卡',state:'inactive',endTime:null},{name:'高级月卡',state:'active',endTime:-1}]});
+betaMonthRequest.resolve({cards:[{name:'普通月卡',state:'inactive',endTime:null},{name:'高级月卡',state:'active',endTime:-1}],adPrivilege:false});
 await betaCards;
-alphaMonthRequest.resolve({cards:[{name:'普通月卡',state:'active',endTime:-1}]});
+alphaMonthRequest.resolve({cards:[{name:'普通月卡',state:'active',endTime:-1}],adPrivilege:true});
 await alphaCards;
-assert.deepEqual(cardValues(), ['未开通', '已开通 · 永久有效']);
+assert.deepEqual(cardValues(), ['未开通', '已开通 · 永久有效', '无']);
 details.open = false;
 details.ontoggle();
 details.open = true;
 const secondRead = refreshCards();
-monthRequests.shift().resolve({cards:null});
+monthRequests.shift().resolve({cards:null,adPrivilege:true});
 await secondRead;
-assert.deepEqual(cardValues(), ['待核对', '待核对']);
-console.log('通过：角色概况展开读取月卡，区分未开通和未知，旧角色响应不覆盖当前角色');
+assert.deepEqual(cardValues(), ['待核对', '待核对', '有']);
+details.open=false;
+details.ontoggle();
+details.open=true;
+const unknownBenefit=refreshCards();
+monthRequests.shift().resolve({cards:null,adPrivilege:null});
+await unknownBenefit;
+assert.deepEqual(cardValues(), ['待核对', '待核对', '待核对']);
+console.log('通过：角色概况展开时核对月卡和免广告权益，未知单独展示，切号丢弃旧响应');
 
 const idleRow = { textContent:'建筑', dataset:{} };
 function control(key, row) {
@@ -153,7 +160,9 @@ function control(key, row) {
 }
 const fieldSwitch = control('resources.autoUpgradeFields', null);
 const idleSwitch = control('building.enabled', idleRow);
-const controls = [idleSwitch, fieldSwitch];
+const limitedRow = {textContent:'水世界牌总开关',dataset:{}};
+const limitedSwitch = control('activityAutomation.snap',limitedRow);
+const controls = [idleSwitch, fieldSwitch, limitedSwitch];
 const controlNodes = {
   'tab-overview':{ classList:{ contains:() => false } },
   'idle-search':{ value:'' }, 'idle-filter':{ value:'all' },
@@ -194,6 +203,23 @@ await pollControls;
 assert.equal(idleRow.hidden, false);
 assert.equal(fieldSwitch.getAttribute('aria-checked'), 'true');
 console.log('通过：基地独立开关不会影响挂机列表过滤，轮询期间维持当前值');
+
+loopScope.closedView = {...controlView,closedActivityControls:['activityAutomation.snap'],
+  controls:controlView.controls.filter(row=>row.key!=='activityAutomation.snap')};
+vm.runInContext('renderLoop(closedView)',loopScope);
+assert.equal(limitedRow.hidden,true);
+assert.equal(idleRow.hidden,false);
+controlNodes['idle-search'].value='水世界牌';
+vm.runInContext('filterIdleControls()',loopScope);
+assert.equal(controlNodes['idle-filter-count'].textContent,'跨分组找到 0 项');
+loopScope.current='beta';
+vm.runInContext('filterIdleControls()',loopScope);
+assert.equal(limitedRow.hidden,false,'不能把上一账号的已关闭状态用于新账号');
+loopScope.openView=controlView;
+vm.runInContext('renderLoop(openView)',loopScope);
+assert.equal(limitedSwitch.getAttribute('aria-checked'),'true');
+assert.equal(limitedRow.hidden,false);
+console.log('通过：未开放活动不会被搜索找回，状态按当前角色生效，重新开放恢复保存值');
 
 const settingsSource = readFileSync(new URL('../src/settings-ui.js', import.meta.url), 'utf8');
 const makeSettings = (reserve, quantity) => ({

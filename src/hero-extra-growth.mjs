@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {readWornBadgePlan,badgeGrowthMatched,watchBadgeGrowth} from './hero-badge-growth.mjs';
 import {reserveGold,reconcileGold,rejectGold,cancelUnsentGold} from './gold-reservations.mjs';
 import{read,table,positive,natural,moduleOpen,waiting}from './activity-actions.mjs';
@@ -59,11 +60,11 @@ export async function readHeroExtraGrowth(client,config,player,settings,ledger){
  const { counters = {} }=ledger?.snapshot({includeFactoryTasks:false}) ?? {};
  const priority=new Map(heroIds.map((id,index)=>[id,index]));
  actions.sort((a,b)=>priority.get(a.heroId)-priority.get(b.heroId));
- let remaining=options.dailyLimit-(counters.heroExtraActions??0);
- let goldLimit=options.badgeDailyGoldLimit-(counters.heroBadgeGold??0);
+ let remaining=limitOrUnlimited(options.dailyLimit)-(counters.heroExtraActions??0);
+ let goldLimit=limitOrUnlimited(options.badgeDailyGoldLimit)-(counters.heroBadgeGold??0);
  const stop=!options.enabled?'专项养成未开启':pending.length?'前次养成进度待核实，不重复消耗':'';
  if (stop) notes.push(stop);
- if (remaining<=0) notes.push(options.dailyLimit?'今日专项养成次数已用完':'专项养成每日上限为0');
+ if (remaining<=0) notes.push(limitOrUnlimited(options.dailyLimit)?'今日专项养成次数已用完':'专项养成每日上限为0');
  const next=[], later=[];
  let manualHolds=[];
  for (const action of actions) {
@@ -113,7 +114,7 @@ export async function serviceHeroExtraGrowth(client,config,{player,getSettings,l
  const badgeRevision=action.kind==='badge'?watchBadgeGrowth(client).revision:null;
  const fresh=await readHeroExtraGrowth(client,config,player,settings,ledger);if(!allowed()||badgeRevision!==null&&watchBadgeGrowth(client).revision!==badgeRevision||!fresh.actions[0]||hash(fresh.actions[0])!==hash(action))return;
  const key=scope+':'+hash(action);if(ledger.hasKey(key))return waiting(ctx,'本次养成状态已有记录');let ticket,goldTicket;
- try{ticket=ledger.reserve({heroExtraActions:1,...(action.kind==='badge'&&action.goldCost?{heroBadgeGold:action.goldCost}:{})},{heroExtraActions:options.dailyLimit,...(action.kind==='badge'&&action.goldCost?{heroBadgeGold:options.badgeDailyGoldLimit}:{})},{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting(ctx,error.message);}
+ try{ticket=ledger.reserve({heroExtraActions:1,...(action.kind==='badge'&&action.goldCost?{heroBadgeGold:action.goldCost}:{})},{heroExtraActions:limitOrUnlimited(options.dailyLimit),...(action.kind==='badge'&&action.goldCost?{heroBadgeGold:limitOrUnlimited(options.badgeDailyGoldLimit)}:{})},{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting(ctx,error.message);}
  const beforeSend=()=>{if(!allowed()||badgeRevision!==null&&watchBadgeGrowth(client).revision!==badgeRevision ||
    manualExclusiveHolds(pendingBaseMaterialSpends(ledger,player),action).length)throw Object.assign(new Error('专项养成已取消'),{notSent:true});return true;};
  try{

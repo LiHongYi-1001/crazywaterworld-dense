@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { atomicJson, cachedFileReader, withFileLock } from './json-store.mjs';
+import { defaultResourceLimits, validResourceLimits } from './account-resource-limits.mjs';
 
 const derive = promisify(scrypt);
 const cost = { N: 65536, r: 8, p: 2, maxmem: 96 * 1024 * 1024 };
@@ -51,11 +52,19 @@ export async function passwordMatches(password, record) {
 }
 export function publicUser(user) {
   return { id: user.id, username: user.username, displayName: user.displayName, role: user.role,
-    enabled: user.enabled, createdAt: user.createdAt, lastLoginAt: user.lastLoginAt ?? null };
+    enabled: user.enabled, createdAt: user.createdAt, lastLoginAt: user.lastLoginAt ?? null,
+    ...Object.fromEntries(userLimitFields.filter(key => user[key] != null).map(key => [key,user[key]])) };
+}
+export const userLimitFields = ['automationConcurrency','manualConcurrency','gameAccountLimit'];
+export function effectiveResourceLimits(defaults = defaultResourceLimits, user) {
+  return { automationConcurrency:user?.automationConcurrency ?? defaults.automationConcurrency,
+    manualConcurrency:user?.manualConcurrency ?? defaults.manualConcurrency,
+    accountsPerUser:user?.gameAccountLimit ?? defaults.accountsPerUser };
 }
 function validate(data) {
   if (data?.version !== 1 || typeof data.enabled !== 'boolean' || !Array.isArray(data.users)
     || data.users.length > 100 || !Array.isArray(data.audit)) throw Error('格式错误');
+  if (data.resourceLimits !== undefined && !validResourceLimits(data.resourceLimits)) throw Error('资源限制格式错误');
   if (data.publicOrigin !== undefined && (!data.publicOrigin || canonicalHttpOrigin(data.publicOrigin) !== data.publicOrigin))
     throw Error('管理员访问地址错误');
   const grant = data.setupGrant;
@@ -67,6 +76,7 @@ function validate(data) {
     if (!u || typeof u.id !== 'string' || ids.has(u.id) || names.has(u.username)
       || usernameOf(u.username) !== u.username || displayNameOf(u.displayName) !== u.displayName
       || !['admin', 'member'].includes(u.role) || typeof u.enabled !== 'boolean'
+      || !validResourceLimits(effectiveResourceLimits(data.resourceLimits,u))
       || !Number.isSafeInteger(u.authVersion) || u.authVersion < 1
       || u.password?.algorithm !== 'scrypt-v1' || !/^[a-f0-9]{32}$/.test(u.password.salt)
       || !/^[a-f0-9]{128}$/.test(u.password.hash)) throw Error('用户记录错误');
@@ -89,14 +99,26 @@ export function openAuthStore(directory) {
     catch { throw new AuthError('系统认证数据不可用，请在本机检查；访问保护未放开', 503); }
   };
   const readCached = cachedFileReader(file, readFresh);
-  return { file, read:() => structuredClone(readCached()), update(change) {
-    return withFileLock(file, () => {
-      const data = readFresh();
-      change(data);
-      atomicJson(file, validate(data));
-      return data;
-    });
-  } };
+  return {
+    file, read:() => structuredClone(readCached()),
+    hasUser:id => readCached().users.some(u => u.id === id),
+    resourceLimits(owner) {
+      const data = readCached();
+      return effectiveResourceLimits(data.resourceLimits, owner && data.users.find(u => u.id === owner));
+    },
+    gameAccountLimit(owner) {
+      const data = readCached();
+      return data.users.find(u => u.id === owner)?.gameAccountLimit ?? data.resourceLimits?.accountsPerUser ?? defaultResourceLimits.accountsPerUser;
+    },
+    update(change) {
+      return withFileLock(file, () => {
+        const data = readFresh();
+        change(data);
+        atomicJson(file, validate(data));
+        return data;
+      });
+    },
+  };
 }
 export function audit(data, actor, action, target = '') {
   data.audit.push({ at: new Date().toISOString(), actor, action, target });

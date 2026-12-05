@@ -445,17 +445,17 @@ function paintMapFleets(fleets) {
   return table(headers,[[button,number(f.durability)+'/'+number(f.maxDura),fleetStateNode(f),journey]]).querySelector('tbody tr');
  });
 }
-async function refreshWorldMap({force=false}={}){
+async function refreshWorldMap({force=false,queryApi=call}={}){
  if(!current||snapshot.paused||disconnected.has(current)||worldMapLoading)return;const account=current,serial=++worldMapSerial;worldMapLoading=true;worldMapLastAttempt=Date.now();$('world-map-refresh').disabled=true;$('world-map-time').textContent='正在同步…';
  worldMapRefreshRequested=false;
  try{
   const path='/api/world/overview?delta=1'+(force?'&refresh=1':''), previous=worldMapData;
   const base=worldMapOwner===account?worldMapFrame:null;
-  let reply=await call(path+(base?.revision?'&since='+encodeURIComponent(base.revision):''));
+  let reply=await queryApi(path+(base?.revision?'&since='+encodeURIComponent(base.revision):''));
   if(current!==account||serial!==worldMapSerial)return;
   let frame=mergeLiveView(base,reply);
   if(!frame&&(reply.patch||reply.unchanged)){
-   reply=await call(path);if(current!==account||serial!==worldMapSerial)return;
+   reply=await queryApi(path);if(current!==account||serial!==worldMapSerial)return;
    frame=mergeLiveView(null,reply);
   }
   const data=frame?.state??reply;
@@ -512,7 +512,7 @@ function updateWorldMapMotion(){
 setInterval(maybeRefreshWorldMap,1000);setInterval(updateWorldMapMotion,250);
 $('world-map-refresh-seconds').onchange=()=>{const input=$('world-map-refresh-seconds'),value=Number(input.value);if(!Number.isInteger(value)||value<5||value>300){input.setCustomValidity('请填写5到300之间的整数');input.reportValidity();return;}input.setCustomValidity('');worldMapRefreshEvery=value;worldMapLastAttempt=0;maybeRefreshWorldMap();};
 $('world-map-auto-refresh').onclick=()=>{worldMapAutoRefresh=!worldMapAutoRefresh;const button=$('world-map-auto-refresh');button.setAttribute('aria-pressed',String(worldMapAutoRefresh));button.textContent='自动刷新：'+(worldMapAutoRefresh?'开':'关');if(worldMapAutoRefresh){worldMapLastAttempt=0;maybeRefreshWorldMap();}};
-$('world-map-refresh').onclick=()=>void refreshWorldMap({force:true});$('world-map-reset').onclick=mapFullView;
+$('world-map-refresh').onclick=()=>void refreshWorldMap({force:true,queryApi:manualRefreshCall});$('world-map-reset').onclick=mapFullView;
 $('world-map-zoom').oninput=()=>mapZoom(Number($('world-map-zoom').value));
 for (const button of document.querySelectorAll('.world-map-disclosures button[aria-controls]')) {
  const panel = $(button.getAttribute('aria-controls'));

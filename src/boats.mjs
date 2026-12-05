@@ -29,7 +29,7 @@ function collectGate(config, boat, level) {
 
 export function planDiveChest(config, { buildings, level, keys }, settings) {
   if (!settings?.gather.keyOpen || !gatherEnabled(settings)) return {};
-  if ((settings.gather.keyOpenPerRound ?? 1) !== 1) return { reason: '每轮开箱上限为 0' };
+  if (![0,1].includes(settings.gather.keyOpenPerRound ?? 1)) return { reason: '开箱上限未确认' };
   if (!Array.isArray(buildings)) return { reason: '潜水船坞状态未同步' };
   const resolve = boatTypeResolver(config);
   if (!buildings.some(row => row?.level > 0 && resolve(row) === '潜水船')) {

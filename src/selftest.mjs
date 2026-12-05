@@ -99,7 +99,7 @@ let checked = 0;
   assert(!first.buildings.some(b => b.buildingId === '3住宅'));
   const plan = planWorld(first, { config });
   assert.deepEqual(plan.actions.map(a => a.body.buildingId), ['2电站']);
-  assert(plan.notes.some(n => n.includes('需上限 27')));
+  assert(plan.notes.some(n => n.includes('人口上限不足') && n.includes('暂缓建造及备料')));
   raw.push({ buildingId: '2电站', level: 1 });
   assert.deepEqual(planWorld(await read(), { config }).actions.map(a => a.body.buildingId), ['2住宅']);
   raw.push({ buildingId: '2住宅', level: 0, buildStartTime: 1, buildFinishTime: Math.ceil(Date.now()/1000) + 100 });
@@ -201,9 +201,10 @@ let checked = 0;
   await assert.rejects(runStages({ request: async () => { attempts++; throw new Error('timeout'); } }, player, config, execute), /timeout/);
   assert.equal(attempts, 1);
   assert.deepEqual(delays, []);
-  for (const value of [0, -1, 1.5, 'abc', Infinity]) {
+  for (const value of [-1, 1.5, 'abc', Infinity]) {
     assert.throws(() => stageFailureLimit(value));
   }
+  assert.equal(stageFailureLimit(0), 0);
   assert.equal(stageFailureLimit(101), 101);
 
   const task = createStageTask();
@@ -1017,7 +1018,7 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
     BuildingUnlockCfg: { data: [
       ...[1, 2, 3, 4, 5, 6, 7].map(n => ({ buildingId: n + '日用品厂', playerLevel: 10, consume: [], condition: [] })),
       { buildingId: '1军工厂', playerLevel: 51, consume: [], condition: [] },
-      { buildingId: '1硅矿厂', playerLevel: 51, consume: [], condition: [['码头', 1]] },
+      { buildingId: '1硅矿厂', playerLevel: 18, consume: [], condition: [['码头', 1]] },
       { buildingId: '1玩具厂', playerLevel: 18, consume: [['木材', 10]], condition: [] },
     ] },
   } };
@@ -1044,9 +1045,9 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   assert.equal(builds[0].request, 'BuildBuildingRequest', '建造用的是 BuildBuildingRequest，不是升级那条');
   assert.equal(builds[0].body.buildingId, '1日用品厂');
   assert.equal(builds[0].response, null, 'BuildBuildingRequest 没有配套 Response，必须走 sendWatch');
-  assert.ok(plan.notes.some((note) => note.includes('额外条件')), '有条件的空位要说明跳过原因');
+  assert(!builds.some(a => a.body.buildingId === '1硅矿厂'), '已达等级也不建缺少前置建筑的空位');
   assert.ok(plan.notes.some((note) => note.includes('测试木料 0/10')), '材料不够时宁可等，也不替玩家花钻石买');
-  assert.ok(plan.notes.some((note) => note.includes('建造要等级 51')), '等级不够也要说清楚差多少，不能静默丢掉');
+  assert(!builds.some(a => a.body.buildingId === '1军工厂'), '不为尚未达到开放等级的空位发建造请求');
 
   const many = { ...survey, buildings: [1, 2, 3, 4, 5, 6, 7].map(n => n + '日用品厂').map((buildingId) => (
     { buildingId, type: '日用品厂', level: 0, product: [], buildFinishTime: 0, factory: null }

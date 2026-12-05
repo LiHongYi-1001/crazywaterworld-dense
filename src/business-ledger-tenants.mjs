@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { businessLedgerDatabase, businessLedgerMarker, businessLedgerNames, initialiseScopedBusinessLedger,
-  merchantLedgerName } from './business-ledger-store.mjs';
+  merchantLedgerName, transferBusinessAccount } from './business-ledger-store.mjs';
 import { readBusinessLedgerSnapshot } from './business-ledger-migration.mjs';
 import { claimDatabaseWriter } from './sqlite-writer-owner.mjs';
 import { tenantDirectory, tenantKey, tenantSharedDirectory } from './tenant-data.mjs';
@@ -36,6 +36,14 @@ function resultAccount(key) {
   if (!Array.isArray(parts) || parts.length !== 3 || typeof parts[0] !== 'string' ||
       !positiveId(parts[1]) || !positiveId(parts[2])) throw Error('单次联盟互助记录键无效');
   return parts[0];
+}
+
+export function moveAccountBusiness(from, to, row) {
+  const scope={account:row.id,owner:'source',roleId:row.roleId ?? row.lastSeen?.roleId,
+    bornWorldId:row.bornWorldId ?? row.login?.worldId,currentWorldId:row.lastSeen?.worldId ?? row.login?.worldId};
+  const {names}=documentOwners([scope,{...scope,currentWorldId:row.login?.worldId}],[]);
+  names.set('gift-codes-'+encodeURIComponent(row.id)+'.json',scope.owner);
+  transferBusinessAccount(from,to,row.id,digest(row.id),[...names.keys()]);
 }
 
 export function stageTenantBusiness(directory, stageDirectory, { ownerOf, accounts, owners, migrationId, sourceLocked = false }) {

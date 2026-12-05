@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { claimAdShop, readAdMode, adAccess, adAccessValid, prepareAd, AD_MASTER_OFF } from '../src/ad-shop.mjs';
+import { claimAdShop, readAdMode, readRoleAdPrivilege, adAccess, adAccessValid, prepareAd, AD_MASTER_OFF } from '../src/ad-shop.mjs';
 import { activityTaskEnabled, activityTaskBlocker } from '../src/activity-automation.mjs';
 
 const NOW = 100, TOMORROW = 10000;
@@ -152,5 +152,33 @@ for (const interrupt of ['取消', '跨日', '服务端拒绝']) {
   assert.equal((await mode()).waitMs,15000);
   settings.ads.noPrivilege=false;
   assert.match((await mode()).reason,/等待领取未开启/);
+}
+{
+  const settings = {activityAutomation:{adRewards:true},ads:{noPrivilege:true,waitSeconds:15}};
+  for (const [label,channelId,appId,allowed] of [
+    ['微信','1400','14021170',true], ['抖音','1422','14021167',true],
+    ['支付宝','1711','14021588',false], ['APP','17001784','14021105',false],
+  ]) for (const firstCharge of [false,true]) {
+    const f = fixture({vip:0,firstCharge});
+    const tables=f.config.tables;
+    if(!allowed)tables.AdvChannelCfg.data.push({key:channelId,isOpen:true,minAppVersion:''});
+    const mode=await readAdMode(f.client,tables,{...f.options,clientInfo:{channelId,appId,originVersion:'1.15.3'},settings});
+    if(allowed){
+      assert.equal(mode.waitMs,firstCharge?0:15000,label);
+      assert.deepEqual(names(f),['FirstChargeRequest'],label);
+    }else{
+      assert.match(mode.reason,/暂未确认此客户端/,label);
+      assert.deepEqual(names(f),[],label);
+    }
+    assert.equal(await readRoleAdPrivilege(f.client,tables,f.options.player),firstCharge,label);
+    assert(names(f).every(name=>name==='FirstChargeRequest'));
+  }
+  const vip=fixture(), none=fixture({vip:0});
+  assert.equal(await readRoleAdPrivilege(vip.client,vip.config.tables,vip.options.player),true);
+  assert.deepEqual(names(vip),[],'已确认 VIP 权益不额外读取首充');
+  assert.equal(await readRoleAdPrivilege(none.client,none.config.tables,{level:50}),null);
+  none.client.request=async()=>{throw Error('模拟无回包')};
+  assert.equal(await readRoleAdPrivilege(none.client,none.config.tables,none.options.player),null);
+  console.log('通过：四渠道有无权益分别核对，角色权益不受渠道门限制，未知不会写成无权益');
 }
 console.log('广告专项通过（统一总控、权益与等待模式、发前撤销、次数确认）');

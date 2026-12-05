@@ -38,10 +38,11 @@ async function dispatch(command,args) {
       sqliteStorage:()=>usageStorage ??= sqliteUsageStorage(connection(false)),
     })[args.method](...args.args);
   }
-  if (kind === 'business' && ['business-document','merchant-period'].includes(command)) {
+  if (kind === 'business' && ['business-document','merchant-period','business-transfer'].includes(command)) {
     business ??= await import('./business-ledger-store.mjs');
     if (businessFile(args.file,business.businessLedgerDatabase) !== file) throw Error('业务 SQLite 写入路由不匹配');
     if (command === 'business-document') return business.commitBusinessDocument(args.file,args.value,args.expected);
+    if (command === 'business-transfer') return business.commitBusinessTransfer(args.file,args.parts,args.add);
     const journal = business.sqliteMerchantJournal(args.file);
     if (!journal) throw Error('海商王 SQLite 写入尚未启用');
     return journal.save(args.account,args.event,args.journal);

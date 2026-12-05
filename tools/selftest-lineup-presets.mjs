@@ -1,3 +1,4 @@
+import './offline-test-guard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -52,7 +53,7 @@ function game(accountId) {
       if (name === 'GetFormationRequest') return { formation: structuredClone(this.formation) };
       if (name === 'OnWaterRequest') {
         if (this.failOnWater) throw Error('受控舰队读取失败');
-        return { building:[{buildingId:'1远征船',level:1,fleet:{formation:selected}}, {buildingId:'2远征船',level:1,fleet:{formation:null}}] };
+        return this.waterReply ?? { building:[{buildingId:'1远征船',level:1,fleet:{formation:selected}}, {buildingId:'2远征船',level:1}] };
       }
       if (name === 'AllHeroRequest') return { heroes: [{ heroId: '兰博', level: 210, star: 25 }, { heroId: '蜜雪' }] };
       if (name === 'MyFormationPresetRequest') return { ids: [7] };
@@ -92,13 +93,16 @@ saveStore({ activeId: 'a', accounts: ['a', 'b'].map(id => ({ id, label: id, url:
 const { createAccountOwnership,GUEST_OWNER }=await import('../src/account-ownership.mjs');
 const ownership=createAccountOwnership(directory);
 for (const id of ['a','b']) ownership.bindLegacy(id,GUEST_OWNER);
-const app = createConsole({ port: 0, protocol });
+const timingLogs = [];
+const app = createConsole({ port: 0, protocol, onLog:entry=> {
+  if (entry.message.startsWith('阵容读取耗时')) timingLogs.push(entry);
+} });
 const root = await app.listen();
 async function request(route, body, account = 'a') {
   const res = await fetch(root + '/api/' + route + (route.includes('?') ? '&' : '?') + 'account=' + account, {
     ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }), signal: AbortSignal.timeout(15000),
   });
-  return { status: res.status, data: await res.json() };
+  return { status: res.status, data: await res.json(), timing:res.headers.get('server-timing') };
 }
 function ok(result) { assert.equal(result.status, 200, JSON.stringify(result.data)); return result.data; }
 const waitFor = async condition => {
@@ -122,12 +126,15 @@ try {
   assert.deepEqual(gameView.formation,original);
   assert.equal(gameView.targets[0].id,'shared');
   client.lineupReads.length = 0;
-  const overview = ok(await request('lineup-game?view=overview'));
+  const overviewResponse = await request('lineup-game?view=overview');
+  const overview = ok(overviewResponse);
+  assert.match(overviewResponse.timing, /queue;dur=\d+, wire;dur=\d+, game;dur=\d+, no-reply;dur=\d+, total;dur=\d+/);
   assert.deepEqual(client.lineupReads,['GetFormationRequest','OnWaterRequest','AllHeroRequest']);
   assert.equal(overview.teams[0].signature,gameView.signature);
   assert.deepEqual(overview.teams[1].formation,selected);
   assert.equal(overview.teams[2].formation,null);
-  assert.equal(overview.teams[2].reason,undefined);
+  assert.equal(overview.teams[2].state,'unassigned');
+  assert.match(overview.teams[2].reason,/已建.*未编队/);
   assert.equal(overview.teams[3].reason,'舰队尚未建造');
   assert.equal(overview.preview.heroes.find(hero=>hero.heroId==='兰博').level,210);
   assert.equal(overview.preview.heroes.find(hero=>hero.heroId==='兰博').star,25);
@@ -135,11 +142,54 @@ try {
   assert.equal(ok(await request('lineup-presets?view=pets')).pets[0].uid,selected.petUid);
   const fleetView = ok(await request('lineup-game?target='+encodeURIComponent('1远征船')));
   assert.equal(overview.teams[1].signature,fleetView.signature);
+  const emptyFleet = ok(await request('lineup-game?target='+encodeURIComponent('2远征船')));
+  assert.equal(emptyFleet.state,'unassigned');
+  assert.equal(emptyFleet.signature,null);
+  assert.deepEqual(ok(await request('fleets/current-formation?buildingId='+encodeURIComponent('2远征船'))),
+    {formation:null,state:'unassigned',reason:'舰队已建，尚未编队'});
+  client.waterReply = {building:[{buildingId:'1远征船',level:1},{buildingId:'1远征船',level:1},
+    {buildingId:'2远征船',level:1,fleet:{formation:{presetId:0,heroPositions:[]}}},
+    {buildingId:'3远征船',level:1,fleet:{formation:{presetId:0,heroPositions:selected.heroPositions}}}]};
+  const invalidFleets = ok(await request('lineup-game?view=overview')).teams.slice(1);
+  assert.deepEqual(invalidFleets.map(team=>team.state),['unavailable','unassigned','unavailable']);
+  assert.match((await request('lineup-game?target='+encodeURIComponent('1远征船'))).data.error,/无法核对船坞/);
+  client.waterReply = null;
   client.failOnWater = true;
   const partialOverview = ok(await request('lineup-game?view=overview'));
   assert.deepEqual(partialOverview.teams[0].formation,original);
-  assert.ok(partialOverview.teams.slice(1).every(team=>team.reason==='舰队阵容暂未同步'));
+  assert.ok(partialOverview.teams.slice(1).every(team=>team.state==='unavailable' && /读取失败/.test(team.reason)));
   client.failOnWater = false;
+  let releaseWork;
+  session.queueTail = new Promise(resolve => { releaseWork = resolve; });
+  let interleaves = 0, beforeLineupRead, delayMs = 1050;
+  client.interleaveRead = async (work, options) => {
+    interleaves++;
+    assert.deepEqual([...options.allowedRequests],['GetFormationRequest','OnWaterRequest','AllHeroRequest','AllPetRequest']);
+    await sleep(delayMs);
+    beforeLineupRead?.();
+    return work();
+  };
+  try {
+    const interleaved = await request('lineup-game?view=overview');
+    assert.equal(ok(interleaved).teams[1].signature,fleetView.signature);
+    assert.equal(interleaves,1,'托管队列没结束时，查看阵容不等完整一轮');
+    assert.ok(Number(/queue;dur=(\d+)/.exec(interleaved.timing)[1]) >= 1000);
+    assert.equal(timingLogs.length,1);
+    assert.match(timingLogs[0].message,/排队 \d+ ms.*游戏回包 0 ms/);
+    delayMs = 0;
+    client.lineupReads.length = 0;
+    session.lineupJob = Promise.resolve();
+    assert.equal((await request('lineup-game?view=overview')).status,400);
+    session.lineupJob = null;
+    assert.deepEqual(client.lineupReads,[]);
+    beforeLineupRead=()=>{ client.connectionEpoch++; };
+    assert.equal((await request('lineup-game?view=overview')).status,400);
+    assert.deepEqual(client.lineupReads,[]);
+  } finally {
+    releaseWork();
+    session.queueTail = session.lineupJob = null;
+    delete client.interleaveRead;
+  }
   assert.equal(client.saved.length,0);
   const staleGame = await request('lineup-presets/capture',{name:'过期游戏阵容',target:'shared',signature:'outdated',
     revision:empty.revision,baseRevision:empty.baseRevision});

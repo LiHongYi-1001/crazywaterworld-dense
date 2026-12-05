@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { clock, natural, positive, read } from './activity-actions.mjs';
@@ -213,7 +214,7 @@ export async function runSeasonTeamOperation(client, config, player, op, {enable
     const held = ledger.pendingCounters().diamonds ?? 0;
     if (rubyBefore - fee - held < resourceReserve(getSettings(),'RUBY')) throw Error('钻石不足或低于保留量');
     if (!current() || getSettings().resources !== resources) throw Error('账号或钻石授权已变化，请重新确认');
-    ticket = ledger.reserve({ diamonds:fee }, { diamonds:resources.diamondDailyLimit }, {},
+    ticket = ledger.reserve({ diamonds:fee }, { diamonds:limitOrUnlimited(resources.diamondDailyLimit) }, {},
       { uniqueKey:'season-team-create:' + randomUUID(), details:{kind:'seasonTeamCreate',worldId:op.world,playerId:op.role,
         season:op.season,spec:op.spec,ruby:rubyBefore,diamondBalanceBefore:rubyBefore,request,origin:'手动'} });
   }

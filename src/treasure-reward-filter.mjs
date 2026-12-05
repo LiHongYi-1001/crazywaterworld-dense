@@ -3,7 +3,8 @@ const rows = (config, name) => config?.tables?.[name]?.data ?? [];
 
 function rewardCatalog(config) {
   const libraries = new Set(rows(config, 'TreasureLootCfg').flatMap(row => row.rewardLib ?? []));
-  const drops = new Set(rows(config, 'TreasureLootRewardCfg')
+  const overrides = Object.keys(config?.tables ?? {}).filter(name=>/^\d+_TreasureLootRewardCfg$/.test(name));
+  const drops = new Set(['TreasureLootRewardCfg',...overrides].flatMap(name=>rows(config,name))
     .filter(row => libraries.has(row.libId) && Array.isArray(row.reward) && typeof row.reward[0] === 'string' && row.reward[1] > 0)
     .map(row => row.reward[0]));
   const bags = rows(config, 'ItemCfg').filter(row => row.type === '补给材料' && row.id !== bagDisplayId && drops.has(row.id));
@@ -27,8 +28,8 @@ export function treasureRewardFilter(config, selected = [], mode = 'any', minHit
 
 export function treasureRewardOptions(config, materials) {
   const { drops, bags } = rewardCatalog(config);
-  const priority = id => bags.has(id) ? 0 : drops.has(id) ? 1 : 2;
-  const choices = materials.filter(option => option.value !== bagDisplayId)
-    .sort((a, b) => priority(a.value) - priority(b.value));
-  return [{ value: bagDisplayId, label: '垃圾袋（任意品质）' }, ...choices];
+  const labels = new Map(materials.map(row=>[row.value,row.label]));
+  const choices = [...drops].filter(id=>id!==bagDisplayId).sort((a,b)=>Number(bags.has(b))-Number(bags.has(a)))
+    .map(value=>({ value,label:labels.get(value)??value }));
+  return [...(bags.size ? [{ value:bagDisplayId,label:'垃圾袋（任意品质）' }] : []), ...choices];
 }

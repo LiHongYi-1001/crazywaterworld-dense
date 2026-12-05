@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {read,table,clock,moduleOpen,positive,natural,digest,waiting} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {activityTaskEnabled,activityProductionEnabled} from './activity-automation.mjs';
@@ -105,7 +106,7 @@ export async function appointmentActivityPlan(client,config,player,options,previ
  if(!d){
   if(!selected)return plan;
   const used=previewLedger.snapshot({includeFactoryTasks:false}).counters.appointSwitches??0;
-  if(used>=options.dailyLimit)return blocked('今日活动委任切换上限为0或已用完');
+  if(used>=limitOrUnlimited(options.dailyLimit))return blocked('今日活动委任切换上限为0或已用完');
   if(previewLedger.hasKey(journal.scope+':'+digest([selected.id,current,used])))return blocked('本活动委任已处理，等待下一次变化');
  }
  const restore=needsRestore(d,options,plan);
@@ -136,9 +137,9 @@ export async function serviceActivityAppointments(client,config,{player,getSetti
  if(restore&&!options.restore){waiting(ctx,'活动预设已结束，恢复开关未开启；保留原快照');return{done:true};}
  if(!d){
   if(forceRestore||!options.enabled||!plan.selected)return{done:true};
-  if(!options.dailyLimit||(ledger.snapshot().counters.appointSwitches??0)>=options.dailyLimit){waiting(ctx,'今日活动委任切换上限为0或已用完');return{done:true};}
+  if(!limitOrUnlimited(options.dailyLimit)||(ledger.snapshot().counters.appointSwitches??0)>=limitOrUnlimited(options.dailyLimit)){waiting(ctx,'今日活动委任切换上限为0或已用完');return{done:true};}
   key=scope+':'+digest([plan.selected.id,current,ledger.snapshot().counters.appointSwitches??0]);if(ledger.hasKey(key)){waiting(ctx,'本活动委任已处理，不重复应用');return{done:true};}
-  const ticket=ledger.reserve({appointSwitches:1},{appointSwitches:options.dailyLimit},{},{uniqueKey:key,details:{scope,kind:'appointJournal',before:current,last:current,target:plan.target,eventId:plan.selected.id,eventEnd:plan.selected.end,phase:'priority',pending:null,assign:options.assign}});ledger.confirm(ticket);d=ledger.keyRecord(key).details;
+  const ticket=ledger.reserve({appointSwitches:1},{appointSwitches:limitOrUnlimited(options.dailyLimit)},{},{uniqueKey:key,details:{scope,kind:'appointJournal',before:current,last:current,target:plan.target,eventId:plan.selected.id,eventEnd:plan.selected.end,phase:'priority',pending:null,assign:options.assign}});ledger.confirm(ticket);d=ledger.keyRecord(key).details;
  }
  const step=await nextAppointmentStep(client,config,player,current,d,restore);
  if(step.reason){waiting(ctx,step.reason);return{done:true};}

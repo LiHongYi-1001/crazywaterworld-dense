@@ -14,6 +14,13 @@ function scrollConsoleSearchSetting(groupId) {
     if (hit.account !== current || configEditor.selectedGroups[hit.category] !== groupId || !configVisible()) return;
     const group = $('config-group-'+groupId);
     const field = hit.field && $('config-field-'+hit.field.replaceAll('.','-'));
+    const fold = field?.closest('.config-chip-mine-fold');
+    if (fold) configSetChipMineFold(fold,true);
+    const widget = hit.field && configEditor.widgets?.get(hit.field);
+    if (widget?.spec?.foldControl && !widget.row.hidden) {
+      configFoldedFields.delete(hit.field);
+      configPaintFolds();
+    }
     scrollConsoleSearchTarget(field?.getClientRects().length ? field : group);
   });
 }

@@ -17,7 +17,7 @@ function progressionHost(view) {
   return (view.hub && activityHubContent(view.hub)) ||
     (!$('tab-'+view.tab).classList.contains('hidden') ? $(view.id+'-view') : null);
 }
-async function refreshProgression(only, { strict = false, interactive = false } = {}) {
+async function refreshProgression(only, { strict = false, interactive = false, queryApi = call } = {}) {
   const account=current;
   const views=progressionViews.filter(view=>!only || only===view.id);
   await Promise.all(views.map(async view=>{
@@ -43,7 +43,7 @@ async function refreshProgression(only, { strict = false, interactive = false } 
     if(!box.childNodes.length)box.textContent='正在读取…';
     box.setAttribute('aria-busy','true');
     try {
-      const data=await call(view.id==='snowball' && interactive ? view.path+'?plan=1' : view.path);
+      const data=await queryApi(view.id==='snowball' && interactive ? view.path+'?plan=1' : view.path);
       if(!valid())return;
       const signature=JSON.stringify(data);
       const readError=view.id==='guild'&&(data.aidError||data.myAidError);
@@ -87,20 +87,20 @@ async function refreshProgression(only, { strict = false, interactive = false } 
     finally{if(valid())box.removeAttribute('aria-busy');}
   }));
 }
-async function refreshGuildShipView(interactive=false){
-  await refreshProgression('guild-ship',{interactive});
+async function refreshGuildShipView(interactive=false,queryApi=call){
+  await refreshProgression('guild-ship',{interactive,queryApi});
   const mark=$('guild-ship-updated');
   if(mark)mark.textContent='已刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
 }
-async function refreshSnowballView(){
-  await refreshProgression('snowball',{interactive:true});
+async function refreshSnowballView(queryApi=call){
+  await refreshProgression('snowball',{interactive:true,queryApi});
   const mark=$('snowball-updated');
   if(mark)mark.textContent='已刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
 }
-for(const id of ['trial','hero-raid','world-boss','guild','guild-tech'])$(id+'-refresh').onclick=()=>refreshProgression(id,{interactive:true});
-$('guild-ship-refresh').onclick=()=>refreshGuildShipView(true);
+for(const id of ['trial','hero-raid','world-boss','guild','guild-tech'])$(id+'-refresh').onclick=()=>refreshProgression(id,{interactive:true,queryApi:manualRefreshCall});
+$('guild-ship-refresh').onclick=()=>refreshGuildShipView(true,manualRefreshCall);
 setInterval(()=>{if(!document.hidden&&(!$('tab-guild').classList.contains('hidden') || activityHubContent('guild-ship')))refreshGuildShipView();},60000);
-$('snowball-refresh').onclick=()=>refreshSnowballView();
+$('snowball-refresh').onclick=()=>refreshSnowballView(manualRefreshCall);
 async function snowballAction(path, payload, button, confirmText){
   if(current==null||snapshot.paused||disconnected.has(current))return;
   const account=current;
@@ -236,7 +236,7 @@ function renderTrialProgress(box, rows, account) {
     const content=el('div');content.append(body);
     const bar = el('div', 'bar trial-run-controls');
     const label = el('label', '', '次数');
-    const input = el('input', 'config-input'); input.type = 'number'; input.min = '1'; input.step = '1'; input.value = trialFailureOptions.get(account + ':' + row.raidId) || '3';
+    const input = el('input', 'config-input'); input.type = 'number'; input.min = '0'; input.step = '1'; input.value = trialFailureOptions.get(account + ':' + row.raidId) ?? '3';
     input.setAttribute('aria-label', row.name + '连续失败次数'); input.oninput = () => trialFailureOptions.set(account + ':' + row.raidId, input.value); label.append(input);
     const start = smallButton('自动挑战'), stop = smallButton('停止自动'), status = el('span', 'dim trial-task-status heading-status');
     status.setAttribute('role','status');heading.append(status);
@@ -422,7 +422,7 @@ function renderHeroRaidProgress(box, rows, account) {
     const content=el('div');content.append(body);
     const bar = el('div', 'bar trial-run-controls');
     const label = el('label', '', '次数');
-    const input = el('input', 'config-input'); input.type = 'number'; input.min = '1'; input.step = '1'; input.value = heroRaidFailureOptions.get(account + ':' + row.raidId) || '3';
+    const input = el('input', 'config-input'); input.type = 'number'; input.min = '0'; input.step = '1'; input.value = heroRaidFailureOptions.get(account + ':' + row.raidId) ?? '3';
     input.setAttribute('aria-label', row.name + '连续失败次数'); input.oninput = () => heroRaidFailureOptions.set(account + ':' + row.raidId, input.value); label.append(input);
     const start = smallButton('自动挑战'), stop = smallButton('停止自动'), status = el('span', 'dim trial-task-status heading-status');
     status.setAttribute('role','status');heading.append(status);
@@ -1037,7 +1037,7 @@ function renderGuildMutual(box, state = {}, account, guild) {
   refresh.onclick = async () => {
     loading = true; paint(currentState);
     try {
-      await refreshProgression('guild', {strict:true});
+      await refreshProgression('guild', {strict:true,queryApi:manualRefreshCall});
     } catch (error) {
       if (visible()) showFeedback('guild-mutual', error.message, 'error');
     } finally {
@@ -1141,12 +1141,12 @@ function guildAidAllyFilter(ally, onSelect, readRoster, visible) {
     if (matches.length === 1 && query) list.append(el('p', 'config-help', '没有匹配的盟友'));
   };
   search.oninput = paintList;
-  async function load(force = false) {
+  async function load(force = false, queryApi = call) {
     if (reading || !visible()) return;
     reading = true; refresh.disabled = true; status.hidden = false;
     status.textContent = options.length > 1 ? '更新中，可继续筛选' : '正在读取盟友名单…';
     try {
-      const roster = await readRoster(force);
+      const roster = await readRoster(force, queryApi);
       if (!visible()) return;
       if (!roster) throw Error('联盟已变化，请刷新求助');
       status.textContent = guildRosterSyncText(roster);
@@ -1170,7 +1170,7 @@ function guildAidAllyFilter(ally, onSelect, readRoster, visible) {
       if (visible()) status.textContent = (options.length > 1 ? '更新失败，沿用上次名单 · ' : '盟友名单读取失败 · ') + error.message;
     } finally { reading = false; refresh.disabled = false; }
   }
-  refresh.onclick = () => void load(true);
+  refresh.onclick = () => void load(true, manualRefreshCall);
   picker.ontoggle = () => {
     if (!picker.open || !visible()) return;
     search.value = ''; paintList(); focusConfigSearch(search);
@@ -1213,7 +1213,7 @@ function createGuildAidPanel(box, data, account) {
   const widget = mutualWidgets.get(account);
   const visible = () => current === account && tabs.isConnected && !snapshot.paused && !disconnected.has(account) &&
     !$('tab-guild').classList.contains('hidden');
-  const read = (section, force = false) => call('/api/guild?section=' + section + '&guild=' + encodeURIComponent(guildId) +
+  const read = (section, force = false, queryApi = call) => queryApi('/api/guild?section=' + section + '&guild=' + encodeURIComponent(guildId) +
     (force ? '&refresh=1' : ''), {}, {quiet:true});
   let ally = guildAidFilters.get(filterKey);
   let selected = guildSelections.get(account) || 0;
@@ -1226,8 +1226,8 @@ function createGuildAidPanel(box, data, account) {
     else guildAidFilters.delete(filterKey);
     guildPages.delete(memberPage);
     if (!selected) draw(0);
-  }, async force => {
-    const roster = await read('roster', force);
+  }, async (force, queryApi) => {
+    const roster = await read('roster', force, queryApi);
     if (!visible() || roster.guildId !== guildId) return null;
     onlineCount = roster.onlineCount; paintOnline(onlineCount);
     return roster;

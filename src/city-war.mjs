@@ -1,5 +1,6 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {watchTreasureTravel} from './treasure-follow.mjs';
-import {fleetRecordReason,readFleetPlanRecords,reserveDispatch} from './fleet-availability.mjs';
+import {fleetRecordReason,readFleetPlanRecords,reserveDispatch,miningFleetCanYield,recordDispatchDemand} from './fleet-availability.mjs';
 import { cityWarFuel, readFleetSettlementRecords, recordsInWorld, settleFleetSnapshot } from './fleet-settlement.mjs';
 import { cityDispatchDepartureAt, watchFleetSpeed } from './fleet-speed.mjs';
 // 进攻按原生额度接续。防守开战接管须单独开启，并逐队核对原生委任。
@@ -505,7 +506,7 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
     if (!reason && Object.entries(keys).some(([key, record]) => key.startsWith('treasure:' + snapshot.worldId + ':') && key.endsWith(':' + fleetNo(id)) && !record.confirmed && !record.expired)) reason = '巨轮派遣结果待确认，暂不接续出战或维修';
     if (!reason && keys['treasureRepair:' + snapshot.worldId + ':' + fleetNo(id)]?.confirmed === false && !keys['treasureRepair:' + snapshot.worldId + ':' + fleetNo(id)]?.expired) reason = '巨轮维修结果待确认，暂不接续出战或维修';
     if (!reason) reason = fleetRecordReason(keys,id);
-    if (!reason && dispatches >= p.dailyDispatchLimit) reason = '已达今日工具接续出征上限';
+    if (!reason && dispatches >= limitOrUnlimited(p.dailyDispatchLimit)) reason = '已达今日工具接续出征上限';
     if (reason) { fleetWait(view, reason); continue; }
     const fleetSettings = cityWarFleetPreferences(p, id);
     const originalOrder = (a,b) => fleetSettings.targetMode === 'selected'
@@ -648,12 +649,22 @@ export async function runCityWar(client, protocol, config, player, {
     const attackDura = rows(config, 'WorldParamCfg').find(row => row.paramName === '攻城战消耗耐久')?.paramValue;
     snapshot.attackDura = attackDura;
     const pending = () => { const p = ledger.pendingCounters(); return (p.cityWarPetrol ?? 0) + (p.treasurePetrol ?? 0) + (p.piratePetrol ?? 0) + (p.radarPetrol ?? 0) + (p.worldBossPetrol ?? 0) + (p.chipMinePetrol ?? 0) + (p.limitedBossPetrol ?? 0) + (p.resourceFieldPetrol ?? 0); };
-    const makePlan = (base, settings = getSettings()) => planCityWar(base, settings, {
-      usage:ledger.snapshot(), keys:readCityWarPlanRecords(ledger, base, settings), pendingPetrol:pending(), fleetBlocker,
-    });
+    const makePlan = (base, settings = getSettings(), yielding = []) => {
+      let keys=readCityWarPlanRecords(ledger, base, settings);
+      if(yielding.length)keys=Object.fromEntries(Object.entries(keys).filter(([,r])=>
+        !(r.confirmed&&yielding.includes(r.details?.buildingId)&&['chipMine','chipMineCombat'].includes(r.details?.kind))));
+      return planCityWar(base,settings,{usage:ledger.snapshot(),keys,pendingPetrol:pending(),fleetBlocker});
+    };
     const fleetAvailable = id => !fleetBlocker?.(id) && canUseFleet(id);
     const stillFollowing = (snapshot, step) => !step.follow || cityWarFollowCurrent(client, snapshot.follow, step.follow.trip);
     let plan = makePlan(snapshot), takeoverConfirmed = false;
+    const settings=getSettings(), mining=(snapshot.fleets??[]).filter(f=>miningFleetCanYield(settings,'cityWar',f)&&fleetAvailable(f.buildingId));
+    const needed=!plan.actions.some(step=>step.kind==='cityDispatch'&&fleetAvailable(step.buildingId))&&mining.length&&withinBudget()
+      ? makePlan({...snapshot,fleets:snapshot.fleets.map(f=>mining.includes(f)
+        ? {...f,state:1,curGridIdx:0,targetGridIdx:0,chipWar:null} : f)},settings,mining.map(f=>f.buildingId))
+        .actions.find(step=>step.kind==='cityDispatch'&&mining.some(f=>f.buildingId===step.buildingId))
+      : null;
+    recordDispatchDemand(client,'cityWar',needed?[needed.buildingId]:[]);
     const takeoverNotes = [];
     for (const proposed of plan.nativeOff) {
       if (!enabled() || !client.connected || !withinBudget()) break;
@@ -739,7 +750,7 @@ export async function runCityWar(client, protocol, config, player, {
         }
       }
       const ticket = ledger.reserve({ cityWarPetrol: step.cost, cityWarDispatches: step.kind === 'cityDispatch' ? 1 : 0, cityWarRepairs: step.kind === 'cityRepair' ? 1 : 0 },
-        { cityWarPetrol: settings.cityWar.dailyPetrolLimit || undefined, cityWarDispatches: settings.cityWar.dailyDispatchLimit }, {}, { uniqueKey: step.uniqueKey, details });
+        { cityWarPetrol: settings.cityWar.dailyPetrolLimit || undefined, cityWarDispatches: limitOrUnlimited(settings.cityWar.dailyDispatchLimit) }, {}, { uniqueKey: step.uniqueKey, details });
       if (!enabled() || settings !== getSettings() || !client.connected) { ledger.cancel(ticket); break; }
       let sent = false, sendStartedAt = null, sendTimeError = null, departureAt = null, departureEnd = null, departureConfirmed = false;
       const unsubscribe = step.kind === 'cityDispatch' ? fleetObserver.subscribe(fleets => {

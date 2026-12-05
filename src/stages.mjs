@@ -1,4 +1,5 @@
 import { challengeRejected, MAINLINE_CHALLENGE, requestChallenge, unknownChallengeResult } from './battle-pacing.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { toNumber } from './client.mjs';
 import { randomUUID } from 'node:crypto';
 import { dailyAdvanceRound } from './advance-rounds.mjs';
@@ -15,7 +16,7 @@ export function nextMainlineStage(player) {
 
 export function stageFailureLimit(value = 3) {
   const count = Number(value);
-  if (!Number.isSafeInteger(count) || count < 1) throw new Error('失败次数需要填写正整数');
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('失败上限请输入非负整数，0 不限');
   return count;
 }
 
@@ -94,7 +95,7 @@ export async function runStages(client, player, config, {
     if (!won) {
       failures++;
       onBattle({ stage, won: false, wins, failures });
-      if (failures >= maxFailures) return { wins, reason: `第 ${stage} 关连续战败 ${failures} 次，已停止` };
+      if (failures >= limitOrUnlimited(maxFailures)) return { wins, reason: `第 ${stage} 关连续战败 ${failures} 次，已停止` };
       continue;
     }
     onStep(stage);
@@ -150,7 +151,7 @@ export async function runMainlineRound(client, player, config, {
   if (state.stage !== stage) Object.assign(state, { stage, failures: 0 });
   const stopText = '，本次挂机的主线挑战已停止';
   const initialLimit = preferences().maxFailures;
-  if (state.failures >= initialLimit) {
+  if (state.failures >= limitOrUnlimited(initialLimit)) {
     state.halted = true;
     return waiting(`第 ${stage} 关连续战败 ${state.failures}/${initialLimit} 次` + stopText);
   }
@@ -189,8 +190,8 @@ export async function runMainlineRound(client, player, config, {
       state.reason = `第 ${stage} 关已通关，下轮继续`;
     } else {
       state.failures++;
-      state.halted = state.failures >= limit;
-      state.reason = `第 ${stage} 关连续战败 ${state.failures}/${limit} 次` + (state.halted ? stopText : '，下轮继续');
+      state.halted = state.failures >= limitOrUnlimited(limit);
+      state.reason = `第 ${stage} 关连续战败 ${state.failures}${limit ? '/' + limit : ''} 次` + (state.halted ? stopText : '，下轮继续');
     }
     outcome = { request: MAINLINE_CHALLENGE, ok: true, status: 'confirmed', reason: state.reason, note: state.reason };
   } catch (error) {
@@ -223,18 +224,18 @@ export async function runMainlineRound(client, player, config, {
 // One background run per console account. The stop signal cancels the delay;
 // an already submitted battle is settled before another run can start.
 export function createStageTask() {
-  let controller = null;
+  let controller = null, job = null;
   let state = { running: false, stopping: false, wins: 0, failures: 0, stage: null, reason: '尚未开启' };
   const view = () => ({ ...state });
   return {
-    view,
+    view, settled:() => job,
     start({ maxFailures }, open, onError) {
       if (controller) throw new Error('这个账号已经开启了主线推关');
       maxFailures = stageFailureLimit(maxFailures);
       controller = new AbortController();
       const { signal } = controller;
       state = { running: true, stopping: false, maxFailures, stage: null, wins: 0, failures: 0, reason: '正在准备' };
-      (async () => {
+      job = (async () => {
         let unknown = false;
         let player;
         try {
@@ -262,7 +263,7 @@ export function createStageTask() {
           if (!signal.aborted || unknown) onError?.(new Error(state.reason, { cause: error }));
         } finally {
           if (signal.aborted && !unknown) state.reason = signal.reason.message;
-          controller = null;
+          controller = null; job = null;
           state.running = state.stopping = false;
         }
       })();

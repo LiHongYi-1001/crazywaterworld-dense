@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {read,table,clock,dayOf,natural,positive,digest,waiting,hasReward,itemBalance} from './activity-actions.mjs';
 import {exactAutomationId,resourceReserve} from './automation-policy.mjs';
 import {activityTaskEnabled} from './activity-automation.mjs';
@@ -107,7 +108,7 @@ export async function readHeroRaidAuto(client,config,player,settings,records,led
    const next=stages.find(r=>r.stageId>passed),index=next?stages.indexOf(next)+1:0;
    if(!blocked&&next&&index<=p.targetStage){const failures=Object.values(records).filter(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.fingerprint===fingerprint&&!r.details.won).length;
     if(journal?.handled([id,state.startTime,next.stageId].join(':'))||Object.values(records).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='heroRaidResult'&&r.details.stageId===next.stageId&&r.details.won))notes.push(definition.name+' 上次通关已确认，等待服务器进度推送，不重复挑战');
-    else if(failures<p.maxFailures)actions.push({...base,kind:'battle',request:'HeroRaidChallengeRequest',response:'HeroRaidChallengeResponse',stageId:next.stageId,fingerprint,before:passed,label:definition.name+' 第'+index+'关',costs:[]});else notes.push(definition.name+' 本阵容失败已达上限，等待实际养成变化');
+    else if(failures<limitOrUnlimited(p.maxFailures))actions.push({...base,kind:'battle',request:'HeroRaidChallengeRequest',response:'HeroRaidChallengeResponse',stageId:next.stageId,fingerprint,before:passed,label:definition.name+' 第'+index+'关',costs:[]});else notes.push(definition.name+' 本阵容失败已达上限，等待实际养成变化');
    }
   }
   if(p.draw&&draw&&natural(draw.times)&&natural(draw.gotIndex)){
@@ -122,8 +123,8 @@ export async function readHeroRaidAuto(client,config,player,settings,records,led
  if(dayOf(time)!==dayOf(clock(client)))return{actions:[],notes:[...notes,'已跨过每日重置时间，等待重新核对活动和额度'],states,orderVersion};
  const usage=ledger?.snapshot({includeFactoryTasks:false});
  const used=usage?.counters.heroRaidActions??0, ticketsUsed=usage?.counters.heroRaidTickets??0;
- const remaining=Math.max(0,p.dailyLimit-used), drawsLeft=Math.min(p.dailyTickets-ticketsUsed,(stock.get('英雄副本抽卡券')??0)-p.keepTickets);
- if(!p.dailyLimit)notes.push('每日活动操作上限为0');
+ const remaining=Math.max(0,limitOrUnlimited(p.dailyLimit)-used), drawsLeft=Math.min(limitOrUnlimited(p.dailyTickets)-ticketsUsed,(stock.get('英雄副本抽卡券')??0)-p.keepTickets);
+ if(!limitOrUnlimited(p.dailyLimit))notes.push('每日活动操作上限为0');
  else if(!remaining)notes.push('今日活动操作次数已达上限（'+used+'/'+p.dailyLimit+'）');
  const available=[];let draws=0;
  for(const action of actions){
@@ -133,7 +134,7 @@ export async function readHeroRaidAuto(client,config,player,settings,records,led
    if(reason){notes.push(action.label+'：'+reason);continue;}
   }
   if(action.kind==='draw'&&draws>=drawsLeft){
-   notes.push(ticketsUsed+draws>=p.dailyTickets?'今日英雄副本抽卡券额度已用完（上限 '+p.dailyTickets+'）':'本轮剩余抽卡券已达到保留量');
+   notes.push(ticketsUsed+draws>=limitOrUnlimited(p.dailyTickets)?'今日英雄副本抽卡券额度已用完（上限 '+p.dailyTickets+'）':'本轮剩余抽卡券已达到保留量');
    continue;
   }
   if(available.length>=remaining){
@@ -163,7 +164,7 @@ export async function serviceHeroRaidAuto(client,config,{player,getSettings,ledg
  try{
   const reservation=daily?.reservation()??{};
   ticket=ledger.reserve({heroRaidActions:1,...(action.kind==='draw'?{heroRaidTickets:1}:{}),...reservation.counters},
-   {heroRaidActions:p.dailyLimit,...(action.kind==='draw'?{heroRaidTickets:p.dailyTickets}:{}),...reservation.limits},
+   {heroRaidActions:limitOrUnlimited(p.dailyLimit),...(action.kind==='draw'?{heroRaidTickets:limitOrUnlimited(p.dailyTickets)}:{}),...reservation.limits},
    {},{uniqueKey:key,details:{...(action.kind==='order'?orderSpendDetails(...actor,action.costs):{}),scope:action.scope,expected:action,...reservation.details}});
  }catch(error){return waiting(ctx,error.message);}
  const beforeSend=()=>{

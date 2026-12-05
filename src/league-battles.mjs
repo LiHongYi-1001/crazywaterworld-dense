@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import{read,table,clock,dayOf,natural,positive,moduleOpen,waiting,digest}from './activity-actions.mjs';import{exactAutomationId,automationWireId}from './automation-policy.mjs';
 import { claimableLeaguePassTiers, rewardData } from './missing-rewards.mjs';
 import { compareLeagueOrders, readLeagueInfo, recoverLeagueOrder, withLeagueOrder } from './league-order.mjs';
@@ -197,10 +198,10 @@ function freeRefreshState(options, rivals, player, info, ledger, now) {
   const scope = leagueScope(player, info.settleTime);
   const key = scope + ':refresh:' + dayOf(now) + ':' + rivals.refreshTimes;
   if (ledger?.hasKey(key)) return { pending:true, note:'已有本档免费刷新记录，等待名单更新' };
-  if (!options.freeRefresh || !positive(options.refreshDailyLimit)) return { note:'未授权免费刷新' };
+  if (!options.freeRefresh || !positive(limitOrUnlimited(options.refreshDailyLimit))) return { note:'未授权免费刷新' };
   if (rivals.refreshTimes > 1) return { note:'服务器免费刷新已用完' };
   const used = ledger?.snapshot().counters.leagueFreeRefresh ?? 0;
-  if (used >= options.refreshDailyLimit) return { note:'今日免费刷新额度已用完（' + used + '/' + options.refreshDailyLimit + '）' };
+  if (used >= limitOrUnlimited(options.refreshDailyLimit)) return { note:'今日免费刷新额度已用完（' + used + '/' + options.refreshDailyLimit + '）' };
   return { available:true, key, note:'可先使用已有授权的免费刷新' };
 }
 
@@ -331,7 +332,7 @@ export async function serviceLeagueBattles(client,config,{player,getSettings,led
     return;
   }
   const used = ledger.snapshot().counters.leagueFights ?? 0;
-  if (!options.dailyLimit || used >= options.dailyLimit) return waiting(ctx,leagueFightLimitText(used,options.dailyLimit));
+  if (!limitOrUnlimited(options.dailyLimit) || used >= limitOrUnlimited(options.dailyLimit)) return waiting(ctx,leagueFightLimitText(used,options.dailyLimit));
   const action=state.actions[0];
   if(!action)return waiting(ctx,state.notes.join('；')||'等待对手刷新，保留挑战券');
   const fresh=await readLeagueBattles(client,config,player,options,excludedTargets,{ledger,preferredId:action.playerId});
@@ -342,7 +343,7 @@ export async function serviceLeagueBattles(client,config,{player,getSettings,led
     if(key!==state.refresh.key||key!==fresh.refresh.key||ledger.hasKey(key))return waiting(ctx,'此免费刷新上限或记录已变化，等待核实');
     let ticket;
     try {
-      ticket=ledger.reserve({leagueFreeRefresh:1},{leagueFreeRefresh:options.refreshDailyLimit},{},
+      ticket=ledger.reserve({leagueFreeRefresh:1},{leagueFreeRefresh:limitOrUnlimited(options.refreshDailyLimit)},{},
         {uniqueKey:key,details:{scope,kind:'refresh',before}});
     } catch(error) { return waiting(ctx,error.message); }
     const beforeSend=()=>{
@@ -373,7 +374,7 @@ export async function serviceLeagueBattles(client,config,{player,getSettings,led
   if(ledger.hasKey(key))return waiting(ctx,'此挑战已有记录');let ticket;
   const details = {scope,kind:'fight',target:action.playerId,points:pointsBefore,
     opponent:opponentSnapshot(target.name,target.worldId,target.power),...(target.aboveCap&&{aboveCap:true})};
-  try{ticket=ledger.reserve({leagueFights:1},{leagueFights:options.dailyLimit},{},{uniqueKey:key,details});}catch(error){return waiting(ctx,error.message);}
+  try{ticket=ledger.reserve({leagueFights:1},{leagueFights:limitOrUnlimited(options.dailyLimit)},{},{uniqueKey:key,details});}catch(error){return waiting(ctx,error.message);}
   try{
     const reply=await client.request('LeagueFightRequest',{playerId:automationWireId(action.playerId)},'LeagueFightResponse',15000,{beforeSend:()=>{if(!allowed()||fresh.info.settleTime<=clock(client))throw Object.assign(new Error('积分赛挑战已取消'),{notSent:true});return true;}});
     const battleConfirmed=exactAutomationId(reply?.lPlayer?.playerId)===exactAutomationId(player.playerId)

@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createCodec } from '../src/codec.mjs';
 import { createAlipayLogin } from '../src/alipay-login.mjs';
 import { DEFAULT_GATEWAY, GameClient } from '../src/client.mjs';
-import { initializeAdmin } from '../src/system-auth-store.mjs';
+import { initializeAdmin, openAuthStore } from '../src/system-auth-store.mjs';
 import { exactAutomationId } from '../src/automation-policy.mjs';
 
 const credentials = {
@@ -234,6 +234,9 @@ const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-alipay-login-'));
 process.env.CW_DATA_DIR = directory;
 const password = 'Local-fixture-only-2026';
 await initializeAdmin(directory, 'alpha', password);
+const scanFixtureAuth = openAuthStore(directory), scanFixtureLimits = scanFixtureAuth.resourceLimits();
+// 同一个隔离用户在四种登录流程中累计关联五个测试角色。
+scanFixtureAuth.update(data => { data.resourceLimits = {...scanFixtureLimits,accountsPerUser:5}; });
 const { loadStore, saveStore } = await import('../src/accounts.mjs');
 const { createAccountOwnership } = await import('../src/account-ownership.mjs');
 const { createConsole } = await import('../src/server.mjs');

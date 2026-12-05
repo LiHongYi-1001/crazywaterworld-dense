@@ -7,6 +7,7 @@ import { usageShardKey } from './usage-ledger-shards.mjs';
 import { connectUsageSQLite, setUsageSQLiteJournal, usageSQLiteTransaction } from './usage-ledger-sqlite.mjs';
 import { hasVerificationTable, initialiseVerification } from './verification-db.mjs';
 import { initialiseVerificationHistory } from './verification-history.mjs';
+import { assertDatabaseWritable } from './sqlite-writer-owner.mjs';
 
 const names = Object.freeze({
   rewards:'reward-verification.sqlite',
@@ -95,6 +96,41 @@ function populate(file,type,write) {
 function checkedFiles(files) {
   if (!Object.values(files).every(fileExists)) throw Error('已登记的核验分库缺失，需恢复后再执行');
   return files;
+}
+
+// 城战、奖励等凭据随整份 SQLite 分库移交，包括 WAL 和历史游标。调用方先收回该账号的读写连接。
+export function transferTenantVerification(directory, source, target, account) {
+  const from=tenantAccountDirectory(directory,source,account), to=tenantAccountDirectory(directory,target,account);
+  const [key,oldOwner]=pathKeys(from), [,newOwner]=pathKeys(to), file=indexFile(directory);
+  return withFileLock(file,()=>{
+    const index=readIndex(file), saved=index.accounts[key];
+    if (!saved) {
+      if (fs.existsSync(from) || fs.existsSync(to)) throw Error('存在未登记的角色核验目录，请先核对');
+      return;
+    }
+    if (saved!==oldOwner && saved!==newOwner) throw Error('核验分库已登记到其他用户');
+    if (fs.existsSync(from)) {
+      if (saved!==oldOwner || fs.existsSync(to)) throw Error('接收方已有同一角色的核验目录');
+      const sources=checkedFiles(targetFiles(from));
+      for (const sourceFile of Object.values(sources)) {
+        assertDatabaseWritable(sourceFile);
+        const db=connectUsageSQLite(sourceFile,{readOnly:true});
+        try { verifyTenantVerificationFile(sourceFile,db); } finally { db.close(); }
+      }
+      fs.mkdirSync(path.dirname(to),{recursive:true,mode:0o700});
+      fs.renameSync(from,to);
+    }
+    for (const targetFile of Object.values(checkedFiles(targetFiles(to)))) {
+      const db=connectUsageSQLite(targetFile);
+      try {
+        const name=path.basename(targetFile);
+        db.prepare('UPDATE verification_partition SET owner=? WHERE owner=? AND account=? AND name=?')
+          .run(newOwner,oldOwner,key,name);
+        verifyTenantVerificationFile(targetFile,db);
+      } finally { db.close(); }
+    }
+    if (saved!==newOwner) atomicJson(file,{...index,accounts:{...index.accounts,[key]:newOwner}});
+  });
 }
 
 export function resolveTenantVerification(directory,owner,account,{create=false}={}) {

@@ -30,14 +30,14 @@ function renderActivityStatistics(data){
  const failed=(data.items??[]).filter(r=>r.error).map(r=>r.name);
  $('activity-stats-status').textContent='更新 '+new Date(data.checkedAt*1000).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai'})+(failed.length?' · 未同步：'+failed.join('、'):data.notes?.length?' · 部分活动开放状态未同步':'');
 }
-async function refreshActivityStatistics(force=false){
+async function refreshActivityStatistics(force=false,queryApi=call){
  if(document.hidden||$('tab-overview').classList.contains('hidden'))return;
  if(!current||snapshot.paused||disconnected.has(current)){resetActivityStatistics();return;}
  if(activityStatsOwner!==current)resetActivityStatistics();
  if(activityStatsBusy||!force&&Date.now()-activityStatsAt<60000)return;
  const owner=current,serial=++activityStatsSerial;activityStatsOwner=owner;activityStatsBusy=true;activityStatsAt=Date.now();$('activity-stats-refresh').disabled=true;$('activity-stats-status').textContent='正在读取活动统计…';
- try{const data=await call('/api/activity-statistics'+(force?'?refresh=1':''));if(current===owner&&serial===activityStatsSerial)renderActivityStatistics(data);}
+ try{const data=await queryApi('/api/activity-statistics'+(force?'?refresh=1':''));if(current===owner&&serial===activityStatsSerial)renderActivityStatistics(data);}
  catch{if(current===owner&&serial===activityStatsSerial)$('activity-stats-status').textContent='活动统计读取失败，请稍后刷新';}
  finally{if(serial===activityStatsSerial){activityStatsBusy=false;$('activity-stats-refresh').disabled=false;}}
 }
-$('activity-stats-refresh').onclick=()=>refreshActivityStatistics(true);
+$('activity-stats-refresh').onclick=()=>refreshActivityStatistics(true,manualRefreshCall);

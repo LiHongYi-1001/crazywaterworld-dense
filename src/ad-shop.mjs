@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
@@ -6,6 +7,8 @@ import { adRewardsEnabled } from './activity-automation.mjs';
 // V74 domestic mini-game builds: use the SDK's app/channel pair as well as the
 // live AdvChannelCfg switch. Unknown or overseas packages must not use this path.
 const apps = new Map([['1400', '14021170'], ['1422', '14021167']]);
+const entitledRecruitApps = new Map([['1711', '14021588'], ['17001784', '14021105']]);
+const recruitEntries = new Map([['hero',{id:2,field:'heroRecruitConfirmed'}],['antique',{id:7,field:'antiqueRecruitConfirmed'}]]);
 const task = 'adShop';
 const title = '广告商店领奖';
 const inProgress = new WeakSet();
@@ -21,33 +24,71 @@ function versionAtLeast(version, minimum) {
   return true;
 }
 
-export function channelUnavailable(tables, player, clientInfo, language) {
+export function channelUnavailable(tables, player, clientInfo, language, { entitledRecruit = false } = {}) {
   const channel = String(clientInfo?.channelId ?? '');
-  if (!apps.has(channel) || String(clientInfo?.appId) !== apps.get(channel) || language !== 'zh_CN'
+  const app = apps.get(channel) ?? (entitledRecruit ? entitledRecruitApps.get(channel) : undefined);
+  if (!app || String(clientInfo?.appId) !== app || language !== 'zh_CN'
     || (player?.channelId && String(player.channelId) !== channel)
-    || (player?.appId && String(player.appId) !== apps.get(channel))) return '暂未确认此客户端支持国内免广告领奖';
+    || (player?.appId && String(player.appId) !== app)) return '暂未确认此客户端支持国内免广告领奖';
   const settings = tables?.AdvChannelCfg?.data?.find(r => String(r.key) === channel);
-  if (settings?.isOpen !== true || !versionAtLeast(clientInfo.originVersion, settings.minAppVersion)) return '当前渠道或客户端版本未开放广告商店';
+  if (settings?.isOpen !== true || (entitledRecruit && typeof settings.minAppVersion !== 'string')
+    || !versionAtLeast(clientInfo.originVersion, settings.minAppVersion))
+    return entitledRecruit ? '当前渠道或客户端版本未开放广告招募' : '当前渠道或客户端版本未开放广告商店';
   const level = tables?.ModuleOpenCfg?.data?.find(r => r.moduleId === '广告')?.playerLevel;
   if (!Number.isSafeInteger(level) || !Number.isSafeInteger(player?.level)) return '未能确认广告商店开放等级';
   if (player.level < level) return '角色达到 ' + level + ' 级开放';
   return null;
 }
 
-export async function hasSkipPrivilege(client, tables, player) {
+// 记录用户在对应官方入口完成的确认，只在原角色、渠道、客户端版本和招募类别使用。
+// 渠道开放表及每日次数表没有「此入口支持免广告」字段，不能自动当作已确认。
+export function adRecruitConfirmation(tables, player, clientInfo, language, recruit) {
+  const entry=recruitEntries.get(recruit), channel=String(clientInfo?.channelId??'');
+  if(!entry || !entitledRecruitApps.has(channel) || channelUnavailable(tables,player,clientInfo,language,{entitledRecruit:true})) return null;
+  const world=exactAutomationId(player?.worldId), role=exactAutomationId(player?.playerId);
+  const rules=tables?.AdvEffectCfg?.data;
+  const effect=Array.isArray(rules)?rules.filter(row=>row.id===entry.id):[];
+  const limit=effect?.[0]?.dailyLimit;
+  if(!world || !role || effect?.length!==1 || !Number.isSafeInteger(limit) || limit<1 || limit>10) return null;
+  return createHash('sha256').update(JSON.stringify([world,role,channel,String(clientInfo.appId),String(clientInfo.originVersion??''),entry.id])).digest('hex');
+}
+
+export async function hasSkipPrivilege(client, tables, player, timeout) {
   const vip = tables?.VipLevelCfg?.data?.find(row => row.level === player?.vip?.vipLevel);
   if (vip?.effects?.some(([name, value]) => name === '免广告' && Number(value) > 0)) return true;
-  const state = await client.request('FirstChargeRequest', {}, 'FirstChargeResponse');
+  const state = await client.request('FirstChargeRequest', {}, 'FirstChargeResponse', timeout);
   if (!Array.isArray(state?.firstCharge?.record)) throw Error('免广告权益未确认');
   return state.firstCharge.record.length > 0;
 }
 
+// 角色概况只核对权益，不通过广告渠道门，也不尝试领取。
+export async function readRoleAdPrivilege(client, tables, player) {
+  try {
+    if (await hasSkipPrivilege(client,tables,player,5000)) return true;
+    const level=player?.vip?.vipLevel, rules=tables?.VipLevelCfg?.data;
+    if (!Number.isSafeInteger(level) || level<0 || !Array.isArray(rules) || !rules.length) return null;
+    return level===0 || rules.some(row=>row.level===level&&Array.isArray(row.effects)) ? false : null;
+  } catch {
+    return null;
+  }
+}
+
 export const AD_MASTER_OFF = '广告奖励总开关已关闭';
 
-export async function readAdMode(client, tables, { player,clientInfo,language,settings }) {
+export async function readAdMode(client, tables, { player,clientInfo,language,settings,recruit }) {
   if (!adRewardsEnabled(settings)) return { reason:AD_MASTER_OFF };
-  const reason = channelUnavailable(tables,player,clientInfo,language);
+  const entry=recruitEntries.get(recruit);
+  const entitledRecruit=!!entry && entitledRecruitApps.has(String(clientInfo?.channelId??''));
+  const reason = channelUnavailable(tables,player,clientInfo,language,{entitledRecruit});
   if (reason) return { reason };
+  if (entitledRecruit) {
+    const confirmation=adRecruitConfirmation(tables,player,clientInfo,language,recruit);
+    if(!confirmation || settings?.ads?.[entry.field]!==confirmation)
+      return {reason:'尚未确认该角色在官方客户端同一入口支持免广告招募'};
+    if(!await hasSkipPrivilege(client,tables,player))
+      return {reason:'当前角色没有已确认的免广告权益，此渠道不启用等待领取'};
+    return {waitMs:0,confirmation,confirmationField:entry.field};
+  }
   if (await hasSkipPrivilege(client,tables,player)) return { waitMs:0 };
   const { noPrivilege,waitSeconds } = settings?.ads ?? {};
   if (noPrivilege === true && Number.isSafeInteger(waitSeconds) && waitSeconds >= 5 && waitSeconds <= 120)
@@ -70,7 +111,7 @@ function epochState(client) {
 // 设置提交/开关变更/暂停的同步写边界调用；只作废旧授权，不删除未知消费记录。
 export function cancelAdWaits(client) { if (client) epochState(client).epoch++; }
 const adDay = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0) + 28800000) / 86400000);
-export async function adAccess(client, tables, { player, clientInfo, language, settings, getSettings, ledger }) {
+export async function adAccess(client, tables, { player, clientInfo, language, settings, getSettings, ledger, recruit }) {
   const get = getSettings ?? (typeof settings === 'function' ? settings : () => settings);
   const current = get();
   if (!adRewardsEnabled(current)) return { reason:AD_MASTER_OFF };
@@ -78,7 +119,7 @@ export async function adAccess(client, tables, { player, clientInfo, language, s
   const identity = JSON.stringify([player?.worldId, player?.playerId]);
   const account = player?.playerId != null ? identity : client;
   adContexts.set(client, { account, ledger });
-  const mode = await readAdMode(client,tables,{player,clientInfo,language,settings:current});
+  const mode = await readAdMode(client,tables,{player,clientInfo,language,settings:current,recruit});
   if (mode.reason) return mode;
   if (state.epoch !== epoch) return {reason:'广告授权已变化，本次检查已取消'};
   if (!adRewardsEnabled(get())) return { reason:AD_MASTER_OFF };
@@ -89,7 +130,9 @@ export async function adAccess(client, tables, { player, clientInfo, language, s
       if (revoked) return false;
       const latest = get();
       const valid = state.epoch === epoch && client.connected !== false && adDay(client) === day && JSON.stringify([player?.worldId, player?.playerId]) === identity &&
-        adRewardsEnabled(latest) && (mode.waitMs === 0 || (latest?.ads?.noPrivilege === true && latest.ads.waitSeconds*1000 === mode.waitMs));
+        adRewardsEnabled(latest) && (!mode.confirmation || (latest?.ads?.[mode.confirmationField]===mode.confirmation &&
+          adRecruitConfirmation(tables,player,clientInfo,language,recruit)===mode.confirmation)) &&
+        (mode.waitMs === 0 || (latest?.ads?.noPrivilege === true && latest.ads.waitSeconds*1000 === mode.waitMs));
       if (!valid) revoked = true;
       return valid;
     } };

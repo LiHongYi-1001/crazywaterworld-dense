@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { clock, dayOf, itemBalance, natural, positive, read, table, windowOpen } from './activity-actions.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { isMerchantGoalMode } from './merchant-presets.mjs';
@@ -30,8 +31,8 @@ export function merchantPointerBudget(ledger, event, options, player, time, stoc
     const day = dayOf(time);
     const todayUsed = countUsed(records.filter(row=>positive(row.details.attemptedAt)&&dayOf(row.details.attemptedAt)===day));
     const counter = view?.snapshot?.({includeFactoryTasks:false})?.counters?.merchantSpeedUsed ?? 0;
-    const limit = isMerchantGoalMode(options.mode) && natural(options.speedPeriodLimit) ? options.speedPeriodLimit : null;
-    const dailyRemaining = Math.max(0,(options.speedDailyLimit ?? 0)-Math.max(counter,todayUsed));
+    const limit = isMerchantGoalMode(options.mode) && natural(options.speedPeriodLimit) && options.speedPeriodLimit > 0 ? options.speedPeriodLimit : null;
+    const dailyRemaining = Math.max(0,(limitOrUnlimited(options.speedDailyLimit) ?? 0)-Math.max(counter,todayUsed));
     const periodRemaining = limit === null ? Infinity : Math.max(0,limit-used);
     let free = null;
     if (options.mode === 'eventFree') {

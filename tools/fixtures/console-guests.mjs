@@ -14,6 +14,10 @@ export async function bindConsoleFixtureGuests() {
   assert.equal(fs.realpathSync(DATA_DIR), fixture, '账号模块必须在测试设置数据目录后加载');
   const store = loadStore();
   assert(store.accounts.length > 0, '请先保存离线角色');
+  const { openAuthStore } = await import('../../src/system-auth-store.mjs');
+  const auth = openAuthStore(fixture), limits = auth.resourceLimits();
+  if (store.accounts.length > limits.accountsPerUser)
+    auth.update(data => { data.resourceLimits = {...limits, accountsPerUser:store.accounts.length}; });
   const { createAccountOwnership, GUEST_OWNER } = await import('../../src/account-ownership.mjs');
   const ownership = createAccountOwnership(fixture);
   for (const account of store.accounts) ownership.bindLegacy(account.id, GUEST_OWNER);

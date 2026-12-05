@@ -28,7 +28,7 @@ export function limitedBossEventName(config, open) {
 function festivalStatus(festivals, type, now, complete, onlyDualFestival = false) {
   const states = [], periods = [];
   for (const event of festivals ?? []) {
-    if (!Array.isArray(event.subActivity)) { states.push('待同步'); continue; }
+    if (!Array.isArray(event?.subActivity) || event.subActivity.some(sub=>!timestamp(sub?.subActivityType))) { states.push('待同步'); continue; }
     if (onlyDualFestival && !event.subActivity.some(sub => [22, 24].includes(sub.subActivityType))) continue;
     for (const sub of event.subActivity) {
       if (sub.subActivityType !== type) continue;
@@ -211,7 +211,7 @@ export function guildShipActivityBlocker(client, period = null, { reconcile = fa
   return !reconcile && settlement !== null && now >= settlement ? '联盟商船已提前结算，停止新占舱、应聘和备料' : null;
 }
 
-function beautyDirectory(client,now,unlocked) {
+function beautyDirectory(client,now,unlocked,snapshotDay) {
   if(unlocked===false)return {status:'未开放'};
   const event=client.beautyWindow;
   if(timestamp(event?.period)&&timestamp(event.startTime)&&timestamp(event.endTime)&&event.endTime>event.startTime){
@@ -219,13 +219,13 @@ function beautyDirectory(client,now,unlocked) {
     return {status,periods:activityPeriods(event.startTime,event.endTime,event.showEndTime),
       ...(now>=event.endTime&&event.showEndTime>now?{progress:'投票已结束，结果公示中'}:{})};
   }
-  const complete=client.seriesSnapshotDay===dayOf(now);
+  const complete=snapshotDay===dayOf(now);
   const absent=event===null||event&&['period','startTime','endTime','showEndTime'].every(key=>event[key]===0);
   return {status:complete&&absent?'未开放':'待同步'};
 }
 
-export function buildActivityDirectory(client, { now, calendar, items = [], ultra, bossOpen, bossInfo, bossName, merchantUnlocked, guildShipUnlocked, beautyUnlocked, bossUnlocked, rankUnlocked, militaryUnlocked, snowballEnded }) {
-  const complete = client.seriesSnapshotDay === dayOf(now) && Array.isArray(client.festivals);
+export function buildActivityDirectory(client, { now, calendar, items = [], ultra, bossOpen, bossInfo, bossName, merchantUnlocked, guildShipUnlocked, beautyUnlocked, bossUnlocked, rankUnlocked, militaryUnlocked, snowballEnded, snapshotDay = client.seriesSnapshotDay }) {
+  const complete = snapshotDay === dayOf(now) && Array.isArray(client.festivals);
   const merchantStatus = merchantActivityWindow(client, now, merchantUnlocked).status;
   const ultraStatus = ultra?.raidId === 0 ? '未开放'
     : timestamp(ultra?.raidId) ? windowStatus(ultra.startTime, ultra.endTime, now) : '待同步';
@@ -257,8 +257,8 @@ export function buildActivityDirectory(client, { now, calendar, items = [], ultr
     'guild-ship': guildShipDirectory(client, now, guildShipUnlocked),
     'skin-event': client.skinActivity
       ? { status: windowStatus(client.skinActivity.startTime, client.skinActivity.endTime, now), periods:periods([client.skinActivity]), ...info('skin-event') }
-      : { status: client.seriesSnapshotDay === dayOf(now) && client.skinActivity === null ? '未开放' : '待同步' },
-    'beauty-contest': {...beautyDirectory(client,now,beautyUnlocked), ...info('beauty')},
+      : { status: snapshotDay === dayOf(now) && client.skinActivity === null ? '未开放' : '待同步' },
+    'beauty-contest': {...beautyDirectory(client,now,beautyUnlocked,snapshotDay), ...info('beauty')},
     snap: {...festivalStatus(client.festivals, 22, now, complete), ...info('snap')},
     'merchant-week': { status: merchantStatus, periods:merchant.event ? [merchant.event] : [], ...info('merchant') },
     'week-merchant': { status:weekOrders.length ? strongest(weekOrders.map(row => windowStatus(row.startTime,row.endTime,now))) : Array.isArray(calendar) ? '未开放' : '待同步', periods:periods(weekOrders),

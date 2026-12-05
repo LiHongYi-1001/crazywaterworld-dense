@@ -2,6 +2,7 @@
 import { displayMaterial } from './config.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stageFailureLimit } from './stages.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { boundUsageLedger,conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 
@@ -239,7 +240,7 @@ export async function runHeroRaidStages(client, config, raidId, { maxFailures = 
     }
     else failures++;
     onBattle({ stage: sent.index, stageId: sent.stage, won, wins, failures });
-    if (failures >= maxFailures) return { wins, failures, reason: `第 ${sent.index} 关连续失败 ${failures} 次，已停止` };
+    if (failures >= limitOrUnlimited(maxFailures)) return { wins, failures, reason: `第 ${sent.index} 关连续失败 ${failures} 次，已停止` };
   }
 }
 
@@ -267,11 +268,11 @@ export async function challengeHeroRaidOnce(client, config, raidId, readState, e
 }
 
 export function createHeroRaidTask() {
-  let controller = null;
+  let controller = null, job = null;
   let state = { raidId: null, running: false, stopping: false, wins: 0, failures: 0, stage: null, reason: '尚未开启' };
   const view = () => ({ ...state });
   return {
-    view,
+    view, settled:() => job,
     start(options, open, report) {
       if (controller) throw new Error('限时副本推进已在进行');
       const maxFailures = stageFailureLimit(options.maxFailures);
@@ -279,14 +280,14 @@ export function createHeroRaidTask() {
       if (!Number.isSafeInteger(raidId)) throw new Error('请选择有效的限时英雄副本');
       controller = new AbortController(); const { signal } = controller;
       state = { raidId, running: true, stopping: false, wins: 0, failures: 0, stage: null, maxFailures, reason: '正在准备' };
-      (async () => {
+      job = (async () => {
         try {
           const context = await open(); signal.throwIfAborted();
           const result = await runHeroRaidStages(context.client, context.config, raidId, { ...context, signal, maxFailures,
             onBattle(info) { Object.assign(state, { stage: info.stage, wins: info.wins, failures: info.failures, reason: `第 ${info.stage} 关${info.won ? '已通关' : '未通关'}` }); report?.(view()); } });
           Object.assign(state, result);
         } catch (error) { state.reason = error.message; state.failed = !signal.aborted; }
-        finally { if (signal.aborted) state.reason = signal.reason.message; controller = null; state.running = state.stopping = false; report?.(view()); }
+        finally { if (signal.aborted) state.reason = signal.reason.message; controller = null; job = null; state.running = state.stopping = false; report?.(view()); }
       })();
       return view();
     },

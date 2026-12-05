@@ -36,7 +36,7 @@ function fixture(group){
  return{settings,player,client,config,ledger,event,order,raid,stock,month,season,pass,wheel,writes,reports,heroes,run,mode:v=>mode=v,hook:v=>hook=v,manual:v=>manual=v};
 }
 await test('不差钱商人合并重复材料，按整单提交并最终领奖',async()=>{const f=fixture('weekMerchant');await f.run();await f.run();await f.run();assert.equal(f.stock.木材,10);assert.deepEqual(f.writes.map(w=>w.name),['FinishWeekOrderRequest','FinishWeekOrderRequest','WeekOrderGotFinalRequest']);assert.equal(f.order.isGotFinal,true);});
-await test('商人材料保留、黑白名单和每日交单上限均可阻止提交',async()=>{for(const kind of ['reserve','block','allow','limit']){const f=fixture('weekMerchant'),p=f.settings.weekMerchant;if(kind==='reserve')p.keepStock=16;if(kind==='block')p.blockedMaterials=['木材'];if(kind==='allow')p.allowedMaterials=['石头'];if(kind==='limit')p.dailyLimit=0;await f.run();assert.equal(f.writes.length,0,kind);}});
+await test('商人材料保留、黑白名单和每日交单上限均可阻止提交',async()=>{for(const kind of ['reserve','block','allow','limit']){const f=fixture('weekMerchant'),p=f.settings.weekMerchant;if(kind==='reserve')p.keepStock=16;if(kind==='block')p.blockedMaterials=['木材'];if(kind==='allow')p.allowedMaterials=['石头'];if(kind==='limit'){p.dailyLimit=1;f.ledger.confirm(f.ledger.reserve({weekMerchantOrders:1}));}await f.run();assert.equal(f.writes.length,0,kind);}});
 await test('最终领奖独立于交单日限，未知订单跨重建暂停',async()=>{const f=fixture('weekMerchant');f.order.gotRwdId=[1,2];f.settings.weekMerchant.dailyLimit=0;await f.run();assert.equal(f.writes[0].name,'WeekOrderGotFinalRequest');const g=fixture('weekMerchant');g.mode('unknown');await g.run();g.mode('');await g.run();assert.equal(g.writes.length,1);assert.equal(g.ledger.pendingCounters().weekMerchantOrders,1);});
 await test('商人读取门撤销释放日限；只读预览不写账本',async()=>{const f=fixture('weekMerchant');await readWeekMerchant(f.client,f.config,f.settings);assert.deepEqual(f.ledger.keyRecords(),{});f.hook(()=>f.settings.weekMerchant={...f.settings.weekMerchant});await f.run();assert.equal(f.writes.length,0);assert.equal(f.ledger.snapshot().counters.weekMerchantOrders,0);});
 function hero(){const f=fixture('heroRaidAuto');f.settings.heroRaidAuto.raidIds=['1001'];return f;}
@@ -61,7 +61,9 @@ await test('超凡只读预览保持未知凭据、事件及防重键，挂机�
    assert.match(plan.notes.join('；'),/等待挂机核销/);assert.deepEqual(evidence(),before);
   }
   assert.equal(f.writes.length,0);
-  f.settings.heroRaidAuto.dailyLimit=0;await f.run();
+  f.settings.heroRaidAuto.dailyLimit=1;
+  f.ledger.confirm(f.ledger.reserve({heroRaidActions:1}));
+  await f.run();
   assert.deepEqual(evidence(),{status:'confirmed',events:before.events+1,guarded:true});assert.equal(f.writes.length,0);
  }finally{await ledgers.close();}
 });

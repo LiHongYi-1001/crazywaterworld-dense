@@ -77,6 +77,7 @@ export function tenantAccounts(directory) {
       if (data?.version !== 1 || !data.owners || typeof data.owners !== 'object' || Array.isArray(data.owners))
         throw Error('无法枚举游戏账号归属');
       return Object.keys(data.owners).flatMap(account=>{
+        if (data.disposition?.ids.includes(account)) return [];
         const owner = tenantOwner(base,account);
         return owner ? [{ account,owner,...tenantRole(base,account) }] : [];
       });

@@ -58,7 +58,7 @@ function renderGameLineupTeam(team, preview, heroes, active) {
   heading.append(el('h4', 'game-lineup-title', name));
   row.append(heading);
   const actions = el('div', 'game-lineup-actions');
-  if (!team.reason) {
+  if (!team.reason || team.state === 'unassigned') {
     const edit = smallButton('编辑阵容');
     edit.setAttribute('aria-label', '编辑阵容 · ' + team.title);
     edit.onclick = () => { if (active()) void openGameFormationEditor(team, edit); };
@@ -96,7 +96,7 @@ function renderGameLineupTeam(team, preview, heroes, active) {
   return row;
 }
 
-async function refreshGameLineup() {
+async function refreshGameLineup(queryApi = call) {
   const panel = $('lineup-game-panel'), host = $('lineup-game-view'), status = $('lineup-game-status');
   const refresh = $('lineup-game-refresh'), account = current;
   if (panel.hidden || lineupGameLoad?.loading) return;
@@ -110,7 +110,7 @@ async function refreshGameLineup() {
   refresh.setAttribute('aria-disabled', 'true');
   status.textContent = '正在读取游戏阵容…';
   try {
-    const view = await call('/api/lineup-game?view=overview', undefined, { quiet:true });
+    const view = await queryApi('/api/lineup-game?view=overview', undefined, { quiet:true });
     if (!active()) return;
     const { teams, preview } = view;
     if (!Array.isArray(teams) || !Array.isArray(preview?.heroes) || !Array.isArray(preview.formations)) {
@@ -208,7 +208,7 @@ function paintLineupPresets() {
   }
 }
 
-async function refreshLineupPresets() {
+async function refreshLineupPresets(queryApi = call) {
   if (lineupOwner !== current) return lineupAccountChanged();
   if (!current || lineupLoad || lineupSaving) return;
   const account = current, ticket = {};
@@ -216,7 +216,7 @@ async function refreshLineupPresets() {
   lineupMessage('正在读取阵容…');
   paintLineupPresets();
   try {
-    const view = await call('/api/lineup-presets');
+    const view = await queryApi('/api/lineup-presets');
     if (current !== account || lineupLoad !== ticket) return;
     lineupView = view;
     lineupMessage(view.busy ? '正在结算挑战阵容' : !view.ready ? '连接后可编辑阵容' : '');
@@ -370,11 +370,11 @@ async function openLineupEditor(preset, recommend = false) {
   sizeLineupDialog();
   shell.title.focus({ preventScroll: true });
   paintLineupPresets();
-  const loadEditor = async () => {
+  const loadEditor = async (queryApi = call) => {
     clear(shell.body);
     lineupEditorMessage('正在读取英雄、海兽和阵型…');
     try {
-      const data = await call('/api/lineup-editor');
+      const data = await queryApi('/api/lineup-editor');
       if (current !== account || lineupEdit !== ticket) return;
       lineupEditorMessage('');
       const stored = lineupDrafts.get(key);
@@ -388,7 +388,7 @@ async function openLineupEditor(preset, recommend = false) {
       if (current !== account || lineupEdit !== ticket) return;
       lineupEditorMessage(error.message, true);
       const retry = lineupEditorButton('重试');
-      retry.onclick = loadEditor;
+      retry.onclick = () => loadEditor(manualRefreshCall);
       shell.body.append(retry);
     }
   };
@@ -404,7 +404,7 @@ $('lineup-dialog').oncancel = event => {
 };
 window.visualViewport?.addEventListener('resize', sizeLineupDialog);
 window.visualViewport?.addEventListener('scroll', sizeLineupDialog);
-$('lineup-refresh').onclick = () => void refreshLineupPresets();
+$('lineup-refresh').onclick = () => void refreshLineupPresets(manualRefreshCall);
 $('lineup-game-tab').onclick=()=>selectLineupSource(true);
 $('lineup-preset-tab').onclick=()=>selectLineupSource(false);
-$('lineup-game-refresh').onclick=()=>void refreshGameLineup();
+$('lineup-game-refresh').onclick=()=>void refreshGameLineup(manualRefreshCall);

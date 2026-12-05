@@ -33,3 +33,14 @@ export function nextDailyWindowStart(windows, now) {
   }
   return Number.isFinite(next) ? next : null;
 }
+
+export function nextDailyWindowChange(windows, now) {
+  if (!windows?.length || !Number.isFinite(now)) return null;
+  const day = Math.floor((now + 28800) / 86400) * 86400 - 28800;
+  const open = inDailyWindows(windows, now);
+  const candidates = windows.flatMap(value => windowBounds(value) ?? []).map(boundary => {
+    const today = day + boundary;
+    return today > now ? today : today + 86400;
+  });
+  return candidates.sort((a, b) => a - b).find(boundary => inDailyWindows(windows, boundary) !== open) ?? null;
+}

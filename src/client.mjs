@@ -4,6 +4,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { publicChatType } from './chat-channel.mjs';
 
 const readScope = new AsyncLocalStorage();
+const requestTimingScope = new AsyncLocalStorage();
+export function measureGameRequests(work, record) {
+  const scope = { record };
+  return requestTimingScope.run(scope, async () => {
+    try { return await work(); }
+    finally { scope.record = null; }
+  });
+}
 export const READ_GATE_LIMIT_MS = 20_000;
 const preSendTimeout = request => Object.assign(new Error('等待发送时隙超时，未发送请求'), {
   code:'REQUEST_PRE_SEND_TIMEOUT', request, notSent:true, released:true,
@@ -78,7 +86,7 @@ export function isSeqNoInRange(seq, right) {
 }
 
 export class GameClient extends EventEmitter {
-  constructor({ url = DEFAULT_GATEWAY, protocol, login = null, authorizeSend } = {}) {
+  constructor({ url = DEFAULT_GATEWAY, protocol, login = null, authorizeSend, acquireRequestSlot } = {}) {
     super();
     // 控制台会为每个连接挂多个 message/state 监听（推送缓存、舰队归队、活动同步、协议跟踪等），
     // 正常就超过EventEmitter默认10条上限；这里是预期用量，不是泄漏。监听随连接实例销毁。
@@ -86,6 +94,7 @@ export class GameClient extends EventEmitter {
     this.url = url;
     this.login = login;
     this.authorizeSend = authorizeSend;
+    this.acquireRequestSlot = acquireRequestSlot;
     this.protocol = protocol;
     // v71 lacks this unsolicited v74 update. Reward claims read their state
     // from DailyTaskInfoResponse, so they don't need to consume its payload.
@@ -258,7 +267,7 @@ export class GameClient extends EventEmitter {
       throw Object.assign(new Error('读取任务已结束'), { notSent: true, request: name });
     }
     if (context?.client === this && context.allowedRequests && !context.allowedRequests.has(name)) {
-      throw Object.assign(new Error('联盟科技时隙不允许发送此请求'), { notSent:true, request:name });
+      throw Object.assign(new Error('当前安全时隙不允许发送此请求'), { notSent:true, request:name });
     }
     if (!this.connected) throw Object.assign(new Error('not connected'), { notSent: true, request: name });
     const previousSeq = this.sendSeqNo;
@@ -359,26 +368,50 @@ export class GameClient extends EventEmitter {
     const timeoutError = () => preSendTimeout(name);
     const inactive = () => Object.assign(new Error('读取任务已结束'), { notSent:true, request:name });
     if (context?.client === this && (!context.active || context.epoch !== epoch)) return Promise.reject(inactive());
+    const send = this.acquireRequestSlot ? async () => {
+      const release = await this.acquireRequestSlot(deadline, timeoutError);
+      try {
+        if (epoch !== this.connectionEpoch || (context?.client === this && !context.active)) throw inactive();
+        assertSendTime(name, deadline);
+        assertBeforeSend(name, beforeSend);
+        if (!this.heldByRead()) return await work();
+      } finally { release(); }
+      // 等待配额期间有只读窗口插入。先交还配额，再等窗口结束，避免互相等待。
+      return run();
+    } : work;
+    const run = () => {
+      if (epoch !== this.connectionEpoch) throw Object.assign(new Error('连接已变化，未发送请求'), { notSent:true, request:name });
+      assertSendTime(name, deadline);
+      return this.heldByRead() ? waitForTurn(this.readGate, deadline, timeoutError, run).result : send();
+    };
     if (context?.client === this) {
       const {scheduled, result} = waitForTurn(context.wireTail ?? Promise.resolve(), deadline, timeoutError, () => {
         if (!context.active || context.epoch !== this.connectionEpoch) throw inactive();
-        return work();
+        return send();
       });
       context.wireTail = scheduled.catch(() => {});
       return result;
     }
-    const run = () => {
-      if (epoch !== this.connectionEpoch) throw Object.assign(new Error('连接已变化，未发送请求'), { notSent:true, request:name });
-      assertSendTime(name, deadline);
-      return this.heldByRead() ? waitForTurn(this.readGate, deadline, timeoutError, run).result : work();
-    };
     try { return run(); } catch (error) { return Promise.reject(error); }
   }
 
   request(name, body, responseName = `${name.slice(0, -7)}Response`, timeout = 15000, { beforeSend, onSent, deadline } = {}) {
     const sendDeadline = deadline === undefined ? Date.now() + Math.max(1, Number(timeout) || 1) : deadline;
-    return this.queueProtocolSend(name, sendDeadline, beforeSend, () =>
-      this.requestNow(name, body, responseName, timeout, { beforeSend, onSent, deadline, sendDeadline }));
+    const timing = requestTimingScope.getStore();
+    const queuedAt = timing?.record ? performance.now() : null;
+    let sentAt = null;
+    const sent = queuedAt === null ? onSent : () => { sentAt = performance.now(); onSent?.(); };
+    const result = this.queueProtocolSend(name, sendDeadline, beforeSend, () =>
+      this.requestNow(name, body, responseName, timeout, { beforeSend, onSent:sent, deadline, sendDeadline }));
+    if (queuedAt === null) return result;
+    const record = (outcome) => {
+      const ended = performance.now();
+      timing.record?.({ name, outcome, wireQueueMs:(sentAt ?? ended)-queuedAt, sentWaitMs:sentAt === null ? 0 : ended-sentAt });
+    };
+    return result.then(value => { record('reply'); return value; }, error => {
+      record(sentAt === null ? 'not-sent' : error?.prompt ? 'reply' : 'no-reply');
+      throw error;
+    });
   }
 
   requestNow(name, body, responseName, timeout, { beforeSend, onSent, deadline, sendDeadline } = {}) {

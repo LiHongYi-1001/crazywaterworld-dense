@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {serviceCatcherPhysics} from './catcher-play.mjs';
 import {catcherModelConfig} from './catcher-physics.mjs';
 import {read,table,clock,dayOf,positive,natural,digest,itemBalance,hasReward,waiting} from './activity-actions.mjs';
@@ -26,10 +27,10 @@ export async function serviceCatcher(client,config,{player,getSettings,ledger,en
   if(r.details.scope===scope&&records[key+':receipt']?.confirmed&&await itemBalance(client,'活动26中秋_捞月钩')<=r.details.expected.stock-1){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次捞月扫荡');}
   return waiting(ctx,'前次捞月扫荡奖励或耗钩待核实，不重复消耗');
  }
- const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'暂无已确认可执行捞月动作');if(!options.dailyLimit)return waiting(ctx,'每日捞月耗钩上限为0');
+ const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'暂无已确认可执行捞月动作');if(!limitOrUnlimited(options.dailyLimit))return waiting(ctx,'每日捞月耗钩上限为0');
  const fresh=await readCatcherPlan(client,config,options);if(!allowed()||digest(fresh.actions[0])!==digest(action))return waiting(ctx,'捞月关卡、未完局或资源已变化');
  const key=scope+':'+digest([action,ledger.snapshot().day,ledger.snapshot().counters.catcherHooks??0]);let ticket;
- try{ticket=ledger.reserve({catcherHooks:1},{catcherHooks:options.dailyLimit},{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting(ctx,error.message);}
+ try{ticket=ledger.reserve({catcherHooks:1},{catcherHooks:limitOrUnlimited(options.dailyLimit)},{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting(ctx,error.message);}
  try{
   const beforeSend=()=>{if(!allowed())throw Object.assign(Error('捞月设置或活动窗口已变化'),{notSent:true});return true;};
   const reply=await client.request(action.request,action.body,'CatcherSweepResponse',10000,{beforeSend});if(!hasReward(reply))throw Error('捞月扫荡奖励回执未确认');

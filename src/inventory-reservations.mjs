@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { residentFilter, productsUsingCrops, resourceReserve } from './automation-policy.mjs';
 import { normalize } from './worlds.mjs';
 import { activityProductionEnabled } from './activity-automation.mjs';
@@ -45,7 +46,7 @@ function constructionNeeds(survey, config, settings) {
   candidates.sort((a,b)=>a.people-b.people||a.time-b.time);
   let builds=0,upgrades=0,population=survey.futurePopulation??survey.population;
   return candidates.filter(row=>{
-    if(row.fresh?builds>=settings.building.maxBuilds:upgrades>=settings.building.maxUpgrades)return false;
+    if(row.fresh?builds>=limitOrUnlimited(settings.building.maxBuilds):upgrades>=limitOrUnlimited(settings.building.maxUpgrades))return false;
     if(population+row.gain>survey.maxPopulation)return false;
     if(row.fresh)builds++;else upgrades++;
     population+=row.gain;return true;

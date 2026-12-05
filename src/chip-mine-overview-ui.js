@@ -77,9 +77,9 @@ function openChipMineAction(view, title, target) {
         if (account === current) $('chip-overview-status').textContent = result.message;
       }
     } finally { view.actionPending = false; }
-  }, target.action === 'recall' ? '确认撤回' : '确认派遣');
+  }, target.action === 'recall' ? '确认撤回' : target.action === 'occupy' ? '确认抢占' : '确认派遣');
   select.onchange = sync;
-  const read = async () => {
+  const read = async (queryApi = call) => {
     if (!active() || view.actionPending) return;
     const choice = select.value || (target.action === 'recall' ? target.fleetId : '');
     view.actionPending = true;
@@ -87,7 +87,7 @@ function openChipMineAction(view, title, target) {
     status.textContent = '正在核对舰队…';
     sync();
     try {
-      preview = await call('/api/world/chip-mine/preview', { method:'POST', body:JSON.stringify(target) }, {quiet:true});
+      preview = await queryApi('/api/world/chip-mine/preview', { method:'POST', body:JSON.stringify(target) }, {quiet:true});
       if (!active()) return;
       select.replaceChildren(new Option('请选择舰队',''));
       for (const fleet of preview.fleets) {
@@ -111,7 +111,7 @@ function openChipMineAction(view, title, target) {
       }
     }
   };
-  refresh.onclick = () => void read();
+  refresh.onclick = () => void read(manualRefreshCall);
   void read();
 }
 
@@ -186,12 +186,18 @@ function renderChipMineOverview(view) {
                 timer.dataset.label = fleet.timer.label;
                 panel.append(timer);
               }
-              const recall = smallButton('撤回'); recall.disabled = !fleet || !(position.times > 0);
-              recall.title = !fleet ? '本人舰队与矿位待核对' : recall.disabled ? '首轮产奖后可撤回' : '核对撤回条件';
+              const recall = smallButton('撤回');
+              recall.title = '回读本人舰队和矿位后撤回';
               recall.onclick = () => void openChipMineAction(view, '撤回 ' + position.fleetId, { action:'recall', grid:mine.id, fleetId:position.fleetId });
               actions.append(recall);
             }
-            const refresh = smallButton('刷新矿位'); refresh.onclick = () => void refreshChipMineOverview(true);
+            if (position?.relation === 'other' && mine.quality >= 4 && Number.isSafeInteger(index) && !dispatch) {
+              const occupy = smallButton('抢占');
+              occupy.onclick = () => void openChipMineAction(view,'抢占 ' + mine.name + ' ' + title,
+                { action:'occupy', grid:mine.id, index, displayIndex });
+              actions.append(occupy);
+            }
+            const refresh = smallButton('刷新矿位'); refresh.onclick = () => void refreshChipMineOverview(true, manualRefreshCall);
             actions.append(refresh,close);
             panel.append(actions); panel.hidden = false; slot.setAttribute('aria-expanded','true');
             view.detail = { button:slot, panel };
@@ -212,7 +218,7 @@ function renderChipMineOverview(view) {
   if (focused) slots.find(button => button.dataset.chipSlot === focused)?.focus({ preventScroll:true });
 }
 
-async function refreshChipMineOverview(force = false) {
+async function refreshChipMineOverview(force = false, queryApi = call) {
   const view = syncChipMineOverview();
   if (!view.ready || document.hidden || $('tab-overview').classList.contains('hidden') || view.requesting) return;
   if (!force && (!chipMineAuto || view.detail || view.actionPending || Date.now() - view.lastAttempt < chipMineEvery * 1000)) return;
@@ -220,7 +226,7 @@ async function refreshChipMineOverview(force = false) {
   $('chip-overview-refresh').disabled = true;
   if (!view.data) $('chip-overview-status').textContent = '正在读取…';
   try {
-    const data = await call('/api/world/chip-mine');
+    const data = await queryApi('/api/world/chip-mine');
     if (syncChipMineOverview() !== view) return;
     view.received = Date.now(); view.data = data;
     $('chip-overview-status').textContent = data.reason || '更新 ' + chipMineOverviewClock.format(data.checkedAt * 1000);
@@ -236,7 +242,7 @@ async function refreshChipMineOverview(force = false) {
 }
 
 paintChipMineRefreshSettings();
-$('chip-overview-refresh').onclick = () => void refreshChipMineOverview(true);
+$('chip-overview-refresh').onclick = () => void refreshChipMineOverview(true, manualRefreshCall);
 $('chip-overview-auto').onclick = () => {
   chipMineAuto = !chipMineAuto;
   paintChipMineRefreshSettings(); saveChipMineRefreshSettings();

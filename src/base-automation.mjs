@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {guildRecruitLimit} from './guild-contributions.mjs';
 import {activityProductionEnabled} from './activity-automation.mjs';
 import {petRoomNeedsAdvance} from './pet-room-targets.mjs';
@@ -17,6 +18,7 @@ import { redShipSupplyDemand } from './guild-ship.mjs';
 import { guildShipActivityBlocker } from './activity-directory.mjs';
 import { clock, natural } from './activity-actions.mjs';
 import { museumMatchesTarget,planMuseumGuides,museumTripQuote,museumBoothActions,settleMuseumTrip,finishMuseumBooth } from './museum-planning.mjs';
+import {observeMaterials} from './observed-materials.mjs';
 
 const rows = (config, name) => config?.tables?.[name]?.data ?? [];
 const quantities = list => (list ?? []).map(item => Array.isArray(item) ? { id: item[0], num: Number(item[1]) } : { id: item.id, num: Number(item.num) });
@@ -231,6 +233,8 @@ export async function surveyBaseAutomation(client, protocol, config, player, set
   const redShipDemand = shipReadKnown && (settings.guildShip?.produceMissing || speedSources.has('guildShip'))
     ? redShipSupplyDemand(guildShip, config, player, settings, waterSurvey, ledger, clock(client),
       {forSpeedUp:speedSources.has('guildShip')}) : null;
+  if (Array.isArray(museum?.exploreStages)) observeMaterials(client,'museum',museum.exploreStages
+    .flatMap(stage=>quantities(stage.expedition?.cost?.asset).map(row=>row.id)));
   return { now: waterSurvey.serverNow ?? waterSurvey.now, player, world: waterSurvey, demandKnown, guildRecruitRemaining, museum, heroes: heroes?.heroes ?? [], pets: pets?.pets ?? [], gold,
     guildOrder, recruitSpeedOnly, guildShip, redShipDemand, radar, choices: [...state.choices.values()], raids: [...state.raids.values()].map(raid=>normalize(raid)), choiceObserved: state.choiceObserved, notes, notesBySetting };
 }
@@ -452,7 +456,7 @@ export function planBaseAutomation(snapshot, config, settings, usage = {}, { led
       }
     }
     const keys = world.stockKnown === false ? null : free(diveChestKey);
-    const pending = gatherEnabled(settings) && settings.gather.keyOpen && (settings.gather.keyOpenPerRound ?? 1) === 1 && ledger?.hasKey?.(diveChestRecord);
+    const pending = gatherEnabled(settings) && settings.gather.keyOpen && [0,1].includes(settings.gather.keyOpenPerRound ?? 1) && ledger?.hasKey?.(diveChestRecord);
     const chest = planDiveChest(config, { buildings: world.buildings, level: world.divingLevel?.level, keys }, settings);
     if (pending) {
       note('gather', '钥匙开箱：前次扣除待核对');
@@ -466,8 +470,8 @@ export function planBaseAutomation(snapshot, config, settings, usage = {}, { led
     if (!info || !Number.isSafeInteger(price) || price < 1) note('gold', '付费点金：未能确认当天次数和单价');
     else {
       const recorded = Math.max(info.paidTimes ?? 0, usage.counters?.goldPaidTimes ?? 0);
-      const remaining = Math.max(0, Math.min(settings.gold.times, info.maxPaidTimes ?? 0) - recorded);
-      const budget = settings.resources.allowDiamonds ? Math.max(0, settings.resources.diamondDailyLimit - (usage.counters?.diamonds ?? 0)) : 0;
+      const remaining = Math.max(0, Math.min(limitOrUnlimited(settings.gold.times), info.maxPaidTimes ?? 0) - recorded);
+      const budget = settings.resources.allowDiamonds ? Math.max(0, limitOrUnlimited(settings.resources.diamondDailyLimit) - (usage.counters?.diamonds ?? 0)) : 0;
       const count = Math.min(remaining, Math.floor(Math.max(0, free('RUBY')) / price), Math.floor(budget / price));
       if (count > 0) add({ kind: 'paidGold', setting: 'gold.enabled', scope: 'daily', request: 'ClickGoldRequest', response: 'ClickGoldResponse', body: { times: count, free: false },
         costs: [{ id: 'RUBY', num: count * price }], counters: { goldPaidTimes: count }, counterMinimums: { goldPaidTimes: info.paidTimes ?? 0 },
@@ -512,7 +516,7 @@ export function planBaseAutomation(snapshot, config, settings, usage = {}, { led
           response:'MuseumCompleteExploreResponse',body:{stageId:stage.stageId},verify:{finish:stage.expedition.endTime},label:`领取地图 ${stage.stageId} 的探宝结果` });
       }
       if (pref.useGuide) {
-        const guides = Math.max(0, Math.min(free('博物馆加速'), pref.dailyGuideLimit - (usage.counters?.museumGuides ?? 0)));
+        const guides = Math.max(0, Math.min(free('博物馆加速'), limitOrUnlimited(pref.dailyGuideLimit) - (usage.counters?.museumGuides ?? 0)));
         const allocation = planMuseumGuides(config, data.exploreStages ?? [], pref, now, guides);
         for (const reason of allocation.notes) note('museum', reason, 'museum.useGuide');
         for (const {stage, useNum, savedSeconds} of allocation.selected) {
@@ -647,7 +651,7 @@ export function basePlanStatus(plan, settings) {
 
 async function openDiveChest(client, config, step, { getSettings, settings, enabled, ledger, player }) {
   const allowed = () => enabled() && client.connected !== false && getSettings() === settings
-    && gatherEnabled(settings) && settings.gather.keyOpen && (settings.gather.keyOpenPerRound ?? 1) === 1;
+    && gatherEnabled(settings) && settings.gather.keyOpen && [0,1].includes(settings.gather.keyOpenPerRound ?? 1);
   const wait = reason => ({ ok: false, skipped: true, reason });
   const balance = async () => {
     const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse', 8000));

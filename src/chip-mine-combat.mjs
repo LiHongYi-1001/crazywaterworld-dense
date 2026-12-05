@@ -4,6 +4,8 @@ import { dispatchReservationReason, fleetRecordReason, readFleetPlanRecords } fr
 import { pendingPetrol } from './dispatch-preview.mjs';
 import { mineRoleName } from './automation-settings.mjs';
 import { mineObservedFleets, mineSlotReservations, sailingToMine } from './chip-mine-slots.mjs';
+import { inDailyWindows, nextDailyWindowChange } from './daily-time-windows.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 export { mineRoleName };
 const watches = new WeakMap();
 export function watchMineCombat(client) {
@@ -19,7 +21,20 @@ export function watchMineCombat(client) {
   }
   return watches.get(client);
 }
-export function mineChaseWindow(client,p){return p.chase&&worldTimeWindow(clock(client),{windowEnabled:p.chaseWindowEnabled,startMinute:p.chaseStartMinute,endMinute:p.chaseEndMinute}).open;}
+export function mineMiningWindow(p, time) {
+  if (!p?.checkWindowEnabled) return { open:true, nextAt:null };
+  const windows = p.checkWindows ?? [];
+  return { open:windows.length > 0 && inDailyWindows(windows, time), nextAt:nextDailyWindowChange(windows,time) };
+}
+export function mineChaseWindow(client,p){return p.chase&&mineMiningWindow(p,clock(client)).open&&worldTimeWindow(clock(client),{windowEnabled:p.chaseWindowEnabled,startMinute:p.chaseStartMinute,endMinute:p.chaseEndMinute}).open;}
+
+export function mineOccupyWindow(p,time) {
+  if(!p.occupy)return {open:false,nextAt:null};
+  const startMinute=p.occupyStartMinute??1260,endMinute=p.occupyEndMinute??1200;
+  const hhmm=minute=>String(Math.floor(minute/60)).padStart(2,'0')+':'+String(minute%60).padStart(2,'0');
+  const windows=p.occupyWindows?.length?p.occupyWindows:[hhmm(startMinute)+'-'+hhmm(endMinute)];
+  return {open:inDailyWindows(windows,time),nextAt:nextDailyWindowChange(windows,time)};
+}
 
 export function mineMatchesFleet(mine, preferences, buildingId) {
   if (![3, 4, 5].includes(mine.color) || mine.color < preferences.minQuality) return false;
@@ -32,7 +47,7 @@ export function mineMatchesFleet(mine, preferences, buildingId) {
 export function mineCombatMode(client, preferences, id) {
   const mode = preferences.fleetModes?.[id] ?? 'inherit';
   if ((mode === 'inherit' || mode === 'chase') && mineChaseWindow(client, preferences)) return 'chase';
-  if ((mode === 'inherit' || mode === 'occupy') && preferences.occupy) return 'occupy';
+  if ((mode === 'inherit' || mode === 'occupy') && mineOccupyWindow(preferences,clock(client)).open) return 'occupy';
   return null;
 }
 
@@ -49,9 +64,9 @@ function remainingMineBudget(state, p, ledger) {
   const used = ledger.snapshot({includeFactoryTasks:false}).counters;
   const gameAttacks = positive(state.maxFightTimes) && natural(state.fightTimes) ? state.maxFightTimes - state.fightTimes : 0;
   return {
-    dispatches:p.dailyDispatchLimit - (used.chipMineDispatches ?? 0) - held.size,
-    petrol:Math.min(p.dailyPetrolLimit - (used.chipMinePetrol ?? 0), state.fuel - pendingPetrol(ledger) - p.petrolReserve) - heldFuel,
-    attacks:Math.min(p.dailyAttackLimit - (used.chipMineAttacks ?? 0), gameAttacks) - held.size,
+    dispatches:limitOrUnlimited(p.dailyDispatchLimit) - (used.chipMineDispatches ?? 0) - held.size,
+    petrol:Math.min(limitOrUnlimited(p.dailyPetrolLimit) - (used.chipMinePetrol ?? 0), state.fuel - pendingPetrol(ledger) - p.petrolReserve) - heldFuel,
+    attacks:Math.min(limitOrUnlimited(p.dailyAttackLimit) - (used.chipMineAttacks ?? 0), gameAttacks) - held.size,
     held,
   };
 }
@@ -276,14 +291,17 @@ function mineProfileLookup(client, player, state, prefs, returns, observeIdentit
 }
 
 async function campaignRows(client){const rows=[];let total=Infinity;for(let pageNo=0;pageNo<200&&rows.length<total;pageNo++){const page=await read(client,'CampaignReports',{pageNo});if(!Array.isArray(page.reports)||!natural(page.total)||page.total>20000)throw Error('本人战报分页未完整返回或超过核验范围');total=page.total;if(!page.reports.length)break;rows.push(...page.reports);}if(rows.length<total||new Set(rows.map(r=>exactAutomationId(r.uid))).size!==rows.length)throw Error('本人战报未读完整或编号重复');return rows;}
-export async function planMineCombat(client,config,player,settings,ledger,state,{mapLoader}={}){
- const p = settings.chipMine, actions = [], notes = [];
+export async function planMineCombat(client,config,player,settings,ledger,state,{mapLoader,manual}={}){
+ const base = settings.chipMine;
+ const p = manual ? { ...base, enabled:true, occupy:true, occupyWindows:[], occupyStartMinute:0, occupyEndMinute:0, chase:false, fleetModes:{}, fleetMineQuality:{},
+  fleetIds:state.fleets.map(f=>f.buildingId), gridIds:[String(manual.grid)], attackPlayerNames:[], attackPlayerIds:[], recall:false } : base;
+ const actions = [], notes = [];
+ if (!mineMiningWindow(p,clock(client)).open) return { actions, notes:['当前不在硅矿时段'] };
+ if (p.occupy&&!mineOccupyWindow(p,clock(client)).open) notes.push('当前不在自动抢占时段');
  const self = exactAutomationId(player.playerId), guild = exactAutomationId(player.guildId);
  const guildIdx = guild ? Number(BigInt(guild) % 1000n) : 0;
  if (!p.enabled || !p.fleetIds.some(id => mineCombatMode(client, p, id))) return { actions, notes };
  if (!self || !guildIdx) return { actions, notes: ['矿战未确认本人和本盟身份'] };
- if (!p.dailyAttackLimit || !p.perTargetFailureLimit || !p.perFleetFailureLimit)
-   return { actions, notes: ['矿战每日尝试/对手失败/舰队失败上限为0'] };
  const day = dayOf(state.time);
  const history = readFleetPlanRecords(ledger,state.world,state.fleets.map(f=>f.buildingId), {
    kinds:['chipMine','chipMineCombat','chipMineRecall'],
@@ -323,7 +341,7 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
  const fleets = [];
  for (const fleet of state.fleets) {
    const id = fleet.buildingId, mode = mineCombatMode(client, p, id);
-   if (!p.fleetIds.includes(id) || !mode || (fleetLosses.get(id) ?? 0) >= p.perFleetFailureLimit) continue;
+   if (!p.fleetIds.includes(id) || !mode || (fleetLosses.get(id) ?? 0) >= limitOrUnlimited(p.perFleetFailureLimit)) continue;
    const pendingReturn = returns.find(([, row]) => row.details.buildingId === id);
    const returnKey = pendingReturn?.[0], intendedTarget = pendingReturn?.[1].details.intent;
    const ownMine = state.mines.find(mine => mine.gridId === fleet.curGridIdx);
@@ -355,6 +373,7 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    }
  }
  const lossNotes = new Set();
+ const seenAttackNames=new Set();
   const powerSkips = new Map();
  const observeIdentity = (name, id) => {
    if (!name || !(nameCounts.has(name) || nameRanks.occupy.has(name) || nameRanks.chase.has(name))) return;
@@ -386,9 +405,12 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
   }
   for(const pos of mine.occupiedPositions){
    const occupant=pos.player;if(!occupant)continue;
+   if (manual && (mine.gridId !== manual.grid || pos.index !== manual.index)) continue;
    const targetName = mineRoleName(occupant.nickname);
+   if(nameRanks.occupy.has(targetName))seenAttackNames.add(targetName);
    if (protectedNames.has(targetName)) continue;
    if (occupant.fleetId || occupant.guildIdx===guildIdx || p.protectedGuildIndices.includes(String(occupant.guildIdx))) {
+     if(nameRanks.occupy.has(targetName))lossNotes.add('「'+targetName+'」属于本人、本盟或保护阵营，不抢占');
      if (nameRanks.occupy.has(targetName) || nameRanks.chase.has(targetName))
        observeIdentity(targetName, mineOccupantIdentity(mine,pos,world.fleets)?.playerId ?? null);
      continue;
@@ -444,7 +466,7 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
      if (!linked && (chase || !byName && !chooseByPower)) continue;
      const rank = byName ? nameRanks[mode].get(targetName) : ids.indexOf(linked?.playerId);
      if (!chooseByPower && (rank === undefined || rank < 0)) continue;
-     const lost = chase ? (targetLosses.get(linked.playerId) ?? 0) >= p.perTargetFailureLimit
+     const lost = chase ? (targetLosses.get(linked.playerId) ?? 0) >= limitOrUnlimited(p.perTargetFailureLimit)
        : lostByName || slotLosses?.ids.has(linked?.playerId);
      if (lost) {
        lossNotes.add(chase ? '追踪目标本日失败已达上限' : '已跳过本日与该对手确认战败的原矿位');
@@ -456,13 +478,13 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
        ? { kind: 'chipMineRecall', label: id + ' 发现名单目标，撤回后重新核对',
          grid: fleet.curGridIdx, index: ownSlot.index, buildingId: id, rewardTs: fleet.chipWar.rewardTs,
          intent: { ...target, signature: linked.signature, cost: state.cost }, costs: [] }
-       : { kind: 'chipMineCombat', label: id + (chase ? ' 追踪' : ' 抢占矿位') + (byName || chooseByPower ? '「' + targetName + '」' : ''),
+       : { kind: 'chipMineCombat', ...(manual ? { manual:true } : {}), label: id + (chase ? ' 追踪' : ' 抢占矿位') + (byName || chooseByPower ? '「' + targetName + '」' : ''),
           ...target, color:mine.color, buildingId:id, targetSignature:mineSlotSignature(occupant), targetBattleKey,
           enemyPower:occupant.power, chase, ...(returnKey ? { returnKey } : {}),
           source:linked?.source ?? '完整名称与唯一矿位核对', costs:[{ id:'汽油', num:state.cost }] };
      actions.push(action);
      if (byName || !linked) actionNames.set(action, targetName);
-     if (chase) chaseRanks.set(action, rank);
+     if (chase || byName) chaseRanks.set(action, rank);
    }
   }
  }
@@ -480,6 +502,8 @@ export async function planMineCombat(client,config,player,settings,ledger,state,
    return false;
  });
  for (const name of ambiguous) notes.push('玩家名称「' + name + '」存在同名或身份不完整，暂缓派遣');
+ if(mineOccupyWindow(p,clock(client)).open&&nameRanks.occupy.size&&!seenAttackNames.size)
+   notes.push('当前所选矿区和矿级未见抢占名单中的昵称');
  notes.push(...lossNotes);
  verified.sort((a, b) => priority(a) - priority(b) || targetRank(a) - targetRank(b)
    || (b.color ?? 0) - (a.color ?? 0) || a.grid - b.grid || a.index - b.index);
@@ -553,7 +577,7 @@ export async function reconcileMineCombat(client,player,ledger,state,report){
 export async function executeMineCombat(client,config,player,{action,state,getSettings,ledger,enabled,report,readState}){
  const settings=getSettings(),p=settings.chipMine,actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)],ctx={report,label:'硅矿矿战'},version=watchMineCombat(client).revision,day=dayOf(clock(client));
  const epoch = client.connectionEpoch, guildId = exactAutomationId(player.guildId), preferences = JSON.stringify(p);
- const allowed=()=>enabled()&&client.connected&&client.connectionEpoch===epoch&&getSettings()===settings&&settings.chipMine===p&&JSON.stringify(p)===preferences&&p.enabled&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':')&&guildId===exactAutomationId(player.guildId)&&dayOf(clock(client))===day&&mineCombatMode(client,p,action.buildingId)===(action.chase?'chase':'occupy')&&!dispatchReservationReason(client,settings,'chipMine',action.buildingId);
+ const allowed=()=>enabled()&&client.connected&&client.connectionEpoch===epoch&&getSettings()===settings&&settings.chipMine===p&&JSON.stringify(p)===preferences&&mineMiningWindow(p,clock(client)).open&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':')&&guildId===exactAutomationId(player.guildId)&&dayOf(clock(client))===day&&(action.manual||p.enabled&&mineCombatMode(client,p,action.buildingId)===(action.chase?'chase':'occupy'))&&!dispatchReservationReason(client,settings,'chipMine',action.buildingId);
  const fresh=await readState();if(!allowed()||watchMineCombat(client).revision!==version||!fresh.actions.some(a=>digest(a)===digest(action)))return waiting(ctx,'矿位、目标身份、编队或设置已变化');
  const before=await campaignRows(client),key='chip-combat:'+actor.join(':')+':'+digest([day,action,ledger.snapshot({includeFactoryTasks:false}).counters.chipMineAttacks??0]);let ticket;
  if (!allowed() || !mineBudgetAllows(fresh, p, ledger, { attack: true, returnKey: action.returnKey }))
@@ -561,12 +585,13 @@ export async function executeMineCombat(client,config,player,{action,state,getSe
   const details = {
    kind:'chipMineCombat', world:actor[0], player:actor[1], day, grid:action.grid, index:action.index, color:action.color,
    targetPlayerId:action.targetPlayerId, targetNameKey:action.targetNameKey, targetBattleKey:action.targetBattleKey,
+   ...(action.manual ? { origin:'手动' } : {}),
    ownBattleKey:mineBattleKey(player), buildingId:action.buildingId, returnKey:action.returnKey, sentAt:clock(client),
    reportsBefore:before.map(r=>exactAutomationId(r.uid)), outcome:'sent', active:true, observed:false,
   };
   try {
    ticket = ledger.reserve({chipMinePetrol:fresh.cost,chipMineDispatches:1,chipMineAttacks:1},
-    {chipMinePetrol:p.dailyPetrolLimit,chipMineDispatches:p.dailyDispatchLimit,chipMineAttacks:p.dailyAttackLimit},
+    {chipMinePetrol:limitOrUnlimited(p.dailyPetrolLimit),chipMineDispatches:limitOrUnlimited(p.dailyDispatchLimit),chipMineAttacks:limitOrUnlimited(p.dailyAttackLimit)},
     {}, {uniqueKey:key,details});
   } catch(error) { return waiting(ctx,error.message); }
  const beforeSend=()=>{if(!allowed()||clock(client)>=fresh.reward.rewardResetTime||watchMineCombat(client).revision!==version

@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { clock, dayOf, natural, positive, read, table } from './activity-actions.mjs';
 import { AutomationSkip, archivedFactorySpeedUpBlockReason, createActionGuard, exactAutomationId, factorySpeedUpBlockReason, farmSpeedUpBlockReason, needsCargoDemand, pendingBaseMaterialSpends } from './automation-policy.mjs';
 import { rankWindow, militaryScoreProgress } from './seasonal-activities.mjs';
@@ -212,7 +213,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
       if (room.advance && !hasGradeTarget) result.notes.push('请在「海兽战备室」设置目标阶数');
       if (hasPendingPetRoom(ledger, player)) result.notes.push('前次海兽养成待确认，暂缓新的养成动作');
       else if (hasLevelTarget || hasGradeTarget) {
-        if ((usage.counters?.petRoomActions ?? 0) >= room.dailyLimit) result.notes.push('今日海兽战备室养成已达每日次数上限');
+        if ((usage.counters?.petRoomActions ?? 0) >= limitOrUnlimited(room.dailyLimit)) result.notes.push('今日海兽战备室养成已达每日次数上限');
         else {
           const plan = await readPetRoomTargets(client, config, player, room);
           add(plan.actions, plan.notes);
@@ -222,7 +223,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
     if (kind === 'farm') {
       if (!settings.farm.speedUp) result.notes.push('军备种田加速未授权');
       else if (!result.actions.length) result.notes.push('暂无符合需求、授权和额度的农田加速');
-      if (settings.guildRecruit.dailyLimit > 0) {
+      if (limitOrUnlimited(settings.guildRecruit.dailyLimit) > 0) {
         try {
           const plan = await readGuildRecruit(client, config, player, settings.guildRecruit);
           for (const step of plan.actions) await checkRecruitStock(client, config, player, settings, ledger, step);

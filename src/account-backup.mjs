@@ -46,6 +46,8 @@ export function planAccountImport(store, backup, owner, ownership) {
   const staged = [], entries = [];
   const drafts = store.pendingImports ?? [];
   const previous = new Map(drafts.filter(row => row.owner === owner).map(row => [row.account.id, row]));
+  const newDrafts = ids.filter(id => !previous.has(id) && !savedAccounts.has(id));
+  if (newDrafts.length) ownership.assertCapacity(owner, store.accounts, [...previous.keys(), ...newDrafts]);
   for (const [id, { account, index }] of unique) {
     const existing = savedAccounts.get(id);
     const raw = backup.accounts[index];

@@ -1,26 +1,49 @@
 let expeditionRequest = null, expeditionSelection = null, expeditionRunning = false;
+let expeditionAccess = null;
 const expeditionVisible = () => !$('tab-stages').classList.contains('hidden');
 let expeditionInView = typeof IntersectionObserver !== 'function';
 
-function refreshExpeditionWorkbench(force = false) {
+function setExpeditionAccess(account, requiredLevel) {
+  if (expeditionAccess?.account === account && expeditionAccess.requiredLevel === requiredLevel) return;
+  expeditionAccess = {account,requiredLevel};
+  refreshExpeditionWorkbench();
+}
+
+function refreshExpeditionWorkbench(force = false, queryApi = call) {
   const account = current, status = $('expedition-work-status'), root = $('expedition-work-content');
+  const refresh = $('expedition-work-refresh');
   if (!expeditionVisible()) return;
   if (root.dataset.owner !== (account || '')) {
     clear(root); root.dataset.owner = account || ''; expeditionRunning = false;
+    expeditionRequest = null;
     status.textContent = '尚未读取远征';
   }
-  if (expeditionRequest?.account === account || !force && !expeditionInView) return;
-  if (!account || !snapshot.connected || snapshot.paused) {
+  const required = expeditionAccess?.account === account ? expeditionAccess.requiredLevel : null;
+  const level = snapshot.roleLevel;
+  const connected = !!account && snapshot.connected && !snapshot.paused;
+  const known = Number.isSafeInteger(required) && required > 0 && Number.isSafeInteger(level) && level > 0;
+  refresh.disabled = !connected || !known || level < required;
+  if (refresh.disabled) {
+    expeditionRequest = null;
     expeditionRunning = false;
     clear(root);
-    status.textContent = '连接当前角色后查看远征';
+    status.textContent = !connected ? '连接当前角色后查看远征' : !known ? '等待同步远征开放条件' : '远征 ' + required + ' 级开放 · 当前 ' + level + ' 级';
     return;
   }
+  if (expeditionRequest?.account === account || !force && !expeditionInView) return;
   const read = {account};
   expeditionRequest = read;
   if (!root.childElementCount) status.textContent = '正在读取远征…';
-  void call('/api/expedition/workbench',undefined,{quiet:true}).then(data => {
+  void queryApi('/api/expedition/workbench',undefined,{quiet:true}).then(data => {
     if (expeditionRequest !== read || current !== account || !expeditionVisible()) return;
+    if (data.locked) {
+      expeditionAccess = {account,requiredLevel:data.requiredLevel};
+      expeditionRunning = false;
+      clear(root);
+      refresh.disabled = true;
+      status.textContent = data.reason;
+      return;
+    }
     expeditionRunning = data.task.running;
     status.textContent = data.task.status || (data.pending ? '前次远征操作待确认' : '远征状态已同步');
     renderExpeditionWorkbench(root, account, data);
@@ -174,5 +197,5 @@ if (typeof IntersectionObserver === 'function') {
     if (expeditionInView) refreshExpeditionWorkbench();
   }).observe($('challenge-expedition'));
 }
-$('expedition-work-refresh').onclick=()=>refreshExpeditionWorkbench(true);
+$('expedition-work-refresh').onclick=()=>refreshExpeditionWorkbench(true,manualRefreshCall);
 setInterval(()=>{if(expeditionRunning&&!document.hidden)refreshExpeditionWorkbench();},3000);

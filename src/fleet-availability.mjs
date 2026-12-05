@@ -9,7 +9,7 @@ const occupancySelection = {
 };
 
 // 配置勾选只表示允许使用；实际占用依据舰队状态与持久化在途记录判断。
-export function fleetRecordReason(records,buildingId,worldId,{ignoreMineReturn=false}={}){
+export function fleetRecordReason(records,buildingId,worldId,{ignoreMineReturn=false,ignoreConfirmedMining=false}={}){
  for(const [key,r]of Object.entries(recordsInWorld(records??{},worldId))){
   if (r.details?.kind === 'resourceFieldUpgrade' && r.details.phase === 'occupying' && !r.details.dispatchLedger &&
       r.details.fleetId === buildingId) return '舰队的旧占田请求尚待核对';
@@ -21,6 +21,7 @@ export function fleetRecordReason(records,buildingId,worldId,{ignoreMineReturn=f
    if(r.details.active&&r.details.intent)return '硅矿舰队返航方案尚待核对';
   }
   if(!r.confirmed)return '舰队有结果待确认的任务';
+  if(ignoreConfirmedMining&&['chipMine','chipMineCombat'].includes(r.details.kind))continue;
   if(worldTaskKinds.includes(r.details.kind)&&r.details.active!==false)return '舰队的世界专项任务尚未结束';
   if(r.details.kind==='worldBoss'&&r.details.active!==false)return '舰队的世界Boss挑战尚未结束';
   if(r.details.kind==='worldBossLineup')return '世界Boss出战前的阵容尚待恢复';
@@ -84,11 +85,42 @@ export function fleetDispatchView(client,settings,ledger,fleets,worldId,records)
  });
 }
 export const dispatchOrder = settings => [...new Set([...(settings?.fleetDispatch?.priority ?? []),'cityWar','pirateHunt','worldBoss','follow','treasure','radar',...(settings?.limitedBoss?.enabled?['limitedBoss']:[]),...(settings?.chipMine?.enabled?['chipMine']:[]),'resField'])].filter(task=>task!=='pirateRoutine');
+export function miningFleetCanYield(settings, task, fleet) {
+ const order=dispatchOrder(settings), rank=order.indexOf(task), mining=order.indexOf('chipMine');
+ return !!settings?.chipMine?.enabled&&settings.chipMine.recallForPriority===true&&rank>=0&&mining>rank&&
+  [1,5].includes(fleet?.state)&&fleet?.curGridIdx>0&&fleet.chipWar?.rewardTs>0;
+}
 export function reserveDispatch(client, task, ids, until = Date.now()+60000, reasons) {
  const state=dispatchStates.get(client)??new Map();dispatchStates.set(client,state);
  state.set(task,{ids:[...ids],until,reasons});
 }
+const dispatchDemands = new WeakMap();
+export function recordDispatchDemand(client, task, ids, until = Date.now()+60000) {
+ const entries=dispatchDemands.get(client)??new Map();dispatchDemands.set(client,entries);
+ if(ids.length)entries.set(task,{ids:[...ids],until,epoch:client.connectionEpoch});
+ else entries.delete(task);
+}
+export function higherDispatchDemand(client, settings, task, id) {
+ const order=dispatchOrder(settings), rank=order.indexOf(task);
+ if(rank<1)return null;
+ const now=Date.now();
+ for(const owner of order.slice(0,rank)){
+  const recorded=dispatchDemands.get(client)?.get(owner);
+  const p=settings?.[owner==='follow'?'treasure':owner];
+  if(owner==='cityWar'&&!p?.enabled&&!p?.defenceEnabled || owner==='pirateHunt'&&!p?.autoAdvance ||
+     owner==='follow'&&!p?.follow || owner==='treasure'&&p?.follow ||
+     owner==='resField'&&!settings?.resources?.autoUpgradeFields ||
+     !['cityWar','pirateHunt','resField'].includes(owner)&&!p?.enabled ||
+     p?.fleetIds?.length&&!p.fleetIds.includes(id))continue;
+  if(recorded&&recorded.until>now&&recorded.ids.includes(id)&&recorded.epoch===client.connectionEpoch)return owner;
+ }
+ return null;
+}
 export function dispatchReservationReason(client,settings,task,id,{ignoreOwners=[]}={}) {
+ if(task==='chipMine'&&settings?.chipMine?.recallForPriority){
+  const owner=higherDispatchDemand(client,settings,task,id);
+  if(owner&&!ignoreOwners.includes(owner))return '舰队让位给'+dispatchLabels[owner];
+ }
  const order=dispatchOrder(settings);
  for(const [owner,record] of dispatchStates.get(client)??[]) {
   if(ignoreOwners.includes(owner))continue;

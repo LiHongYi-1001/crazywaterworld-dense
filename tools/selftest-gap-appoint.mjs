@@ -14,7 +14,7 @@ await test('未知优先级请求可凭精确快照核销，不重复发',async(
 await test('未知自动分配不能证明归属时不猜测恢复',async()=>{const f=setup();f.settings.appoint.assign=true;await f.run();f.unknown('applied');await f.run();f.unknown('');f.subject(1);await finish(f,true);assert.equal(f.writes.length,2);assert.equal(Object.values(f.ledger.keyRecords()).at(-1).details.phase,'unknown');});
 await test('关闭或停止挂机仍按原版本快照恢复',async()=>{const f=setup();await finish(f);f.settings.appoint.enabled=false;await finish(f,true);assert.deepEqual(f.state,f.original);});
 await test('重叠活动按用户优先顺序选，预览不落执行账本',async()=>{const f=setup();f.week(true);const p=await appointmentActivityPlan(f.client,f.config,f.player,f.settings.appoint);assert.equal(p.selected.type,'pet');f.settings.appoint.priority=['weekOrder','pet','forge','farm'];const q=await appointmentActivityPlan(f.client,f.config,f.player,f.settings.appoint);assert.equal(q.selected.type,'weekOrder');assert.equal(f.writes.length,0);assert.deepEqual(f.ledger.keyRecords(),{});});
-await test('读取门后设置变化不发送，日限0不开新预设',async()=>{const f=setup();f.hook(()=>f.settings.appoint={...f.settings.appoint});await f.run();assert.equal(f.writes.length,0);const g=setup();g.settings.appoint.dailyLimit=0;await g.run();assert.equal(g.writes.length,0);});
+await test('读取门后设置变化不发送，日限0不额外设限',async()=>{const f=setup();f.hook(()=>f.settings.appoint={...f.settings.appoint});await f.run();assert.equal(f.writes.length,0);const g=setup();g.settings.appoint.dailyLimit=0;await g.run();assert.equal(g.writes.length,1);});
 await test('周订单达标提前恢复，旧开关保留整期模式',async()=>{
  for(const early of [true,false]){
   const f=setup();f.week(true);f.subject(0);f.settings.appoint.restoreOnGoal=early;

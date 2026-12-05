@@ -33,7 +33,7 @@ import { serviceManualFactoryBatches } from './manual-factory-production.mjs';
 import { makeCollectionRule } from './building-collection.mjs';
 import { watchActivitySchedule } from './activity-schedule.mjs';
 import { watchGuildShipActivity } from './activity-directory.mjs';
-import { activityTaskEnabled } from './activity-automation.mjs';
+import { activityTaskEnabled, festivalTaskExpired } from './activity-automation.mjs';
 import { serviceAppointments } from './appointments.mjs';
 import {runPirateSweeps} from './pirate-sweeps.mjs';
 import {claimGuildTitleReward} from './guild-title-rewards.mjs';
@@ -133,6 +133,7 @@ export async function runLoop(client, protocol, {
   heroRaidBusy = () => false,
   getEveryMs = () => everyMs,
   schedule = work => work(),
+  scheduleObservation,
   shouldYieldQueue = () => false,
   manualCheckpoint = () => null,
   onRound,
@@ -145,7 +146,7 @@ export async function runLoop(client, protocol, {
   restoreHeroBadgeGoldReservations(player,usageLedger);
   const rejected = { tasks: new Set(), world: new Set() };
   const history = [];
-  const activityEnabled = key => !stop.aborted && client.connected && activityTaskEnabled(getSettings(), key);
+  const activityEnabled = key => !stop.aborted && client.connected && activityTaskEnabled(getSettings(), key) && !festivalTaskExpired(client,key);
   const homelandOptions = { player,getSettings,ledger:usageLedger,shouldYield:shouldYieldQueue,
     enabled:()=>!!isEnabled && !stop.aborted && client.connected };
   const homelandAt = () => homelandWakeAt(client,homelandOptions);
@@ -174,6 +175,7 @@ export async function runLoop(client, protocol, {
   const scanEpoch = client.connectionEpoch;
   const fleetScans = createFleetScanSchedule(client, {
     active: () => !stop.aborted && scanEpoch === client.connectionEpoch,
+    scheduleObservation,
     wake: wakeFleetScans,
   });
   const serverSeconds = () => (Date.now() + (client.serverClockOffsetMs || 0)) / 1000;
@@ -397,9 +399,9 @@ export async function runLoop(client, protocol, {
     const summary = { round, startedAt: Math.floor(Date.now() / 1000), tasks: empty(), dailies: empty(), world: empty() };
     const settings = getSettings();
     rewards?.setUnavailableInterval(settings?.loop?.unavailableCheckMinutes);
-    const enabled = key => !stop.aborted && nativePreferenceEnabled(getSettings(), key) && (!isEnabled || (isEnabled(key) && rewards.due(key)));
+    const enabled = key => !stop.aborted && nativePreferenceEnabled(getSettings(), key) && !festivalTaskExpired(client,key) && (!isEnabled || (isEnabled(key) && rewards.due(key)));
     const rewardActive = key => !stop.aborted && client.connected !== false && nativePreferenceEnabled(getSettings(), key)
-      && Boolean(isEnabled?.(key)) && checkAt(key, 0) <= Date.now();
+      && !festivalTaskExpired(client,key) && Boolean(isEnabled?.(key)) && checkAt(key, 0) <= Date.now();
     async function checkGuildShip() {
       if (!shipActive() || Date.now() < shipCheckAt || !taskAvailable('tasks', 'guildShip.enabled', '联盟商船', '联盟商船')) return;
       shipCheckAt = Date.now() + (getSettings().guildShip.checkEverySeconds ?? 60) * 1000;
@@ -979,11 +981,11 @@ export async function runLoop(client, protocol, {
       if(isEnabled)for(const[name,service,label]of [['guildRecruit',serviceGuildRecruit,'联盟自助募兵'],['guildFort',serviceGuildFort,'联盟工事捐料'],['guildTech',serviceGuildTech,'联盟科技']])if(getSettings()?.[name]?.enabled)try{await service(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>!stop.aborted&&client.connected,report:entry=>logReward({...entry,taskKey:name+'.enabled'},'联盟')});}catch(error){phaseFailure('tasks',label,error);}
       if(isEnabled)try{await serviceActivityAppointments(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>!stop.aborted&&client.connected,report:entry=>logReward({...entry,taskKey:'appoint.enabled'},'委任')});}catch(error){phaseFailure('tasks','活动委任',error);}
       if(isEnabled&&getSettings()?.appointments?.enabled)try{await serviceAppointments(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>!stop.aborted&&client.connected,report:entry=>logReward({...entry,taskKey:'appointments.enabled'},'委任')});}catch(error){phaseFailure('tasks','常驻英雄委任',error);}
-      if(isEnabled && getSettings()?.catcher?.enabled)try{await serviceCatcher(client,config,{player,getSettings,schedule,ledger:usageLedger,enabled:()=>activityEnabled('catcher.enabled'),report:entry=>logReward({...entry,taskKey:'catcher.enabled'},'海底捞月')});}catch(error){phaseFailure('tasks','海底捞月',error);}
-      if(isEnabled && getSettings()?.blindBox?.enabled)try{await serviceBlindBox(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>activityEnabled('blindBox.enabled'),report:entry=>logReward({...entry,taskKey:'blindBox.enabled'},'双节盲盒')});}catch(error){phaseFailure('tasks','双节盲盒',error);}
+      if(isEnabled && getSettings()?.catcher?.enabled && !festivalTaskExpired(client,'catcher.enabled'))try{await serviceCatcher(client,config,{player,getSettings,schedule,ledger:usageLedger,enabled:()=>activityEnabled('catcher.enabled'),report:entry=>logReward({...entry,taskKey:'catcher.enabled'},'海底捞月')});}catch(error){phaseFailure('tasks','海底捞月',error);}
+      if(isEnabled && getSettings()?.blindBox?.enabled && !festivalTaskExpired(client,'blindBox.enabled'))try{await serviceBlindBox(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>activityEnabled('blindBox.enabled'),report:entry=>logReward({...entry,taskKey:'blindBox.enabled'},'双节盲盒')});}catch(error){phaseFailure('tasks','双节盲盒',error);}
       if(isEnabled && (!getSettings()?.ultra?.enabled || (activityEnabled('ultra.enabled') &&
           taskAvailable('tasks', 'ultra.enabled', '极限试炼', '极限试炼'))))try{await serviceUltra(client,config,{player,getSettings,ledger:usageLedger,advanceRounds,enabled:()=>activityEnabled('ultra.enabled'),report:entry=>logReward({...entry,taskKey:'ultra.enabled'},'极限试炼')});}catch(error){phaseFailure('tasks','极限试炼',error);}
-      if(isEnabled && getSettings()?.snap?.enabled)try{await serviceSnap(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>activityEnabled('snap.enabled'),report:entry=>logReward({...entry,taskKey:'snap.enabled'},'水世界牌')});}catch(error){phaseFailure('tasks','水世界牌',error);}
+      if(isEnabled && getSettings()?.snap?.enabled && !festivalTaskExpired(client,'snap.enabled'))try{await serviceSnap(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>activityEnabled('snap.enabled'),report:entry=>logReward({...entry,taskKey:'snap.enabled'},'水世界牌')});}catch(error){phaseFailure('tasks','水世界牌',error);}
       if(isEnabled && getSettings()?.expedition?.enabled && taskAvailable('tasks', 'expedition.enabled', '远征', '远征'))try{await serviceExpedition(client,config,{player,getSettings,ledger:usageLedger,advanceRounds,enabled:()=>!stop.aborted&&client.connected,report:entry=>logReward({...entry,taskKey:'expedition.enabled'},'远征')});}catch(error){phaseFailure('tasks','远征常驻',error);}
       if (isEnabled && getSettings()?.mainlineAuto?.enabled) await runMainlineRound(client, player, config, {
         round: roundOffset + round, state: mainlineState, getSettings, active: () => !stop.aborted, manualRunning: mainlineBusy, executeBattle,

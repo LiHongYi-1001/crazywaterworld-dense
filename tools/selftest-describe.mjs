@@ -8,12 +8,15 @@ function layout(name) {
   return fields(name).map((field) => `${field.number}:${field.name}:${field.kind}:${field.type}`);
 }
 
-assert.deepEqual(layout('LoginResponse'), [
+assert.deepEqual(layout('LoginResponse').filter(field => !field.startsWith('5:')), [
   '1:result:scalar:int32',
   '2:playerInfo:message:PlayerInfo',
   '3:errorMessage:scalar:string',
   '4:initSeqNo:scalar:int32',
 ]);
+const churnFlag = fields('LoginResponse').find(field => field.number === 5);
+if (churnFlag) assert.deepEqual([churnFlag.name, churnFlag.kind, churnFlag.type, churnFlag.optional],
+  ['isChurnNew', 'scalar', 'bool', true]);
 
 assert.deepEqual(layout('LoginRequest').filter(field => !field.startsWith('10:')), [
   '1:testAccount:scalar:string',

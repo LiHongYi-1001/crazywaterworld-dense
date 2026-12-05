@@ -5,7 +5,7 @@ import { isSQLiteUsageMarker, closeSQLiteUsageStorage, connectUsageSQLite, sqlit
 import { closeUsageShardWriters, ensureUsageShardWriter, holdUsageShardWriters, listUsageShardFiles, resolveUsageShardFile,
   usageShardDirectory, usageShardKey, usageShardManifest } from './usage-ledger-shards.mjs';
 import { businessLedgerDatabase,businessLedgerMarker,closeBusinessLedger,closeScopedBusinessLedgers } from './business-ledger-store.mjs';
-import { claimTenantStorage,tenantAccounts,tenantLayout,tenantOwner } from './tenant-data.mjs';
+import { claimTenantStorage,tenantAccountDirectory,tenantAccounts,tenantLayout,tenantOwner } from './tenant-data.mjs';
 import { resolveTenantVerification,verifyTenantVerificationFile } from './tenant-verification.mjs';
 import { sqliteWriterRegistered, registerSQLiteWriter, writeSQLite } from './sqlite-writers.mjs';
 import { readJson } from './json-store.mjs';
@@ -307,6 +307,18 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
   timer.unref();
   const services = {
     users:1, read, sync,
+    async releaseForTransfer(owner,accounts) {
+      if (!tenant) return;
+      await relay;
+      const paths=new Set(accounts.map(account=>tenantAccountDirectory(dir,owner,account)));
+      for (const file of [...tenantPaths]) {
+        if (!paths.has(path.dirname(file))) continue;
+        readers.get(file)?.db.close();readers.delete(file);
+        const close=registrations.get(file);
+        if (close) {await close();registrations.delete(file);}
+        tenantPaths.delete(file);
+      }
+    },
     file:(type,{readOnly=false,account}={})=>type==='core' ? coreFile(account,readOnly)
       : tenant ? scopedFile(type,account,readOnly) : readOnly ? files[type] : registered(type),
     recentVerification:(account,limit) => [coreFile(account,true),...['rewards','challenge'].map(type=>tenant ? scopedFile(type,account,true) : files[type])]

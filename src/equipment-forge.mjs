@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { cleanupAfterClaim, reconcileCleanup } from './claim-cleanup.mjs';
 // 正常装备锻造：读取配方和库存后下单，确认工厂状态，产出入库后才安排下一件。
 import { exactAutomationId, pendingBaseMaterialSpends, resourceReserve } from './automation-policy.mjs';
@@ -215,8 +216,8 @@ export function planEquipmentForge(snapshot, config, settings, { usage = { count
     return !record.confirmed && ['baseSpend','farmPlant','museumStart'].includes(data?.kind) && data.worldId === snapshot.worldId &&
       data.playerId === snapshot.playerId ? data.materials ?? [] : [];
   }) : []);
-  let remainingDiamonds = militarySpeedUp && integer(used.diamonds ?? 0) && integer(pendingDiamonds) && integer(settings.resources.diamondDailyLimit)
-    ? settings.resources.diamondDailyLimit - (used.diamonds ?? 0) : 0;
+  let remainingDiamonds = militarySpeedUp && integer(used.diamonds ?? 0) && integer(pendingDiamonds) && integer(limitOrUnlimited(settings.resources.diamondDailyLimit))
+    ? limitOrUnlimited(settings.resources.diamondDailyLimit) - (used.diamonds ?? 0) : 0;
   if (militarySpeedUp && integer(pendingDiamonds) && balances.has('RUBY')) balances.set('RUBY', balances.get('RUBY') - pendingDiamonds);
   let count = used.forgeStarts ?? 0, goldSpent = used.forgeGold ?? 0;
   if (!p.claimOnly && (!integer(count) || !integer(goldSpent))) { plan.notes.push('锻造当日用量记录异常'); return plan; }
@@ -265,7 +266,7 @@ export function planEquipmentForge(snapshot, config, settings, { usage = { count
       view.reason = '制作已完成，可领取'; continue;
     }
     if (p.claimOnly) { view.reason = '只领取成品，等待装备完成'; continue; }
-    if (!reason && count >= p.dailyLimit) reason = '已达今日锻造次数上限';
+    if (!reason && count >= limitOrUnlimited(p.dailyLimit)) reason = '已达今日锻造次数上限';
     if (reason) { view.reason = reason; plan.notes.push(id + '：' + reason); continue; }
     if (!p.enabled || snapshot.reason) continue;
     const failures = [];
@@ -284,7 +285,7 @@ export function planEquipmentForge(snapshot, config, settings, { usage = { count
         failures.push(recipe.type + '材料不足或会低于保留量'); continue;
       }
       if ((balances.get('GOLD') ?? 0) - gold[1] < p.goldReserve) { failures.push('金币不足或会低于保留量'); continue; }
-      if (goldSpent + gold[1] > p.dailyGoldLimit) { failures.push('会超过今日锻造金币预算'); continue; }
+      if (goldSpent + gold[1] > limitOrUnlimited(p.dailyGoldLimit)) { failures.push('会超过今日锻造金币预算'); continue; }
       const costs = [{ id: 'GOLD', num: gold[1] }, ...(normal ? [{ id: material[0], num: normal }] : []), ...(shortage ? [{ id: universal, num: shortage }] : [])];
       const action = { kind: 'forgeStart', request: 'MakeEquipRequest', body: { buildingId: id, makeId: recipe.makeId, universal: shortage > 0 },
         uniqueKey: keyOf(snapshot.worldId, id), buildingId: id, recipeId: recipe.makeId, costs, gold: gold[1],
@@ -413,7 +414,7 @@ export function manualForgeOptions(snapshot, config, settings, ledger, buildingI
   const {materialReserve,universalReserve,goldReserve,dailyGoldLimit}=settings.forge;
   const goldBalance=integer(snapshot.gold)?snapshot.gold:null;
   const goldSpent=options.usage.counters?.forgeGold??0;
-  const goldBudget=integer(goldSpent)&&integer(dailyGoldLimit)?Math.max(0,dailyGoldLimit-goldSpent):null;
+  const goldBudget=integer(goldSpent)&&integer(dailyGoldLimit)?Math.max(0,limitOrUnlimited(dailyGoldLimit)-goldSpent):null;
   for (const recipeId of ids) {
     // 读取包含可选的万能补足报价，执行仍需要用户在弹窗单独授权。
     const plan=planEquipmentForge(snapshot,config,manualForgeSettings(settings,buildingId,recipeId,true),options);
@@ -518,7 +519,7 @@ export async function runEquipmentForge(client, protocol, config, player, { getS
             beforeBalance:fresh.stock.get(cost.id), beforeUids:fresh.equipment.map(row => row.uid) } };
         let ticket;
         try {
-          ticket = ledger.reserve(ruby ? { diamonds:cost.num } : {}, ruby ? { diamonds:settings.resources.diamondDailyLimit } : {},
+          ticket = ledger.reserve(ruby ? { diamonds:cost.num } : {}, ruby ? { diamonds:limitOrUnlimited(settings.resources.diamondDailyLimit) } : {},
             {}, { uniqueKey:step.uniqueKey, details });
         } catch (error) { report({ step, skipped:true, error:error.message }); continue; }
         let entry;
@@ -588,7 +589,7 @@ export async function runEquipmentForge(client, protocol, config, player, { getS
       const details = { kind: 'forgeStart', worldId: fresh.worldId, playerId: fresh.playerId,
         buildingId: step.buildingId, makeId: step.recipeId, costs: step.costs,
         beforeFinishTime: step.beforeFinishTime, beforeUids: fresh.equipment.map(row => row.uid), sentAt: fresh.now };
-      const ticket = ledger.reserve({ forgeStarts: 1, forgeGold: step.gold }, { forgeStarts: settings.forge.dailyLimit, forgeGold: settings.forge.dailyGoldLimit }, {}, { uniqueKey: step.uniqueKey, details });
+      const ticket = ledger.reserve({ forgeStarts: 1, forgeGold: step.gold }, { forgeStarts: limitOrUnlimited(settings.forge.dailyLimit), forgeGold: limitOrUnlimited(settings.forge.dailyGoldLimit) }, {}, { uniqueKey: step.uniqueKey, details });
       if (!enabled() || settings !== getSettings() || !client.connected) { ledger.cancel(ticket); break; }
       let entry;
       try {

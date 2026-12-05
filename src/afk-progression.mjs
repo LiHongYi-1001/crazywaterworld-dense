@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { readSpendState } from './spend-evidence.mjs';
 
@@ -36,7 +37,7 @@ export async function runAfkUpgrades(client, protocol, config, player, { ledger,
   const beforeSend = () => enabled() && client.connected !== false && client.connectionEpoch === epoch && getSettings()?.afk === options;
   const prefix = 'afkUpgrade:' + actor.join(':') + ':';
   let confirmedStock = Infinity;
-  for (let remaining = options.maxLevelsPerRound; remaining > 0 && beforeSend();) {
+  for (let remaining = limitOrUnlimited(options.maxLevelsPerRound); remaining > 0 && beforeSend();) {
     const { afkInfo } = await readSpendState(client, 'AfkInfo');
     const level = afkInfo?.level;
     if (!Number.isSafeInteger(level) || level < 1) return;

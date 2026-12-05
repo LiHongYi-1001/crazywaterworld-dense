@@ -11,6 +11,10 @@ process.env.CW_DATA_DIR = directory;
 process.env.CW_CONFIG_PACK = path.join(directory, 'config.json');fs.writeFileSync(process.env.CW_CONFIG_PACK, '[]');
 const password = 'Ownership-test-only-2026';
 await initializeAdmin(directory, 'alpha', password);
+// 归属回归需要同一用户持有多个渠道角色，单独给这份夹具充足名额。
+openAuthStore(directory).update(data => {
+  data.resourceLimits = { automationConcurrency:1, manualConcurrency:2, accountsPerUser:100 };
+});
 const { GameClient, DEFAULT_GATEWAY } = await import('../src/client.mjs');
 const { automationTasks } = await import('../src/automation.mjs');
 const { loadStore, profileWorld, readBackupAccounts, saveStore } = await import('../src/accounts.mjs');
@@ -377,8 +381,18 @@ try {
     assert.equal(app.sessions.get('a2').loop.running,true);assert.equal(b.loop.running,true);
   });
   await test('有游戏账号的系统用户不能直接删除；删除游戏账号不释放给别人', async () => {
-    assert.equal((await req('/api/system/users/'+beta.id,{actor:alpha,method:'DELETE',body:{}})).status,400);
+    const countsPath='/api/system/users?view=game-counts';
+    const counts=async()=>(await req(countsPath,{actor:alpha})).data.counts;
+    assert.equal((await req(countsPath,{actor:beta})).status,403);
+    const sessionCount=app.sessions.size, before=await counts();
+    assert.equal(app.sessions.size,sessionCount);
+    assert.equal(before[alphaId].hosting,1);assert.equal(before[beta.id].hosting,1);
+    assert.equal(before[beta.id].added,loadStore().accounts.filter(a=>ownership.assignedOwnerOf(a.id)===beta.id).length);
+    const blocked=await req('/api/system/users/'+beta.id,{actor:alpha,method:'DELETE',body:{}});
+    assert.equal(blocked.status,400);assert.match(blocked.data.error,/正在托管/);
+    assert.equal(app.sessions.get('b1').loop.running,true);assert.deepEqual(await counts(),before);
     assert.equal((await req('/api/accounts/remove',{actor:alpha,method:'POST',body:{confirm:true,id:'legacy'}})).status,200);
+    assert.equal((await counts())[alphaId].added,before[alphaId].added-1,'删除后的归属保留记录不算已关联');
     assert.equal((await importGames(beta,[game('legacy')])).status,403);
     assert.equal((await importGames(alpha,[game('legacy')])).status,200);
   });

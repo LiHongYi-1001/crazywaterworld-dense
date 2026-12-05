@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {clock,dayOf,table,read,natural,positive,itemBalance,waiting,windowOpen} from './activity-actions.mjs';
 import {createHash} from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
@@ -11,7 +12,7 @@ const param=(config,key)=>table(config,'ActivityTradeCfg').find(r=>r.key===key)?
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 const pointer = '海商王加速';
 const actorKeys = ['worldId','playerId','guildId'];
-const regularAcceleration = options => options?.enabled && options.allowSpeed && positive(options.speedDailyLimit)
+const regularAcceleration = options => options?.enabled && options.allowSpeed && positive(limitOrUnlimited(options.speedDailyLimit))
   && !['stable','free','finalCargo'].includes(options.mode);
 const enabledEvening = options => regularAcceleration(options) && (options.closeAndOvernight || options.eveningVoyage);
 
@@ -93,7 +94,7 @@ export async function readMerchantPointerAction(client, config, event, info, sco
   const dailyClose = regularAcceleration(options) && options.closeAndOvernight === true
     && merchantClosingWindow(config,event,time).active;
   const skip = reason => ({ kind:'none',reason });
-  if (!options?.enabled || !options.allowSpeed || ['stable','free'].includes(options.mode) || !positive(options.speedDailyLimit))
+  if (!options?.enabled || !options.allowSpeed || ['stable','free'].includes(options.mode) || !positive(limitOrUnlimited(options.speedDailyLimit)))
     return skip('当前规则未允许使用商会指针');
   if (goalMode && !natural(info?.player?.profit)) return skip('本期累计利润未同步');
   if (goalMode && info.player.profit>=MERCHANT_PROFIT_GOAL) return skip('已达 5,000 万，停止用针并继续自然走商');
@@ -126,7 +127,7 @@ export async function readMerchantPointerAction(client, config, event, info, sco
     } catch { return wait('收盘航次出航回执待核对'); }
   }
   const used = ledger?.snapshot()?.counters ?? {};
-  let dailyRemaining = Math.max(0,options.speedDailyLimit-(used.merchantSpeedUsed??0));
+  let dailyRemaining = Math.max(0,limitOrUnlimited(options.speedDailyLimit)-(used.merchantSpeedUsed??0));
   if (!dailyRemaining) return skip('商会指针每日使用额度已用完');
   const priceOptions = merchantSettings(options);
   const perPointer = Number(param(config,'海商王加速时长'))*60;
@@ -161,7 +162,7 @@ export async function readMerchantPointerAction(client, config, event, info, sco
         speedUpMode:evening || dailyClose ? 'deadline' : ['race','full','finalCargo'].includes(options.mode)?options.mode:priceOptions.speedUpMode,
          guardLastPointer:options.guardLastPointer },time,{ ...context,usedPointers,evening:!!evening,dailyClose,intel,
          arrival:arrival ? { deadline:arrival.target, mode:options.mode } : null,
-         dailyLimit:options.speedDailyLimit,inventory:budget&&Math.max(0,Math.min(stock-options.keepSpeed,budget.periodRemaining,budget.freeRemaining??Infinity)),
+         dailyLimit:limitOrUnlimited(options.speedDailyLimit),inventory:budget&&Math.max(0,Math.min(stock-options.keepSpeed,budget.periodRemaining,budget.freeRemaining??Infinity)),
         dailyRemaining:evening ? Math.min(dailyRemaining,Math.max(0,evening.useNum-usedPointers)) : dailyRemaining });
     const plan = arrival;
     if (!plan || plan.count > dailyRemaining) return skip('正常到港或每日指针额度已不足');
@@ -172,33 +173,33 @@ export async function readMerchantPointerAction(client, config, event, info, sco
   if (candidate.kind === 'speed') {
     const { useNum, expected, evidenceExpiresAt, label } = candidate;
     return { kind:'speed', request:'TradeSpeedRequest', response:'TradeSpeedResponse', body:{useNum},
-      counters:{merchantSpeedUsed:useNum}, limits:{merchantSpeedUsed:options.speedDailyLimit},
+      counters:{merchantSpeedUsed:useNum}, limits:{merchantSpeedUsed:limitOrUnlimited(options.speedDailyLimit)},
       expected:{...expected,kind:'speed',stockAfter:stock-useNum,end:Math.max(time,cargo.moveEndTime-useNum*perPointer),
         city:cargo.cityId,destination:cargo.moveToCityId,moveStartTime:cargo.moveStartTime,beforeEndTime:cargo.moveEndTime,useNum},
       label, expiresAt:evidenceExpiresAt, ...((evening || dailyClose) && {closing:closingDetails(candidate)}) };
   }
   if (evening) return {...candidate,waitFor:'evening'};
   if (dailyClose || isMerchantPresetMode(options.mode)) return candidate;
-  if (!options.buySpeed || !positive(options.buySpeedDailyLimit) || !positive(options.dailyDiamondBudget)
+  if (!options.buySpeed || !positive(limitOrUnlimited(options.buySpeedDailyLimit)) || !positive(limitOrUnlimited(options.dailyDiamondBudget))
     || !settings.resources?.allowDiamonds) return candidate;
   const price = table(config,'ItemPriceCfg').find(row=>row.itemId==='海商王加速')?.rubyPrice;
   const gameLimit = Number(param(config,'海商王加速日购买上限')), bought = info.player?.buySpeedTimes;
   if (!positive(price) || !positive(gameLimit) || !natural(bought)) return candidate;
-  const remaining = Math.min(options.buySpeedDailyLimit,gameLimit)-Math.max(bought,used.merchantSpeedBought??0);
+  const remaining = Math.min(limitOrUnlimited(options.buySpeedDailyLimit),gameLimit)-Math.max(bought,used.merchantSpeedBought??0);
   if (remaining <= 0) return candidate;
   const proposed = estimate(stock+remaining);
   if (proposed.kind !== 'speed') return candidate;
   const quantity = proposed.useNum+options.keepSpeed-stock, diamonds = quantity*price;
   const resources = settings.resources;
   if (!positive(quantity) || !positive(diamonds) || quantity > remaining
-    || (used.diamonds??0)+diamonds > resources.diamondDailyLimit
-    || (used.merchantDiamonds??0)+diamonds > options.dailyDiamondBudget) return skip('指针补购将超过全局或海商王钻石额度');
+    || (used.diamonds??0)+diamonds > limitOrUnlimited(resources.diamondDailyLimit)
+    || (used.merchantDiamonds??0)+diamonds > limitOrUnlimited(options.dailyDiamondBudget)) return skip('指针补购将超过全局或海商王钻石额度');
   const wallet = await read(client,'AllResource'), ruby = wallet.list?.find(row=>row.res===4)?.amount;
   if (!natural(ruby) || ruby-(ledger?.pendingCounters()?.diamonds??0)-diamonds < resources.diamondThreshold)
     return skip('钻石不足或会低于保留量，等待指针');
   return { kind:'buy', request:'TradeBuySpeedItemRequest', response:'TradeBuySpeedItemResponse', body:{buyNum:quantity},
     counters:{merchantSpeedBought:quantity,diamonds,merchantDiamonds:diamonds},
-    limits:{merchantSpeedBought:Math.min(options.buySpeedDailyLimit,gameLimit),diamonds:resources.diamondDailyLimit,merchantDiamonds:options.dailyDiamondBudget},
+    limits:{merchantSpeedBought:Math.min(limitOrUnlimited(options.buySpeedDailyLimit),gameLimit),diamonds:limitOrUnlimited(resources.diamondDailyLimit),merchantDiamonds:limitOrUnlimited(options.dailyDiamondBudget)},
     minimums:{merchantSpeedBought:bought},
     expected:{kind:'buy',bought:bought+quantity,stockAtLeast:stock+quantity,diamondAfter:ruby-diamonds},
     expiresAt:proposed.evidenceExpiresAt, label:'购买商会指针 '+quantity+' 枚 · '+diamonds+' 钻石',diamonds };
@@ -271,14 +272,14 @@ export async function readMerchantResourceAction(client, config, event, info, sc
   if (!natural(player.profit) || player.profit < next.upMoney) return none('累计利润尚未达到下一船级解锁门槛');
   const resources = settings.resources;
   if (!resources?.allowDiamonds) return none('全局钻石权限已关闭');
-  if (!positive(options.dailyDiamondBudget)) return none('海商王每日钻石上限为 0');
-  if (!positive(resources.diamondDailyLimit)) return none('全局钻石每日上限为 0');
+  if (!positive(limitOrUnlimited(options.dailyDiamondBudget))) return none('海商王每日钻石上限为 0');
+  if (!positive(limitOrUnlimited(resources.diamondDailyLimit))) return none('全局钻石每日上限为 0');
   const used = ledger.snapshot({includeFactoryTasks:false}).counters;
-  if ((used.diamonds ?? 0) + diamonds > resources.diamondDailyLimit ||
-    (used.merchantDiamonds ?? 0) + diamonds > options.dailyDiamondBudget) return none('升船将超过全局或海商王钻石额度');
+  if ((used.diamonds ?? 0) + diamonds > limitOrUnlimited(resources.diamondDailyLimit) ||
+    (used.merchantDiamonds ?? 0) + diamonds > limitOrUnlimited(options.dailyDiamondBudget)) return none('升船将超过全局或海商王钻石额度');
   const assessment = !isMerchantPresetMode(options.mode) && ['optimized','wholeCargo'].includes(options.packing)
     ? evaluateMerchantUpgrade(config,event,info,context.market,context.radar,time,{
-      settings:{...options, upgradeMaxLevel:options.targetLevel,upgradeDailyDiamondLimit:options.dailyDiamondBudget},
+      settings:{...options, upgradeMaxLevel:options.targetLevel,upgradeDailyDiamondLimit:limitOrUnlimited(options.dailyDiamondBudget)},
       markets:context.markets, actionSeconds:context.actionSeconds,
     }) : null;
   if (assessment && assessment.kind !== 'upgrade') return none(assessment.reason);
@@ -286,7 +287,7 @@ export async function readMerchantResourceAction(client, config, event, info, sc
   if (!natural(ruby) || ruby - (ledger.pendingCounters().diamonds ?? 0) - diamonds < resources.diamondThreshold)
     return none('钻石余额待同步或升船后低于保留量');
   return {kind:'upgrade',request:'TradeCargoUpgradeRequest',response:'TradeCargoUpgradeResponse',body:{},diamonds,
-    counters:{diamonds,merchantDiamonds:diamonds},limits:{diamonds:resources.diamondDailyLimit,merchantDiamonds:options.dailyDiamondBudget},
+    counters:{diamonds,merchantDiamonds:diamonds},limits:{diamonds:limitOrUnlimited(resources.diamondDailyLimit),merchantDiamonds:limitOrUnlimited(options.dailyDiamondBudget)},
     expected:{kind:'upgrade',level:next.lv,fromLevel:cargo.cargoLv,toLevel:next.lv,diamonds,diamondAfter:ruby-diamonds,
       incrementalProfit:assessment?.incrementalProfit},
     label:assessment?.label ?? '商船升级至 ' + next.lv + ' 级 · ' + diamonds + ' 钻石',expiresAt:assessment?.latestActionAt};
@@ -360,7 +361,7 @@ export async function merchantExtras(client,config,ctx,event,info,scope,options,
     const budget=merchantPointerBudget(ctx.ledger,event,options,ctx.player,clock(client),
       action.expected.stockAfter+action.body.useNum);
     return (budget.limit===null || budget.used<=budget.limit) &&
-      budget.todayUsed<=options.speedDailyLimit && (options.mode!=='eventFree'||budget.freeFunded);
+      budget.todayUsed<=limitOrUnlimited(options.speedDailyLimit) && (options.mode!=='eventFree'||budget.freeFunded);
   };
   const beforeSend=()=>{if(!allowed()||ctx.settings?.()?.merchant!==options||dayOf(clock(client))!==day
     || (evidenceCurrent && !evidenceCurrent())

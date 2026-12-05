@@ -20,7 +20,7 @@ await test('升级与投喂进阶分别使用等级和阶数目标', () => {
   options.levels[0].target = f.pet.level;
   assert.deepEqual(actionKinds(), []);
 });
-await test('经验保留和日限为0阻止新操作',async()=>{const f=setup();f.settings.petRoom.keepExp=10000;await f.run();assert.equal(f.writes.length,0);f.settings.petRoom.keepExp=0;f.settings.petRoom.dailyLimit=0;await f.run();assert.equal(f.writes.length,0);});
+await test('经验保留和日限耗尽阻止新操作',async()=>{const f=setup();f.settings.petRoom.keepExp=10000;await f.run();assert.equal(f.writes.length,0);f.settings.petRoom.keepExp=0;f.settings.petRoom.dailyLimit=1;f.ledger.confirm(f.ledger.reserve({petRoomActions:1}));await f.run();assert.equal(f.writes.length,0);});
 await test('等级未达不备料，达阶后需求停止',()=>{const f=setup();assert.equal(petRoomNeedsAdvance(f.building,[f.pet],f.settings.petRoom,config),false);f.pet.level=5;assert.equal(petRoomNeedsAdvance(f.building,[f.pet],f.settings.petRoom,config),true);f.pet.grade=1;assert.equal(petRoomNeedsAdvance(f.building,[f.pet],f.settings.petRoom,config),false);});
 await test('先投喂再进阶，达目标停止且每笔只用一次材料',async()=>{const f=setup();f.pet.level=5;await f.run();assert.equal(f.stock.木材,8);await f.run();assert.equal(f.pet.grade,1);await f.run();assert.deepEqual(f.writes,['PetUpgradeFeedRequest','PetUpgradeRequest']);});
 await test('投喂未知保留额度，未核实进度不重复',async()=>{const f=setup();f.pet.level=5;f.unknown(true);await f.run();f.unknown(false);await f.run();assert.equal(f.writes.length,1);assert.equal(f.ledger.snapshot().counters.petRoomActions,1);});

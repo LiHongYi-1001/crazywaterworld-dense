@@ -2,6 +2,7 @@ import { clock, dayOf, itemBalance, natural, moduleOpen } from './activity-actio
 import { planTicketBatch, recruitRewardTiers, sendTargetBatch, ticketRecruitWays } from './ticket-recruitment.mjs';
 import { seasonOf } from './reward-calendar.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
+import {limitOrUnlimited} from './configured-limits.mjs';
 
 // 只用已有券，未决数量保存在账号账本。
 export async function runAntiqueTicketRecruit(client, config, { player, getSettings, ledger, enabled, report, dryRun=false }) {
@@ -36,7 +37,7 @@ export async function runAntiqueTicketRecruit(client, config, { player, getSetti
     return wait('前次藏品券招募结果待确认，不重复消耗');
   }
   if (!natural(keepTickets) || !natural(dailyLimit)) throw Error('藏品券限额无效');
-  const remaining=dailyLimit-(ledger.snapshot({includeFactoryTasks:false}).counters.antiqueTickets??0);
+  const remaining=limitOrUnlimited(dailyLimit)-(ledger.snapshot({includeFactoryTasks:false}).counters.antiqueTickets??0);
   const tiers=targetTimes ? recruitRewardTiers(config,'antique',seasonOf(player)) : [];
   const {quantity,reason,progress}=planTicketBatch(pref,before.task,tiers,remaining,before.tickets);
   if (!quantity) return wait(reason,progress);
@@ -46,7 +47,7 @@ export async function runAntiqueTicketRecruit(client, config, { player, getSetti
   const actionLabel=label+(quantity===1?' · 单抽':' · '+quantity+' 连');
   if(dryRun)return report({label,taskKey:'antiqueTickets.enabled',planned:true,progress,
     action:{kind:'antiqueTicketRecruit',label:actionLabel,costs:[{id:'藏品券',num:quantity}]}});
-  const ticket=ledger.reserve({antiqueTickets:quantity},{antiqueTickets:dailyLimit},{},{uniqueKey:key,details:{kind:'antiqueTicketRecruit',
+  const ticket=ledger.reserve({antiqueTickets:quantity},{antiqueTickets:limitOrUnlimited(dailyLimit)},{},{uniqueKey:key,details:{kind:'antiqueTicketRecruit',
     before:{times:before.times,tickets:before.tickets},today,batchSize:quantity,...(world&&role?{world,role}:{})}});
   try {
     if (!allowed()) { ledger.cancel(ticket); return; }

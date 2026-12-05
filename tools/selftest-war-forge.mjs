@@ -436,7 +436,7 @@ await check('军备种田沿用联盟自助募兵的城市、保留量、禁料�
   assert.deepEqual((await plan()).actions,[]);
   settings.guildRecruit.blockedMaterials=[];
   settings.guildRecruit.dailyLimit=0;
-  assert.deepEqual((await plan()).actions,[]);
+  assert.deepEqual((await plan()).actions.map(({kind,cityId})=>[kind,cityId]),[['guildRecruit',1]]);
 });
 
 await check('军备城战临时启用对应接续，达到目标后停止本轮派遣', async () => {
@@ -822,7 +822,9 @@ await check('默认关闭、旧设置和版本1导入兼容且不写旧文件', 
   const stopped = warForgeSettings(); stopped.cityWar.fleetIds = [];
   assert.equal(cityWarEnabled(validateSettings(stopped)), false);
   const badForge = warForgeSettings(); badForge.forge.recipeIds = []; assert.throws(() => validateSettings(badForge), /配方/);
-  badForge.forge.recipeIds = ['1001']; badForge.forge.dailyLimit = 0; assert.throws(() => validateSettings(badForge), /1–1000/);
+  badForge.forge.recipeIds = ['1001']; badForge.forge.dailyLimit = 0;
+  assert.equal(validateSettings(badForge).forge.dailyLimit, 0);
+  badForge.forge.dailyLimit = -1; assert.throws(() => validateSettings(badForge), /0–1000/);
 });
 await check('关闭两功能不产生任何游戏请求', async () => {
   const f = warForgeFixture(), s = defaultSettings(); await warRun(f, s); await forgeRun(f, s);

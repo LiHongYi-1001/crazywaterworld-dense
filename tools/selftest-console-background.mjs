@@ -305,6 +305,7 @@ try {
     const oldClient = session().client, priorLogins = logins;
     disconnected('heartbeat-timeout');
     await waitFor(() => session().reconnect?.view().pending, '心跳断线等待重连');
+    assert.ok(sinkEntries.some(entry=>entry.message.includes('连接已断开 · 心跳超时')&&entry.extra?.disconnectCause==='heartbeat-timeout'));
     const accountStatus = (await (await fetch(root + '/api/accounts')).json()).accounts[0].status;
     assert.equal(accountStatus.reconnect.nextAt, session().reconnect.view().nextAt);
     assert.equal(accountStatus.reconnect.attempt, 0);

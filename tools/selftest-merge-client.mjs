@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { GameClient } from '../src/client.mjs';
+import { GameClient, measureGameRequests } from '../src/client.mjs';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(){
@@ -12,6 +12,34 @@ function fixture(){
  return {client,sent,closed,reply};
 }
 let passed=0;async function test(name,fn){await fn();passed++;console.log('PASS '+name);}
+await test('阵容计时区分发包排队、游戏有效回包和未回包', async () => {
+ const f=fixture(), entered=deferred(), release=deferred(), samples=[];
+ try {
+  const window=f.client.interleaveRead(async()=>{ entered.resolve(); await release.promise; });
+  await entered.promise;
+  const reading=measureGameRequests(()=>f.client.request('OnWaterRequest',{},'OnWaterResponse',1000),row=>samples.push(row));
+  await delay(35);
+  assert.deepEqual(f.sent,[]);
+  release.resolve();
+  await window;
+  await turn();
+  assert.equal(f.sent[0].name,'OnWaterRequest');
+  await delay(25);
+  f.reply('OnWaterResponse',{building:[]});
+  assert.deepEqual(await reading,{building:[]});
+  assert.equal(samples[0].outcome,'reply');
+  assert.ok(samples[0].wireQueueMs>=25,samples[0]);
+  assert.ok(samples[0].sentWaitMs>=15,samples[0]);
+  await measureGameRequests(async()=>{
+   await assert.rejects(f.client.request('AllHeroRequest',{},'AllHeroResponse',1000,{beforeSend:()=>false}),{notSent:true});
+   await assert.rejects(f.client.request('AllHeroRequest',{},'AllHeroResponse',20),{code:'REQUEST_RESPONSE_TIMEOUT'});
+  },row=>samples.push(row));
+  assert.equal(samples[1].outcome,'not-sent');
+  assert.equal(samples[1].sentWaitMs,0);
+  assert.equal(samples[2].outcome,'no-reply');
+  assert.ok(samples[2].sentWaitMs>=15);
+ } finally { f.client.stop(); }
+});
 await test('联盟科技使用独占协议时隙，写入白名单与后续帧顺序正确',async()=>{
  const f=fixture();
  try {

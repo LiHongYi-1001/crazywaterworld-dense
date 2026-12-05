@@ -190,31 +190,40 @@ await test('海商王真实行情模型低价买入、按商情走商、到港�
   assert.equal(f.sent('TradeSellRequest').length, 1);
   assert(f.state.trade.player.profit > 6000);
 });
-await test('空船先买本港折价货，持货等待商情，成交后在新港重新买货', async () => {
+await test('整船收益等有效商情后才装货，成交后按新港商情重新采购', async () => {
   const f = setup();
   const radar = f.state.radar.radar;
   f.state.radar.radar = [];
   await f.run(merchantActivity, 'merchantTrade');
-  assert.equal(f.sent('TradeBuyRequest').length, 1);
-  await f.run(merchantActivity, 'merchantTrade');
+  assert.equal(f.sent('TradeBuyRequest').length, 0);
   assert.equal(f.sent('TradeMoveRequest').length, 0);
   f.state.radar.radar = radar;
+  await f.run(merchantActivity, 'merchantTrade');
+  assert.equal(f.sent('TradeBuyRequest').length, 1);
   await f.run(merchantActivity, 'merchantTrade');
   assert.equal(f.sent('TradeMoveRequest').length, 1);
   Object.assign(f.state.trade.cargo, { cityId: 20, moveToCityId: 0, moveEndTime: 0 });
   await f.run(merchantActivity, 'merchantTrade');
   assert.equal(f.sent('TradeSellRequest').length, 1);
-  f.state.markets[20].goods = [{ goodsId: 1002, price: 35, stock: 0 }];
+  Object.assign(f.state.markets[20], { specGoodsId:1002, rareGoodsId:1001, goods:[{ goodsId: 1002, price: 25, stock: 0 }] });
+  f.state.radar.radar.push({cityId:30,specGoodsId:1004,rareGoodsId:1002});
+  f.state.markets[30]={specGoodsId:1004,rareGoodsId:1002,isReport:true,goods:[{goodsId:1002,price:65,stock:0}]};
   await f.run(merchantActivity, 'merchantTrade');
+  assert.equal(f.sent('TradeBuyRequest').length, 2, f.reports.at(-1)?.reason);
   assert.equal(f.sent('TradeBuyRequest')[1].body.goodsId, 1002);
   const empty = setup();
   empty.state.markets[10].goods[0].price = 100;
   await empty.run(merchantActivity, 'merchantTrade');
   assert.equal(empty.state.writes.length, 0);
 });
-await test('先买跌幅最大的可购货；售罄顺延，尚余一件也优先', async () => {
+await test('按紧缺走商比较有商情的折价货，售罄顺延，尚余一件也优先', async () => {
   for (const [remaining, expectedId] of [[1, 4005], [0, 3008]]) {
     const f = setup();
+    Object.assign(f.settings.merchant,{enabled:true,packing:'optimized'});
+    f.state.radar.radar=[
+      {cityId:20,specGoodsId:1002,rareGoodsId:4005},
+      {cityId:30,specGoodsId:1004,rareGoodsId:3008},
+    ];
     f.state.markets[10].goods = [
       { goodsId: 3008, price: 274, stock: 0 },
       { goodsId: 4005, price: 759, stock: 7000 - remaining },
@@ -249,12 +258,12 @@ await test('海商王缺商情时按本港实际盈利出售，成交后记录�
   const progress = () => merchantProgress(f.config, f.window, f.state.trade, f.player, f.now,
     async (name) => name === 'TradeGuildRadar' ? f.state.radar : f.state.markets[f.state.trade.cargo.cityId], f.ledger);
   const buy = await progress();
-  assert.match(buy, /当前商品：空载/);
+  assert.match(buy, /当前船货 空载/);
   assert.match(buy, /计划买入：.+目标城池：/);
   await f.run(merchantActivity, 'merchantTrade');
   await f.run(merchantActivity, 'merchantTrade');
   const sailing = await progress();
-  assert.match(sailing, /当前商品：.+ ×250/);
+  assert.match(sailing, /当前船货 .+ ×250/);
   assert.match(sailing, /目标城池：.+航行中/);
   Object.assign(f.state.trade.cargo, { cityId: 20, moveToCityId: 0, moveEndTime: 0 });
   assert.match(await progress(), /计划卖出：.+目标城池：/);

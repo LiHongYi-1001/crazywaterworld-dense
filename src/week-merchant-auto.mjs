@@ -1,9 +1,11 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {read,table,clock,dayOf,natural,positive,digest,waiting} from './activity-actions.mjs';
 import {resourceReserve,exactAutomationId} from './automation-policy.mjs';
 import {readInventoryReservations} from './inventory-reservations.mjs';
 import {activityTaskEnabled} from './activity-automation.mjs';
 import {orderSpendDetails} from './order-material-spends.mjs';
 import {pendingRadarMaterials,radarStockVersion} from './radar-materials.mjs';
+import {observeMaterials} from './observed-materials.mjs';
 
 import {merchantOrderScope, pendingWeekOrders, merchantOrderAdvanced, sameRewardIds, checkOrderMaterials} from './order-material-check.mjs';
 export async function readWeekMerchant(client,config,settings,{player,ledger,persist=false}={}){
@@ -20,6 +22,7 @@ export async function readWeekMerchant(client,config,settings,{player,ledger,per
  const complete=tiers.every(r=>state.gotRwdId.includes(r.rwdId));
  if(complete){if(p.claimReward)actions.push({kind:'claim',request:'WeekOrderGotFinalRequest',body:{},label:'不差钱商人最终奖励',costs:[]});else notes.push('本期订单已集齐，最终奖励开关关闭');return{event,state,actions,notes};}
  const materials=new Map();for(const row of state.order){if(typeof row.id!=='string'||!row.id||!positive(row.num))throw Error('商人订单材料或数量无效');materials.set(row.id,(materials.get(row.id)??0)+row.num);}if(!materials.size)throw Error('商人当前订单为空，保留现场');
+ observeMaterials(client,'weekMerchant',materials.keys());
  const bag=await read(client,'AllItem');if(!Array.isArray(bag.items)||bag.items.some(r=>!natural(r.num)))throw Error('商人订单库存未完整返回');
  const stock=new Map();for(const row of bag.items)stock.set(row.itemId,(stock.get(row.itemId)??0)+row.num);
  const allocation=player?await readInventoryReservations(client,config,settings,player,ledger,'merchant',{replies:{AllItemRequest:bag}}):null;
@@ -32,8 +35,8 @@ export async function readWeekMerchant(client,config,settings,{player,ledger,per
  if(version!==radarStockVersion(client))notes.push('商人订单库存或需求已变化，等待重新核对');
  if(!p.enabled)notes.push('不差钱商人自动交单未开启');
  const used=ledger?.snapshot({includeFactoryTasks:false}).counters.weekMerchantOrders??0;
- if(!p.dailyLimit)notes.push('每日交单上限为0');
- else if(used>=p.dailyLimit)notes.push('今日整单提交次数已达上限（'+used+'/'+p.dailyLimit+'）');
+ if(!limitOrUnlimited(p.dailyLimit))notes.push('每日交单上限为0');
+ else if(used>=limitOrUnlimited(p.dailyLimit))notes.push('今日整单提交次数已达上限（'+used+'/'+p.dailyLimit+'）');
  if(!notes.length)actions.push({kind:'submit',request:'FinishWeekOrderRequest',body:{},label:'提交不差钱商人当前整单',before:digest(state),costs:items.map(r=>({id:r.id,num:r.num}))});
  return{event,state,items,actions,notes,blockers:notes,version};
 }
@@ -53,7 +56,7 @@ export async function serviceWeekMerchant(client,config,{player,getSettings,ledg
  const fresh=await readWeekMerchant(client,config,settings,{player,ledger,persist:true});if(!allowed()||!fresh.actions.length||digest(fresh.event)!==digest(plan.event)||digest(fresh.actions[0])!==digest(action))return waiting(ctx,'商人订单、库存或活动窗口已变化');
  const key=scope+':'+digest([action,plan.state.gotRwdId,day,ledger.snapshot().counters.weekMerchantOrders??0]);if(ledger.hasKey(key))return waiting(ctx,'同一订单已处理，等待服务器新订单');let ticket;
  const spend=action.kind==='submit'?{...orderSpendDetails(...actor,action.costs),endTime:plan.event.endTime,request:action.request,label:action.label,origin:'挂机'}:{};
- try{ticket=ledger.reserve(action.kind==='submit'?{weekMerchantOrders:1}:{},action.kind==='submit'?{weekMerchantOrders:p.dailyLimit}:{},{},{uniqueKey:key,details:{...spend,scope,expected:{kind:action.kind,got:plan.state.gotRwdId}}});}catch(error){return waiting(ctx,error.message);}
+ try{ticket=ledger.reserve(action.kind==='submit'?{weekMerchantOrders:1}:{},action.kind==='submit'?{weekMerchantOrders:limitOrUnlimited(p.dailyLimit)}:{},{},{uniqueKey:key,details:{...spend,scope,expected:{kind:action.kind,got:plan.state.gotRwdId}}});}catch(error){return waiting(ctx,error.message);}
  const beforeSend=()=>{
   const held=action.kind==='submit'&&pendingRadarMaterials(ledger,player,key);
   if(!allowed()||held&&(fresh.version!==radarStockVersion(client)||action.costs.some(({id})=>held.has(id))))throw Object.assign(Error('商人订单设置、时段或材料占用已变化'),{notSent:true});

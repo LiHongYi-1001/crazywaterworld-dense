@@ -353,18 +353,30 @@ if (process.argv.includes('--serve')) {
   const fishSoup = process.argv.includes('--fish-soup');
   const fullStorage = process.argv.includes('--full-storage');
   const unlockBoard = process.argv.includes('--unlock-board');
-  const f = unlockBoard ? unlockFixture() : fullStorage ? fullStorageFixture() : process.argv.includes('--space') ? spaceFixture(process.argv.includes('--space-ready') ? 2 : 0)
+  const automaticSpace = process.argv.includes('--space-auto');
+  const f = unlockBoard ? unlockFixture() : fullStorage ? fullStorageFixture() : automaticSpace || process.argv.includes('--space') ? spaceFixture(process.argv.includes('--space-ready') ? 2 : 0)
     : fishSoup ? fishSoupFixture() : arrangement ? arrangementFixture() : supplies ? suppliesFixture() : production ? productionFixture() : fixture();
   if (production) {
     Object.assign(f.settings.homeland, { produceOrders:true, dailyStaminaLimit:2 });
   }
   if (supplies) f.settings.homeland.useSupplies=true;
-  if (production || supplies || arrangement || fishSoup || fullStorage || unlockBoard) saveAutomationSettings('homeland-fixture', f.settings, { revision:0 });
+  if (automaticSpace) Object.assign(f.settings.homeland, { useSupplies:true, mergeOrders:true, submitOrders:true });
+  if (production || supplies || arrangement || fishSoup || fullStorage || unlockBoard || automaticSpace) saveAutomationSettings('homeland-fixture', f.settings, { revision:0 });
   const { url } = await fixtureConsole(f);
   console.log('离线家园浏览器验证 ' + url);
 } else {
   const check = async (label, run) => { await run(); console.log('通过：' + label); };
   const view = (f, automatic = false) => readHomeland(f.client, config, { ...f.options, automatic });
+  await check('家园币优先级按拖拽顺序，前项条件不足就尝试后项',async()=>{
+    const f=fixture();
+    Object.assign(f.settings.homeland,{enabled:true,clean:true,tech:true,upgrade:true,coinPriority:['tech','upgrade','clean']});
+    assert.equal((await view(f,true)).nextAction?.kind,'upgrade');
+    f.state.home.level=2;
+    assert.equal((await view(f,true)).nextAction?.kind,'tech');
+    f.settings.homeland.coinPriority=['clean','tech','upgrade'];
+    assert.equal((await view(f,true)).nextAction?.kind,'clean');
+    assert.deepEqual(f.state.writes,[]);
+  });
   const manual = async (f, kind) => {
     const action = (await view(f)).actions.find(row => row.kind === kind && !row.reason);
     assert.ok(action, kind);
@@ -481,6 +493,7 @@ if (process.argv.includes('--serve')) {
     const f=productionFixture();
     assert.match((await view(f,true)).orders[0].reason,/生产原料未开启/);
     f.settings.homeland.produceOrders=true;
+    f.settings.homeland.dailyStaminaLimit=1;
     assert.match((await view(f,true)).orders[0].reason,/体力预算不足/);
     f.settings.homeland.dailyStaminaLimit=2;
     const preview=await view(f,true);
@@ -659,7 +672,8 @@ if (process.argv.includes('--serve')) {
     assert.equal(full.actions.some(row => row.kind === 'takeRewards'), false);
     f.settings.homeland.useSupplies = true;
     const automatic = await view(f, true);
-    assert.deepEqual(automatic.supply.guidance, full.supply.guidance);
+    assert.deepEqual(automatic.supply.guidance.steps, full.supply.guidance.steps);
+    assert.match(automatic.supply.guidance.note, /自动授权/);
     assert.deepEqual(automatic.actions, []);
     const one = await view(spaceFixture(1));
     assert.equal(one.boardFree, 1);
@@ -671,6 +685,202 @@ if (process.argv.includes('--serve')) {
     assert.equal(ready.actions.find(row => row.token === ready.supply.token)?.kind, 'takeRewards');
     assert.deepEqual(ready.warehouse.items, expectedItems);
     assert.deepEqual(f.state.writes, []);
+  });
+  await check('满盘满仓两步都安全才开始，逐次回读后领奖再重排订单', async () => {
+    const f=spaceFixture(), workshop=f.state.workshop;
+    Object.assign(f.settings.homeland,{useSupplies:true,mergeOrders:true,submitOrders:true,maxActions:4});
+    workshop.newestPieceCfgId='木料2';
+    workshop.orders[0].reqs=[{pieceCfgId:'木料2',count:1},{pieceCfgId:'鱼皮1',count:1}];
+    const first=await view(f,true);
+    assert.equal(first.boardFree,0);
+    assert.match(first.nextAction?.title,/奖励区腾位/);
+    assert.deepEqual(first.supply.guidance.steps.map(step=>step.freeAfter),[1,2]);
+    assert.equal(first.actions.some(action=>action.kind==='takeRewards'),false);
+    assert.deepEqual(f.state.writes,[]);
+    let stage=0, checkpoint=0;
+    f.state.writeHook=(name,body,apply)=>{
+      const free=workshop.cells.filter(cell=>cell.state===2&&!cell.piece).length;
+      assert.equal(workshop.cells.find(cell=>cell.cellId===404).piece.uid,404,'已保留的订单材料不能被腾位使用');
+      if (stage>0) assert.ok(f.state.requests.slice(checkpoint).filter(x=>x==='DualCombineInfoRequest').length>=2,
+        '前一步回读和本步发送前校验都必须发生');
+      if (stage<2) {
+        assert.equal(name,'DualCombineMoveRequest');
+        assert.equal(free,stage);
+        assert.deepEqual([body.fromCellId,body.toCellId],[[302,303],[402,405]][stage]);
+      } else if (stage===2) {
+        assert.equal(name,'DualCombineTakeFromChestRequest');
+        assert.equal(free,2);
+        assert.equal(workshop.chestCount,4);
+      } else {
+        assert.equal(name,'DualCombineSubmitOrderRequest');
+        assert.equal(workshop.chestCount,3);
+      }
+      stage++; checkpoint=f.state.requests.length;
+      return apply();
+    };
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest','DualCombineMoveRequest','DualCombineTakeFromChestRequest','DualCombineSubmitOrderRequest']);
+    assert.equal(f.ledger.confirmedCounters().homelandRewardTakes,1);
+    assert.equal(workshop.orders.length,0);
+    assert.equal(workshop.warehouse.pieces.length,5);
+  });
+  await check('满盘缺少被授权的第二步或涉及订单预留时不先合一次', async () => {
+    for (const blocked of ['onePair','reserved','missingSecondProtocol']) {
+      const f=spaceFixture(), workshop=f.state.workshop;
+      Object.assign(f.settings.homeland,{useSupplies:true,mergeOrders:true,submitOrders:false,maxActions:3});
+      if (blocked==='reserved') workshop.orders[0].reqs.push({pieceCfgId:'鱼1',count:1});
+      else {
+        workshop.cells.find(cell=>cell.cellId===402).piece.pieceCfgId=blocked==='onePair'?'木料3':'体力瓶2';
+        workshop.cells.find(cell=>cell.cellId===405).piece.pieceCfgId='碎屑2';
+        if (blocked!=='onePair') {
+          f.client.protocol={...f.client.protocol};
+          delete f.client.protocol.DualCombineUsePieceResponse;
+        }
+      }
+      const preview=await view(f,true);
+      assert.equal(preview.boardFree,0,blocked);
+      assert.equal(preview.nextAction,undefined,blocked);
+      await serviceHomeland(f.client,config,f.options);
+      assert.deepEqual(f.state.writes,[],blocked);
+    }
+  });
+  await check('满盘开工后跨轮保留已确认的腾位链，先补第二格不抢跑订单', async () => {
+    const f=spaceFixture(), workshop=f.state.workshop;
+    const file=path.join(directory,'reward-space-zero-resume.json');
+    const reopen=()=>createUsageLedger('reward-space-zero-resume',{file,now:()=>f.now()*1000});
+    f.options.ledger=reopen();
+    Object.assign(f.settings.homeland,{useSupplies:true,mergeOrders:true,submitOrders:false,maxActions:1});
+    workshop.orders[0].reqs=[{pieceCfgId:'鱼2',count:1}];
+    const advance=()=>{f.client.serverClockOffsetMs+=(f.settings.homeland.checkEverySeconds+1)*1000;f.options.ledger=reopen();};
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest']);
+    advance();
+    f.settings.homeland.submitOrders=true;
+    const middle=await view(f,true);
+    assert.equal(middle.boardFree,1);
+    assert.ok(middle.actions.some(action=>action.kind==='submitOrders'&&!action.reason));
+    assert.match(middle.nextAction?.title,/奖励区腾位/);
+    await serviceHomeland(f.client,config,f.options);
+    advance();
+    const ready=await view(f,true);
+    assert.equal(ready.boardFree,2);
+    assert.equal(ready.nextAction?.kind,'takeRewards');
+    await serviceHomeland(f.client,config,f.options);
+    assert.deepEqual(f.state.writes,['DualCombineMoveRequest','DualCombineMoveRequest','DualCombineTakeFromChestRequest']);
+  });
+  await check('满盘腾位回读不实或第二组失效，不领奖、不重发未决合成', async () => {
+    for (const scenario of ['missFirst','missSecond','pairChanged']) {
+      const f=spaceFixture(), workshop=f.state.workshop;
+      Object.assign(f.settings.homeland,{useSupplies:true,mergeOrders:true,submitOrders:false,maxActions:4});
+      let calls=0;
+      f.state.writeHook=(name,_body,apply)=>{
+        assert.equal(name,'DualCombineMoveRequest',scenario);
+        calls++;
+        if (scenario==='missFirst' || scenario==='missSecond'&&calls===2) return {cells:[]};
+        const reply=apply();
+        if (scenario==='pairChanged') workshop.cells.find(cell=>cell.cellId===402).piece={pieceCfgId:'木料3',uid:990};
+        return reply;
+      };
+      await serviceHomeland(f.client,config,f.options);
+      const attempted=scenario==='missSecond'?2:1;
+      assert.equal(f.state.writes.length,attempted,scenario);
+      f.client.serverClockOffsetMs+=(f.settings.homeland.checkEverySeconds+1)*1000;
+      await serviceHomeland(f.client,config,f.options);
+      assert.equal(f.state.writes.length,attempted,scenario);
+      const current=await view(f,true);
+      assert.equal(current.pending.length,scenario==='pairChanged'?0:1,scenario);
+      assert.equal(current.boardFree,scenario==='missFirst'?0:1,scenario);
+      assert.equal(workshop.chestCount,4,scenario);
+    }
+  });
+  await check('棋盘只剩一格时自动合成腾位，核对空位后领奖并重新规划订单', async () => {
+    const f = spaceFixture(1), workshop = f.state.workshop;
+    Object.assign(f.settings.homeland, { useSupplies:true, mergeOrders:true, submitOrders:true, maxActions:3 });
+    workshop.newestPieceCfgId = '木料2';
+    workshop.orders[0].reqs = [{ pieceCfgId:'木料2', count:1 }];
+    const before = await view(f, true);
+    assert.equal(before.boardFree, 1);
+    assert.equal(before.warehouse.used, before.warehouse.capacity);
+    assert.equal(before.nextAction?.kind, 'mergeOrders');
+    assert.match(before.nextAction.title, /奖励区腾位/);
+    assert.equal(before.actions.some(action => action.kind === 'takeRewards'), false);
+    assert.deepEqual(f.state.writes, []);
+    const report = [];
+    f.state.writeHook = (request, _body, apply) => {
+      if (request === 'DualCombineTakeFromChestRequest') {
+        assert.equal(workshop.cells.filter(cell => cell.state === 2 && !cell.piece).length, 2);
+        assert.equal(f.state.requests.at(-1), 'DualCombineInfoRequest');
+      }
+      return apply();
+    };
+    await serviceHomeland(f.client, config, { ...f.options, report:entry => report.push(entry) });
+    assert.deepEqual(f.state.writes, [
+      'DualCombineMoveRequest', 'DualCombineTakeFromChestRequest', 'DualCombineSubmitOrderRequest',
+    ]);
+    assert.ok(report.every(entry => entry.status === 'confirmed'));
+    assert.equal(workshop.chestCount, 3);
+    assert.deepEqual(workshop.orders, []);
+  });
+  await check('奖励区腾位保护订单预留且仍受合成和补给开关约束', async () => {
+    for (const blocked of ['reserved', 'mergeDisabled', 'suppliesDisabled']) {
+      const f = spaceFixture(1), workshop = f.state.workshop;
+      Object.assign(f.settings.homeland, { useSupplies:true, mergeOrders:true, submitOrders:true, maxActions:2 });
+      workshop.newestPieceCfgId = '木料2';
+      workshop.orders[0].reqs = [{ pieceCfgId:'木料2', count:1 }];
+      if (blocked === 'reserved') workshop.orders[0].reqs.push({ pieceCfgId:'鱼1', count:1 });
+      if (blocked === 'mergeDisabled') f.settings.homeland.mergeOrders = false;
+      if (blocked === 'suppliesDisabled') f.settings.homeland.useSupplies = false;
+      const blockedPlan = await view(f, true);
+      assert.equal(blockedPlan.actions.some(action => /奖励区腾位/.test(action.title)), false, blocked);
+      await serviceHomeland(f.client, config, f.options);
+      assert.deepEqual(f.state.writes, [], blocked);
+    }
+  });
+  await check('合成只收到回执或回读仍少一格时都不取奖励', async () => {
+    for (const confirmedMerge of [false, true]) {
+      const f = spaceFixture(1), workshop = f.state.workshop;
+      Object.assign(f.settings.homeland, { useSupplies:true, mergeOrders:true, submitOrders:true, maxActions:2 });
+      workshop.newestPieceCfgId = '木料2';
+      workshop.orders[0].reqs = [{ pieceCfgId:'木料2', count:1 }];
+      workshop.cells.find(cell => cell.cellId === 303).piece.pieceCfgId = '碎屑2';
+      const vacancy = workshop.cells.find(cell => cell.state === 2 && !cell.piece);
+      f.state.writeHook = (request, _body, apply) => {
+        assert.equal(request, 'DualCombineMoveRequest');
+        if (!confirmedMerge) return { cells:[] };
+        const receipt = apply();
+        vacancy.piece = { pieceCfgId:'木料3', uid:909 };
+        return receipt;
+      };
+      await serviceHomeland(f.client, config, f.options);
+      assert.deepEqual(f.state.writes, ['DualCombineMoveRequest']);
+      const after = await view(f, true);
+      assert.equal(after.boardFree, 1);
+      assert.equal(after.pending.length, confirmedMerge ? 0 : 1);
+      assert.equal(after.actions.some(action => action.kind === 'takeRewards'), false);
+      assert.equal(workshop.chestCount, 4);
+    }
+  });
+  await check('奖励区可先安全腾位，奖品身份未同步时仍不发领取请求', async () => {
+    const f = spaceFixture(1);
+    Object.assign(f.settings.homeland, { useSupplies:true, mergeOrders:true, maxActions:2 });
+    f.state.workshop.newestPieceCfgId = '';
+    await serviceHomeland(f.client, config, f.options);
+    assert.deepEqual(f.state.writes, ['DualCombineMoveRequest']);
+    const after = await view(f, true);
+    assert.equal(after.boardFree, 2);
+    assert.equal(after.actions.some(action => action.kind === 'takeRewards'), false);
+  });
+  await check('分轮确认奖励区腾位后先领取，再恢复原订单优先级', async () => {
+    const f = spaceFixture(1);
+    Object.assign(f.settings.homeland, { useSupplies:true, mergeOrders:true, submitOrders:false, maxActions:1 });
+    f.state.workshop.orders[0].reqs = [{ pieceCfgId:'鱼2', count:1 }];
+    await serviceHomeland(f.client, config, f.options);
+    assert.deepEqual(f.state.writes, ['DualCombineMoveRequest']);
+    f.settings.homeland.submitOrders = true;
+    const next = await view(f, true);
+    assert.equal(next.boardFree, 2);
+    assert.equal(next.nextAction?.kind, 'takeRewards');
+    assert.ok(next.actions.some(action => action.kind === 'submitOrders' && !action.reason));
   });
   await check('腾位保留订单现成棋子和待合成资源，信息缺失时显示待同步', async () => {
     const f = spaceFixture();
@@ -897,7 +1107,7 @@ if (process.argv.includes('--serve')) {
     assert.deepEqual(next.orders[0].productionNeeds.at(-1),{id:'鱼皮1',name:'鱼皮',count:8});
     assert.equal(next.actions.find(row=>!row.reason)?.title,'使用咸鱼风干机生产');
     f.settings.homeland.dailyStaminaLimit = 0;
-    assert.match((await view(f,true)).orders[0].reason,/今日工坊生产体力预算不足/);
+    assert.equal((await view(f,true)).actions.find(row=>!row.reason)?.title,'使用咸鱼风干机生产');
     f.settings.homeland.dailyStaminaLimit = 1;
     assert.equal((await manual(f,'produceOrders')).status,'confirmed');
     assert.equal(f.ledger.confirmedCounters().homelandStamina,1);
@@ -995,13 +1205,13 @@ if (process.argv.includes('--serve')) {
     assert.deepEqual(f.state.writes,['DualCombineTakeFromChestRequest','DualCombineProduceRequest']);
     assert.ok(homelandWakeAt(f.client,options)-Date.now()>250000);
   });
-  await check('仅领取回包免费商品，关开关、零预算和保留量正确拦截', async () => {
+  await check('仅领取回包免费商品，零预算不限，关开关或保留量不足时正确拦截', async () => {
     const f = fixture();
     f.state.home.level = 2;
     f.state.shop[2].price = { id: 'RUBY', num: 1 };
     const defaultView = await view(f);
     assert.equal(defaultView.actions.filter(row => row.kind === 'freeBox').length, 2);
-    assert.match(defaultView.actions.find(row => row.kind === 'tech').reason, /预算/);
+    assert.equal(defaultView.actions.find(row => row.kind === 'tech').reason, '');
     f.settings.homeland.dailyCoinLimit = 53;
     f.settings.homeland.keepCoins = 180;
     assert.match((await view(f)).actions.find(row => row.kind === 'tech').reason, /保留量/);
@@ -1137,8 +1347,14 @@ if (process.argv.includes('--serve')) {
       const full = await fetch(url + '/api/homeland').then(response => response.json());
       const room = await post('/api/settings/preview', { settings:defaultSettings(), category:'homeland' }).then(response => response.json());
       assert.equal(room.homelandSupply.steps.length, 2, room.error);
-      assert.deepEqual(room.homelandSupply, full.supply.guidance);
+      assert.deepEqual(room.homelandSupply.steps, full.supply.guidance.steps);
+      assert.match(room.homelandSupply.note, /自动授权/);
       assert.deepEqual(room.actions, []);
+      settings.homeland.useSupplies = true;
+      const autoRoom = await post('/api/settings/preview', { settings, category:'homeland' }).then(response => response.json());
+      assert.deepEqual(autoRoom.homelandSupply.steps, full.supply.guidance.steps);
+      assert.equal(autoRoom.actions.length,1);
+      assert.match(autoRoom.actions[0].label,/奖励区腾位/);
       assert.deepEqual(f.state.writes, ['DualCombineBuyStaminaRequest']);
       const paid = { token:full.staminaPurchase.token, confirm:true };
       assert.equal((await post('/api/homeland/action', paid).then(response => response.json())).status, 'confirmed');

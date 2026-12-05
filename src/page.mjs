@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createConsoleReadRequests } from './console-read-requests.mjs';
+import { MANUAL_REFRESH_HEADER, consoleRequestSource, manualSlotScope, queryPosts } from './account-resource-limits.mjs';
+import { createManualTabSlots } from './manual-tab-slots.mjs';
 import { systemManagementScript, systemManagementCss } from './system-auth-pages.mjs';
 import { feedbackCss, feedbackScript } from './ui/feedback.mjs';
 import { automationControls } from './automation-controls.mjs';
@@ -182,7 +184,7 @@ ${chrome(mastIconUrl)}
   <section id="tab-stages" class="hidden">
     ${stagePanel()}
     <section id="challenge-expedition" class="expedition-workbench" aria-labelledby="challenge-expedition-title">
-      <div class="bar expedition-work-actions"><strong id="challenge-expedition-title">远征</strong><button class="config-small-button" type="button" id="expedition-work-refresh">刷新</button><button class="config-small-button" type="button" data-menu-route="#config-group-expedition">挂机设置</button></div>
+      <div class="bar expedition-work-actions"><strong id="challenge-expedition-title">远征</strong><button class="config-small-button" type="button" id="expedition-work-refresh" disabled>刷新</button><button class="config-small-button" type="button" data-menu-route="#config-group-expedition">挂机设置</button></div>
       <p id="expedition-work-status" class="dim" role="status">尚未读取远征</p>
       <div id="expedition-work-content"></div>
     </section>
@@ -240,6 +242,14 @@ const operationNames = ${JSON.stringify(operationLabels)};
 const manualPaths = new Set(${JSON.stringify(manualPriorityPaths)});
 const manualOperations = new Map();
 const consolePageVersion = document.querySelector('meta[name="cw-console-version"]')?.content;
+const queryPosts = new Set(${JSON.stringify([...queryPosts])});
+const requestSource = (${consoleRequestSource.toString()});
+const slotScope = (${manualSlotScope.toString()});
+const tabSlots = (${createManualTabSlots.toString()})(consolePageVersion);
+let manualPage = new AbortController();
+window.addEventListener('cw-manual-policy', event => tabSlots.setPolicy(event.detail));
+window.addEventListener('pagehide', () => {manualPage.abort(); tabSlots.close();});
+window.addEventListener('pageshow', () => {if (manualPage.signal.aborted) manualPage=new AbortController();});
 const consoleReadRequests = (${createConsoleReadRequests.toString()})();
 const consoleIdentity = new AbortController();
 let consoleSuspended = document.hidden, consoleResumeTimer = 0, lastConsoleResume = 0;
@@ -274,7 +284,7 @@ function when(value) {
 function receiveManualOperation(update, account) {
   const operation = manualOperations.get(update?.id);
   if (!operation || operation.account !== account || !Number.isSafeInteger(update.revision) || update.revision <= operation.revision) return;
-  const stages = {queued:['排队','info'],running:['执行中','info'],pending:['待核验','warning'],confirmed:['已确认','success'],failed:['未完成','warning']};
+  const stages = {queued:['已受理','info'],running:['执行中','info'],pending:['待核验','warning'],confirmed:['已确认','success'],failed:['未完成','warning']};
   const stage = stages[update.status];
   if (!stage) return;
   const wasConfirmed = operation.status === 'confirmed';
@@ -294,7 +304,21 @@ function receiveManualOperation(update, account) {
   if (update.status === 'failed') manualOperations.delete(update.id);
 }
 
-async function call(path, options, { quiet = false } = {}) {
+function manualRefreshCall(path, options, feedback) {
+  return call(path, options, {...feedback, manualRefresh:true});
+}
+
+// 同一个按钮的两次读取共用一次点击。手动逐笔读取，满额就结束；页面自行加载时仍可并行。
+function pairedQueries(queryApi, first, second) {
+  const primary = first();
+  const follow = queryApi === manualRefreshCall ? primary.then(second, error => {
+    if (error.code === 'ACCOUNT_RESOURCE_BUSY') throw error;
+    return second();
+  }) : second();
+  return [primary, follow];
+}
+
+async function call(path, options, { quiet = false, manualRefresh = false } = {}) {
   const opts = { ...options };
   opts.signal = opts.signal ? AbortSignal.any([opts.signal, consoleIdentity.signal]) : consoleIdentity.signal;
   opts.signal.throwIfAborted();
@@ -304,14 +328,16 @@ async function call(path, options, { quiet = false } = {}) {
   if (current && !globalRoute && url.indexOf('/api/') === 0 && url.indexOf('account=') < 0) {
     url += (url.indexOf('?') < 0 ? '?' : '&') + 'account=' + encodeURIComponent(current);
   }
-  if (consolePageVersion && opts.method && opts.method !== 'GET') {
+  const stampVersion = consolePageVersion && opts.method && opts.method !== 'GET';
+  if (stampVersion || manualRefresh) {
     const headers = new Headers(opts.headers);
-    headers.set('x-cw-console-version', consolePageVersion);
+    if (stampVersion) headers.set('x-cw-console-version', consolePageVersion);
+    if (manualRefresh) headers.set(${JSON.stringify(MANUAL_REFRESH_HEADER)}, '1');
     opts.headers = headers;
   }
   const account = current;
   const method = (opts.method || 'GET').toUpperCase(), pathname = path.split('?')[0];
-  let manualId;
+  let manualId, lease;
   if (method === 'POST' && account && manualPaths.has(pathname)) {
     manualId = Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
     const headers = new Headers(opts.headers);
@@ -320,9 +346,33 @@ async function call(path, options, { quiet = false } = {}) {
     const label = operationNames[pathname] || '手动操作';
     if (manualOperations.size >= 48) manualOperations.delete(manualOperations.keys().next().value);
     manualOperations.set(manualId,{account,path:pathname,label,revision:-1});
-    receiveManualOperation({id:manualId,revision:0,status:'queued',message:label},account);
   }
   try {
+    if (requestSource(method,pathname,manualRefresh?'1':'')==='manual') {
+      const body=()=>JSON.parse(opts.body || '{}');
+      const scope=slotScope(method,pathname,body);
+      if (scope) {
+        const parsed=new URL(url,location.href), id=parsed.searchParams.get('account') || account;
+        const selected=scope==='candidates' ? parsed.searchParams.getAll('selected')
+          : scope==='preview' || scope==='redeem' ? body().accounts ?? [id] : [id];
+        const targets=[...new Set(selected.filter(Boolean))].map(id=>{
+          const row=accounts.find(item=>item.id===id);
+          if (!row?.manualSlotKey) throw Error('无法核对该账号的手动名额，请刷新账号列表');
+          return row;
+        });
+        opts.signal=AbortSignal.any([opts.signal,manualPage.signal]);
+        lease=await tabSlots.acquire(targets.map(row=>row.manualSlotKey),{partial:scope==='redeem',signal:opts.signal});
+        opts.signal.throwIfAborted();
+        if (current!==account) throw Error('已切换账号，请重新操作');
+        if (scope==='redeem' && lease) {
+          const headers=new Headers(opts.headers);
+          headers.set('x-cw-manual-ticket',lease.ticket);
+          opts.headers=headers;
+          if (lease.granted.length<targets.length) opts.body=JSON.stringify({...body(),
+            executeAccounts:targets.filter(row=>lease.granted.includes(row.manualSlotKey)).map(row=>row.id)});
+        }
+      }
+    }
     const read = async signal => {
       const res = await fetch(url, { ...opts, signal });
       const data = await res.json();
@@ -338,10 +388,22 @@ async function call(path, options, { quiet = false } = {}) {
       if (data.fields) error.fields = data.fields;
       if (data.log && (!data.log.account || account === current)) appendLog(data.log);
       error.logged = true;
-      if (!quiet && !data.log && account === current && error.code !== 'CONSOLE_VERSION_MISMATCH') {
+      if (error.code !== 'ACCOUNT_RESOURCE_BUSY' && !quiet && !data.log && account === current && error.code !== 'CONSOLE_VERSION_MISMATCH') {
         reportError(new Error(data.error || ('控制台返回 HTTP ' + res.status)), path, { notify:false });
       }
       throw error;
+    }
+    if (pathname==='/api/accounts' && method==='GET') {
+      tabSlots.setPolicy(data.manualPolicy);
+      for (const row of data.accounts) {
+        if (row.status?.manualGift) void tabSlots.syncGift(row.manualSlotKey ?? accounts.find(item=>item.id===row.id)?.manualSlotKey,row.status.manualGift)?.catch(()=>{});
+      }
+      if (!new URL(url,location.href).searchParams.has('view'))
+        void tabSlots.recover(data.accounts.map(row=>row.manualSlotKey).filter(Boolean));
+    }
+    if (pathname==='/api/gift-codes/redeem' && lease) {
+      await Promise.all((data.results || []).filter(row=>row.manualGift).map(row=>
+        tabSlots.syncGift(accounts.find(item=>item.id===row.id)?.manualSlotKey,row.manualGift)?.catch(()=>{})));
     }
     if (manualId) {
       if (data.operation?.id === manualId) receiveManualOperation(data.operation,account);
@@ -360,9 +422,18 @@ async function call(path, options, { quiet = false } = {}) {
       dismissFeedback('manual-'+manualId);
     }
     if (opts.signal?.aborted) throw error;
+    if (error.code==='ACCOUNT_RESOURCE_BUSY') {
+      if ((!quiet || manualRefresh || method==='POST') && account===current) {
+        showFeedback('account-resource-busy','操作频繁','warning');
+        error.notified=true;
+      }
+      error.logged=true;
+    }
     if (!quiet && !error.logged && account === current) reportError(error, path, { notify:false });
     error.logged = true;
     throw error;
+  } finally {
+    if (lease) await lease.release().catch(()=>{});
   }
 }
 
@@ -998,6 +1069,12 @@ function subscribe({ recheck = false } = {}) {
   const source = new EventSource('/api/events?' + query);
   stream = source;
   let opened = false;
+  source.addEventListener('manual-policy', event => { if (stream===source) tabSlots.setPolicy(JSON.parse(event.data)); });
+  source.addEventListener('manual-gift', event => {
+    if (stream!==source) return;
+    const {key,notice}=JSON.parse(event.data);
+    void tabSlots.syncGift(key,notice)?.catch(()=>{});
+  });
   source.addEventListener('log-context', event => {
     if (stream !== source) return;
     const { context } = JSON.parse(event.data);
@@ -1347,15 +1424,19 @@ function refreshAccountStatuses() {
     if (revision !== accountStatusRevision) return;
     const statuses = new Map(data.accounts.map(({id,status})=>[id,status]));
     let changed = false;
+    let expeditionChanged = false;
     for (const row of accounts) {
       const status = statuses.get(row.id);
       const previous = row.id === current ? snapshot : row.status;
       if (!status || accountOperations.has(row.id) || JSON.stringify(status) === JSON.stringify(previous)) continue;
+      if (row.id === current && (status.roleLevel !== previous?.roleLevel || status.connected !== previous?.connected
+        || status.paused !== previous?.paused)) expeditionChanged = true;
       updateAccountStatus(row.id, status);
       if (status.connected) disconnected.delete(row.id);
       changed = true;
     }
     if (changed) renderAccountSelect();
+    if (expeditionChanged) refreshExpeditionWorkbench();
   }).catch(() => { /* call 已记录错误。 */ }).finally(() => { accountStatusRead = null; });
   return accountStatusRead;
 }
@@ -1548,7 +1629,7 @@ function accountMonthCardScope() {
 function paintAccountMonthCards() {
   const box = $('who');
   const view = accountMonthCardView?.key === accountMonthCardScope() ? accountMonthCardView : null;
-  for (const [type, label] of [['普通月卡', '小月卡'], ['高级月卡', '大月卡']]) {
+  for (const [type, label] of [['普通月卡', '小月卡'], ['高级月卡', '大月卡'], [null, '免广告权益']]) {
     let value = box.querySelector('[data-account-month-card="' + label + '"]');
     if (!value) {
       const item = el('div', 'item');
@@ -1557,6 +1638,12 @@ function paintAccountMonthCards() {
       value.setAttribute('aria-live', 'polite');
       item.append(el('span', 'k', label), value);
       box.append(item);
+    }
+    if (!type) {
+      value.textContent = view?.adPrivilege === true ? '有'
+        : view?.adPrivilege === false ? '无' : view?.loading ? '核对中…' : '待核对';
+      value.title = '按角色 VIP 和首充状态核对。持有权益不代表此渠道能自动领取广告奖励。';
+      continue;
     }
     const card = view?.cards?.find(row => row.name === type);
     if (card?.state === 'active' && card.endTime === -1) value.textContent = '已开通 · 永久有效';
@@ -1585,6 +1672,7 @@ async function refreshAccountMonthCards() {
   try {
     const data = await call('/api/accounts/month-cards?account=' + encodeURIComponent(current), undefined, { quiet:true });
     view.cards = data.cards;
+    view.adPrivilege = data.adPrivilege;
   } catch { /* 保留「待核对」。 */ }
   finally {
     view.loading = false;
@@ -1655,6 +1743,7 @@ function stagePreferences() {
   return { maxFailures: Number($('stage-failures').value), lineupPresetId: $('stage-challenge-lineup').value };
 }
 function renderStages(data) {
+  $('stage-failures').min = '0';
   $('stage-start').disabled = !current || data.running || data.automaticBusy || data.formationSaving
     || Boolean($('stage-challenge-lineup').dataset.savedPreference);
   $('stage-stop').disabled = !data.running || data.stopping;
@@ -1688,6 +1777,7 @@ async function refreshStages() {
   try {
     const data = await call('/api/stages');
     if (current !== account || stageVersion !== version) return;
+    setExpeditionAccess(account, data.expeditionRequiredLevel);
     if (!stagePreferencesReady) {
       stagePreferencesReady = true;
       $('stage-failures').value = data.manualPreferences?.maxFailures ?? 3;
@@ -1703,8 +1793,8 @@ async function refreshStages() {
 async function stageCommand(start) {
   const account = current;
   const prefs = stagePreferences();
-  if (start && (!Number.isSafeInteger(prefs.maxFailures) || prefs.maxFailures < 1)) {
-    reportError(new Error('失败次数需要填写正整数'), '主线推关');
+  if (start && (!Number.isSafeInteger(prefs.maxFailures) || prefs.maxFailures < 0)) {
+    reportError(new Error('失败上限请输入非负整数，0 不限'), '主线推关');
     return;
   }
   ++stageVersion;
@@ -1729,7 +1819,7 @@ const savingTasks = new Set();
 let loopSettingsRevision = null;
 function selectIdleGroup(value) {
   document.querySelector('[aria-label="挂机设置分组"]').hidden=false;
-  $('idle-search').value='';$('idle-filter').value='all';for(const row of document.querySelectorAll('.task-setting'))row.hidden=false;$('idle-filter-count').textContent='';
+  $('idle-search').value='';$('idle-filter').value='all';
   document.querySelectorAll('[data-idle-group]').forEach(tab=>tab.setAttribute('aria-selected',String(tab.dataset.idleGroup===String(value))));
   document.querySelectorAll('[data-idle-panel]').forEach(panel=>panel.hidden=panel.dataset.idlePanel!==String(value));
   filterIdleControls();
@@ -1950,9 +2040,10 @@ $('overview-task-search').oninput=()=>{if(overviewLoopData&&overviewLoopOwner===
 $('overview-task-filter').onchange=$('overview-task-search').oninput;
 function filterIdleControls(){
  const query=$('idle-search').value.trim().toLowerCase(),mode=$('idle-filter').value;let count=0;
+ const closed = new Set(loopAccount===current ? renderedLoopState?.closedActivityControls??[] : []);
  for(const input of taskInputs){
   const row=input.closest('.task-setting'),enabled=input.getAttribute('aria-checked');
-  const match=(!query||row.textContent.toLowerCase().includes(query))&&(mode!=='enabled'||enabled==='true')
+  const match=!closed.has(input.dataset.autoTask)&&(!query||row.textContent.toLowerCase().includes(query))&&(mode!=='enabled'||enabled==='true')
    &&(mode!=='disabled'||enabled==='false'&&!input.disabled)&&(mode!=='blocked'||row.dataset.blocked==='true');
   row.hidden=!match;if(match)count++;
  }
@@ -1960,7 +2051,7 @@ function filterIdleControls(){
  document.querySelector('[aria-label="挂机设置分组"]').hidden=filtering;
  for(const panel of document.querySelectorAll('[data-idle-panel]'))panel.hidden=filtering?![...panel.querySelectorAll('.task-setting')].some(row=>!row.hidden):document.querySelector('[data-idle-group="'+panel.dataset.idlePanel+'"]').getAttribute('aria-selected')!=='true';
  for (const family of document.querySelectorAll('.idle-family')) {
-   family.hidden = filtering && !family.querySelector('.task-setting:not([hidden])');
+   family.hidden = !family.querySelector('.task-setting:not([hidden])');
    if (filtering && !family.hidden) family.open = true;
  }
  $('idle-filter-count').textContent=filtering?'跨分组找到 '+count+' 项':'';
@@ -2002,12 +2093,36 @@ function renderLoop(data) {
     }
     input.disabled = !task || task.modeManaged === true || input.dataset.mapSetting !== undefined && savingMapControl(current);
   }
-  filterIdleControls();
   loopAccount = current;
+  filterIdleControls();
 }
 
 const loopReads = new Set();
 const loopStatusReads = new Map(), loopStatusCache = new Map();
+// 自动查询合并相同的在途读取。每次主动刷新独立申请名额，晚到的旧结果不覆盖新缓存。
+function shareDisplayRead(reads, key, queryApi, load) {
+  const automatic = queryApi === call;
+  let batch = reads.get(key);
+  if (automatic && batch?.automatic) return batch.automatic;
+  if (!batch) {
+    batch = {automatic:null, active:0, sequence:0, applied:0};
+    reads.set(key,batch);
+  }
+  const sequence = ++batch.sequence;
+  batch.active++;
+  const update = save => {
+    if (reads.get(key) === batch && sequence > batch.applied) {
+      batch.applied = sequence;
+      save();
+    }
+  };
+  const job = load(update).finally(() => {
+    if (batch.automatic === job) batch.automatic = null;
+    if (--batch.active === 0 && reads.get(key) === batch) reads.delete(key);
+  });
+  if (automatic) batch.automatic = job;
+  return job;
+}
 function mergeLiveView(previous, reply) {
   if (reply.state) return reply;
   if (reply.unchanged && previous?.revision === reply.revision) return previous;
@@ -2023,24 +2138,21 @@ function mergeLiveView(previous, reply) {
   }
   return { revision:reply.revision,state };
 }
-function readLoopStatus(account) {
-  const pending = loopStatusReads.get(account);
-  if (pending) return pending;
-  const cached = loopStatusCache.get(account);
-  const query = new URLSearchParams({ view:'live',delta:'1',account });
-  if (cached) query.set('since',cached.revision);
-  const request = call('/api/loop?' + query).then(async result => {
+function readLoopStatus(account, queryApi = call) {
+  return shareDisplayRead(loopStatusReads, account, queryApi, async update => {
+    const cached = loopStatusCache.get(account);
+    const query = new URLSearchParams({view:'live',delta:'1',account});
+    if (cached) query.set('since',cached.revision);
+    let result = await queryApi('/api/loop?' + query);
     let frame = mergeLiveView(cached,result);
     if (!frame && (result.patch || result.unchanged)) {
       query.delete('since');
-      result = await call('/api/loop?' + query);
+      result = await queryApi('/api/loop?' + query);
       frame = mergeLiveView(null,result);
     }
-    if (frame) loopStatusCache.set(account,frame);
+    if (frame) update(() => loopStatusCache.set(account,frame));
     return frame?.state ?? result;
-  }).finally(() => loopStatusReads.delete(account));
-  loopStatusReads.set(account,request);
-  return request;
+  });
 }
 
 async function refreshLoop() {
@@ -2058,6 +2170,7 @@ async function refreshLoop() {
       input.removeAttribute('aria-describedby');
 
     }
+    filterIdleControls();
     if(overviewLoopOwner!==account){overviewLoopData=null;overviewLoopOwner=account;overviewRenderKey='';clear($('overview-task-groups'));$('overview-task-summary').textContent=account?'正在读取运行状态':'请先选择账号';}
     loopSettingsRevision = null;
     $('pirate-advance-start').disabled=$('pirate-advance-stop').disabled=true;
@@ -2668,7 +2781,7 @@ async function chooseManualFactoryProduct(factory, beforeIndex = null, preferNat
     cards.hidden = !buttons.size;
   }
 
-  async function refreshQuote() {
+  async function refreshQuote(queryApi = call) {
     if (!visible() || manualFactoryBusy.has(key)) return;
     quote = nativeQuote = null;
     cards.hidden=true; retry.hidden=true; nativeStatus.textContent='';
@@ -2677,10 +2790,9 @@ async function chooseManualFactoryProduct(factory, beforeIndex = null, preferNat
     setManualFactoryBusy(account,key,true);
     paint();
     try {
-      const [manual, native] = await Promise.allSettled([
-        call(route + '?' + params,undefined,{quiet:true}),
-        call(nativeRoute + '?' + nativeParams,undefined,{quiet:true}),
-      ]);
+      const [manual, native] = await Promise.allSettled(pairedQueries(queryApi,
+        () => queryApi(route + '?' + params,undefined,{quiet:true}),
+        () => queryApi(nativeRoute + '?' + nativeParams,undefined,{quiet:true})));
       if (!visible()) return;
       if (manual.status === 'fulfilled') quote = manual.value;
       if (native.status === 'fulfilled') nativeQuote = native.value;
@@ -2701,7 +2813,7 @@ async function chooseManualFactoryProduct(factory, beforeIndex = null, preferNat
     }
   }
   quantity.oninput=paint;
-  retry.onclick=refreshQuote;
+  retry.onclick=()=>refreshQuote(manualRefreshCall);
 
   async function apply(button, endpoint, payload, feedback) {
     if (!visible() || button.disabled || manualFactoryBusy.has(key)) return;
@@ -3049,7 +3161,7 @@ function resourceFieldQueueRows(queue, pending, action) {
       to ? occupy + upgradeFieldText(to) : '—'];
   });
 }
-async function refreshResourceFieldUpgrade() {
+async function refreshResourceFieldUpgrade(queryApi = call) {
   const account = current, root = $('resource-field-upgrade-plan'), button = $('resource-field-upgrade-refresh');
   if ($('tab-manual').classList.contains('hidden') || !account || snapshot.paused
     || disconnected.has(account) || resourceFieldUpgradeRead?.account === account) return;
@@ -3057,7 +3169,7 @@ async function refreshResourceFieldUpgrade() {
   const active = () => read === resourceFieldUpgradeRead && account === current;
   button.disabled = true;
   try {
-    const data = await call('/api/world/fields/upgrade-plan?sameType=1');
+    const data = await queryApi('/api/world/fields/upgrade-plan?sameType=1');
     if (!active()) return;
     resourceFieldUpgradePlan = data.planKey && (data.action?.releaseOnly || !data.fuel?.issue) ? data : null;
     const open = new Set([...root.querySelectorAll('details[open]')].map(node => node.dataset.list));
@@ -3117,7 +3229,7 @@ async function refreshResourceFieldUpgrade() {
     }
   }
 }
-$('resource-field-upgrade-refresh').onclick = () => refreshResourceFieldUpgrade();
+$('resource-field-upgrade-refresh').onclick = () => refreshResourceFieldUpgrade(manualRefreshCall);
 $('resource-field-upgrade-run').onclick = () => {
   const account = current, plan = resourceFieldUpgradePlan, button = $('resource-field-upgrade-run');
   if (!account || !plan || button.disabled || $('modal').open) return;
@@ -3256,14 +3368,14 @@ function manualBuildingPanel() {
   const names = {build:'建造',upgrade:'升级',finish:'竣工'};
   const active = () => account === current && panel.isConnected && !snapshot.paused && !disconnected.has(account);
   let loaded = false, readVersion = 0;
-  const read = async (force = false) => {
+  const read = async (force = false, queryApi = call) => {
     if (!active() || (refresh.disabled && !force)) return;
     const version = ++readVersion, currentRead = () => active() && version === readVersion;
     refresh.disabled = true;
     status.textContent = '正在核对建设条件';
     clear(list);
     try {
-      const {scope,buildings} = await call(path);
+      const {scope,buildings} = await queryApi(path);
       if (!currentRead()) return;
       const render = (rows) => {
         const grid = table(['建筑','条件与缺料','操作'],rows.map(row => {
@@ -3312,7 +3424,7 @@ function manualBuildingPanel() {
     } finally { if (version === readVersion) refresh.disabled = false; }
   };
   panel.refreshBuildingActions = read;
-  refresh.onclick = () => void read();
+  refresh.onclick = () => void read(false, manualRefreshCall);
   panel.ontoggle = () => { if (panel.open && !loaded) void read(); };
   return panel;
 }
@@ -3488,7 +3600,7 @@ function queueManualWorldRefresh() {
     else void refreshManualWorld();
   }, 250);
 }
-function refreshManualWorld(force = false) {
+function refreshManualWorld(force = false, queryApi = call) {
   const view = activeWorldView();
   const account = current;
   const available = account && !snapshot.paused && !disconnected.has(account);
@@ -3516,7 +3628,7 @@ function refreshManualWorld(force = false) {
   worldReads.set(view,read);
   const active = () => worldReads.get(view) === read && current === account && activeWorldView() === view &&
     !snapshot.paused && !disconnected.has(account);
-  read.job = call('/api/world?view=' + view).then(data => {
+  read.job = queryApi('/api/world?view=' + view).then(data => {
     if (!active()) return;
     if (view === 'orders') {
       orderClockOffset = Number.isFinite(data.serverNow) ? data.serverNow * 1000 - Date.now() : 0;
@@ -3546,10 +3658,10 @@ function refreshManualWorld(force = false) {
   });
   return read.job;
 }
-$('resident-orders-refresh').onclick=()=>refreshManualWorld(true);
-$('inventory-refresh').onclick=()=>refreshManualWorld(true);
+$('resident-orders-refresh').onclick=()=>refreshManualWorld(true, manualRefreshCall);
+$('inventory-refresh').onclick=()=>refreshManualWorld(true, manualRefreshCall);
 $('warehouse-forge').ontoggle=()=>{ if (activeWorldView() === 'forge') void refreshManualWorld(); };
-$('world-plan').onclick = () => refreshManualWorld();
+$('world-plan').onclick = () => refreshManualWorld(true, manualRefreshCall);
 
 // ---- 英雄 ------------------------------------------------------------------
 function renderAppointments(data) {
@@ -3559,7 +3671,7 @@ function renderAppointments(data) {
 }
 bindGameAction('appoint-view', async () => {
   const account = current;
-  const result = await call('/api/appointments');
+  const result = await manualRefreshCall('/api/appointments');
   if (account === current) renderAppointments(result);
 });
 bindGameAction('appoint-run', async () => {
@@ -3604,7 +3716,7 @@ function renderHeroes(data) {
 async function refreshHeroPlan(interactive = false) {
   if (interactive) showFeedback('hero-preview', '正在计算养成计划…');
   try {
-    renderHeroes(await call('/api/heroes'));
+    renderHeroes(await call('/api/heroes',undefined,{manualRefresh:interactive}));
     if (interactive) showFeedback('hero-preview', '养成计划已更新', 'success');
   } catch (error) {
     dismissFeedback('hero-preview');
@@ -3692,14 +3804,14 @@ function renderDailies(data, account = current) {
   }
 }
 
-async function refreshDailyView() {
+async function refreshDailyView(queryApi = call) {
   const account = current, version = ++dailyVersion;
   if (!account || snapshot.paused || disconnected.has(account)) {
     clear($('dailies-table')); $('dailies-hint').textContent = snapshot.paused ? '账号已暂停' : '请先连接当前账号'; return;
   }
   $('dailies-hint').textContent = '';
   try {
-    const data = await call('/api/dailies');
+    const data = await queryApi('/api/dailies');
     if (account !== current || version !== dailyVersion) return;
     renderDailies(data, account);
     $('dailies-hint').textContent = '';
@@ -3708,7 +3820,7 @@ async function refreshDailyView() {
     reportError(error);
   }
 }
-$('dailies-plan').onclick = refreshDailyView;
+$('dailies-plan').onclick = () => refreshDailyView(manualRefreshCall);
 
 let shopKind = 'discount', shopCatalogOwner = null, shopCatalogVersion = 0;
 const shopCatalogCache = new Map(), shopCatalogReads = new Map();
@@ -3733,19 +3845,16 @@ function cachedShopCatalog(shop) {
   const entry = shopCatalogCache.get(shop);
   return entry?.owner === current && shopShelfCurrent(entry.data,entry.receivedAt) ? entry : null;
 }
-function readShopShelf(shop) {
-  const existing = shopCatalogReads.get(shop);
-  if (existing) return existing;
-  const owner = current, startedAt = Date.now();
-  const request = call('/api/shops/catalog?shop='+encodeURIComponent(shop),undefined,{quiet:true}).then(data => {
-    if (current === owner && shopCatalogReads.get(shop) === request) {
+function readShopShelf(shop, queryApi = call) {
+  return shareDisplayRead(shopCatalogReads, shop, queryApi, async update => {
+    const owner = current, startedAt = Date.now();
+    const data = await queryApi('/api/shops/catalog?shop='+encodeURIComponent(shop),undefined,{quiet:true});
+    if (current === owner) update(() => {
       if (data.reason) shopCatalogCache.delete(shop);
       else shopCatalogCache.set(shop,{ owner,data,receivedAt:Date.now(),quoteUntil:startedAt+(data.quoteValidForMs??0) });
-    }
+    });
     return data;
-  }).finally(() => { if (shopCatalogReads.get(shop) === request) shopCatalogReads.delete(shop); });
-  shopCatalogReads.set(shop,request);
-  return request;
+  });
 }
 function shopAsset(icon, text) {
   if (!icon) return el('span', '', text);
@@ -3848,7 +3957,7 @@ async function checkShopTrade() {
   const status=$('shop-catalog-status'), button=$('shop-catalog-check');
   button.disabled=true;
   try {
-    const data=await call('/api/shops/check',{method:'POST',body:JSON.stringify({shop})},{quiet:true});
+    const data=await manualRefreshCall('/api/shops/check',{method:'POST',body:JSON.stringify({shop})},{quiet:true});
     if(current!==owner||shopKind!==shop||shopCatalogVersion!==version)return;
     await refreshShopCatalog();
     if(current===owner&&shopKind===shop&&shopCatalogVersion===version+1)
@@ -3902,20 +4011,20 @@ function shopOffer(shop, item, select) {
   offer.append(card);
   return offer;
 }
-async function refreshShopCatalog({ preserve = false, useCache = false } = {}) {
+async function refreshShopCatalog({ preserve = false, useCache = false, queryApi = call } = {}) {
   const target = $('shop-catalog-results');
   const previous = preserve ? target.querySelector('[data-shop-offers]') : null;
   if (previous) shopCatalogVersion++; else resetShopCatalog(true);
   const owner = current, shop = shopKind, version = shopCatalogVersion;
   shopCatalogOwner = owner;
   const status = $('shop-catalog-status'), button = $('shop-catalog-read'), summary = $('shop-catalog-summary');
-  summary.textContent = '';
+  if (!previous) summary.textContent = '';
   if (!owner || snapshot.paused || disconnected.has(owner)) { status.textContent = '连接账号后可读取'; return; }
   const stored = useCache ? cachedShopCatalog(shop) : null;
   if (!stored) { status.textContent = '读取商品中…'; button.disabled = true; }
   const active = () => current === owner && shopCatalogVersion === version;
   try {
-    const data = stored?.data ?? await readShopShelf(shop);
+    const data = stored?.data ?? await readShopShelf(shop, queryApi);
     if (!active()) return;
     if (data.reason) { status.textContent = data.reason; return; }
     const root=previous ? el('div') : target;
@@ -3964,7 +4073,7 @@ async function refreshShopCatalog({ preserve = false, useCache = false } = {}) {
   } catch (error) { if (active()) status.textContent = error.message; }
   finally { if (active()) button.disabled = false; }
 }
-$('shop-catalog-read').onclick = () => refreshShopCatalog();
+$('shop-catalog-read').onclick = () => refreshShopCatalog({preserve:true,queryApi:manualRefreshCall});
 $('shop-catalog-tabs').onclick = event => {
   const button = event.target.closest('[data-shop-catalog]');
   if (!button || button.dataset.shopCatalog === shopKind) return;
@@ -4016,7 +4125,7 @@ $('league-order-read').onclick = async () => {
   button.disabled = true;
   status.textContent = '读取队序中…';
   try {
-    const state = await call('/api/league/order',undefined,{quiet:true});
+    const state = await manualRefreshCall('/api/league/order',undefined,{quiet:true});
     if (current === owner && version === leagueOrderVersion) paintLeagueOrder(state,owner);
   } catch (error) { if (current === owner && version === leagueOrderVersion) status.textContent = error.message; }
   finally { if (version === leagueOrderVersion) button.disabled = false; }
@@ -4080,7 +4189,7 @@ let weekOrderVersion = 0;
 function weekOrderContent() {
   return activityHubContent('week-merchant') ?? (!$('tab-dailies').classList.contains('hidden') ? $('activities-order') : null);
 }
-async function refreshWeekOrder() {
+async function refreshWeekOrder(queryApi = call) {
   const materials = weekOrderContent();
   if (!materials) return;
   const inActivity = materials === activityHubContent('week-merchant');
@@ -4090,7 +4199,7 @@ async function refreshWeekOrder() {
   if(!account||snapshot.paused||disconnected.has(account)){materials.textContent='连接账号后查看材料需求';return;}
   if(!materials.children.length)materials.textContent='正在读取周订单材料…';
   try{
-    const data=await call('/api/activities');
+    const data=await queryApi('/api/activities');
     if(!valid())return;
     clear(materials);
     if (data.orderProgress) {
@@ -4142,7 +4251,7 @@ async function refreshWeekOrder() {
     }else materials.append(el('p','',data.orderError?'材料未同步，请刷新重试':!data.order?'本期未开放周订单':data.order.finalReady?'本期周订单已全部交付，最终奖励待领取。':data.order.finished?'本期周订单已完成':'当前没有材料需求'));
   }catch{if(valid())materials.textContent='材料需求读取失败，请刷新重试';}
 }
-$('activities-refresh').onclick=refreshWeekOrder;
+$('activities-refresh').onclick=()=>refreshWeekOrder(manualRefreshCall);
 
 function table(headers, rows) {
   const box = component('ui-table');
@@ -4428,11 +4537,11 @@ function accountResourcesPanel(account) {
         : logTime.format(afk.claimAt * 1000) + ' 可领取') : '挂机收益待同步';
     refresh.disabled = view.loading === true;
   };
-  refresh.onclick = async () => {
+  const readResources = async (queryApi = call) => {
     if (view.loading) return;
     view.loading = true; view.error = ''; view.paint();
     try {
-      const result = await call('/api/accounts/resources?account='+encodeURIComponent(account.id), undefined, {quiet:true});
+      const result = await queryApi('/api/accounts/resources?account='+encodeURIComponent(account.id), undefined, {quiet:true});
       if (accountResourceViews.get(account.id) === view) view.data = result;
     } catch (error) {
       if (accountResourceViews.get(account.id) === view) view.error = error.message;
@@ -4441,10 +4550,11 @@ function accountResourcesPanel(account) {
       if (accountResourceViews.get(account.id) === view) view.paint();
     }
   };
+  refresh.onclick = () => readResources(manualRefreshCall);
   panel.ontoggle = () => {
     if (!panel.isConnected) return;
     view.open = panel.open;
-    if (panel.open && !view.data && !view.loading && !view.error) void refresh.onclick();
+    if (panel.open && !view.data && !view.loading && !view.error) void readResources();
   };
   view.paint();
   return panel;
@@ -4596,9 +4706,9 @@ $('cred-show').onclick = async () => {
 };
 $('cred-hide').onclick=()=>{credentialVersion++;clear($('cred'));$('cred-show').disabled=!current;};
 
-async function renderWorlds() {
+async function renderWorlds(queryApi = call) {
   const owner=current;
-  const data = await call('/api/worlds');
+  const data = await queryApi('/api/worlds');
   if(owner!==current)return;
   const box = clear($('worlds'));
   const selected=new Set(), controls=[];
@@ -4676,7 +4786,7 @@ async function enterWorld(worldId) {
 $('load-worlds').onclick = async () => {
   showFeedback('account-world', '正在读取区服…');
   try {
-    await renderWorlds();
+    await renderWorlds(manualRefreshCall);
     dismissFeedback('account-world');
   } catch (error) {
     dismissFeedback('account-world');
@@ -5266,18 +5376,18 @@ document.querySelectorAll('[data-resource-tab]').forEach(button => { button.oncl
 
 let chatAssetLoading=false;
 function resetChatView(){window.cwChatPanel?.reset();}
-function syncChatView(refresh=false){
-  if(window.cwChatPanel){window.cwChatPanel.sync(refresh);return;}
+function syncChatView(refresh=false,manualRefresh=false){
+  if(window.cwChatPanel){window.cwChatPanel.sync(refresh,manualRefresh);return;}
   if(chatAssetLoading||document.hidden||$('tab-chat').classList.contains('hidden'))return;
   chatAssetLoading=true;
   const script=el('script'), account=current;
   script.src=${JSON.stringify(CHAT_ASSET.path)};
-  script.onload=()=>{chatAssetLoading=false;window.cwChatPanel?.sync(true);};
+  script.onload=()=>{chatAssetLoading=false;window.cwChatPanel?.sync(true,manualRefresh);};
   script.onerror=()=>{
     chatAssetLoading=false;script.remove();
     if(account===current&&!$('tab-chat').classList.contains('hidden')){
       $('chat-status').textContent='聊天页面加载失败，可点刷新重试。';
-      $('chat-refresh').onclick=()=>syncChatView(true);
+      $('chat-refresh').onclick=()=>syncChatView(true,true);
     }
   };
   document.head.append(script);

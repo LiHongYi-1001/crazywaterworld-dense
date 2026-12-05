@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {read,table,clock,dayOf,positive,natural,digest,itemBalance,waiting} from './activity-actions.mjs';
 import {exactAutomationId,automationWireId} from './automation-policy.mjs';
 function windowFor(client){const now=clock(client),found=[];for(const row of client.festivals??[])for(const sub of row.subActivity??[]){const id=exactAutomationId(row.activityId),start=sub.openTime||row.startTime,end=sub.closeTime||row.endTime;if(sub.subActivityType===24&&id&&positive(start)&&positive(end)&&start<=now&&now<end)found.push({id,start,end});}return found.length===1?found[0]:null;}
@@ -31,8 +32,8 @@ export async function serviceBlindBox(client,config,{player,getSettings,ledger,e
   return waiting(ctx,'前次盲盒结果待核实，不重复开局或开盒');
  }
  const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'当前没有可执行盲盒动作');
- if(!options.dailyActions)return waiting(ctx,'每日盲盒操作上限为0');
- const counters={blindBoxActions:1},limits={blindBoxActions:options.dailyActions};if(action.kind==='start'){if(!options.dailyStarts)return waiting(ctx,'每日盲盒开局上限为0');counters.blindBoxCards=1;limits.blindBoxCards=options.dailyStarts;}
+ if(!limitOrUnlimited(options.dailyActions))return waiting(ctx,'每日盲盒操作上限为0');
+ const counters={blindBoxActions:1},limits={blindBoxActions:limitOrUnlimited(options.dailyActions)};if(action.kind==='start'){if(!limitOrUnlimited(options.dailyStarts))return waiting(ctx,'每日盲盒开局上限为0');counters.blindBoxCards=1;limits.blindBoxCards=limitOrUnlimited(options.dailyStarts);}
  const fresh=await readBlindBoxPlan(client,config,options);if(!allowed()||digest(fresh.actions[0])!==digest(action))return waiting(ctx,'盲盒局状态或资源已变化');
  const key=scope+':'+digest([action,ledger.snapshot().day,ledger.snapshot().counters.blindBoxActions??0]);let ticket;
  try{ticket=ledger.reserve(counters,limits,{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting(ctx,error.message);}

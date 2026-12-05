@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { createActionGuard, finishManualSpend, resourceReserve, usageLimits } from './automation-policy.mjs';
 import { readSpendState } from './spend-evidence.mjs';
 import { SPEED_UP_ITEM, SPEED_UP_ITEM_TYPE } from './world.mjs';
@@ -39,7 +40,7 @@ export async function readBuildingSpeedUp(client, config, settings, ledger, buil
   const rubyRows = Array.isArray(resources?.list) ? resources.list.filter(item => item.res === 4) : null;
   const rubyStock = rubyRows?.length === 1 ? rubyRows[0].amount : null;
   const diamonds = diamondCost(config, minutes);
-  const diamondQuota = { used:ledger.snapshot().counters.diamonds ?? 0, limit:settings.resources.diamondDailyLimit };
+  const diamondQuota = { used:ledger.snapshot().counters.diamonds ?? 0, limit:limitOrUnlimited(settings.resources.diamondDailyLimit) };
   let diamondReason = '';
   if (!settings.resources.allowDiamonds) diamondReason = '钻石总开关已关闭';
   else if (diamonds == null) diamondReason = '建筑钻石费用未同步';

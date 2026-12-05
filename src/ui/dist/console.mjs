@@ -396,6 +396,16 @@ var ACTIVITY_DIRECTORY_CONTROLS = [
 ];
 var activityAutomationDefaults = Object.fromEntries(ACTIVITY_AUTOMATION.map((row) => [row.key, true]));
 var owners = new Map(ACTIVITY_AUTOMATION.filter((row) => row.key !== "adRewards").flatMap((row) => row.tasks.map((task) => [task, row])));
+var masters = new Map(ACTIVITY_AUTOMATION.map((row) => ["activityAutomation." + row.key, row]));
+var festivalTypes = new Map([
+  [7, ["catcher.enabled", "catcherPass", "activityAutomation.catcher"]],
+  [22, ["snap.enabled", "snapPass", "activityAutomation.snap"]],
+  [24, ["blindBox.enabled", "activityAutomation.blindBox"]],
+  [27, ["snowball.enabled", "snowballPlay", "riverScore", "riverPass", "riverHelp", "activityAutomation.river"]],
+  [28, ["compassSpin", "compassReward", "compassDaily", "compassAdGift"]],
+  [29, ["edict", "edictPass"]],
+  [30, ["evilExpel"]]
+].flatMap(([type, tasks]) => tasks.map((task) => [task, type])));
 
 // src/shop-types.mjs
 var shopCatalog = [
@@ -790,6 +800,10 @@ import { promisify } from "node:util";
 // src/json-store.mjs
 var waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 
+// src/account-resource-limits.mjs
+var defaultResourceLimits = Object.freeze({ automationConcurrency: 1, manualConcurrency: 2, accountsPerUser: 2 });
+var MAX_MANUAL_CONCURRENCY = 10;
+
 // src/system-auth-store.mjs
 var derive = promisify(scrypt);
 var cost = { N: 65536, r: 8, p: 2, maxmem: 96 * 1024 * 1024 };
@@ -1038,12 +1052,28 @@ var managementBody = `
 `;
 var usersBody = `
 <p id="users-denied" class="muted">\u8BF7\u5148\u5728\u7CFB\u7EDF\u7BA1\u7406\u4E2D\u767B\u5F55\u7BA1\u7406\u5458\u3002</p><div id="users-admin" hidden>
-<p class="muted">\u6BCF\u4E2A\u7CFB\u7EDF\u7528\u6237\u4EC5\u7BA1\u7406\u81EA\u5DF1\u6DFB\u52A0\u7684\u6E38\u620F\u8D26\u53F7\uFF0C\u53EF\u62E5\u6709\u591A\u4E2A\u8D26\u53F7\u3002</p>
 <div class="actions"><button id="show-create" type="button">\u65B0\u589E\u7528\u6237</button></div>
+<details class="user-defaults"><summary>\u9ED8\u8BA4\u8D44\u6E90\u9650\u5236</summary><form id="resource-limits"><div class="fields">
+<div><label for="automation-concurrency">\u5355\u6E38\u620F\u8D26\u53F7\u6302\u673A\u5E76\u53D1</label><input id="automation-concurrency" type="number" min="1" step="1" required></div>
+<div><label for="manual-concurrency">\u5355\u6E38\u620F\u8D26\u53F7\u624B\u52A8\u5E76\u53D1</label><input id="manual-concurrency" type="number" min="1" max="${MAX_MANUAL_CONCURRENCY}" step="1" required></div>
+<div><label for="default-account-limit">\u6BCF\u4E2A\u7CFB\u7EDF\u7528\u6237\u7684\u9ED8\u8BA4\u6E38\u620F\u8D26\u53F7\u540D\u989D</label><input id="default-account-limit" type="number" min="0" step="1" required></div></div>
+<p class="muted">\u4E3B\u52A8\u5237\u65B0\u548C\u6E38\u620F\u64CD\u4F5C\u5171\u7528 1 \u81F3 ${MAX_MANUAL_CONCURRENCY} \u4E2A\u624B\u52A8\u540D\u989D\uFF0C\u8D85\u989D\u63D0\u793A\u300C\u64CD\u4F5C\u9891\u7E41\u300D\u3002\u9875\u9762\u81EA\u52A8\u67E5\u8BE2\u4E0D\u5360\u540D\u989D\u3002\u8C03\u4F4E\u5E76\u53D1\u540E\uFF0C\u5728\u9014\u64CD\u4F5C\u5148\u5B8C\u6210\u3002\u8D26\u53F7\u540D\u989D\u586B 0 \u53EF\u505C\u6B62\u65B0\u589E\u8D26\u53F7\u3002</p>
+<button type="submit">\u4FDD\u5B58\u9ED8\u8BA4\u503C</button></form></details>
 <div class="table-scroll"><table aria-label="\u7CFB\u7EDF\u7528\u6237\u5217\u8868"><thead><tr><th>\u7528\u6237\u540D</th><th>\u89D2\u8272</th><th>\u72B6\u6001</th><th>\u6700\u8FD1\u767B\u5F55</th><th>\u64CD\u4F5C</th></tr></thead><tbody id="users"></tbody></table></div>
 <div class="pager"><span id="users-page-info" role="status" aria-live="polite"></span><label for="users-page-size">\u6BCF\u9875</label><select id="users-page-size"><option value="10">10 \u6761</option><option value="20">20 \u6761</option><option value="50">50 \u6761</option></select><button id="users-prev" type="button">\u4E0A\u4E00\u9875</button><button id="users-next" type="button">\u4E0B\u4E00\u9875</button></div>
 <dialog id="edit-dialog" aria-labelledby="edit-title"><form id="edit"><h2 id="edit-title">\u7F16\u8F91\u7528\u6237</h2><div class="fields"><div><label for="edit-role">\u89D2\u8272</label><select id="edit-role"><option value="member">\u666E\u901A\u7528\u6237</option><option value="admin">\u7BA1\u7406\u5458</option></select></div><div><label for="edit-password">\u91CD\u7F6E\u5BC6\u7801\uFF08\u7559\u7A7A\u4FDD\u7559\u539F\u5BC6\u7801\uFF09</label><input id="edit-password" type="password" autocomplete="new-password" minlength="12" maxlength="128"></div><div><label class="check"><input id="edit-enabled" type="checkbox">\u542F\u7528\u7528\u6237</label></div></div>
-<p class="muted">\u4FDD\u5B58\u4FEE\u6539\u6216\u91CD\u7F6E\u5BC6\u7801\u4F1A\u4F7F\u8BE5\u7528\u6237\u7684\u5DF2\u6709\u4F1A\u8BDD\u5931\u6548\u3002</p><div class="actions"><button type="submit">\u4FDD\u5B58\u7528\u6237</button><button id="revoke" type="button" class="secondary">\u5F3A\u5236\u9000\u51FA\u5168\u90E8\u4F1A\u8BDD</button><button id="delete" type="button" class="danger">\u5220\u9664\u7528\u6237</button><button id="cancel-edit" type="button" class="secondary">\u53D6\u6D88</button></div></form></dialog>
+<section><h2>\u8D44\u6E90\u9650\u5236</h2><div class="fields user-limits">
+<div><label for="edit-automation">\u5355\u6E38\u620F\u8D26\u53F7\u6302\u673A\u5E76\u53D1</label><input id="edit-automation" type="number" min="1" step="1"></div>
+<div><label for="edit-manual">\u5355\u6E38\u620F\u8D26\u53F7\u624B\u52A8\u5E76\u53D1</label><input id="edit-manual" type="number" min="1" max="${MAX_MANUAL_CONCURRENCY}" step="1"></div>
+<div><label for="edit-quota">\u5173\u8054\u6E38\u620F\u8D26\u53F7\u540D\u989D</label><input id="edit-quota" type="number" min="0" step="1"></div></div>
+<p class="muted">\u7559\u7A7A\u6CBF\u7528\u9ED8\u8BA4\u503C\u3002\u540D\u989D\u586B 0 \u53EF\u505C\u6B62\u65B0\u589E\u8D26\u53F7\u3002</p></section>
+<p class="muted" id="delete-hint" role="status"></p>
+<div class="actions"><button type="submit">\u4FDD\u5B58\u7528\u6237</button><button id="revoke" type="button" class="secondary">\u5F3A\u5236\u9000\u51FA\u5168\u90E8\u4F1A\u8BDD</button><button id="transfer" type="button" class="secondary" disabled>\u79FB\u4EA4\u6E38\u620F\u8D26\u53F7</button><button id="delete" type="button" class="danger" disabled>\u5220\u9664\u7528\u6237</button><button id="cancel-edit" type="button" class="secondary">\u53D6\u6D88</button></div></form></dialog>
+<dialog id="games-dialog" aria-labelledby="games-title"><form id="games-form"><h2 id="games-title">\u5904\u7406\u5173\u8054\u6E38\u620F\u8D26\u53F7</h2>
+<p id="games-summary"></p><div class="fields">
+<div id="games-mode-wrap"><label for="games-mode">\u5173\u8054\u6E38\u620F\u8D26\u53F7\u5904\u7406\u65B9\u5F0F</label><select id="games-mode"></select></div>
+<div id="games-target-wrap" hidden><label for="games-target">\u63A5\u6536\u7528\u6237</label><select id="games-target"></select></div>
+</div><p id="games-note" class="muted" role="status"></p><div class="actions"><button type="submit" id="games-confirm" disabled>\u786E\u8BA4</button><button type="button" id="games-cancel">\u53D6\u6D88</button></div></form></dialog>
 <dialog id="create-dialog" aria-labelledby="create-title"><form id="create"><h2 id="create-title">\u65B0\u589E\u7528\u6237</h2><div class="fields"><div><label for="new-user">\u7528\u6237\u540D</label><input id="new-user" autocomplete="off" required pattern="[a-zA-Z0-9_.\\-]{3,40}" maxlength="40"><small>3 \u81F3 40 \u4F4D\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u70B9\u3001\u4E0B\u5212\u7EBF\u6216\u77ED\u6A2A\u7EBF</small></div><div><label for="new-password">\u521D\u59CB\u5BC6\u7801</label><input id="new-password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"><small>12 \u81F3 128 \u4E2A\u5B57\u7B26</small></div><div><label for="new-role">\u89D2\u8272</label><select id="new-role"><option value="member">\u666E\u901A\u7528\u6237</option><option value="admin">\u7BA1\u7406\u5458</option></select></div></div><div class="actions"><button type="submit">\u521B\u5EFA\u7528\u6237</button><button id="cancel-create" type="button" class="secondary">\u53D6\u6D88</button></div></form></dialog>
 </div>
 `;
@@ -1053,7 +1083,9 @@ var auditBody = `
 <dialog id="clear-audit-dialog" aria-labelledby="clear-audit-title"><h2 id="clear-audit-title">\u6E05\u7406\u7528\u6237\u65E5\u5FD7</h2><p>\u786E\u5B9A\u6E05\u7406\u5168\u90E8\u7528\u6237\u65E5\u5FD7\u5417\uFF1F\u6E05\u7406\u540E\u65E0\u6CD5\u6062\u590D\u3002</p><p class="muted">\u4E0D\u4F1A\u6E05\u7406\u6E38\u620F\u8FD0\u884C\u65E5\u5FD7\uFF0C\u4E5F\u4E0D\u4F1A\u505C\u6B62\u6302\u673A\u3002</p><form id="clear-audit-form"><div class="actions"><button type="submit" class="danger">\u786E\u8BA4\u6E05\u7406</button><button id="cancel-clear-audit" type="button" class="secondary">\u53D6\u6D88</button></div></form></dialog>
 `;
 var managementScript = `
-let editing=null,allUsers=[],userPage=1,pageSize=10,allAudit=[],auditPage=1,auditSize=10;
+let editing=null,allUsers=[],userPage=1,pageSize=10,allAudit=[],auditPage=1,auditSize=10,defaults={},countsRequest;
+const expandedUsers=new Set();
+const userFields=[['edit-automation','automationConcurrency','automationConcurrency'],['edit-manual','manualConcurrency','manualConcurrency'],['edit-quota','gameAccountLimit','accountsPerUser']];
 function closeDialog(id){if($(id).open)$(id).close();}
 for(const id of ['create-dialog','edit-dialog','own','clear-audit-dialog']){$(id).addEventListener('close',()=>{for(const input of $(id).querySelectorAll('input[type=password]'))input.value='';});}
 $('show-password').onclick=()=>{$('password-form').reset();$('own').showModal();};$('cancel-password').onclick=()=>closeDialog('own');
@@ -1062,6 +1094,7 @@ window.selectGeneralTab=name=>{
  if(!['system','users','logs'].includes(name))return;
  for(const tab of tabs){const selected=tab.dataset.generalTab===name;tab.setAttribute('aria-selected',String(selected));tab.setAttribute('aria-current',selected?'page':'false');tab.tabIndex=selected?0:-1;}
  for(const panel of document.querySelectorAll('[data-general-panel]'))panel.hidden=panel.dataset.generalPanel!==name;
+ if(name==='users' && expandedUsers.size && !$('users-admin').hidden)void refreshCounts();
 };
 for(const tab of tabs){tab.onclick=()=>{window.selectGeneralTab(tab.dataset.generalTab);history.replaceState(null,'','#general-'+tab.dataset.generalTab);};tab.onkeydown=event=>{let i=tabs.indexOf(tab);if(event.key==='ArrowRight')i=(i+1)%tabs.length;else if(event.key==='ArrowLeft')i=(i+tabs.length-1)%tabs.length;else if(event.key==='Home')i=0;else if(event.key==='End')i=tabs.length-1;else return;event.preventDefault();tabs[i].click();tabs[i].focus({preventScroll:true});};}
 function cells(row,values){for(const value of values){const td=document.createElement('td');td.textContent=value;row.append(td);}}
@@ -1074,9 +1107,53 @@ function renderAudit(){
 $('audit-prev').onclick=()=>{auditPage--;renderAudit();};$('audit-next').onclick=()=>{auditPage++;renderAudit();};$('audit-page-size').onchange=()=>{auditSize=Number($('audit-page-size').value);auditPage=1;renderAudit();};
 $('clear-audit').onclick=()=>{$('clear-audit-dialog').showModal();};$('cancel-clear-audit').onclick=()=>closeDialog('clear-audit-dialog');
 work($('clear-audit-form'),async()=>{const result=await api('/api/system/audit/clear','POST',{confirm:true});closeDialog('clear-audit-dialog');auditPage=1;message('\u5DF2\u6E05\u7406 '+result.removed+' \u6761\u7528\u6237\u65E5\u5FD7');await load();});
+function displayCounts(count){return '\u5DF2\u6DFB\u52A0\u6E38\u620F\u8D26\u53F7 '+count.added+' \u4E2A \xB7 \u6B63\u5728\u6258\u7BA1 '+count.hosting+' \u4E2A';}
+function refreshCounts(){
+ if(countsRequest)return countsRequest;
+ const requester=state?.user?.id;
+ countsRequest=api('/api/system/users?view=game-counts').then(({counts,handoff})=>{
+   if(state?.user?.id!==requester||$('users-admin').hidden)return;
+   for(const el of $('users').querySelectorAll('[data-count-owner]')){
+     const count=counts[el.dataset.countOwner];el.textContent=count?displayCounts(count):'\u7528\u6237\u5DF2\u79FB\u9664';
+   }
+   if(!$('edit-dialog').open)return;
+   const count=counts[editing];
+   const user=allUsers.find(u=>u.id===editing);
+   const lastAdmin=user?.role==='admin'&&user.enabled&&!allUsers.some(u=>u.id!==editing&&u.role==='admin'&&u.enabled);
+   $('delete').disabled=!count||lastAdmin;
+   const continuing=handoff?.source===editing;
+   $('transfer').disabled=!continuing&&(!count?.added||!allUsers.some(u=>u.id!==editing));
+   $('transfer').textContent=continuing?'\u7EE7\u7EED\u4E0A\u6B21\u4EA4\u63A5':'\u79FB\u4EA4\u6E38\u620F\u8D26\u53F7';
+   $('delete-hint').textContent=!count?'\u7528\u6237\u5DF2\u79FB\u9664':displayCounts(count)+(continuing?'\u3002\u4EA4\u63A5\u5C1A\u5F85\u5B8C\u6210\u3002':lastAdmin?'\u3002\u7CFB\u7EDF\u987B\u4FDD\u7559\u4E00\u540D\u542F\u7528\u7684\u7BA1\u7406\u5458\u3002':'');
+ }).catch(error=>{
+   for(const el of $('users').querySelectorAll('[data-count-owner]'))el.textContent='\u7EDF\u8BA1\u8BFB\u53D6\u5931\u8D25\uFF0C\u91CD\u65B0\u5C55\u5F00\u53EF\u91CD\u8BD5';
+   if($('edit-dialog').open){$('delete').disabled=$('transfer').disabled=true;$('delete-hint').textContent='\u6682\u65F6\u65E0\u6CD5\u6838\u5BF9\u8D26\u53F7\u5F52\u5C5E\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u540E\u518D\u8BD5\u3002';}
+   report(error);
+ }).finally(()=>{countsRequest=null;});
+ return countsRequest;
+}
+function openUser(user){
+ editing=user.id;closeDialog('create-dialog');$('edit-title').textContent='\u7F16\u8F91\u7528\u6237 \xB7 '+user.username;
+ $('edit-role').value=user.role;$('edit-enabled').checked=user.enabled;$('edit-password').value='';
+ for(const [id,key,base] of userFields){$(id).value=user[key]??'';$(id).placeholder='\u9ED8\u8BA4 '+defaults[base];}
+ $('delete').disabled=$('transfer').disabled=true;$('delete-hint').textContent='\u6B63\u5728\u6838\u5BF9\u5173\u8054\u8D26\u53F7\u2026';
+ $('edit-dialog').showModal();void refreshCounts();
+}
 function renderUsers(){
  const pages=Math.max(1,Math.ceil(allUsers.length/pageSize));userPage=Math.min(Math.max(1,userPage),pages);$('users').replaceChildren();
- for(const user of allUsers.slice((userPage-1)*pageSize,userPage*pageSize)){const tr=document.createElement('tr');cells(tr,[user.username,user.role==='admin'?'\u7BA1\u7406\u5458':'\u666E\u901A\u7528\u6237',user.enabled?'\u542F\u7528':'\u7981\u7528',user.lastLoginAt?new Date(user.lastLoginAt).toLocaleString('zh-CN'):'\u5C1A\u672A\u767B\u5F55']);const td=document.createElement('td'),b=document.createElement('button');b.textContent='\u7F16\u8F91';b.className='secondary';b.onclick=()=>{editing=user.id;closeDialog('create-dialog');$('edit-title').textContent='\u7F16\u8F91\u7528\u6237 \xB7 '+user.username;$('edit-role').value=user.role;$('edit-enabled').checked=user.enabled;$('edit-password').value='';$('edit-dialog').showModal();};td.append(b);tr.append(td);$('users').append(tr);}
+ for(const user of allUsers.slice((userPage-1)*pageSize,userPage*pageSize)){
+   const tr=document.createElement('tr');cells(tr,[user.username,user.role==='admin'?'\u7BA1\u7406\u5458':'\u666E\u901A\u7528\u6237',user.enabled?'\u542F\u7528':'\u7981\u7528',user.lastLoginAt?new Date(user.lastLoginAt).toLocaleString('zh-CN'):'\u5C1A\u672A\u767B\u5F55']);
+   const td=document.createElement('td'),b=document.createElement('button');b.textContent='\u7F16\u8F91';b.className='secondary';b.onclick=()=>openUser(user);td.append(b);tr.append(td);
+   const detailRow=document.createElement('tr'),cell=document.createElement('td'),toggle=document.createElement('button'),stats=document.createElement('span');
+   cell.colSpan=5;cell.className='user-game-counts';stats.dataset.countOwner=user.id;stats.setAttribute('role','status');stats.textContent='\u6B63\u5728\u8BFB\u53D6\u2026';
+   detailRow.id='sys-games-'+user.id;toggle.type='button';toggle.className='user-games-toggle';toggle.setAttribute('aria-label',user.username+'\u7684\u5173\u8054\u6E38\u620F\u8D26\u53F7');
+   toggle.setAttribute('aria-controls',detailRow.id);
+   function show(open){detailRow.hidden=!open;toggle.setAttribute('aria-expanded',String(open));toggle.textContent=open?'\u25BE':'\u25B8';toggle.title=open?'\u6536\u8D77\u5173\u8054\u6E38\u620F\u8D26\u53F7':'\u5C55\u5F00\u5173\u8054\u6E38\u620F\u8D26\u53F7';}
+   show(expandedUsers.has(user.id));
+   toggle.onclick=()=>{const open=detailRow.hidden;show(open);if(open){expandedUsers.add(user.id);void refreshCounts();}else expandedUsers.delete(user.id);};
+   td.append(toggle);cell.append(stats);detailRow.append(cell);$('users').append(tr,detailRow);
+ }
+ if($('users').querySelector('[aria-expanded="true"]'))void refreshCounts();
  if(!allUsers.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=5;td.textContent='\u6682\u65E0\u7CFB\u7EDF\u7528\u6237';tr.append(td);$('users').append(tr);}
  $('users-page-info').textContent='\u7B2C '+userPage+' / '+pages+' \u9875\uFF0C\u5171 '+allUsers.length+' \u4E2A\u7528\u6237';$('users-prev').disabled=userPage===1;$('users-next').disabled=userPage===pages;
 }
@@ -1096,15 +1173,27 @@ async function load(){
    if(revealed&&!document.getElementById('tab-general').classList.contains('hidden'))void refreshResourceVersion('read',true);
  }
  for(const kind of ['users','logs']){$(kind+'-admin').hidden=!canManage;$(kind+'-denied').hidden=canManage;$(kind+'-denied').textContent=state.authenticated?'\u4EC5\u7BA1\u7406\u5458\u53EF\u67E5\u770B\u6B64\u6A21\u5757\u3002':'\u8BF7\u5148\u5728\u7CFB\u7EDF\u7BA1\u7406\u4E2D\u767B\u5F55\u7BA1\u7406\u5458\u3002';}
- if(!canManage){allUsers=[];userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
+ if(!canManage){allUsers=[];expandedUsers.clear();userPage=1;$('users').replaceChildren();$('audit').replaceChildren();allAudit=[];auditPage=1;closeDialog('games-dialog');closeDialog('edit-dialog');closeDialog('create-dialog');closeDialog('clear-audit-dialog');}
  if(!state.authenticated){$('identity').textContent=state.initialized?'\u7CFB\u7EDF\u7BA1\u7406\u5C1A\u672A\u767B\u5F55':'\u5C1A\u672A\u521B\u5EFA\u7CFB\u7EDF\u7BA1\u7406\u5458';$('users').replaceChildren();$('audit').replaceChildren();return;}
  $('identity').textContent=state.user.displayName+' \xB7 '+(state.user.role==='admin'?'\u7BA1\u7406\u5458':'\u666E\u901A\u7528\u6237')+' \xB7 \u767B\u5F55\u6709\u6548\u81F3 '+new Date(state.expiresAt).toLocaleString('zh-CN');
  $('admin').hidden=state.user.role!=='admin';if(state.user.role!=='admin')return;
  const [settings,list,history]=await Promise.all([api('/api/system/settings'),api('/api/system/users'),api('/api/system/audit')]);
+ const limits=defaults=settings.resourceLimits;
  $('enabled').checked=settings.enabled;allUsers=list.users;renderUsers();
+ if(limits){
+   $('automation-concurrency').value=limits.automationConcurrency;
+   $('manual-concurrency').value=limits.manualConcurrency;
+   $('default-account-limit').value=limits.accountsPerUser;
+ }
  allAudit=history.entries;renderAudit();
 }
 $('setup-command').textContent='node tools/system-admin.mjs setup-code '+location.origin;
+work($('resource-limits'),async()=>{
+ const saved=await api('/api/system/resource-limits','POST',{automationConcurrency:$('automation-concurrency').valueAsNumber,
+   manualConcurrency:$('manual-concurrency').valueAsNumber,accountsPerUser:$('default-account-limit').valueAsNumber});
+ if(saved.manualPolicy)window.dispatchEvent(new CustomEvent('cw-manual-policy',{detail:saved.manualPolicy}));
+ message('\u8D44\u6E90\u9650\u5236\u5DF2\u751F\u6548');await load();
+});
 work($('setup-form'),async()=>{
  const username=$('setup-user').value,password=$('setup-password').value;
  await api('/api/auth/bootstrap','POST',{username,password,passwordConfirm:$('setup-confirm').value,setupCode:$('setup-code').value.trim()});
@@ -1116,10 +1205,63 @@ work($('setup-form'),async()=>{
 work($('inline-login'),async()=>{await api('/api/auth/login','POST',{username:$('login-user').value,password:$('login-password').value});window.systemAuth.changeIdentity();});
 work($('settings'),async()=>{if(!$('enabled').checked&&!confirm('\u5173\u95ED\u540E\uFF0C\u672A\u767B\u5F55\u8BBF\u95EE\u8005\u53EF\u4EE5\u4F7F\u7528\u72EC\u7ACB\u8BBF\u5BA2\u8D26\u53F7\u533A\uFF0C\u4E0D\u80FD\u8BBF\u95EE\u7CFB\u7EDF\u7528\u6237\u7684\u6E38\u620F\u8D26\u53F7\u3002\u786E\u8BA4\u5173\u95ED\uFF1F'))return;await api('/api/system/settings','POST',{enabled:$('enabled').checked});message('\u767B\u5F55\u8BBE\u7F6E\u5DF2\u4FDD\u5B58\uFF0C\u7ACB\u5373\u751F\u6548');await load();});
 work($('create'),async()=>{await api('/api/system/users','POST',{username:$('new-user').value,password:$('new-password').value,role:$('new-role').value});$('create').reset();closeDialog('create-dialog');userPage=Number.MAX_SAFE_INTEGER;message('\u7528\u6237\u5DF2\u521B\u5EFA');await load();});
-work($('edit'),async()=>{const body={role:$('edit-role').value,enabled:$('edit-enabled').checked};if($('edit-password').value)body.password=$('edit-password').value;await api('/api/system/users/'+editing,'PATCH',body);closeDialog('edit-dialog');message('\u7528\u6237\u5DF2\u66F4\u65B0\uFF0C\u539F\u4F1A\u8BDD\u5DF2\u5931\u6548');await load();});
+work($('edit'),async()=>{
+ const user=allUsers.find(u=>u.id===editing),body={};
+ if(user.role!==$('edit-role').value)body.role=$('edit-role').value;
+ if(user.enabled!==$('edit-enabled').checked)body.enabled=$('edit-enabled').checked;
+ if($('edit-password').value)body.password=$('edit-password').value;
+ for(const [id,key] of userFields){const value=$(id).value===''?null:$(id).valueAsNumber;if(value!==(user[key]??null))body[key]=value;}
+ if(!Object.keys(body).length){closeDialog('edit-dialog');return;}
+ const result=await api('/api/system/users/'+editing,'PATCH',body);
+ if(result.manualPolicy)window.dispatchEvent(new CustomEvent('cw-manual-policy',{detail:result.manualPolicy}));
+ closeDialog('edit-dialog');message(result.sessionsInvalidated?'\u7528\u6237\u5DF2\u66F4\u65B0\uFF0C\u539F\u4F1A\u8BDD\u5DF2\u5931\u6548':'\u7528\u6237\u8D44\u6E90\u9650\u5236\u5DF2\u751F\u6548');await load();
+});
 $('cancel-edit').onclick=()=>closeDialog('edit-dialog');
 $('revoke').onclick=async()=>{try{await api('/api/system/users/'+editing+'/revoke','POST',{});closeDialog('edit-dialog');message('\u8BE5\u7528\u6237\u5168\u90E8\u4F1A\u8BDD\u5DF2\u9000\u51FA');await load();}catch(e){report(e);}};
-$('delete').onclick=async()=>{if(!confirm('\u786E\u8BA4\u5220\u9664\u8FD9\u4E2A\u7CFB\u7EDF\u7528\u6237\uFF1F\u4E0D\u4F1A\u5220\u9664\u6E38\u620F\u8D26\u53F7\u3002'))return;try{await api('/api/system/users/'+editing,'DELETE',{});closeDialog('edit-dialog');message('\u7528\u6237\u5DF2\u5220\u9664');await load();}catch(e){report(e);}};
+let disposition,submittingGames=false;
+const gameModes={'transfer':'\u79FB\u4EA4\u6E38\u620F\u8D26\u53F7','transfer-delete':'\u79FB\u4EA4\u6E38\u620F\u8D26\u53F7\u5E76\u5220\u9664\u7528\u6237','remove-delete':'\u5220\u9664\u7528\u6237\u53CA\u63A7\u5236\u53F0\u5173\u8054\u8D26\u53F7'};
+function showDisposition(){
+ const mode=$('games-mode').value, move=mode.startsWith('transfer'),target=$('games-target');
+ $('games-target-wrap').hidden=!move;target.required=move;
+ $('games-confirm').disabled=!mode||move&&!target.value;
+ $('games-confirm').textContent=mode?'\u786E\u8BA4'+gameModes[mode]:'\u786E\u8BA4';
+ $('games-confirm').classList.toggle('danger',mode.endsWith('delete'));
+ $('games-note').textContent=move?'\u4EA4\u63A5\u65F6\u505C\u6B62\u6258\u7BA1\uFF0C\u63A5\u6536\u65B9\u53EF\u6309\u9700\u6062\u590D\u3002\u79FB\u4EA4\u53EF\u4EE5\u8D85\u8FC7\u63A5\u6536\u65B9\u7684\u8D26\u53F7\u540D\u989D\u3002':mode==='remove-delete'&&disposition?.added?'\u5C06\u505C\u6B62\u6258\u7BA1\u5E76\u79FB\u9664\u8FD9\u4E9B\u6E38\u620F\u8D26\u53F7\u7684\u63A7\u5236\u53F0\u6863\u6848\u3002\u6E38\u620F\u5185\u89D2\u8272\u4FDD\u7559\u3002':'';
+}
+async function openDisposition(deleting){
+ const source=editing,user=allUsers.find(u=>u.id===source);
+ try{
+   const preview=await api('/api/system/users/'+source+'/game-accounts');
+   if(editing!==source||!$('edit-dialog').open||$('games-dialog').open)return;
+   disposition={...preview,source};
+   const pending=preview.pending, modes=pending?[pending.mode]:deleting?(preview.added?['','transfer-delete','remove-delete']:['remove-delete']):['transfer'];
+   const mode=$('games-mode'),target=$('games-target');
+   mode.replaceChildren(...modes.map(v=>new Option(v?gameModes[v]:'\u8BF7\u9009\u62E9\u5904\u7406\u65B9\u5F0F',v)));mode.disabled=!!pending;
+   $('games-mode-wrap').hidden=modes.length===1;
+   target.replaceChildren(new Option('\u8BF7\u9009\u62E9\u63A5\u6536\u7528\u6237',''),...allUsers.filter(u=>u.id!==source).map(u=>new Option(u.username+(u.enabled?'':'\uFF08\u5DF2\u505C\u7528\uFF09'),u.id)));
+   target.value=pending?.target||'';target.disabled=!!pending;
+   $('games-title').textContent=pending?'\u7EE7\u7EED\u4E0A\u6B21\u4EA4\u63A5':deleting?'\u5220\u9664\u7CFB\u7EDF\u7528\u6237':'\u79FB\u4EA4\u6E38\u620F\u8D26\u53F7';
+   $('games-summary').textContent=user.username+' \xB7 \u5DF2\u5173\u8054 '+preview.added+' \u4E2A\u6E38\u620F\u8D26\u53F7';
+   showDisposition();$('games-dialog').showModal();
+ }catch(error){report(error);}
+}
+$('games-mode').onchange=$('games-target').onchange=showDisposition;
+$('transfer').onclick=()=>openDisposition(false);$('delete').onclick=()=>openDisposition(true);
+$('games-cancel').onclick=()=>closeDialog('games-dialog');
+$('games-dialog').addEventListener('cancel',event=>{if(submittingGames)event.preventDefault();});
+work($('games-form'),async()=>{
+ const {source,selection}=disposition,mode=$('games-mode').value,target=mode.startsWith('transfer')?$('games-target').value:null;
+ if(submittingGames||!mode||mode.startsWith('transfer')&&!target)return;
+ submittingGames=true;$('games-mode').disabled=$('games-target').disabled=$('games-cancel').disabled=true;
+ try {
+   const result=await api('/api/system/users/'+source+'/game-accounts','POST',{mode,target,selection,confirm:true});
+   expandedUsers.delete(source);closeDialog('games-dialog');closeDialog('edit-dialog');
+   message(result.mode==='remove-delete'?'\u7528\u6237\u5DF2\u5220\u9664\uFF0C\u5DF2\u79FB\u9664 '+result.count+' \u4E2A\u63A7\u5236\u53F0\u8D26\u53F7':'\u5DF2\u79FB\u4EA4 '+result.count+' \u4E2A\u6E38\u620F\u8D26\u53F7'+(result.mode==='transfer-delete'?'\uFF0C\u539F\u7CFB\u7EDF\u7528\u6237\u5DF2\u5220\u9664':''));
+   await load();
+ }finally{
+   submittingGames=false;$('games-cancel').disabled=false;$('games-mode').disabled=$('games-target').disabled=!!disposition.pending;
+ }
+});
 $('logout').onclick=async()=>{try{await api('/api/auth/logout','POST',{});if(state.enabled)window.systemAuth.expire();else window.systemAuth.changeIdentity();}catch(e){report(e);}};
 work($('password-form'),async()=>{await api('/api/auth/password','POST',{currentPassword:$('current-password').value,password:$('own-password').value});if(state.enabled)window.systemAuth.expire(true);else window.systemAuth.changeIdentity();});
 load().catch(e=>message(e.message,true));

@@ -6,6 +6,7 @@ import { readGuildMembers, readMyGuildAid, claimMyGuildAid, guildAidClaimCount, 
 import { displayMaterial, guildAidMaterialOptions } from './config.mjs';
 import { beijingDay, guildAidGiftLimitKey } from './automation-settings.mjs';
 import { readInventoryReservations } from './inventory-reservations.mjs';
+import { limitOrUnlimited } from './configured-limits.mjs';
 const nowOf = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
 const recheckSeconds = 3;
 const manualAskIntervalMs = 200;
@@ -614,7 +615,8 @@ function mixedGiftShares(options, state, records) {
   // 相同小组按角色排序，从各自下一位开始排。余数按游戏日轮换。
   const rotation = Math.floor(Date.parse(state.day) / 86_400_000) % count;
   const shares = new Map(partners.map((id, index) => [id, {
-    limit: options.memberGiftLimits[id] ?? (base + Number((index - rotation + count) % count < extra)),
+    limit: Object.hasOwn(options.memberGiftLimits,id)?limitOrUnlimited(options.memberGiftLimits[id])
+      : (base + Number((index - rotation + count) % count < extra)),
     sent: 0,
     pending: 0,
   }]));
@@ -643,17 +645,18 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
   const memberGiftLimits = settings.memberGiftLimits ?? {};
   const usesMemberLimits = canGift && settings.mode === 'selected' &&
     (memberIds.length >= 2 || memberIds.some(id => Object.hasOwn(memberGiftLimits, id)));
-  let target = canGift && !usesMemberLimits ? settings.target : 0;
+  let giftAuthorized = canGift && !usesMemberLimits && (settings.mode!=='selected'||memberIds.length>0);
+  let target = giftAuthorized ? settings.target : 0;
   let giftShareLimit = null;
   if (usesMemberLimits) {
     const autoLimit = memberIds.some(id => !Object.hasOwn(memberGiftLimits, id)) ? guildAidDailyLimit(config) : 0;
     if (autoLimit === null) notes.push('每日求助上限未确认，暂缓向使用自动份额的盟友赠送');
-    if (autoLimit > 0 || memberIds.some(id => memberGiftLimits[id] > 0)) giftShareLimit = autoLimit ?? 0;
+    if (autoLimit > 0 || memberIds.some(id => Object.hasOwn(memberGiftLimits,id))) giftShareLimit = autoLimit ?? 0;
   }
-  let askEnabled = stages.has('guildAidAsk') && settings.askEnabled && settings.askTarget > 0;
+  let askEnabled = stages.has('guildAidAsk') && settings.askEnabled;
   const claimEnabled = stages.has('guildAidClaim') && settings.claimEnabled;
   let askItemId = '', legalMaterials, allowedItems = settings.allowedItems;
-  if (askEnabled || (exchange && (target > 0 || giftShareLimit != null))) {
+  if (askEnabled || (exchange && (giftAuthorized || giftShareLimit != null))) {
     try {
       const choice = guildHelpMaterialChoice(config, player);
       legalMaterials = new Set(choice.materials.map(row => row.id));
@@ -670,13 +673,15 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
       askEnabled = false;
       if (exchange) {
         target = 0;
+        giftAuthorized = false;
         giftShareLimit = null;
       }
       notes.push((exchange ? '刷贡献互助：' : '自动求助：') + error.message);
     }
   }
   const options = {...mutualOptions({...settings, ...(usesMemberLimits && {memberIds}), continuous:true, target, allowedItems,
-    askItemId, askEnabled:Boolean(askItemId)}), askEnabled, claimEnabled, giftShareLimit, memberGiftLimits};
+    askItemId, askEnabled:Boolean(askItemId)}), ...(giftAuthorized ? {target:limitOrUnlimited(target)} : {}),
+    askEnabled, askTarget:limitOrUnlimited(settings.askTarget), claimEnabled, giftShareLimit, memberGiftLimits};
   if (!options.target && giftShareLimit == null && !options.askEnabled && !options.claimEnabled) {
     return {notes:notes.length ? notes : ['没有已启用且有剩余目标的自动互助动作']};
   }
@@ -695,7 +700,7 @@ async function planAutomaticMutual(context, preferences, manualRunning, stages =
   if (shares) {
     for (const [id, name] of Object.entries(state.shareMemberNames)) {
       const {sent, pending:waiting, limit} = shares.get(id);
-      notes.push(`已赠 ${name} ${sent}/${limit}${waiting ? ' · 待确认 ' + waiting : ''}`);
+      notes.push(`已赠 ${name} ${sent}/${limit === limitOrUnlimited(0) ? '不限' : limit}${waiting ? ' · 待确认 ' + waiting : ''}`);
     }
   }
   const plan = {notes, options, state, counts, verified};
@@ -874,10 +879,11 @@ export async function runGuildMutual(context, options, {signal,wait=sleep,onStep
 }
 
 export function createGuildMutualTask({saveResult = () => {}} = {}) {
+  let job=null;
   let controller=null,state={running:false,stopping:false,sent:0,received:0,published:0,reason:'尚未开启',options:mutualOptions()};
   const view=()=>({...state,options:{...state.options,memberIds:[...state.options.memberIds]}});
   return {
-    view,
+    view, settled:()=>job,
     start(input,open,report,{source = 'manual', onFinish} = {}){
       if(controller)throw new Error('当前账号已有互助任务，请先停止或等待完成');
       const options=mutualOptions({...input, continuous:false});controller=new AbortController();const {signal}=controller;
@@ -901,7 +907,7 @@ export function createGuildMutualTask({saveResult = () => {}} = {}) {
         }
         report?.(view());
       };
-      (async()=>{try{
+      job=(async()=>{try{
         const context=await open();
         actor=identity(context.player);
         signal.throwIfAborted();
@@ -911,7 +917,7 @@ export function createGuildMutualTask({saveResult = () => {}} = {}) {
       } catch(error){state.reason=error.message;state.failed=!signal.aborted;}
         finally{
           if(signal.aborted)state.reason=signal.reason.message;
-          controller=null;
+          controller=null;job=null;
           update({running:false, stopping:false, stopped:signal.aborted, finishedAt:new Date().toISOString()});
           try { onFinish?.(view()); }
           catch (error) { state.resultError = '本次互助结束状态未能保存：' + error.message; report?.(view()); }

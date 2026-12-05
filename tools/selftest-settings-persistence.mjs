@@ -45,6 +45,10 @@ saveAutomationSettings('detailed', initial, { revision: 0 });
 saveAutomationSettings('other', settingsFromNative(accountTasks, { rounds: 8, everySeconds: 51 }), { revision: 0 });
 const beforeOther = loadAutomationSettings('other');
 const { createAccountOwnership,GUEST_OWNER }=await import('../src/account-ownership.mjs');
+const {openAuthStore}=await import('../src/system-auth-store.mjs');
+openAuthStore(directory).update(data => {
+  data.resourceLimits = {automationConcurrency:1, manualConcurrency:2, accountsPerUser:ids.length};
+});
 const ownership=createAccountOwnership(directory);
 for (const id of ids) ownership.bindLegacy(id,GUEST_OWNER);
 const readAccount = id => loadStore().accounts.find(row => row.id === id).automation;

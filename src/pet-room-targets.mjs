@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import{rewardData}from './missing-rewards.mjs';
 import{read,table,natural,positive,itemBalance,waiting}from './activity-actions.mjs';
 import{exactAutomationId}from './automation-policy.mjs';import{createHash}from 'node:crypto';
@@ -93,7 +94,7 @@ export async function servicePetRoomTargets(client,config,{player,getSettings,le
     if(matches(e,pet)){ledger.resolveKey(key,true);report({label:'海兽战备室',ok:true,reason:'已核实前次养成进度'});}
     else waiting({report,label:'海兽战备室'},'前次养成结果待核实，不重复投喂或升级');return;
   }
-  if(!options.dailyLimit)return waiting({report,label:'海兽战备室'},'每日养成上限为0，不新增操作');
+  if(!limitOrUnlimited(options.dailyLimit))return waiting({report,label:'海兽战备室'},'每日养成上限为0，不新增操作');
   for(const action of state.actions){
     let enough=true;for(const cost of action.costs){const keep=cost.id==='宠物经验'?options.keepExp:options.keepMaterials;if(await itemBalance(client,cost.id)-cost.num<keep){enough=false;break;}}
     if(!enough)continue;
@@ -103,7 +104,7 @@ export async function servicePetRoomTargets(client,config,{player,getSettings,le
     const key=scope+':'+digest(action);if(ledger.hasKey(key))continue;
     if(beforeAction)await beforeAction(action);
     if(!allowed())return;
-    let ticket;try{ticket=ledger.reserve({petRoomActions:1},{petRoomActions:options.dailyLimit},{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting({report,label:action.label},error.message);}
+    let ticket;try{ticket=ledger.reserve({petRoomActions:1},{petRoomActions:limitOrUnlimited(options.dailyLimit)},{},{uniqueKey:key,details:{scope,expected:action}});}catch(error){return waiting({report,label:action.label},error.message);}
     try{
       await client.sendWatch(action.request,{buildingId:action.buildingId},{window:500,beforeSend:()=>{if(!allowed())throw Object.assign(new Error('战备室设置已变化，未发送'),{notSent:true,released:true});return true;}});
       const after=await read(client,'AllPet');if(!matches(action,after.pets?.find(p=>exactAutomationId(p.uid)===action.uid)))throw new Error('海兽养成进度尚未确认');

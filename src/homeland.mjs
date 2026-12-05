@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import { createHash } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { toNumber } from './client.mjs';
@@ -325,6 +326,15 @@ function workshopSpaceStamp(workshop, action = {}) {
   ]);
 }
 
+function rewardSpaceStamp(workshop, action) {
+  return digest([workshop.chestCount, workshop.newestPieceCfgId, workshopSpaceStamp(workshop, action)]);
+}
+
+function confirmsRewardSpaceStep(workshop, expected) {
+  const { before, from = 1 } = expected.rewardSpace;
+  return workshop.free === from + 1 && before === rewardSpaceStamp(workshop, expected);
+}
+
 function resolvedWorkshopDetails(details, state) {
   if (details.expected.kind === 'buyStamina')
     return { ...details, observed:true, observedDiamondDebit:details.expected.diamondCost };
@@ -333,6 +343,13 @@ function resolvedWorkshopDetails(details, state) {
     const after = !space.finished && space.unchanged === workshopSpaceStamp(state.workshop, details.expected)
       ? workshopSpaceStamp(state.workshop) : null;
     return { ...details, expected:{ ...details.expected, spaceRecovery:{ pair:space.pair, after } } };
+  }
+  const rewardSpace = details.expected.rewardSpace;
+  if (rewardSpace) {
+    const { workshop } = state;
+    const after = confirmsRewardSpaceStep(workshop, details.expected) ? rewardSpaceStamp(workshop) : null;
+    const { board, storage, ...expected } = details.expected;
+    return { ...details, expected:{ ...expected, rewardSpace:{ after } } };
   }
   if (!['produceOrders','openSupplies','takeRewards','useSupplies'].includes(details.expected.kind)) return undefined;
   const { board, storage, ...expected } = details.expected;
@@ -343,7 +360,8 @@ function permits(settings, action) {
   const pref = settings?.homeland;
   if (!settings?.loop?.world || !pref?.enabled) return false;
   const { kind, expected } = action;
-  if (expected.forSupply) return pref.useSupplies && (kind !== 'takeWarehouse' || pref.takeWarehouse);
+  if (expected.forSupply) return pref.useSupplies && (!expected.requiresMerge || pref.mergeOrders)
+    && (kind !== 'takeWarehouse' || pref.takeWarehouse);
   if (arrangementKinds.includes(kind)) return arrangementEnabled(pref, kind);
   if (expected.forProducer && !pref.buildProducers) return false;
   if (expected.forProduction && (!pref.submitOrders || !pref.mergeOrders || !pref.produceOrders)) return false;
@@ -371,7 +389,7 @@ function supplyGuidance(supply, workshop, catalog, pending) {
     const missing = 2 - free - steps.length;
     const note = pending ? '前次家园操作待确认，暂缓腾位'
       : missing ? '仍缺 ' + missing + ' 格，未找到能保留订单材料的后续步骤'
-      : '按格位操作，每步完成后刷新核对空位。';
+      : supply.reason || '按格位操作，每步完成后刷新核对空位。';
     return { summary:'棋盘剩余 ' + free + ' 格，奖励区需要 2 格', steps, note };
   }
   if (!pending && supply.next?.kind === 'takeRewards') {
@@ -379,17 +397,23 @@ function supplyGuidance(supply, workshop, catalog, pending) {
   }
 }
 
-function nextHomelandAction(actions, focus) {
+function nextHomelandAction(actions, focus, rewardSpaceStage, coinPriority = ['clean','tech','upgrade']) {
   const available = actions.filter(action => !action.reason);
   const order = focus ? available.find(action => action.expected.order === focus.identity)
     ?? available.find(action => action.kind === 'submitOrders') : available.find(action => action.expected.order);
-  return available.find(action => action.kind === 'freeStamina')
+  const reward = rewardSpaceStage === 'claim' ? available.find(action => action.kind === 'takeRewards')
+    : rewardSpaceStage === 'clear' ? available.find(action => action.expected.rewardSpace) : undefined;
+  const fallback = available.find(action => !action.expected.order);
+  const upgrade = coinPriority.includes(fallback?.kind)
+    ? coinPriority.map(kind=>available.find(action=>action.kind===kind)).find(Boolean) : fallback;
+  return reward
+    ?? available.find(action => action.kind === 'freeStamina')
     ?? available.find(action => action.kind === 'freeBox')
     ?? (order?.kind === 'submitOrders' ? order : available.find(action => action.expected.unlock?.immediate))
     ?? order ?? available.find(action => action.expected.unlock)
     ?? available.find(action => action.expected.forSupply)
     ?? available.find(action => action.expected.spaceRecovery)
-    ?? available.find(action => !action.expected.order);
+    ?? upgrade;
 }
 
 function buildPlan(context, state, automatic) {
@@ -403,6 +427,7 @@ function buildPlan(context, state, automatic) {
     !confirmed(record.details.expected, state) && !pastDailyAction(record.details.expected, state));
   const continuations = new Map();
   let spaceResume, spaceStamp;
+  let rewardSpaceStage, rewardStamp;
   for (const [key, record] of Object.entries(records)) {
     const evidence = record.details?.expected;
     if (!key.startsWith(context.scope) || record.expired || !evidence) continue;
@@ -412,6 +437,12 @@ function buildPlan(context, state, automatic) {
       if (record.confirmed ? space.after && space.after === (spaceStamp ??= workshopSpaceStamp(workshop))
         : !space.finished && confirmed(evidence, state) && space.unchanged === workshopSpaceStamp(workshop, evidence))
         spaceResume = space;
+    }
+    const rewardSpace = evidence.rewardSpace;
+    if (!rewardSpaceStage && rewardSpace && workshop.chestCount > 0 && workshop.free > 0) {
+      const continued = record.confirmed ? rewardSpace.after && rewardSpace.after === (rewardStamp ??= rewardSpaceStamp(workshop))
+        : confirmed(evidence, state) && confirmsRewardSpaceStep(workshop, evidence);
+      if (continued) rewardSpaceStage = workshop.free >= 2 ? 'claim' : 'clear';
     }
     if (!evidence.order || !record.confirmed && !confirmed(evidence, state)) continue;
     if (evidence.kind === 'submitOrders' || Array.isArray(evidence.retained)) continuations.delete(evidence.order);
@@ -426,7 +457,7 @@ function buildPlan(context, state, automatic) {
     if (pending.length) reason = '前次家园操作待确认，暂缓后续动作';
     else if (Object.hasOwn(records, key)) reason = '该状态已处理，等待游戏同步';
     else if (requests[kind].some(message => !client.protocol?.[message])) reason = '当前协议不支持此动作';
-    else if (cost && (state.coins - cost < (pref.keepCoins ?? 0) || spentToday + cost > (pref.dailyCoinLimit ?? 0))) {
+    else if (cost && (state.coins - cost < (pref.keepCoins ?? 0) || spentToday + cost > (limitOrUnlimited(pref.dailyCoinLimit) ?? 0))) {
       reason = state.coins - cost < (pref.keepCoins ?? 0) ? '家园币不足或低于保留量' : '今日家园币预算不足';
     }
     const token = digest([key, body, expected]);
@@ -454,7 +485,7 @@ function buildPlan(context, state, automatic) {
         const reason = !ledger || ![state.diamonds, pendingDiamonds, used, diamondDailyLimit, diamondThreshold].every(n => whole(n))
           ? '钻石余额或额度未同步'
           : allowDiamonds !== true ? '全局钻石权限未开启'
-          : used + diamondCost > diamondDailyLimit ? '超过今日钻石使用额度'
+          : used + diamondCost > limitOrUnlimited(diamondDailyLimit) ? '超过今日钻石使用额度'
           : state.diamonds - pendingDiamonds - diamondCost < diamondThreshold ? '钻石不足或低于保留量' : '';
         const token = add('buyStamina', '购买工坊体力', { isDailyFree:false },
           { day:today, bought, diamondCost, staminaGain }, reason, 0, [today, bought]);
@@ -477,8 +508,8 @@ function buildPlan(context, state, automatic) {
   if (focus) for (const piece of [...catalog.pieces.values()].sort((a,b) => b.level - a.level)) {
     if (protectedPieces.has(piece.nextId) && workshopMergeOutput(catalog.pieces, piece)) protectedPieces.add(piece.pieceId);
   }
-  const allocations = workshopReservations(activeOrders, cells,
-    focus ? { slot:focus.slot, retained:continuations.get(focusId), protectedPieces } : null);
+  const continuedReservation = focus ? { slot:focus.slot, retained:continuations.get(focusId), protectedPieces } : null;
+  const allocations = workshopReservations(activeOrders, cells, continuedReservation);
   const allowTake = !automatic || Boolean(pref.takeWarehouse);
   const allowMerge = !automatic || Boolean(pref.mergeOrders);
   const allowBuffer = Boolean(pref.warehouseBuffer && pref.takeWarehouse);
@@ -517,7 +548,7 @@ function buildPlan(context, state, automatic) {
       take:allowTake, buffer:allowBuffer && allowTake, build:!automatic || !!pref.buildProducers,
       orders:activeOrders,
       now:state.now, used:staminaUsed, stamina:state.stamina,
-      limit:pref.dailyStaminaLimit ?? 0, keep:pref.keepStamina ?? 0,
+      limit:limitOrUnlimited(pref.dailyStaminaLimit) ?? 0, keep:pref.keepStamina ?? 0,
     }) : null;
     const summary = production ? { status:'production', reason:production.reason, productionNeeds:production.shortages?.map(row => ({
       ...row, name:labelPiece(catalog,row.id),
@@ -598,10 +629,14 @@ function buildPlan(context, state, automatic) {
       [today, step.body, step.evidence, counters.homelandArrangements ?? 0]);
   }
   const coinGaps = actions.filter(action=>action.cost && /家园币不足/.test(action.reason)
-    && (!automatic || pref[action.kind]) && spentToday + action.cost <= (pref.dailyCoinLimit ?? 0))
+    && (!automatic || pref[action.kind]) && spentToday + action.cost <= (limitOrUnlimited(pref.dailyCoinLimit) ?? 0))
     .map(action=>action.cost + (pref.keepCoins ?? 0) - state.coins);
   const supply = planWorkshopSupplies(workshop,catalog,activeOrders,allocations,{
-    take:allowTake,now:state.now,needs:{
+    take:allowTake,now:state.now,
+    rewardSpacePolicy:automatic ? { continuedReservation, allows:kind => pref.useSupplies
+      && (kind !== 'mergeForSpace' || allowMerge)
+      && requests[kind === 'mergeForSpace' ? 'mergeOrders' : kind].every(message => client.protocol?.[message]) } : null,
+    needs:{
       stamina:!automatic || pref.produceOrders ? Number(views.some(order=>/工坊体力不足/.test(order.reason??''))) : 0,
       coins:coinGaps.length ? Math.min(...coinGaps) : 0,
     },
@@ -609,10 +644,22 @@ function buildPlan(context, state, automatic) {
   let supplyToken;
   if (supply.next && (!automatic || pref.useSupplies)) {
     const step = supply.next, evidence = {forSupply:true};
-    if (step.kind === 'mergeSupplies') {
+    if (automatic && supply.clearance) {
+      evidence.requiresMerge = supply.clearance.some(move => move.kind === 'mergeForSpace');
+      evidence.rewardSpace = {
+        before:rewardSpaceStamp(workshop, { source:step.source.cellId, destination:step.target?.cellId }),
+        from:workshop.free,
+      };
+    }
+    if (step.kind === 'mergeSupplies' || step.kind === 'mergeForSpace') {
       const {source,target,nextId} = step;
-      supplyToken = add(step.kind,'合并' + labelPiece(catalog,source.piece.id),{fromCellId:source.cellId,toCellId:target.cellId},
-        {...evidence,source:source.cellId,destination:target.cellId,uid:source.piece.uid,otherUid:target.piece.uid,nextId});
+      const merge = { ...evidence, source:source.cellId, destination:target.cellId,
+        uid:source.piece.uid, otherUid:target.piece.uid, nextId };
+      const body = { fromCellId:source.cellId, toCellId:target.cellId };
+      const name = labelPiece(catalog, source.piece.id);
+      if (step.kind === 'mergeForSpace') {
+        supplyToken = add('mergeOrders', '奖励区腾位 · ' + name + ' ×2 → ' + labelPiece(catalog, nextId), body, merge);
+      } else supplyToken = add(step.kind, '合并' + name, body, merge);
     } else if (step.kind === 'takeWarehouse') {
       supplyToken = add(step.kind,'取出' + labelPiece(catalog,step.piece.id),{pieceUid:step.piece.uid},
         {...evidence,uid:step.piece.uid,pieceId:step.piece.id});
@@ -696,7 +743,7 @@ function buildPlan(context, state, automatic) {
     orders: views, freeStamina, freeBox,
     staminaPurchase,
     pending: pending.map(([, record]) => record.details.title), now: state.now,
-    actions: permitted, nextAction:automatic ? nextHomelandAction(permitted, focus) : undefined,
+    actions: permitted, nextAction:automatic ? nextHomelandAction(permitted, focus, rewardSpaceStage, pref.coinPriority) : undefined,
   };
 }
 
@@ -749,8 +796,8 @@ async function execute(context, state, action, automatic) {
     : kind === 'produceOrders' ? { homelandStamina:staminaCost, homelandProductions:1 }
     : kind === 'takeRewards' ? {homelandRewardTakes:1} : cost ? { homelandCoins:cost }
       : arrangementKinds.includes(kind) ? { homelandArrangements:1 } : {};
-  const ticket = ledger.reserve(counters, { homelandCoins:pref.dailyCoinLimit, homelandStamina:pref.dailyStaminaLimit,
-    diamonds:resources?.diamondDailyLimit }, {},
+  const ticket = ledger.reserve(counters, { homelandCoins:limitOrUnlimited(pref.dailyCoinLimit), homelandStamina:limitOrUnlimited(pref.dailyStaminaLimit),
+    diamonds:limitOrUnlimited(resources?.diamondDailyLimit) }, {},
     { uniqueKey:key, details });
   function beforeSend() {
     const latest = context.settings();
@@ -759,14 +806,14 @@ async function execute(context, state, action, automatic) {
     if (expected.day !== undefined && expected.day !== day(clock(client))) throw notSent('家园操作日期已变化');
     if (expected.expiresAt && expected.expiresAt <= clock(client)) throw notSent('工坊订单已到期');
     if (kind === 'buyStamina' && (latest.resources?.allowDiamonds !== true
-      || !whole(latest.resources?.diamondThreshold) || !whole(latest.resources?.diamondDailyLimit)
-      || ledger.snapshot().counters.diamonds > latest.resources.diamondDailyLimit
+      || !whole(latest.resources?.diamondThreshold) || !whole(limitOrUnlimited(latest.resources?.diamondDailyLimit))
+      || ledger.snapshot().counters.diamonds > limitOrUnlimited(latest.resources.diamondDailyLimit)
       || before.diamonds - (ledger.pendingCounters().diamonds ?? 0) < latest.resources.diamondThreshold))
       throw notSent('钻石授权、额度或保留量已变化');
     if (cost && (day(before.now) !== day(clock(client)) || before.coins - cost < latest.homeland.keepCoins
-      || ledger.snapshot().counters.homelandCoins > latest.homeland.dailyCoinLimit)) throw notSent('家园币预算、保留量或日期已变化');
+      || ledger.snapshot().counters.homelandCoins > limitOrUnlimited(latest.homeland.dailyCoinLimit))) throw notSent('家园币预算、保留量或日期已变化');
     if (staminaCost && (before.stamina - staminaCost < latest.homeland.keepStamina
-      || ledger.snapshot().counters.homelandStamina > latest.homeland.dailyStaminaLimit)) throw notSent('工坊体力预算或保留量已变化');
+      || ledger.snapshot().counters.homelandStamina > limitOrUnlimited(latest.homeland.dailyStaminaLimit))) throw notSent('工坊体力预算或保留量已变化');
     if (kind === 'warehouseBuffer' && (!latest.homeland.warehouseBuffer || !latest.homeland.takeWarehouse))
       throw notSent('仓库中转授权已关闭');
     return true;
@@ -863,7 +910,7 @@ export async function serviceHomeland(client, config, options) {
     if (onlyFree && context.ledger.hasDailyCompletion(completion)) return;
     let state = await readParts(context, {}, allParts);
     settlePending(context, state);
-    for (let i = 0; done < pref.maxActions && context.current(); i++) {
+    for (let i = 0; done < limitOrUnlimited(pref.maxActions) && context.current(); i++) {
       const view = buildPlan(context, state, true);
       const action = view.nextAction;
       if (!action) {
@@ -882,7 +929,7 @@ export async function serviceHomeland(client, config, options) {
       state = attempt.state;
       if (!attempt.outcome.ok) break;
       done++;
-      if (done < pref.maxActions && (i >= 3 || performance.now() - started >= 2000 || options.shouldYield?.())) {
+      if (done < limitOrUnlimited(pref.maxActions) && (i >= 3 || performance.now() - started >= 2000 || options.shouldYield?.())) {
         follow = true;
         break;
       }

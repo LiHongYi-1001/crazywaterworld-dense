@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {clock,digest,read,waiting} from './activity-actions.mjs';
 import {rewardData} from './missing-rewards.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
@@ -47,7 +48,7 @@ export async function serviceUltraFormation(client,{player,settings,getSettings,
   const power=f=>f.heroPositions.reduce((n,h)=>{const hero=heroes.heroes.find(v=>v.heroId===h.heroId);if(!Number.isSafeInteger(hero?.power)||hero.power<0)throw Error('参战英雄战力未确认');return n+hero.power;},0);
   order=current.map((f,i)=>({index:i+1,power:power(f)})).sort((a,b)=>b.power-a.power||a.index-b.index).map(r=>r.index);
   target=order.map((index,i)=>({...current[index-1],index:i+1}));if(same(current,target))return{handled:false,done:true};
-  if(!options.dailyLimit||(ledger.snapshot().counters.ultraActions??0)>=options.dailyLimit){waiting(ctx,'极限试炼今日操作上限为0或已用完');return{handled:true,done:true};}
+  if(!limitOrUnlimited(options.dailyLimit)||(ledger.snapshot().counters.ultraActions??0)>=limitOrUnlimited(options.dailyLimit)){waiting(ctx,'极限试炼今日操作上限为0或已用完');return{handled:true,done:true};}
   key=scope+':'+digest([plan.open,action.lv,current,ledger.snapshot().day,ledger.snapshot().counters.ultraActions??0]);
   if(ledger.hasKey(key)){waiting(ctx,'本次队伍排序已处理，等待下一轮状态');return{handled:true,done:true};}
   const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{scope,kind:'ultraFormation',phase:'prepared',before:current,last:current,target,heroFingerprint,lv:action.lv,raidId:plan.open.raidId,startTime:plan.open.startTime,endTime:plan.open.endTime,pending:null}});ledger.confirm(ticket);d=ledger.keyRecord(key).details;
@@ -55,7 +56,7 @@ export async function serviceUltraFormation(client,{player,settings,getSettings,
  if(restore&&same(current,target)){ledger.updateKeyDetails(key,{...d,last:current,pending:null,phase:'restored',completed});return{handled:true,done:true};}
  if(!allowed())return{handled:true,done:true};
  const fresh=ultraFormationSnapshot((await readUltraState(client)).forms);if(!same(fresh,current)){ledger.updateKeyDetails(key,{...d,phase:'manual'});waiting(ctx,'发出排序前阵容已变化，自动化让位');return{handled:true,done:true};}
- let usageTicket;if(!restore)try{usageTicket=ledger.reserve({ultraActions:1},{ultraActions:options.dailyLimit},{},{uniqueKey:key+':apply',details:{kind:'ultraFormationUse',journal:key}});}catch(error){waiting(ctx,error.message);return{handled:true,done:true};}
+ let usageTicket;if(!restore)try{usageTicket=ledger.reserve({ultraActions:1},{ultraActions:limitOrUnlimited(options.dailyLimit)},{},{uniqueKey:key+':apply',details:{kind:'ultraFormationUse',journal:key}});}catch(error){waiting(ctx,error.message);return{handled:true,done:true};}
  const pending={after:target,restore,completed};ledger.updateKeyDetails(key,{...d,pending});
  const beforeSend=()=>allowed()&&(restore||options.enabled&&options.challenge&&clock(client)<d.endTime);
  try{

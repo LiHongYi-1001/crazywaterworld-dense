@@ -107,10 +107,10 @@ try {
     f.state.fleets[0].durability = 100;
     const p = await treasurePlan(f, s); assert.equal(p.actions.length, 1); assert.equal(p.actions[0].kind, 'treasureRepair'); assert.equal(p.actions[0].targetUid, 73);
   });
-  await check('上限0停止新派遣及维修，不召回正在参与的舰队', async () => {
+  await check('上限0允许已核对的新派遣，不召回正在参与的舰队', async () => {
     const f = treasureCycleFixture(), s = treasureCycleSettings(); s.treasure.personalProgressLimit = 0;
-    f.state.fleets[0].durability = 100; await runTreasure(f, s); assert.equal(f.client.writes.length, 0);
-    Object.assign(f.state.fleets[0], { state: 5, treasureLootUid: 72 }); await runTreasure(f, s); assert.equal(f.client.writes.length, 0); assert.equal(f.state.fleets[0].treasureLootUid, 72);
+    f.state.fleets[0].durability = 100; await runTreasure(f, s); assert.equal(f.client.writes.length, 1);
+    Object.assign(f.state.fleets[0], { state: 5, treasureLootUid: 72 }); await runTreasure(f, s); assert.equal(f.client.writes.length, 1); assert.equal(f.state.fleets[0].treasureLootUid, 72);
   });
   await check('排名失败、重复本人、无效实际进度都不派遣', async () => {
     for (const kind of ['failed', 'duplicate', 'negative', 'overflow']) {

@@ -15,14 +15,14 @@ function renderSnapBoard(view){
  $('snap-step').disabled=snapUi.busy||!view.executionReady||!action||current!==snapUi.owner||snapshot.paused||disconnected.has(current);
  $('snap-updated').textContent='已读取 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
 }
-async function refreshSnapBoard(){
+async function refreshSnapBoard(queryApi=call){
  if(current==null||snapshot.paused||disconnected.has(current)){snapAccountChanged();$('snap-status').textContent='先连接当前账号，再读取盘面。';return;}
  const owner=current,serial=++snapUi.serial;snapUi.owner=owner;snapUi.busy=true;$('snap-refresh').disabled=true;$('snap-step').disabled=true;$('snap-status').textContent='正在读取当前盘面…';
- try{const view=await call('/api/snap');if(owner!==current||serial!==snapUi.serial)return;snapUi.view=view;snapUi.busy=false;renderSnapBoard(view);}
+ try{const view=await queryApi('/api/snap');if(owner!==current||serial!==snapUi.serial)return;snapUi.view=view;snapUi.busy=false;renderSnapBoard(view);}
  catch(error){if(owner!==current||serial!==snapUi.serial)return;$('snap-status').textContent='读取未完成：'+error.message;clear($('snap-board'));clear($('snap-hand'));clear($('snap-plan'));}
  finally{if(owner===current&&serial===snapUi.serial){snapUi.busy=false;$('snap-refresh').disabled=false;}}
 }
-$('snap-refresh').onclick=()=>refreshSnapBoard();
+$('snap-refresh').onclick=()=>refreshSnapBoard(manualRefreshCall);
 $('snap-step').onclick=()=>{
  const owner=current,view=snapUi.view;if(!view||owner!==snapUi.owner||snapUi.busy)return;const action=view.actions?.[0];if(!action)return;
  const body=el('div');body.append(el('p','',action.label),el('p','dim','只执行一步。服务器盘面、时段或保存策略变化时会重新核对；耗券和钻石仍受每日额度约束。'));

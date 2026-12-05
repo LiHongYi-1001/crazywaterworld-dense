@@ -1,3 +1,4 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {createCatcherScene,solveCatcherScene,replayCatcherScene,catcherModelConfig,CATCHER_MODEL_VERSION} from './catcher-physics.mjs';
 import {read,clock,dayOf,digest,itemBalance,natural,positive,waiting} from './activity-actions.mjs';import {exactAutomationId,automationWireId} from './automation-policy.mjs';
 const owners=new WeakMap(),timers=new WeakMap();
@@ -38,12 +39,12 @@ export async function serviceCatcherPhysics(client,config,ctx){
  }
  if(finishOnly||!allowed()||!event)return false;
  const pending=Object.values(ledger.keyRecords()).some(r=>!r.confirmed&&r.details?.scope?.startsWith(base));if(pending)return false;
- const plan=await readPlan(),action=plan.actions.find(a=>a.kind==='playStart');if(!action)return false;if(!p.dailyLimit){waiting(label,'每日耗钩上限为0，不开物理闯关新局');return true;}
+ const plan=await readPlan(),action=plan.actions.find(a=>a.kind==='playStart');if(!action)return false;if(!limitOrUnlimited(p.dailyLimit)){waiting(label,'每日耗钩上限为0，不开物理闯关新局');return true;}
  const spec=catcherModelConfig(config,action.body.stage),seed=parseInt(digest([actor,event,action.body.stage,dayOf(clock(client)),ledger.snapshot().counters.catcherHooks??0,Math.floor(clock(client)/300)]).slice(0,8),16),dummy=Array.from({length:spec.rewardCount},(_,i)=>({id:i+1,asset:{id:'模型占位，不发游戏',num:1}}));
  const predicted=solveCatcherScene(createCatcherScene(config,action.body.stage,dummy,seed));if(predicted.stars<p.playStars){waiting(label,'当前合法物理场景模型未达到目标星级，未消耗捞月钩；稍后重算');return true;}
  const fresh=await readPlan(),day=dayOf(clock(client));if(!allowed()||digest(currentWindow())!==digest(event)||!fresh.actions.some(a=>digest(a)===digest(action)))return true;
  const scope=base+event.id+':'+event.start,newKey=scope+':play:'+digest([day,action,seed,ledger.snapshot().counters.catcherHooks??0]);let ticket;
- try{ticket=ledger.reserve({catcherHooks:1},{catcherHooks:p.dailyLimit},{},{uniqueKey:newKey,details:{kind:'catcherPlay',scope,phase:'starting',event,stage:action.body.stage,beforeStar:action.beforeStar,stockBefore:action.stock,stockAfter:action.stock-1,seed,day,modelVersion:CATCHER_MODEL_VERSION}});}catch(error){waiting(label,error.message);return true;}
+ try{ticket=ledger.reserve({catcherHooks:1},{catcherHooks:limitOrUnlimited(p.dailyLimit)},{},{uniqueKey:newKey,details:{kind:'catcherPlay',scope,phase:'starting',event,stage:action.body.stage,beforeStar:action.beforeStar,stockBefore:action.stock,stockAfter:action.stock-1,seed,day,modelVersion:CATCHER_MODEL_VERSION}});}catch(error){waiting(label,error.message);return true;}
  const beforeSend=()=>{if(!allowed()||dayOf(clock(client))!==day||digest(currentWindow())!==digest(event))throw Object.assign(Error('捞月开局已撤销'),{notSent:true});return true;};
  try{
   const reply=await client.request('CatcherStartRequest',action.body,'CatcherStartResponse',15000,{beforeSend}),scene=createCatcherScene(config,action.body.stage,reply.rewardItem,seed),result=solveCatcherScene(scene);replayCatcherScene(scene,result);

@@ -1,5 +1,6 @@
+import { limitOrUnlimited } from './configured-limits.mjs';
 import {catcherWindow} from './catcher-auto.mjs';
-import {activityTaskEnabled} from './activity-automation.mjs';
+import {activityTaskEnabled,festivalTaskExpired} from './activity-automation.mjs';
 import {readWelfareProgression,welfareProgressionMatched} from './welfare-progression.mjs';
 import {claimGrowthFreePack,growthFreePreview} from './growth-free-packs.mjs';
 import {weekChipTierKey} from './week-chip.mjs';
@@ -80,9 +81,9 @@ function legacyWelfareClaims(ledger, actor, actions, day) {
 }
 function welfarePlan(actions, notes, ledger, player, day, pref) {
  const used=ledger?.snapshot({includeFactoryTasks:false}).counters??{};
- const remaining=Math.max(0,pref.dailyLimit-(used.welfareExtraActions??0));
+ const remaining=Math.max(0,limitOrUnlimited(pref.dailyLimit)-(used.welfareExtraActions??0));
  if(!pref.enabled||!remaining){
-  notes.push(!pref.enabled?'补充福利总开关未开启':!pref.dailyLimit?'补充福利每日操作上限为0':'补充福利今日额度已用完');
+  notes.push(!pref.enabled?'补充福利总开关未开启':!limitOrUnlimited(pref.dailyLimit)?'补充福利每日操作上限为0':'补充福利今日额度已用完');
   return {actions:[],notes};
  }
  if (!ledger) return {actions:actions.slice(0,remaining),notes};
@@ -102,7 +103,7 @@ function welfarePlan(actions, notes, ledger, player, day, pref) {
   if(action.kind==='growthFree')return true; // 已由成长助力按期次、档位核验。
   const slot=digest(welfareSlot(action,day));
   if(blocked.has(slot))return false;
-  if(action.kind==='wheel'&&(used.welfareWheelCoins??0)>=pref.wheelDailyCoins){notes.push('今日周转盘耗币上限已用完');return false;}
+  if(action.kind==='wheel'&&(used.welfareWheelCoins??0)>=limitOrUnlimited(pref.wheelDailyCoins)){notes.push('今日周转盘耗币上限已用完');return false;}
   const {key,slotKey}=claims.get(action);
   if(stored[key]||legacy.get(slot)?.some(expected=>overlapsReward(action,expected))){
    notes.push(action.label+'已记账，等待领取状态更新');return false;
@@ -132,8 +133,8 @@ export async function readWelfareExtras(client,config,player,settings,{ledger,ch
  if(p.skinActivity&&activityTaskEnabled(settings,'welfareSkin')){const state=client.skinActivity;if(!state||!positive(state.activeId)||!positive(state.startTime)||!positive(state.endTime)||clock(client)<state.startTime||clock(client)>=state.endTime)notes.push('皮肤活动本次连接尚未同步有效窗口');else{const cfg=table(config,'ActivitySkinCfg').find(r=>r.activeId===state.activeId),event={startTime:state.startTime,endTime:state.endTime};if(cfg&&typeof state.gotFree==='boolean'&&!state.gotFree&&cfg.freeReward?.length)actions.push({kind:'skinFree',request:'SkinActiveGotFreeRequest',response:'GotRewardResponse',body:{activeId:state.activeId},event,label:'皮肤活动免费礼包',costs:[]});if(p.skinPaidDaily&&state.paid&&natural(state.gotDay)){const day=dayOf(clock(client))-dayOf(state.startTime)+1,tiers=table(config,'ActivitySkinDailyCfg').filter(r=>r.activeId===state.activeId&&r.day>state.gotDay&&r.day<=day);if(tiers.length)actions.push({kind:'skinDaily',request:'SkinActiveGotDailyRequest',response:'SkinActiveGotDailyResponse',body:{activeId:state.activeId},target:Math.min(...tiers.map(r=>r.day)),event,label:'领取已购买皮肤活动的已开放日奖励',costs:[]});}}}
 
  if(p.seasonCard)await inspect('赛季卡',async()=>{const state=await read(client,'SeasonCard'),selection=seasonCardSelection(config,player,state);if(selection.ready)actions.push({kind:'season',request:'SeasonCardGotDailyRequest',body:{},before:digest(state),label:'领取已选满奖励的赛季卡每日礼包',costs:[]});else notes.push(selection.reason);});
- if(p.snapPass&&activityTaskEnabled(settings,'snapPass'))await inspect('水世界牌战令',async()=>{const pass=await snapPass(client,config);notes.push(...pass.notes);if(pass.eligible?.length)actions.push({kind:'snapPass',request:'BattlePassGotRewardRequest',body:{type:7},response:'BattlePassGotRewardResponse',event:pass.event,endTime:pass.state.endTime,eligible:pass.eligible,label:'领取水世界牌已达标战令奖励',costs:[]});});
- if(p.catcherPass&&activityTaskEnabled(settings,'catcherPass'))await inspect('双节捞月战令',async()=>{const pass=await catcherPass(client,config);notes.push(...pass.notes);if(pass.eligible?.length)actions.push({kind:'catcherPass',request:'BattlePassGotRewardRequest',body:{type:9},response:'BattlePassGotRewardResponse',event:pass.event,endTime:pass.state.endTime,eligible:pass.eligible,label:'领取双节捞月已达标战令奖励',costs:[]});});
+ if(p.snapPass&&activityTaskEnabled(settings,'snapPass')&&!festivalTaskExpired(client,'snapPass'))await inspect('水世界牌战令',async()=>{const pass=await snapPass(client,config);notes.push(...pass.notes);if(pass.eligible?.length)actions.push({kind:'snapPass',request:'BattlePassGotRewardRequest',body:{type:7},response:'BattlePassGotRewardResponse',event:pass.event,endTime:pass.state.endTime,eligible:pass.eligible,label:'领取水世界牌已达标战令奖励',costs:[]});});
+ if(p.catcherPass&&activityTaskEnabled(settings,'catcherPass')&&!festivalTaskExpired(client,'catcherPass'))await inspect('双节捞月战令',async()=>{const pass=await catcherPass(client,config);notes.push(...pass.notes);if(pass.eligible?.length)actions.push({kind:'catcherPass',request:'BattlePassGotRewardRequest',body:{type:9},response:'BattlePassGotRewardResponse',event:pass.event,endTime:pass.state.endTime,eligible:pass.eligible,label:'领取双节捞月已达标战令奖励',costs:[]});});
  for(const [label,flags] of [['回归活动',['churnTasks','churnFreePacks']],['闯关达标',['passStage']],['硅晶达标',['chipMilestones']]]){
   if(flags.some(key=>p[key]))await inspect(label,async()=>{
    const welfareExtras=Object.fromEntries(flags.map(key=>[key,p[key]]));
@@ -145,7 +146,7 @@ export async function readWelfareExtras(client,config,player,settings,{ledger,ch
   if(!moduleOpen(config,player,'周活动'))notes.push('幸运转盘尚未达到开放等级');
   else{const calendar=await read(client,'WeekInfo'),events=calendar.activityTime?.filter(e=>e.type===4&&e.startTime<=clock(client)&&clock(client)<e.endTime);if(events?.length!==1)notes.push('幸运转盘本期活动未唯一确认');else{
    const event=events[0],state=await read(client,'WeekLotteryInfo');if(!natural(state.gotInfo?.times)||!natural(state.gotInfo?.gotStage)||!table(config,'WeekLotteryPeriodCfg').some(r=>r.periodId===event.period))throw Error('幸运转盘期数或次数未确认');
-   const coins=await itemBalance(client,'周转盘币');if(coins-1<p.wheelKeep)notes.push('周转盘币不足或已达保留量');else if(!p.wheelDailyCoins)notes.push('每日周转盘耗币上限为0');else actions.push({kind:'wheel',request:'WeekLotteryPrizeRequest',response:'WeekLotteryPrizeResponse',body:{times:1},event,before:state.gotInfo.times,target:state.gotInfo.times+1,stockAfter:coins-1,label:'幸运转盘消耗1枚已有周转盘币',costs:[{id:'周转盘币',num:1}]});
+   const coins=await itemBalance(client,'周转盘币');if(coins-1<p.wheelKeep)notes.push('周转盘币不足或已达保留量');else if(!limitOrUnlimited(p.wheelDailyCoins))notes.push('每日周转盘耗币上限为0');else actions.push({kind:'wheel',request:'WeekLotteryPrizeRequest',response:'WeekLotteryPrizeResponse',body:{times:1},event,before:state.gotInfo.times,target:state.gotInfo.times+1,stockAfter:coins-1,label:'幸运转盘消耗1枚已有周转盘币',costs:[{id:'周转盘币',num:1}]});
   }}
  });
  return welfarePlan(actions,notes,ledger,player,dayOf(clock(client)),p);
@@ -174,7 +175,7 @@ export async function serviceWelfareExtras(client,config,{player,getSettings,led
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().welfareExtras===p&&p.enabled&&dayOf(clock(client))===day&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':')&&(!action.event||clock(client)<action.event.endTime||clock(client)<action.event.end)&&(!action.endTime||clock(client)<action.endTime)&&(action.kind!=='snapPass'||digest(snapWindow(client))===digest(action.event))&&(action.kind!=='catcherPass'||digest(catcherWindow(client))===digest(action.event))&&(!['skinFree','skinDaily'].includes(action.kind)||client.skinActivity?.activeId===action.body.activeId&&client.skinActivity.startTime===action.event.startTime);
  const fresh=await readWelfareExtras(client,config,player,settings,{ledger,includeGrowth:false});if(!allowed()||!fresh.actions.length||digest(fresh.actions[0])!==digest(action))return waiting(ctx,'福利资格、活动或库存已变化');
  const {key,slotKey}=welfareClaim(actor,action,day);let ticket;
- try{ticket=ledger.reserve({welfareExtraActions:1,...(action.kind==='wheel'?{welfareWheelCoins:1}:{})},{welfareExtraActions:p.dailyLimit,...(action.kind==='wheel'?{welfareWheelCoins:p.wheelDailyCoins}:{})},{},{uniqueKey:key,details:{scope:base,day,expected:action,...(slotKey?{welfareSlot:slotKey}:{})}});}catch(error){return waiting(ctx,error.message);}
+ try{ticket=ledger.reserve({welfareExtraActions:1,...(action.kind==='wheel'?{welfareWheelCoins:1}:{})},{welfareExtraActions:limitOrUnlimited(p.dailyLimit),...(action.kind==='wheel'?{welfareWheelCoins:limitOrUnlimited(p.wheelDailyCoins)}:{})},{},{uniqueKey:key,details:{scope:base,day,expected:action,...(slotKey?{welfareSlot:slotKey}:{})}});}catch(error){return waiting(ctx,error.message);}
  const beforeSend=()=>{if(!allowed())throw Object.assign(Error('福利设置或活动窗口已变化'),{notSent:true});return true;};
  try{
   let reply;if(['season','month'].includes(action.kind))await client.sendWatch(action.request,action.body,{window:600,beforeSend});else reply=await client.request(action.request,action.body,action.response,15000,{beforeSend});

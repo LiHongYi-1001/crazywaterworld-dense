@@ -75,7 +75,7 @@ for (const [index, button] of gearSectionTabs.entries()) {
   };
 }
 
-async function loadGearWarehouse(kind = 'equipment', repeatAfterLoad = false) {
+async function loadGearWarehouse(kind = 'equipment', repeatAfterLoad = false, queryApi = call) {
   const view = gearState;
   if (!view || !current || !gearViewVisible()) return;
   const pet = kind === 'pet', store = gearStore(view,kind);
@@ -90,7 +90,8 @@ async function loadGearWarehouse(kind = 'equipment', repeatAfterLoad = false) {
   refresh.disabled = true;
   status.textContent = pet ? '正在读取在岗海兽…' : '正在读取仓库…';
   try {
-    const [data, run] = await Promise.all([call(pet?'/api/pet-reroll':'/api/gear-warehouse?view=list'), call('/api/gear-warehouse/auto')]);
+    const [data, run] = await Promise.all(pairedQueries(queryApi,
+      () => queryApi(pet?'/api/pet-reroll':'/api/gear-warehouse?view=list'), () => queryApi('/api/gear-warehouse/auto')));
     if (view !== gearState || view.scope !== activityAccountScope()) return;
     store.data = data; store.error = '';
     if (view.run === previous) view.run = run;
@@ -117,7 +118,7 @@ async function loadGearWarehouse(kind = 'equipment', repeatAfterLoad = false) {
   }
 }
 
-async function loadSelectedGear(repeatAfterLoad = false) {
+async function loadSelectedGear(repeatAfterLoad = false, queryApi = call) {
   const owner=gearState, selection=owner?.item, store=selection?.read;
   const active=()=>owner===gearState && selection===owner.item && owner.scope===activityAccountScope() && gearDetailVisible();
   if (!store || selection.kind === 'pet' || !active()) return;
@@ -129,7 +130,8 @@ async function loadSelectedGear(repeatAfterLoad = false) {
   store.loading = true;
   paintGearDetailState();
   const previous=owner.run, query=new URLSearchParams({ view:'detail',kind:selection.kind,uid:selection.uid });
-  store.pending = Promise.all([call('/api/gear-warehouse?'+query),call('/api/gear-warehouse/auto')]);
+  store.pending = Promise.all(pairedQueries(queryApi,
+    () => queryApi('/api/gear-warehouse?'+query), () => queryApi('/api/gear-warehouse/auto')));
   try {
     const [data,run]=await store.pending;
     if (!active()) return;
@@ -441,7 +443,7 @@ function paintGearDetail() {
   const host = gearDetailFrame(item?.name ?? (store.error ? selection?.name : pet ? '在岗海兽已变化' : '物品已变化'), item);
   if (store.error) {
     const retry = smallButton('重试');
-    retry.onclick = () => pet ? void loadGearWarehouse('pet') : void loadSelectedGear();
+    retry.onclick = () => pet ? void loadGearWarehouse('pet',false,manualRefreshCall) : void loadSelectedGear(false,manualRefreshCall);
     host.append(el('p','dim',store.error), retry);
   }
   if (!item) return;
@@ -476,7 +478,7 @@ function mountGearEquipment(owner, initial) {
   status.setAttribute('role','status');
   const stop = smallButton('停止洗炼'), refresh = smallButton('刷新结果');
   stop.onclick = stopGearRun;
-  refresh.onclick = () => pet ? void loadGearWarehouse('pet') : void loadSelectedGear();
+  refresh.onclick = () => pet ? void loadGearWarehouse('pet',false,manualRefreshCall) : void loadSelectedGear(false,manualRefreshCall);
   activity.append(status, stop, refresh);
   const targetOptions = new Map(item.slotOptions.flat().map(option => [option.id, option.name]));
   const choice = () => {
@@ -584,11 +586,11 @@ function mountGearEquipment(owner, initial) {
 }
 
 $('gear-refresh').onclick = () => {
-  void loadGearWarehouse();
+  void loadGearWarehouse('equipment',false,manualRefreshCall);
   if (activeWorldView() === 'forge') void refreshManualWorld(true);
 };
 $('gear-search').oninput = $('gear-sort').onchange = () => { if (gearState) { gearState.page = 0; paintGearRows(); } };
 $('gear-stop').onclick = stopGearRun;
-$('pet-reroll-refresh').onclick = () => void loadGearWarehouse('pet');
+$('pet-reroll-refresh').onclick = () => void loadGearWarehouse('pet',false,manualRefreshCall);
 $('pet-reroll-stop').onclick = stopGearRun;
 document.addEventListener('visibilitychange', syncGearWarehouse);

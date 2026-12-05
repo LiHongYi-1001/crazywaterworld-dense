@@ -120,6 +120,14 @@ export function createDailyResourceStats(file, { now = Date.now } = {}) {
     observe(account,...args) { return scoped(account).observe(account,...args); },
     view(account,...args) { return scoped(account).view(account,...args); },
     flush() { for (const stats of owners.values()) stats.flush(); },
+    prepareTransfer(owner) {
+      const target=scopedBusinessFile(file,{owner});
+      owners.get(target)?.flushForTransfer();
+    },
+    reloadAfterTransfer(owner) {
+      const target=scopedBusinessFile(file,{owner});
+      owners.get(target)?.reload();
+    },
     close() { for (const stats of owners.values()) stats.close(); owners.clear(); },
   };
 }
@@ -280,5 +288,8 @@ function resourceStats(file, now) {
         ...(spendResources.has(row.id) ? { spending:row.id === 'RUBY'
           ? labelDiamondSpending(spending(row.id),player,readDiamondDebits) : spending(row.id) } : {})}))};
   }
-  return {observe,noteSent,view,flush,close() { clearTimeout(expiryTimer); expiryTimer = null; flush(); }};
+  return {observe,noteSent,view,flush,
+    flushForTransfer(){flush();if(dirty || warning)throw Error('今日资源统计尚未保存，请核对后再移交');},
+    reload(){data=readLedgerJson(file,{version:1,roles:{}}).roles;},
+    close() { clearTimeout(expiryTimer); expiryTimer = null; flush(); }};
 }

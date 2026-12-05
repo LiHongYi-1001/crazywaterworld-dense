@@ -17,6 +17,7 @@ const {adAccess,prepareAd}=await import('../src/ad-shop.mjs');
 const {seasonOf,worldOpenDays}=await import('../src/reward-calendar.mjs');
 const {nativePreferenceEnabled}=await import('../src/automation-policy.mjs');
 const {runLoop}=await import('../src/loop.mjs');
+const {claimDailies}=await import('../src/dailies.mjs');
 const now=()=>Math.floor(Date.now()/1000), reward={reward:{asset:[{id:'GOLD',num:1}]}};
 const player={level:40,worldId:'2001001',worldOpenTime:now()-30*86400,vip:{vipLevel:3}};
 let serial=0,passed=0;
@@ -39,7 +40,35 @@ const adConfig={materialName:id=>id,tables:{AdvChannelCfg:{data:[{key:'1400',isO
 const channel={clientInfo:{channelId:'1400',appId:'14021170',originVersion:'1.0'},language:'zh_CN'};
 function adServer(){const s={used:{1:0,6:0,8:0},start:now()-5,building:[{buildingId:'1木工厂',type:'木工厂',factory:{factoryQ:[{idx:0,productId:'木板',finishTime:now()+3600}]}},{buildingId:'1民居',type:'民居',buildFinishTime:now()+3600}],onWatch:null,timeout:false};s.handler=(name,b)=>{if(name==='FirstChargeRequest')return {firstCharge:{record:[]}};if(name==='OnWaterRequest')return {building:s.building,adv:Object.entries(s.used).map(([id,gotTimes])=>({id:Number(id),gotTimes}))};if(name==='AfkInfoRequest')return {afkInfo:{level:1,afkStartTime:s.start}};if(name==='WatchAdvRequest'){s.onWatch?.(b);return {};}if(name==='DrawAfkRewardRequest'){if(s.timeout)throw Error('timeout');s.used[1]++;return {afkStartTime:s.start,reward:{assetPackage:{asset:[{id:'GOLD',num:1}]}}};}if(name==='SpeedUpFactoryProduceRequest'){assert.deepEqual(b.speedUp,{type:3,useNum:0});s.used[6]++;s.building[0].factory.factoryQ[0].finishTime-=1800;return {};}if(name==='SpeedUpUpgradeBuildingRequest'){assert.deepEqual(b.speedUp,{type:3,useNum:0});s.used[8]++;s.building[1].buildFinishTime-=1800;return {};}throw Error(name);};return s;}
 try {
-await test('默认值、旧导入、显式false与本地城战字段保持',()=>{const s=defaultSettings();assert.equal(s.cityWar.nativeCount,0);assert.deepEqual(s.ads,{noPrivilege:false,waitSeconds:15});for(const k of ['edictPass','comicDrama','tournamentDailyGift'])assert.equal(s.schedule[k],true);for(const k of ['seasonChest','afkAd','compassAdGift','adSpeedUpProduce','adSpeedUpBuilding','adSpeedUpMuseum'])assert.equal(s.schedule[k],false);for(const k of ['edictPass','comicDrama','tournamentDailyGift','seasonChest','afkAd','compassAdGift','adSpeedUpProduce','adSpeedUpBuilding','adSpeedUpMuseum'])assert(automationControls.some(c=>c.key==='schedule.'+k));s.cityWar.nativeCount=7;s.schedule.comicDrama=false;delete s.schedule.edictPass;delete s.schedule.afkAd;const restored=importAutomationSettings({format:SETTINGS_FORMAT,version:1,settings:s});assert.equal(restored.cityWar.nativeCount,7);assert.equal(restored.schedule.comicDrama,false);assert.equal(restored.schedule.edictPass,true);assert.equal(restored.schedule.afkAd,false);s.loop.world=false;assert.equal(nativePreferenceEnabled(s,'adSpeedUpProduce'),false);});
+await test('默认值、旧导入、显式false与本地城战字段保持',()=>{const s=defaultSettings();assert.equal(s.cityWar.nativeCount,0);assert.deepEqual(s.ads,{noPrivilege:false,waitSeconds:15,heroRecruitConfirmed:'',antiqueRecruitConfirmed:''});for(const k of ['edictPass','comicDrama','tournamentDailyGift'])assert.equal(s.schedule[k],true);for(const k of ['seasonChest','afkAd','compassAdGift','adSpeedUpProduce','adSpeedUpBuilding','adSpeedUpMuseum'])assert.equal(s.schedule[k],false);for(const k of ['edictPass','comicDrama','tournamentDailyGift','seasonChest','afkAd','compassAdGift','adSpeedUpProduce','adSpeedUpBuilding','adSpeedUpMuseum'])assert(automationControls.some(c=>c.key==='schedule.'+k));s.cityWar.nativeCount=7;s.schedule.comicDrama=false;delete s.schedule.edictPass;delete s.schedule.afkAd;const restored=importAutomationSettings({format:SETTINGS_FORMAT,version:1,settings:s});assert.equal(restored.cityWar.nativeCount,7);assert.equal(restored.schedule.comicDrama,false);assert.equal(restored.schedule.edictPass,true);assert.equal(restored.schedule.afkAd,false);s.loop.world=false;assert.equal(nativePreferenceEnabled(s,'adSpeedUpProduce'),false);});
+
+await test('每日精选赠礼在四渠道走免费入口、不等广告、只按回读确认',async()=>{
+ const {loadProtocol}=await import('../src/proto.mjs'), protocol=loadProtocol();
+ const cases=[['1400','14021170'],['1422','14021167'],['1711','14021588'],['17001784','14021105']];
+ for(const [channelId,appId] of cases){
+  for(const observed of [true,false]){
+   const drawnPack=[];
+   const f=fixture((name,body)=>{
+    if(name==='DailyGiftPackRequest')return protocol.DailyGiftPackResponse.decode(protocol.DailyGiftPackResponse.encode({
+     drawnPack,heroId:'马斯克',resetTime:now()+3600,
+    }).finish());
+    assert.equal(name,'GotFreeDailyPackRequest');
+    assert.deepEqual(body,{packId:'赠礼'});
+    if(observed)drawnPack.push(body.packId);
+    return {};
+   });
+   f.client.login={eworldClientInfo:{channelId,appId}};
+   const settings=defaultSettings();
+   settings.dailies.enabled=true;settings.dailies.claimGift=true;
+   settings.activityAutomation.adRewards=false;settings.ads.noPrivilege=false;
+   const claim=()=>claimDailies(f.client,protocol,{enabled:key=>key==='gift',settings});
+   const result=await claim();
+   assert.equal(result[0].ok,observed,[channelId,result[0].error].filter(Boolean).join(' '));
+   assert.deepEqual(f.client.sent.map(row=>row.name),['DailyGiftPackRequest','GotFreeDailyPackRequest','DailyGiftPackRequest']);
+   if(observed){assert.deepEqual(await claim(),[]);assert.equal(count(f,'GotFreeDailyPackRequest'),1);}
+  }
+ }
+});
 await test('日期helper精确处理大worldId并拒绝未来开服',()=>{const id='9007199254740993';assert.equal(seasonOf({worldId:id}),Number(BigInt(id)/1000000n%1000n));assert.equal(worldOpenDays({worldOpenTime:now()+10},now()),null);});
 await test('宝箱每轮5次且重复钥匙严格扣减',async()=>{const s=chestServer(),f=fixture(s.handler);await openSeasonChests(f.client,chestConfig,f.ctx);assert.equal(s.opened,5);assert.deepEqual(s.stock,{K1:10,K2:5});assert(f.output.every(r=>r.ok));});
 await test('宝箱未知超过600秒/跨日/重载账本都不重发',async()=>{const s=chestServer({timeout:true}),f=fixture(s.handler);await openSeasonChests(f.client,chestConfig,f.ctx);f.client.serverClockOffsetMs=2*86400000;await openSeasonChests(f.client,chestConfig,{...f.ctx,ledger:createUsageLedger('test',{file:f.file})});assert.equal(s.opened,1);assert(Object.values(f.ledger.keyRecords()).some(r=>!r.confirmed));});
