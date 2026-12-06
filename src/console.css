@@ -58,6 +58,10 @@ body > header { position:sticky; top:0; z-index:10 }
 .headline,nav,.deck { width:min(var(--console-max-width),100%); margin:auto; padding-inline:var(--console-gutter) }
 body .console-feedback {
   inset:auto;
+  top:calc(var(--console-header-height,0px) + 6px);
+  bottom:auto !important;
+  height:auto !important;
+  max-height:max-content !important;
   inset-block-start:calc(var(--console-header-height,0px) + 6px);
   inset-inline-end:calc(max(0px, (100% - var(--console-max-width)) / 2) + var(--console-gutter));
   width:calc((min(var(--console-max-width),100%) - 2 * var(--console-gutter)) * .6);

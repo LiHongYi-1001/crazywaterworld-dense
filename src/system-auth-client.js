@@ -88,7 +88,16 @@
     const signal = AbortSignal.any([request.controller.signal, timeout]);
     request.result = (async () => {
       try {
-        const res = await originalFetch('/api/auth/status', { cache: 'no-store', signal });
+        let res;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            res = await originalFetch('/api/auth/status', { cache: 'no-store', signal });
+            if (res.status === 401 || res.ok || attempt === 2) break;
+          } catch (err) {
+            if (signal.aborted || attempt === 2) throw err;
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
         if (pending !== request) return pending?.result ?? (retryMessage || leaving ? null : statusSnapshot);
         signal.throwIfAborted();
         if (res.status === 401) expire();
