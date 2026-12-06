@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createUsageLedger, defaultSettings, validateSettings } from '../src/automation-settings.mjs';
 import { planManualResidentOrder, planWorld, runWorld } from '../src/world.mjs';
 import { residentProductionDetail } from '../src/production-snapshot.mjs';
-import { createProductionTiming } from '../src/production-timing.mjs';
+import { createProductionTiming, watchProductionTimings } from '../src/production-timing.mjs';
 import { readProductionBonusAudit } from '../src/production-bonus-audit.mjs';
 import { factoryPriorityDeferral, productionAdvice } from '../src/production-dispatch.mjs';
 import { optimizeProductionSchedule } from '../src/production-optimizer.mjs';
@@ -916,5 +916,36 @@ test('工厂加速只占用已有在产能填补的缺口，待领成品优先�
       fs.rmSync(target,{recursive:true,force:true});
   }
 }
+
+test('同配方不重算签名，配置原位修改仍使旧生产耗时失效', () => {
+  const client = new EventEmitter();
+  const config = { tables:{ BuildingProduceCfg:{ data:[{ itemId:'布匹', buildType:'纺织工厂', produceTime:60 }] } } };
+  let time = 0;
+  const watcher = watchProductionTimings(client, () => config, { now:() => time * 1000, monotonicNow:() => time * 1000 });
+  const observe = (now, head, finish, queued) => {
+    time = now;
+    const factoryQ = [{ idx:head, productId:'布匹', finishTime:finish },
+      ...(queued == null ? [] : [{ idx:queued, productId:'布匹', finishTime:0 }])];
+    client.emit('message', { name:'OnWaterResponse', body:{ building:[
+      { buildingId:'1纺织工厂', level:1, factory:{ factoryQ } },
+    ] } });
+  };
+  try {
+    observe(10000,0,10060,1);
+    observe(10060,1,10120,2);
+    assert.equal(watcher.snapshot()[0]?.seconds, 60);
+    config.tables.BuildingProduceCfg.data = config.tables.BuildingProduceCfg.data.map(row => ({ ...row }));
+    observe(10061,1,10120,2);
+    assert.equal(watcher.snapshot()[0]?.seconds, 60, '等价配置替换不能清掉已确认样本');
+    config.tables.BuildingProduceCfg.data[0].produceTime = 90;
+    observe(10062,1,10120,2);
+    assert.deepEqual(watcher.snapshot(), [], '相同数组内改变配方时间也必须清空旧样本');
+    observe(10120,2,10210,3);
+    assert.equal(watcher.snapshot()[0]?.seconds, 90);
+    config.tables.BuildingProduceCfg.data = { 0:config.tables.BuildingProduceCfg.data[0], length:1 };
+    observe(10121,2,10210,3);
+    assert.deepEqual(watcher.snapshot(), [], '不完整的配方表不能复用');
+  } finally { watcher.dispose(); }
+});
 
 console.log('排产与活动增量专项 '+passed+'/'+passed+' 通过');

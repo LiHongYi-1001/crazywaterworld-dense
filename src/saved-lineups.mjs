@@ -1,6 +1,7 @@
 import { toNumber } from './client.mjs';
 import { uidText } from './hero-equipment.mjs';
 import { iconEntry } from './art.mjs';
+import { petNotFightingMessage } from './log-errors.mjs';
 
 const rows = (config, name) => config?.tables?.[name]?.data ?? [];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -194,18 +195,106 @@ export async function readCurrentFleetLineup(client, config, buildingId, snapsho
   return { formation, preview:getLineupCatalog(config, Array.isArray(reply?.heroes) ? reply.heroes : []) };
 }
 
-export async function readLineupEditor(client, config, player, { includeRecommendations = false, fleetFormation } = {}) {
+const assetCache = new WeakMap();
+const assetReads = {
+  heroes: ['AllHeroRequest', 'AllHeroResponse', 'heroes', '英雄列表', /Hero/],
+  presets: ['MyFormationPresetRequest', 'MyFormationPresetResponse', 'ids', '已解锁阵型', /FormationPreset|UnlockFormation/],
+  pets: ['AllPetRequest', 'AllPetResponse', 'pets', '海兽列表', /Pet/],
+};
+const editorAssetTtl = 30_000;
+const petRoomUnavailable = '海兽战备室状态未完整同步，请重新打开编辑或选择不携带海兽';
+
+function lineupAssetCache(client) {
+  if (!assetCache.has(client)) {
+    const state = { epoch:client.connectionEpoch, entries:new Map() };
+    const invalidate = name => {
+      if (/ServePet|PetServe|Building/.test(name)) state.entries.delete('petRooms');
+      for (const [key, [, , , , subject]] of Object.entries(assetReads)) {
+        if (subject.test(name)) state.entries.delete(key);
+      }
+    };
+    client.on?.('message', ({name}) => { if (name?.startsWith('SC')) invalidate(name); });
+    client.on?.('request-sent', ({name}) => {
+      if (!/^(?:Get|All|My|Read|Query|List)/.test(name)) invalidate(name);
+    });
+    client.on?.('close', () => state.entries.clear());
+    assetCache.set(client, state);
+  }
+  const state = assetCache.get(client);
+  if (state.epoch !== client.connectionEpoch) {
+    state.entries.clear();
+    state.epoch = client.connectionEpoch;
+  }
+  return state;
+}
+
+export function rememberLineupPetRooms(client, buildings) {
+  const {entries} = lineupAssetCache(client);
+  entries.delete('petRooms');
+  if (!Array.isArray(buildings)) return null;
+  const uids = new Set(), rooms = new Set();
+  for (const room of buildings) {
+    if (!room?.petServe || room.level === 0) continue;
+    if (!object(room.petServe) || !Number.isSafeInteger(room.level) || room.level < 0
+      || typeof room.buildingId !== 'string' || !room.buildingId || rooms.has(room.buildingId)) return null;
+    rooms.add(room.buildingId);
+    let uid;
+    try { uid = petUid(room.petServe.petUid); } catch { return null; }
+    if (uid === '0') continue;
+    if (uids.has(uid)) return null;
+    uids.add(uid);
+  }
+  entries.set('petRooms', { value:uids, expires:Date.now() + editorAssetTtl });
+  return uids;
+}
+
+async function readLineupPetRooms(client, reuse = false) {
+  const entry = reuse && lineupAssetCache(client).entries.get('petRooms');
+  if (entry && entry.expires > Date.now()) return entry.value;
+  const epoch = client.connectionEpoch;
+  const {building} = await client.request('OnWaterRequest', {}, 'OnWaterResponse', 8000);
+  if (client.connected === false || client.connectionEpoch !== epoch) return null;
+  return rememberLineupPetRooms(client, building);
+}
+
+export async function readGameLineupPetChoices(client, pets) {
+  const assigned = pets.length ? await readLineupPetRooms(client, true).catch(() => null) : new Set();
+  return { pets:assigned ? pets.filter(pet => assigned.has(pet.uid)) : [], petRoomsKnown:assigned !== null };
+}
+
+export async function readLineupAsset(client, key, reuse = false) {
+  const [request, response, field, title] = assetReads[key];
+  const state = reuse ? lineupAssetCache(client) : null;
+  const entry = state?.entries.get(key);
+  if (entry && entry.expires > Date.now()) return entry.value;
+  const epoch = client.connectionEpoch;
+  const value = requireList((await client.request(request, {}, response))[field], title);
+  if (state && client.connected !== false && client.connectionEpoch === epoch) {
+    // 仅留编辑器用到的属性，避免保留整批英雄装备或海兽洗炼数据。
+    const summary = key === 'heroes' ? value.map(({heroId,showName,skinId,level,star,power})=>({heroId,showName,skinId,level,star,power}))
+      : key === 'pets' ? value.map(({uid,petId,star,level})=>({uid,petId,star,level})) : value;
+    state.entries.set(key, { value:summary, expires:Date.now() + editorAssetTtl });
+  }
+  return value;
+}
+
+function lineupCapacity(config, player) {
+  if (!rows(config, 'FormationTypePositionCfg').length || !rows(config, 'FormationHeroNumCfg').length)
+    throw new Error('缺少阵型站位或人数配置');
+  const capacity = rows(config, 'FormationHeroNumCfg').reduce((maximum, row) =>
+    player?.mainlineStage > row.mainlineStage ? Math.max(maximum, row.heroNum) : maximum, 0);
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('无法确认当前可上阵人数');
+  return capacity;
+}
+
+export async function readLineupEditor(client, config, player, { includeRecommendations = false, fleetFormation, reuseAssets = false } = {}) {
   // PromptResponse has no request ID. Keep these reads sequential.
   const rawFormation = fleetFormation ?? (await client.request('GetFormationRequest', { module: 1 }, 'GetFormationResponse')).formation;
-  const heroReply = await client.request('AllHeroRequest', {}, 'AllHeroResponse');
-  const presetReply = await client.request('MyFormationPresetRequest', {}, 'MyFormationPresetResponse');
-  // V76 LoginProxy reads AllPetRequest unconditionally during login.
-  // ModuleOpenCfg has no pet module. An unreadable inventory must remain an error.
-  const petList = fleetFormation ? [] : requireList((await client.request('AllPetRequest', {}, 'AllPetResponse')).pets, '海兽列表');
-  const roster = requireList(heroReply.heroes, '英雄列表');
-  const unlocked = new Set(requireList(presetReply.ids, '已解锁阵型'));
-  unlocked.add(1);
   const formation = normalizeFormation(rawFormation, { allowEmpty: true });
+  const roster = await readLineupAsset(client, 'heroes', reuseAssets);
+  const unlocked = new Set(await readLineupAsset(client, 'presets', reuseAssets));
+  const petList = fleetFormation ? [] : await readLineupAsset(client, 'pets', reuseAssets);
+  unlocked.add(1);
   const catalog = getLineupCatalog(config, roster);
   const heroConfig = new Map(catalog.heroes.map(hero => [hero.heroId, hero]));
   const heroes = roster.map(hero => {
@@ -213,16 +302,34 @@ export async function readLineupEditor(client, config, player, { includeRecommen
     if (!definition) throw new Error('缺少英雄配置 ' + hero.heroId);
     return definition;
   });
-  const positions = rows(config, 'FormationTypePositionCfg');
-  if (!positions.length || !rows(config, 'FormationHeroNumCfg').length) throw new Error('缺少阵型站位或人数配置');
   const formations = catalog.formations.map(definition => ({ ...definition, unlocked: unlocked.has(definition.presetId) }));
   const pets = getLineupPets(config, petList);
-  const capacity = rows(config, 'FormationHeroNumCfg').reduce((maximum, row) =>
-    player?.mainlineStage > row.mainlineStage ? Math.max(maximum, row.heroNum) : maximum, 0);
-  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('无法确认当前可上阵人数');
+  const capacity = lineupCapacity(config, player);
   const editor = { formation, heroes, formations, pets, capacity };
   if (includeRecommendations) editor.recommendations = lineupRecommendations(config, editor, catalog.heroes);
   return editor;
+}
+
+// 当前阵容是本次新回读的。已有英雄和已使用的阵型可直接核对，海兽当前在岗状态须另外读取。
+export async function validateGameLineupChange(client, config, player, current, target) {
+  const capacity = lineupCapacity(config, player);
+  const currentHeroes = new Set(current.heroPositions.map(slot => slot.heroId));
+  const heroes = target.heroPositions.some(slot => !currentHeroes.has(slot.heroId))
+    ? await readLineupAsset(client, 'heroes') : current.heroPositions;
+  const unlocked = target.presetId === 1 || target.presetId === current.presetId
+    ? true : (await readLineupAsset(client, 'presets')).includes(target.presetId);
+  const { formations } = getLineupCatalog(config);
+  const formation = formations.find(row => row.presetId === target.presetId);
+  const checked = validateEditorFormation(target, {
+    capacity, heroes, formations:formation ? [{ ...formation, unlocked }] : [], pets:[{ uid:target.petUid }],
+  });
+  if (checked.petUid !== '0') {
+    // 游戏允许带出战备室当前在岗的海兽。阵容原来就携带它，也可能已离岗。
+    const assigned = await readLineupPetRooms(client).catch(() => null);
+    if (!assigned) throw new Error(petRoomUnavailable);
+    if (!assigned.has(checked.petUid)) throw new Error(petNotFightingMessage);
+  }
+  return checked;
 }
 
 const positionKey = ({ x, y }) => `${x},${y}`;

@@ -23,8 +23,15 @@ export async function serviceCatcher(client,config,{player,getSettings,ledger,en
  const ctx={report,label:'海底捞月'},plan=await readCatcherPlan(client,config,options);if(!plan.event)return waiting(ctx,plan.notes.join('；'));
  const base='catcher:'+actor.join(':')+':',scope=base+plan.event.id+':'+plan.event.start,day=dayOf(clock(client));
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().catcher===options&&options.enabled&&digest(windowFor(client))===digest(plan.event)&&dayOf(clock(client))===day&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':');
- const records=ledger.keyRecords();for(const[key,r]of Object.entries(records)){if(r.confirmed||!r.details?.scope?.startsWith(base))continue;
-  if(r.details.scope===scope&&records[key+':receipt']?.confirmed&&await itemBalance(client,'活动26中秋_捞月钩')<=r.details.expected.stock-1){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次捞月扫荡');}
+ const previous=view=>{
+  const pending=Object.entries(view.keyRecords({scopePrefix:base,unconfirmedOnly:true}))
+    .find(([,r])=>!r.confirmed&&r.details?.scope?.startsWith(base));
+  const receipt=pending?.[1].details.scope===scope ? view.keyRecords({names:[pending[0]+':receipt']})[pending[0]+':receipt'] : null;
+  return {pending,receipt};
+ };
+ const {pending,receipt}=ledger.withReadView?ledger.withReadView(previous):previous(ledger);
+ if(pending){const[key,r]=pending;
+  if(r.details.scope===scope&&receipt?.confirmed&&await itemBalance(client,'活动26中秋_捞月钩')<=r.details.expected.stock-1){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次捞月扫荡');}
   return waiting(ctx,'前次捞月扫荡奖励或耗钩待核实，不重复消耗');
  }
  const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；')||'暂无已确认可执行捞月动作');if(!limitOrUnlimited(options.dailyLimit))return waiting(ctx,'每日捞月耗钩上限为0');

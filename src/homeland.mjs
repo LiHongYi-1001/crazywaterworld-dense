@@ -422,30 +422,39 @@ function nextHomelandAction(actions, focus, rewardSpaceStage, coinPriority) {
 }
 
 function buildPlan(context, state, automatic) {
-  const { client, catalog, ledger } = context;
+  const { ledger } = context;
+  const plan = view => buildPlanInView(context, state, automatic, view);
+  return ledger?.withReadView ? ledger.withReadView(plan) : plan(ledger);
+}
+
+function buildPlanInView(context, state, automatic, ledger) {
+  const { client, catalog } = context;
   const settings = context.settings(), pref = settings?.homeland ?? {};
   const { home, workshop } = state;
   if (!home.level) return { available: false, reason: '请先在游戏内完成家园开启引导', actions: [] };
-  const records = ledger?.keyRecords({prefixes:[context.scope]}) ?? {};
-  const unresolved = pendingRecords(context, records);
+  const unresolved = pendingRecords(context, ledger?.keyRecords({prefixes:[context.scope],pendingOnly:true}) ?? {});
   const pending = unresolved.filter(([, record]) =>
     !confirmed(record.details.expected, state) && !pastDailyAction(record.details.expected, state));
   const continuations = new Map();
-  let spaceResume, spaceStamp;
-  let rewardSpaceStage, rewardStamp;
-  for (const [key, record] of Object.entries(records)) {
+  let spaceResume, rewardSpaceStage;
+  const spaceStamp = workshopSpaceStamp(workshop);
+  const rewardStamp = workshop.chestCount > 0 && workshop.free > 0 ? rewardSpaceStamp(workshop) : undefined;
+  const continuation = ledger?.keyRecords({homelandContinuation:{
+    prefix:context.scope, orderIds:workshop.orders.map(order => order.identity), spaceStamp, rewardStamp,
+  }}) ?? {};
+  for (const [key, record] of Object.entries(continuation)) {
     const evidence = record.details?.expected;
     if (!key.startsWith(context.scope) || record.expired || !evidence) continue;
     const space = evidence.spaceRecovery;
     if (!spaceResume && space) {
       // 续接已确认的腾位，或在只读预览中识别刚回读确认的未决动作。
-      if (record.confirmed ? space.after && space.after === (spaceStamp ??= workshopSpaceStamp(workshop))
+      if (record.confirmed ? space.after && space.after === spaceStamp
         : !space.finished && confirmed(evidence, state) && space.unchanged === workshopSpaceStamp(workshop, evidence))
         spaceResume = space;
     }
     const rewardSpace = evidence.rewardSpace;
-    if (!rewardSpaceStage && rewardSpace && workshop.chestCount > 0 && workshop.free > 0) {
-      const continued = record.confirmed ? rewardSpace.after && rewardSpace.after === (rewardStamp ??= rewardSpaceStamp(workshop))
+    if (!rewardSpaceStage && rewardSpace && rewardStamp !== undefined) {
+      const continued = record.confirmed ? rewardSpace.after && rewardSpace.after === rewardStamp
         : confirmed(evidence, state) && confirmsRewardSpaceStep(workshop, evidence);
       if (continued) rewardSpaceStage = workshop.free >= 2 ? 'claim' : 'clear';
     }
@@ -460,7 +469,7 @@ function buildPlan(context, state, automatic) {
     const expected = { kind, ...evidence, ...(cost ? { cost, coins: state.coins } : {}) };
     const key = context.scope + digest([kind, signature]);
     if (pending.length) reason = '前次家园操作待确认，暂缓后续动作';
-    else if (Object.hasOwn(records, key)) reason = '该状态已处理，等待游戏同步';
+    else if (ledger?.hasKey(key)) reason = '该状态已处理，等待游戏同步';
     else if (requests[kind].some(message => !client.protocol?.[message])) reason = '当前协议不支持此动作';
     else if (cost && (state.coins - cost < (pref.keepCoins ?? 0) || spentToday + cost > (limitOrUnlimited(pref.dailyCoinLimit) ?? 0))) {
       reason = state.coins - cost < (pref.keepCoins ?? 0) ? '家园币不足或低于保留量' : '今日家园币预算不足';

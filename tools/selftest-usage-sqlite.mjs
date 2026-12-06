@@ -7,7 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { atomicJson, readJson } from '../src/json-store.mjs';
 import { beijingDay, createUsageLedger } from '../src/automation-settings.mjs';
 import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite, rollbackUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
-import { closeSQLiteUsageStorage, connectUsageSQLite, sqliteLedgerPath, sqliteUsageStorage, usageSQLiteMetadata } from '../src/usage-ledger-sqlite.mjs';
+import { closeSQLiteUsageStorage, connectUsageSQLite, sqliteLedgerPath, sqliteUsageStorage, usageSQLiteMetadata,
+  usageFleetKeyIndexesReady } from '../src/usage-ledger-sqlite.mjs';
 import { registerSQLiteWriter, writeSQLite } from '../src/sqlite-writers.mjs';
 import { fleetRecoveryNeeded, outstandingFleets, readFleetSettlementRecords } from '../src/fleet-settlement.mjs';
 import { fleetRecordReason, readFleetOccupancyRecords, readFleetPlanRecords } from '../src/fleet-availability.mjs';
@@ -424,6 +425,131 @@ try {
   } finally {
     closeSQLiteUsageStorage(queuedFile);
     await releaseWriter();
+  }
+
+  const lookupFile = path.join(folder,'ticket-lookup.json'), lookupDatabase = sqliteLedgerPath(lookupFile);
+  const lookupAccount = 'ticket-lookup', foreignAccount = 'ticket-foreign', lookupAt = versionAt(day);
+  const entry = keys => ({ day, counters:{}, confirmed:{}, pending:{}, keys });
+  const sharedTicket = {id:'shared-id',day}, cancelTicket = {id:'cancel-id',day}, missingTicket = {id:'missing-id',day};
+  atomicJson(lookupFile,{version:1,accounts:{
+    [foreignAccount]:entry({ foreign:{id:sharedTicket.id,confirmed:false} }),
+    [lookupAccount]:{...entry({
+      first:{id:sharedTicket.id,confirmed:false}, second:{id:sharedTicket.id,confirmed:false},
+      cancel:{id:cancelTicket.id,confirmed:false}, kept:{id:'pending-id',confirmed:false},
+    }),counters:{diamonds:7},pending:{'pending-id':{at:lookupAt,day,counters:{diamonds:7},uniqueKey:'kept'}}},
+  }});
+  prepareUsageLedgerSQLite(lookupFile,{journalMode});
+  activateUsageLedgerSQLite(lookupFile);
+  const indexName = 'ledger_key_account_ticket';
+  const hasLookupIndex = db => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(indexName);
+  const legacy = connectUsageSQLite(lookupDatabase);
+  try {
+    assert(hasLookupIndex(legacy), '新分库应带账号和票据联合索引');
+    legacy.exec('DROP INDEX ' + indexName);
+    const storage = sqliteUsageStorage(legacy), marker = readJson(lookupFile,null);
+    assert.throws(() => storage.mutate(marker,lookupAccount,(_entry,_save,_event,_keys,lookup) => {
+      assert.equal(lookup(sharedTicket.id)[0],'first');
+      throw Error('模拟补索引后回滚');
+    }),/模拟补索引后回滚/);
+    assert(!hasLookupIndex(legacy), '补索引和账本写入应一起回滚');
+    storage.mutate(marker,lookupAccount,(_entry,_save,_event,_keys,lookup) => assert.deepEqual(lookup(missingTicket.id),[]));
+    assert(hasLookupIndex(legacy), '回滚后的旧分库应仍能自动补齐索引');
+    legacy.exec('DROP INDEX ' + indexName);
+  } finally { legacy.close(); }
+
+  const releaseLookupWriter = registerSQLiteWriter(lookupDatabase,'usage');
+  try {
+    const lookupLedger=createUsageLedger(lookupAccount,{file:lookupFile,now:()=>lookupAt});
+    const foreignLedger=createUsageLedger(foreignAccount,{file:lookupFile,now:()=>lookupAt});
+    const before=lookupLedger.keyRecords();
+    const reader=connectUsageSQLite(lookupDatabase,{readOnly:true});
+    try {
+      assert(!hasLookupIndex(reader), '只读账本查询不能升级旧分库');
+      lookupLedger.confirm(missingTicket);
+      lookupLedger.cancel(missingTicket);
+      assert.deepEqual(lookupLedger.keyRecords(),before, '未命中不能改动防重键');
+      assert(hasLookupIndex(reader), '旧分库在写线程首次回查后应有索引');
+      const plan=reader.prepare("EXPLAIN QUERY PLAN SELECT name FROM ledger_key WHERE account=? AND json_extract(payload,'$.id')=? ORDER BY rowid LIMIT 1")
+        .all(lookupAccount,sharedTicket.id).map(row=>row.detail).join(' ');
+      assert.match(plan,/ledger_key_account_ticket \(account=\? AND <expr>=\?\)/);
+      assert.doesNotMatch(plan,/TEMP B-TREE/);
+    } finally { reader.close(); }
+    lookupLedger.confirm(sharedTicket);
+    lookupLedger.cancel(sharedTicket);
+    lookupLedger.cancel(cancelTicket);
+    assert.equal(lookupLedger.keyRecord('first').confirmed,true, '按原 rowid 顺序确认，迟到取消不能释放已确认键');
+    assert.equal(lookupLedger.keyRecord('second').confirmed,false);
+    assert.equal(foreignLedger.keyRecord('foreign').confirmed,false, '同 ID 不能触碰其他账号');
+    assert.equal(lookupLedger.hasKey('cancel'),false, '命中的未确认旧键仍可取消');
+    assert.equal(lookupLedger.pendingCounters().diamonds,7, '回查不能改变其他待确认票据');
+    assert.throws(()=>lookupLedger.reserve({}, {}, {}, {uniqueKey:'first'}),/阻止重复发送/);
+  } finally {
+    closeSQLiteUsageStorage(lookupFile);
+    await releaseLookupWriter();
+  }
+
+  const ship = '测试舰队';
+  const fleetFixture = connectUsageSQLite(lookupDatabase);
+  try {
+    assert(usageFleetKeyIndexesReady(fleetFixture), '新分库应创建两个舰队字段索引');
+    fleetFixture.exec('DROP INDEX ledger_key_account_building; DROP INDEX ledger_key_account_fleet');
+    const insert = fleetFixture.prepare('INSERT INTO ledger_key(account,name,kind,payload) VALUES (?,?,?,?)');
+    const add = (name,kind,fields,flags = {}, owner = lookupAccount) => insert.run(owner,name,kind,
+      JSON.stringify({id:'fleet-fixture:'+name,confirmed:false,...flags,details:{scope:'qa',...fields}}));
+    add('z-fleet-both','marked',{buildingId:ship,fleetId:ship,active:true});
+    add('b-fleet-building','other',{buildingId:ship});
+    add('a-fleet-only','other',{fleetId:ship,active:true});
+    add('fleet-confirmed','marked',{fleetId:ship,active:false},{confirmed:true});
+    add('fleet-expired','other',{fleetId:ship},{expired:true});
+    add('fleet-named','other',{});
+    add('fleet-prefix[?*name','other',{});
+    add('fleet-number','other',{fleetId:7});
+    add('fleet-text','other',{fleetId:'7'});
+    add('foreign-fleet','marked',{fleetId:ship}, {}, foreignAccount);
+  } finally { fleetFixture.close(); }
+  const releaseFleetWriter = registerSQLiteWriter(lookupDatabase,'usage');
+  const fleetReader = connectUsageSQLite(lookupDatabase,{readOnly:true});
+  try {
+    const observed=[];
+    const reading = sqliteUsageStorage({
+      exec:sql=>fleetReader.exec(sql),
+      prepare(sql) {
+        const statement=fleetReader.prepare(sql);
+        if (!sql.startsWith('SELECT name,payload FROM ledger_key WHERE ')) return statement;
+        return {all(...args){observed.push({sql,args});return statement.all(...args);}};
+      },
+    });
+    const marker=readJson(lookupFile,null);
+    const combined={fleetIds:[ship,ship],kinds:['marked'],names:['z-fleet-both','fleet-named'],prefixes:['fleet-prefix[?*']};
+    const selections=[
+      {fleetIds:[ship]}, {fleetIds:[7]}, {fleetIds:['7']}, combined,
+      {...combined,pendingOnly:true,details:{scope:'qa'}}, {...combined,omitClosedKinds:['marked']},
+      {...combined,fleetOccupancy:{activeKinds:['marked'],pirateKinds:['pirateFirst'],finishedOutcomes:['won','lost']}},
+      {...combined,fieldReturnWindow:[lookupAt-1000,lookupAt]},
+    ];
+    const readFleetKeys = selection => reading.read(marker,lookupAccount,(_entry,_tasks,keys)=>
+      Object.entries(keys({kinds:[],names:[],prefixes:[],omitClosedKinds:[],...selection})));
+    const originalResults=selections.map(readFleetKeys);
+    assert.deepEqual(originalResults[0].map(([name])=>name),['z-fleet-both','b-fleet-building','a-fleet-only','fleet-confirmed','fleet-expired']);
+    assert.deepEqual(originalResults[1].map(([name])=>name),['fleet-number']);
+    assert.deepEqual(originalResults[2].map(([name])=>name),['fleet-text']);
+    assert.equal(originalResults[3].filter(([name])=>name==='z-fleet-both').length,1);
+    assert(originalResults[3].some(([name])=>name==='fleet-prefix[?*name'));
+    assert(!usageFleetKeyIndexesReady(fleetReader), '只读旧分库不能创建新索引');
+    assert(observed.every(({sql})=>sql.includes("OR\n        json_extract(payload, '$.details.fleetId')")));
+    await writeSQLite(lookupDatabase,'usage-fleet-index');
+    assert(usageFleetKeyIndexesReady(fleetReader));
+    assert.equal(fleetReader.prepare('PRAGMA journal_mode').get().journal_mode,journalMode);
+    observed.length=0;
+    assert.deepEqual(selections.map(readFleetKeys),originalResults, '拆分不能改变筛选、去重或原行号顺序');
+    for (const {sql,args} of observed) {
+      const plan=fleetReader.prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row=>row.detail).join(' ');
+      assert.match(plan,/ledger_key_account_building \(account=\? AND <expr>=\?\)/);
+      assert.match(plan,/ledger_key_account_fleet \(account=\? AND <expr>=\?\)/);
+    }
+  } finally {
+    fleetReader.close();
+    await releaseFleetWriter();
   }
 
   console.log(JSON.stringify({

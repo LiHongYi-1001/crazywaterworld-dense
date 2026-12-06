@@ -305,14 +305,15 @@ async function openGameFormationEditor(team, opener) {
   };
   try {
     const fleetPath = '/api/fleets/formation-editor';
-    const data = await call(fleet ? fleetPath + '?buildingId=' + encodeURIComponent(team.id) : '/api/lineup-editor');
+    const data = await call(fleet ? fleetPath + '?buildingId=' + encodeURIComponent(team.id) : '/api/lineup-editor?target=shared');
     if (current !== account || lineupEdit !== ticket) return;
     message.textContent = '';
     const preset = data.formation.presetId ? { formation:data.formation } : null;
     renderLineupEditor(shell, data, preset, false, null, { title, fleet, async save(formation) {
       if (current !== account || lineupEdit !== ticket || lineupSaving) return;
       lineupSaving = ticket;
-      message.textContent = '';
+      message.classList.replace('warn', 'dim');
+      message.textContent = '正在核对阵容并等待游戏确认…';
       try {
         const payload = { confirm:true, formation, ...(fleet ? { buildingId:team.id, previewKey:data.previewKey } : { previewKey:data.gamePreviewKey }) };
         const result = await call(fleet ? fleetPath : '/api/lineup-game/save', { method:'POST', body:JSON.stringify(payload) });

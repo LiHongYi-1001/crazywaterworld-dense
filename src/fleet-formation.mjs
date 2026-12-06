@@ -130,9 +130,9 @@ function fleetEditKey(client, player, buildingId, current, generation) {
   return createHash('sha256').update(JSON.stringify([buildingId, playerId, worldId, generation, client.connectionEpoch, formationSignature(current)])).digest('hex');
 }
 
-export async function readFleetFormationEditor(client, config, player, { buildingId, generation, blocked, enabled = () => true }) {
+export async function readFleetFormationEditor(client, config, player, { buildingId, generation, blocked, enabled = () => true, reuseAssets = false }) {
   const snapshot = await fleetEditorSnapshot(client, config, player, buildingId, blocked);
-  const editor = await readLineupEditor(client, config, player, { fleetFormation:snapshot.formation });
+  const editor = await readLineupEditor(client, config, player, { fleetFormation:snapshot.formation, reuseAssets });
   if (!enabled()) throw new Error('账号或连接已变化，请重新打开舰队编排');
   return { ...editor, heroes:editor.heroes.filter(hero => !snapshot.occupied.has(hero.heroId)),
     previewKey:fleetEditKey(client, player, buildingId, snapshot.formation, generation) };

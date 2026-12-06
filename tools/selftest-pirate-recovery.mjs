@@ -7,6 +7,8 @@ import { createUsageLedger } from '../src/automation-settings.mjs';
 import { fleetRecordReason } from '../src/fleet-availability.mjs';
 import { recoverPirateHunts, replayPirateReceipt } from '../src/pirate-recovery.mjs';
 import { savePirateOutcome } from '../src/pirate-advance.mjs';
+import { activateUsageLedgerSQLite, prepareUsageLedgerSQLite } from '../src/usage-ledger-migration.mjs';
+import { closeSQLiteUsageStorage } from '../src/usage-ledger-sqlite.mjs';
 
 export function testPirateRecovery() {
   const at = Date.UTC(2026, 10, 4, 16, 38, 37, 700);
@@ -119,6 +121,21 @@ export function testPirateRecovery() {
     savePirateOutcome(ledger, key, { status: 'started' });
     assert.equal(ledger.keyRecords()[key].details.outcome, 'lost');
     assert.equal(ledger.confirmedCounters().piratePetrol, 300);
+    for (const backend of ['json','sqlite']) {
+      const file = path.join(dir, 'legacy-' + backend + '.json');
+      const legacy = createUsageLedger(accountId,{file,now:()=>at});
+      legacy.reserve({piratePetrol:300},{},{},{uniqueKey:key,
+        details:{buildingId:details.buildingId,uid:details.uid,outcome:'unknown'}});
+      if (backend === 'sqlite') {
+        prepareUsageLedgerSQLite(file,{journalMode:'delete'});
+        activateUsageLedgerSQLite(file);
+      }
+      try {
+        assert.equal(recoverPirateHunts(client,player,legacy,accountId,log)[0]?.outcome,'lost',
+          '旧键的类型、区服和等级由键名补齐，不被账本筛选漏掉');
+        assert.equal(legacy.confirmedCounters().piratePetrol,300);
+      } finally { closeSQLiteUsageStorage(file); }
+    }
     const rotation = path.join(dir, 'rolled.log');
     const older = lines.slice(0, 5);
     // 归队和长战报写在新文件里。派遣和参战证据在轮转文件里。

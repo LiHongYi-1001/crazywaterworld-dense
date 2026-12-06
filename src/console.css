@@ -204,6 +204,7 @@ body:has(#lineup-dialog[open]) { overflow:hidden }
 #lineup-form input { width:100%; min-width:0; color:var(--ink); background:white; caret-color:var(--teal) }
 .lineup-editor-options { display:grid; align-content:start; gap:8px; min-width:0 }
 .lineup-formation-effect { font-size:12px; margin-top:-4px }
+.lineup-pet-note { grid-column:1 / -1; font-size:12px; margin:0 }
 .lineup-workspace { display:grid; grid-template-columns:minmax(0,1fr) minmax(170px,240px); gap:12px }
 .lineup-field { min-width:0; background:var(--sea); color:#f1f8f7; border:1px solid #315963; border-radius:7px; padding:7px 9px 5px }
 .lineup-board-heading,.lineup-selection { display:flex; justify-content:space-between; align-items:center; gap:6px; min-height:26px }

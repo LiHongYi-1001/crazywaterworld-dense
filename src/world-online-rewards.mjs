@@ -53,7 +53,7 @@ export async function claimWorldOnlineReward(client, config, player, { ledger, e
   try {
     const state = await readWorldOnlineReward(client, config, player);
     const prefix = `worldOnline:${exactAutomationId(player.worldId)}:${exactAutomationId(player.playerId)}:${state.startTime}:`;
-    if (valid(state.claimed)) for (const [key, record] of Object.entries(ledger.keyRecords())) {
+    if (valid(state.claimed)) for (const [key, record] of Object.entries(ledger.keyRecords({ prefixes:[prefix], unconfirmedOnly:true }))) {
       if (key.startsWith(prefix) && !record.confirmed && valid(record.details?.stage) && record.details.stage <= state.claimed) ledger.resolveKey(key, true);
     }
     if (!state.ready) {

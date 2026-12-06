@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { exactAutomationId } from './automation-policy.mjs';
-import { isSQLiteUsageMarker, closeSQLiteUsageStorage, connectUsageSQLite, sqliteLedgerPath, usageSQLiteMetadata } from './usage-ledger-sqlite.mjs';
+import { isSQLiteUsageMarker, closeSQLiteUsageStorage, connectUsageSQLite, sqliteLedgerPath, usageSQLiteMetadata,
+  usageFleetKeyIndexesReady, usagePlanningKeyIndexesReady, usageScopeKeyIndexReady } from './usage-ledger-sqlite.mjs';
 import { closeUsageShardWriters, ensureUsageShardWriter, holdUsageShardWriters, listUsageShardFiles, resolveUsageShardFile,
   usageShardDirectory, usageShardKey, usageShardManifest } from './usage-ledger-shards.mjs';
 import { businessLedgerDatabase,businessLedgerMarker,closeBusinessLedger,closeScopedBusinessLedgers } from './business-ledger-store.mjs';
@@ -16,6 +17,7 @@ const bindings = new WeakMap();
 const directories = new Map();
 const chunkSize = 350;
 const readerIdleMs = 60_000;
+const maxReaders = 32;
 
 export function bindSceneVerification(client, services) { bindings.set(client, services); }
 export function boundUsageLedger(client) { return bindings.get(client)?.usage?.(); }
@@ -122,20 +124,30 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
     if (target && !registrations.has(target)) registrations.set(target,registerSQLiteWriter(target,writerKind));
     return target;
   };
-  const read = (target, work, retain = true, sweepReaders) => {
+  const closeReader = target => {
+    const cached = readers.get(target);
+    readers.delete(target);
+    cached?.db.close();
+  };
+  const reader = target => {
     if (!target) return null;
     const shard = shardDirectory && path.dirname(path.dirname(target))===shardDirectory;
-    if (!fs.existsSync(target)) {
+    const stat = fs.statSync(target,{bigint:true,throwIfNoEntry:false});
+    if (!stat) {
+      closeReader(target);
       if (shard) throw Error('用量分库缺失，已停止当前账本操作');
       return null;
     }
-    const sweepDb = sweepReaders?.get(target);
-    if (sweepDb) return work(sweepDb);
+    const identity = stat.dev + ':' + stat.ino;
     const cached = readers.get(target);
-    if (cached) {
-      if (retain) cached.usedAt = performance.now();
-      return work(cached.db);
+    if (cached?.identity === identity) {
+      cached.usedAt = performance.now();
+      readers.delete(target);
+      readers.set(target,cached);
+      return cached;
     }
+    if (cached) closeReader(target);
+    if (readers.size >= maxReaders) closeReader(readers.keys().next().value);
     const db = connectUsageSQLite(target,{readOnly:true});
     try {
       if (tenantPaths.has(target)) verifyTenantVerificationFile(target,db);
@@ -145,18 +157,17 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
             meta.accountHash!==path.basename(path.dirname(target))) throw Error('用量分库与索引不一致，已停止当前账本操作');
       }
     } catch (error) { db.close(); throw error; }
-    if (retain) readers.set(target,{db,usedAt:performance.now()});
-    else if (sweepReaders) sweepReaders.set(target,db);
-    else { try { return work(db); } finally { db.close(); } }
-    return work(db);
+    const entry = {db,identity,usedAt:performance.now()};
+    readers.set(target,entry);
+    return entry;
+  };
+  const read = (target,work) => {
+    const entry = reader(target);
+    return entry ? work(entry.db) : null;
   };
   function releaseIdleReaders() {
     const cutoff = performance.now() - readerIdleMs;
-    for (const [target,{db,usedAt}] of readers) {
-      if (usedAt > cutoff) continue;
-      db.close();
-      readers.delete(target);
-    }
+    for (const [target,{usedAt}] of readers) if (usedAt <= cutoff) closeReader(target);
   }
   const shardTarget = leaf => {
     if (path.dirname(path.dirname(leaf))!==shardDirectory) throw Error('用量分库索引已变化，请重新启动检查');
@@ -188,14 +199,8 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
   let relay = null, stopped = false;
   async function sync() {
     if (relay || stopped) return relay;
-    const sweepReaders = new Map();
-    // 同轮复用连接，查询都同步取完结果，等待写线程期间不持有读事务。
-    const inspect = (target,work) => read(target,work,false,sweepReaders);
-    const closeInspection = target => {
-      const db = sweepReaders.get(target);
-      sweepReaders.delete(target);
-      db?.close();
-    };
+    // 跨轮复用只读连接。每条查询同步取完，等待写线程时不保留读事务。
+    const inspect = read;
     relay = (async () => {
       releaseIdleReaders();
       const shards = layout ? listUsageShardFiles(usage) : [];
@@ -206,19 +211,31 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
         return db.prepare('SELECT seq FROM history_cursor WHERE source=?').get(name)?.seq;
       });
       const project = async (name,target,{history=centralHistory,baseline=0,shardKey,account,ensureWriter}={}) => {
-        if (!target || !fs.existsSync(target) || stopped) return;
+        if (stopped) return;
+        const source = reader(target);
+        if (!source) return;
+        const version = (source.versionQuery ??= source.db.prepare('PRAGMA data_version')).get().data_version;
         let through = cursor(history,name) ?? baseline;
-        for (let iteration=0; iteration<6 && !stopped; iteration++) {
-          const rows = inspect(target,db=>hasVerificationTable(db)?verificationHistoryRows(db,through,chunkSize,account):[]) ?? [];
-          if (!rows.length) break;
-          if (shardKey && (usageShardKey(rows[0].account)!==shardKey || rows.some(row=>row.account!==rows[0].account)))
-            throw Error('核验流水与分库账号不一致，已停止当前账本同步');
-          history??=accountFiles(account,true).history;
-          registered('history','history',history);
-          await writeSQLite(history,'history-project',{source:name,rows,now:Date.now()});
-          through = rows.at(-1).seq;
-          if (rows.length<chunkSize) break;
+        const memoKey = JSON.stringify([name,account]);
+        const last = source.projected?.get(memoKey);
+        if (!Number.isSafeInteger(version) || last?.version !== version || last.through !== through || last.history !== history) {
+          let drained = false;
+          for (let iteration=0; iteration<6 && !stopped; iteration++) {
+            const rows = inspect(target,db=>hasVerificationTable(db)?verificationHistoryRows(db,through,chunkSize,account):[]) ?? [];
+            if (!rows.length) { drained=true; break; }
+            if (shardKey && (usageShardKey(rows[0].account)!==shardKey || rows.some(row=>row.account!==rows[0].account)))
+              throw Error('核验流水与分库账号不一致，已停止当前账本同步');
+            history??=accountFiles(account,true).history;
+            registered('history','history',history);
+            await writeSQLite(history,'history-project',{source:name,rows,now:Date.now()});
+            through = rows.at(-1).seq;
+            if (rows.length<chunkSize) { drained=true; break; }
+          }
+          // 只记已排空且已提交游标的视图。读取前取版本，期间新提交会在下一轮失效。
+          if (drained && !stopped && readers.get(target) === source && Number.isSafeInteger(version))
+            (source.projected ??= new Map()).set(memoKey,{version,through,history});
         }
+        // 即使数据库版本没变，记录或防重键也可能刚到保留期限。
         const trim = {now:Date.now(),through,account};
         if (!stopped && inspect(target,db=>verificationTrimReady(db,trim))) {
           if (!sqliteWriterRegistered(target)) ensureWriter?.();
@@ -228,13 +245,29 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       const trimUsage = async (target, ensureWriter) => {
         const trim = {now:Date.now()};
         const ready = db=>usageHistoryTrimReady(db,trim);
-        const plan = inspect(target,db=>usageHistoryIndexesReady(db) ? {trim:ready(db)} : {index:true});
-        if (!plan?.index && !plan?.trim) return;
+        const plan = inspect(target,db=>{
+          const index = !usageHistoryIndexesReady(db);
+          return {index,trim:!index && ready(db),fleetIndex:!usageFleetKeyIndexesReady(db),
+            scopeIndex:!usageScopeKeyIndexReady(db) || !usagePlanningKeyIndexesReady(db)};
+        });
+        if (!plan?.index && !plan?.trim && !plan?.fleetIndex && !plan?.scopeIndex) return;
         ensureWriter?.();
+        if (plan.fleetIndex) {
+          // 只由现有写线程补舰队索引，不借此切换日志模式或开启无到期清理。
+          try { await writeSQLite(target,'usage-fleet-index'); }
+          catch (error) { warn(error.message); }
+          if (stopped) return;
+        }
+        if (plan.scopeIndex) {
+          // 与舰队索引一样，只在旧分库的已注册单写者上补范围和规划索引。
+          try { await writeSQLite(target,'usage-scope-index'); }
+          catch (error) { warn(error.message); }
+          if (stopped) return;
+        }
         if (plan.index) {
           await writeSQLite(target,'usage-index');
           if (stopped || !inspect(target,ready)) return;
-        }
+        } else if (!plan.trim) return;
         await writeSQLite(target,'usage-trim',trim);
       };
       const trimHistory = async target => {
@@ -251,9 +284,8 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       const byHash = new Map(assigned.map(entry=>[usageShardKey(entry.account),entry]));
       for (const leaf of shards) {
         if (stopped) return;
-        let target;
         try {
-          target = shardTarget(leaf);
+          const target = shardTarget(leaf);
           const ensureWriter = ()=>ensureUsageShardWriter(leaf);
           await trimUsage(target,ensureWriter);
           const key = path.basename(path.dirname(leaf));
@@ -263,7 +295,6 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
           const baseline = Object.hasOwn(layout.shardStates,key) ? cursor(history,'verification-core') ?? 0 : 0;
           await project(`verification-core:${layout.migrationId}:${key}`,target,{history,baseline,shardKey:key,account:entry?.account,ensureWriter});
         } catch (error) { warn(error.message); }
-        finally { closeInspection(target); }
       }
       if (!tenant) {
         for (const type of ['rewards','challenge'])
@@ -273,9 +304,8 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       }
       for (const {account,owner} of assigned) {
         if (stopped) return;
-        let targets;
         try {
-          targets=accountFiles(account,false,owner);
+          let targets=accountFiles(account,false,owner);
           if (core) {
             await project('verification-core',core,{history:targets?.history,account});
             targets=accountFiles(account,false,owner);
@@ -285,12 +315,8 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
             await project('verification-'+type,targets[type],{history:targets.history,account,ensureWriter:()=>registered(type,type,targets[type])});
           await trimHistory(targets.history);
         } catch (error) { warn(error.message); }
-        finally { for (const file of Object.values(targets??{})) closeInspection(file); }
       }
-    })().catch(error=>warn(error.message)).finally(()=>{
-      relay=null;
-      for (const target of sweepReaders.keys()) closeInspection(target);
-    });
+    })().catch(error=>warn(error.message)).finally(()=>{ relay=null; });
     return relay;
   }
   try {
@@ -313,7 +339,7 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       const paths=new Set(accounts.map(account=>tenantAccountDirectory(dir,owner,account)));
       for (const file of [...tenantPaths]) {
         if (!paths.has(path.dirname(file))) continue;
-        readers.get(file)?.db.close();readers.delete(file);
+        closeReader(file);
         const close=registrations.get(file);
         if (close) {await close();registrations.delete(file);}
         tenantPaths.delete(file);
@@ -331,8 +357,7 @@ export function startSceneLedgers(directory, warn = () => {}, {ownerOf} = {}) {
       if (--services.users>0) return;
       stopped=true;clearInterval(timer);
       await relay;
-      for (const {db} of readers.values()) db.close();
-      readers.clear();
+      for (const file of readers.keys()) closeReader(file);
       if (core) closeSQLiteUsageStorage(usage);
       if (registrations.has(files.business)) closeBusinessLedger(dir);
       try {

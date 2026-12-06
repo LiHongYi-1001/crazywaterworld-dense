@@ -1,6 +1,6 @@
 import { rewardData } from './missing-rewards.mjs';
 import { claimOnce } from './extra-free-rewards.mjs';
-import { fleetRecordReason, dispatchReservationReason, reserveDispatch, reconcileBossFleets, miningFleetCanYield, recordDispatchDemand } from './fleet-availability.mjs';
+import { fleetRecordReason, dispatchReservationReason, reserveDispatch, reconcileBossFleets, miningFleetCanYield, recordDispatchDemand, readFleetPlanRecords } from './fleet-availability.mjs';
 import { pendingPetrol } from './dispatch-preview.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { prepareWorldBossLineups, markWorldBossLineupsDispatched, markWorldBossLineupsCancelled, recoverWorldBossLineups } from './world-boss-lineups.mjs';
@@ -34,7 +34,9 @@ export async function readWorldBoss(client,config,player,settings,ledger,{cityRe
  snapshot.cost=config?.tables?.WorldParamCfg?.data?.find(r=>r.paramName==='进攻首领消耗汽油')?.paramValue;
  if(!integer(snapshot.fuel)||!integer(snapshot.cost))snapshot.reason||='世界Boss汽油消耗未确认';
  const p=settings.worldBoss;
- const records=ledger.keyRecords(), counts=new Map();
+ const key=dispatchKey(worldId,snapshot.checkedAt,manual?snapshot.count:0);
+ // 批次防重键不一定带单艘舰队编号，与占用记录从同一查询读回。
+ const records=readFleetPlanRecords(ledger,worldId,own.fleets.map(f=>f.buildingId),{names:[key]}), counts=new Map();
  for(const key of ignoreLineupKeys)delete records[key];
  snapshot.availableFuel=integer(snapshot.fuel) ? Math.max(0,snapshot.fuel-pendingPetrol(ledger)-p.petrolReserve) : null;
  for(const fleet of own.fleets)counts.set(fleet.buildingId,(counts.get(fleet.buildingId)??0)+1);
@@ -48,7 +50,6 @@ export async function readWorldBoss(client,config,player,settings,ledger,{cityRe
    !water.building.some(b=>b.buildingId===f.buildingId&&b.level>0&&b.fleet?.formation?.heroPositions?.some(h=>h.heroId))?'缺少已保存的编队':'');
  snapshot.fleets=own.fleets.map(f=>({...f,reason:reasonFor(f)}));
  if(!manual&&snapshot.count>0)snapshot.reason||='今日世界Boss首战已完成派遣';
- const key=dispatchKey(worldId,snapshot.checkedAt,manual?snapshot.count:0);
  if(records[key])snapshot.reason||=manual?'上次挑战状态待核对，请刷新后再试':'今日首战已提交，结果待核对，未重复派遣';
  if(!snapshot.reason&&snapshot.fuel-pendingPetrol(ledger)-snapshot.cost<p.petrolReserve)snapshot.reason='出征后汽油不足保留量';
  if(!snapshot.reason&&!snapshot.fleets.some(f=>!f.reason)){
@@ -73,9 +74,10 @@ export async function runWorldBoss(client,config,player,{getSettings,ledger,enab
  const state=await inspect(settings);
  if(!manual)recordDispatchDemand(client,'worldBoss',enabled()&&getSettings()===settings&&state.mineDemand?[state.mineDemand]:[]);
  reconcileBossFleets(ledger,state.fleets,worldId);
- for(const [key,record] of Object.entries(ledger.keyRecords())) {
+ const checkedDay=day(state.checkedAt);
+ for(const [key,record] of Object.entries(ledger.keyRecords({kinds:['worldBoss','worldBossBatch'],details:{day:checkedDay},unconfirmedOnly:true}))) {
   const step=record.details;
-  if(!record.confirmed&&['worldBoss','worldBossBatch'].includes(step?.kind)&&step.day===day(state.checkedAt)&&
+  if(!record.confirmed&&['worldBoss','worldBossBatch'].includes(step?.kind)&&step.day===checkedDay&&
     key.startsWith('world-boss:'+worldId+':')&&state.count>(step.beforeCount??0))ledger.resolveKey(key,true);
  }
  if(state.reason){report({label,skipped:true,reason:state.reason});return state;}

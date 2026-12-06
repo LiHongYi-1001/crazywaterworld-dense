@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { displayMaterial } from './config.mjs';
 
 const states=new WeakMap();
@@ -13,14 +14,14 @@ export async function collectAntiqueFloaters(client,config,{enabled,report,ledge
  const label='海面藏品宝箱打捞', skip=reason=>report({label,skipped:true,reason});
  try {
   const rows=(config?.tables?.GarbageProductionCfg?.data??[]).filter(r=>r.type==='打捞' && typeof r.production?.[0]==='string' && r.production[0].startsWith('藏品') && r.production[0].endsWith('碎片'));
-  const read=async()=>{
-   const reply=await client.request('OnWaterRequest',{},'OnWaterResponse');
+  const read=async(reuse=false)=>{
+   const reply=await (reuse ? readRoundSnapshot(client,'OnWaterRequest') : client.request('OnWaterRequest',{},'OnWaterResponse'));
    if(!Array.isArray(reply?.floater))throw Error('未能确认海面漂浮物');
    const result=[];
    for(const f of reply.floater){const cfg=rows.find(r=>r.id===f.floaterId);if(!cfg)continue;if(!Number.isSafeInteger(f.num)||f.num<0)throw Error('藏品宝箱数量未确认');if(f.num>0)result.push({id:f.floaterId,num:f.num,cfg});}
    return result;
   };
-  const items=await read();
+  const items=await read(true);
   if(!items.length){if(!dryRun)state.seen.clear();return;}
   if(dryRun){report({planned:true,action:{kind:'antiqueFloaters',label:'打捞海面藏品宝箱（当前 '+items.reduce((sum,x)=>sum+x.num,0)+' 个，每轮最多1个）',costs:[]}});return;}
   if(!ledger) {skip('未能读取打捞确认记录');return;}

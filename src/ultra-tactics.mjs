@@ -31,7 +31,7 @@ export function planUltraTacticTarget(config,current,heroes,{lv,normalSwap,hardB
  target.forEach((f,i)=>f.index=i+1);return{target:canonicalUltraForms(target),notes};
 }
 const connections=new WeakMap();
-export function ultraTacticsJournal(ledger,scope){return Object.entries(ledger.keyRecords()).filter(([,r])=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='ultraTactics'&&r.details.phase!=='restored').at(-1);}
+export function ultraTacticsJournal(ledger,scope){return Object.entries(ledger.keyRecords({kinds:['ultraTactics'],details:{scope},confirmedOnly:true})).filter(([,r])=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='ultraTactics'&&r.details.phase!=='restored').at(-1);}
 export async function serviceUltraTactics(client,config,{player,settings,getSettings,ledger,enabled,report,plan,forceRestore=false}){
  const actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)],scope='ultra-tactics:'+actor.join(':'),p=settings.ultra,ctx={report,label:'极限试炼调阵恢复'};let entry=ultraTacticsJournal(ledger,scope),key=entry?.[0],d=entry?.[1].details;
  const feature=p.normalSwap||p.hardBalance||p.initializeEmpty,action=plan?.actions?.find(a=>a.kind==='battle'),lv=action?.lv??plan?.eligibleLvs?.[0];
@@ -45,7 +45,7 @@ export async function serviceUltraTactics(client,config,{player,settings,getSett
  if(restore&&!p.restoreFormation){waiting(ctx,'原阵容待恢复，恢复开关未开启');return{handled:true,done:true};}
  if(!d){
   const heroes=(await read(client,'AllHero')).heroes;if(!Array.isArray(heroes))throw Error('极限试炼英雄未完整返回');const heroFingerprint=digest(heroes.map(h=>[h.heroId,h.level,h.star,h.power,h.exclusive,h.skills]));
-  if(Object.values(ledger.keyRecords()).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.phase==='restored'&&r.details.completed&&r.details.lv===lv&&r.details.raidId===plan.open.raidId&&r.details.startTime===plan.open.startTime&&r.details.heroFingerprint===heroFingerprint&&same(r.details.before,current))){waiting(ctx,'此阵容本难度调阵挑战已结束并恢复，等待养成变化');return{handled:true,done:true};}
+  if(Object.values(ledger.keyRecords({details:{scope,phase:'restored'},confirmedOnly:true})).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.phase==='restored'&&r.details.completed&&r.details.lv===lv&&r.details.raidId===plan.open.raidId&&r.details.startTime===plan.open.startTime&&r.details.heroFingerprint===heroFingerprint&&same(r.details.before,current))){waiting(ctx,'此阵容本难度调阵挑战已结束并恢复，等待养成变化');return{handled:true,done:true};}
   let baseline=current;
   if(!current.length&&p.initializeEmpty){
    const raw=await client.request('GetFormationRequest',{module:1},'GetFormationResponse'),main=raw.formation;if(!main?.heroPositions?.length)throw Error('空队初始化缺少游戏主线编队');const one=canonicalUltraForms([{...main,index:1,petUid:exactAutomationId(main.petUid)||'0'}])[0],used=new Set(one.heroPositions.map(h=>h.heroId));if([...used].some(id=>!heroes.some(h=>h.heroId===id)))throw Error('主线阵容包含未拥有英雄');const idle=[...heroes].filter(h=>!used.has(h.heroId)&&natural(h.power)).sort((a,b)=>b.power-a.power||a.heroId.localeCompare(b.heroId)),slot=table(config,'FormationTypePositionCfg').filter(r=>r.id===1).sort((a,b)=>b.position[0]-a.position[0])[0];if(!idle.length||!slot)throw Error('空队初始化缺少未占用英雄或默认阵型位置');baseline=[one,{index:2,presetId:1,petUid:'0',heroPositions:[{heroId:idle[0].heroId,pos:{x:slot.position[0],y:slot.position[1]}}]}];

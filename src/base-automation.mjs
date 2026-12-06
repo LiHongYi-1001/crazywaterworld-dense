@@ -5,6 +5,7 @@ import {petRoomNeedsAdvance} from './pet-room-targets.mjs';
 import { cleanupAfterClaim, reconcileCleanup } from './claim-cleanup.mjs';
 import { collectAntiqueFloaters } from './antique-floaters.mjs';
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { displayMaterial } from './config.mjs';
 import { budgetPreview, createActionGuard, resourceReserve, exactAutomationId, automationWireId, nativePreferenceEnabled, gatherEnabled, AutomationSkip, reconcileTrackedSpends, pendingBaseMaterialSpends } from './automation-policy.mjs';
 import { diveChestKey, planDiveChest, serviceBoats } from './boats.mjs';
@@ -173,7 +174,7 @@ export function watchBasePushes(client) {
   return state;
 }
 
-export async function surveyBaseAutomation(client, protocol, config, player, settings, waterSurvey, { ledger, demandsOnly = false } = {}) {
+export async function surveyBaseAutomation(client, protocol, config, player, settings, waterSurvey, { ledger, demandsOnly = false, reuseRoundSnapshot = false } = {}) {
   const notes = [], notesBySetting = {};
   const state = watchBasePushes(client);
   if (state.invalidChoice) {
@@ -191,7 +192,11 @@ export async function surveyBaseAutomation(client, protocol, config, player, set
       return null;
     };
     if (!protocol[request] || !protocol[response]) return missing(`${request} 的状态接口不可用`);
-    try { return normalizeBaseReply(request, await client.request(request, {}, response, 8000)); }
+    try {
+      const reply = await (reuseRoundSnapshot && (request === 'OnWaterRequest' || request === 'AllHeroRequest')
+        ? readRoundSnapshot(client, request, 8000) : client.request(request, {}, response, 8000));
+      return normalizeBaseReply(request, reply);
+    }
     catch { return missing(`${request} 本轮未取得状态`); }
   };
   const member = !!exactAutomationId(player?.guildId);

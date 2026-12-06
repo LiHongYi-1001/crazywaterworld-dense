@@ -31,6 +31,7 @@ import { activeFactoryRefills, factoryPriorityDeferral, factoryQueueDeferral, fa
 import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 import { runBuildingFinishes } from './building-finish.mjs';
 import { createInventoryReservations, readInventoryReservations, readyStockFirst } from './inventory-reservations.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { resourceFieldFleetIdle } from './fleet-settlement.mjs';
 import { activityProductionEnabled } from './activity-automation.mjs';
 import { productionSkipReason } from './production-eligibility.mjs';
@@ -216,11 +217,13 @@ export function inventoryStockRows(survey, config) {
   }).sort((a,b)=>b.num-a.num);
 }
 
-async function readWorldReply(client, protocol, name, timeout, replies) {
+async function readWorldReply(client, protocol, name, timeout, replies, reuseRoundSnapshot) {
   const responseName = name.slice(0, -7) + 'Response';
   if (!protocol[name] || !protocol[responseName]) return null;
   try {
-    const raw = replies && Object.hasOwn(replies, name) ? replies[name] : await client.request(name, {}, responseName, timeout);
+    const raw = replies && Object.hasOwn(replies, name) ? replies[name]
+      : await (reuseRoundSnapshot && (name === 'OnWaterRequest' || name === 'AllItemRequest')
+        ? readRoundSnapshot(client, name, timeout) : client.request(name, {}, responseName, timeout));
     const value = normalize(raw);
     if (name === 'OnWaterRequest') for (const [index, building] of (value.building ?? []).entries()) {
       if (building.petServe) building.petServe.petUid = exactAutomationId(raw.building[index].petServe?.petUid);
@@ -257,12 +260,12 @@ export async function surveyInventory(client, protocol, { config, player, timeou
 }
 
 export async function surveyWorld(client, protocol, { config = null, player = null, includeWeekOrder = true, includeCargo = false,
-  ordersOnly = false, view = 'full', timeout = 8000, replies } = {}) {
+  ordersOnly = false, view = 'full', timeout = 8000, replies, reuseRoundSnapshot = false } = {}) {
   const baseView = view === 'base', orderView = view === 'orders';
   const fullView = view === 'full' && !ordersOnly;
   const productionView = !ordersOnly && (fullView || view === 'production');
   const timings = config && productionView ? watchProductionTimings(client, config) : null;
-  const get = name => readWorldReply(client,protocol,name,timeout,replies);
+  const get = name => readWorldReply(client,protocol,name,timeout,replies,reuseRoundSnapshot);
   if (baseView) { includeWeekOrder = false; includeCargo = false; }
   const orderSession = baseView ? null : trackResidentOrders(client);
   const water = await get('OnWaterRequest');
@@ -275,7 +278,7 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
     fullView ? get('MyFleetsRequest') : null,
     productionView || orderView ? get('GameEffectRequest') : null,
     productionView ? get('MonthCardRequest') : null,
-    timings ? readProductionHeroes(client, protocol, timings) : null,
+    timings ? readProductionHeroes(client, protocol, timings, { reuseRoundSnapshot }) : null,
   ]);
   const { stock, stockKnown } = worldStockSnapshot(itemList, resourceList);
 

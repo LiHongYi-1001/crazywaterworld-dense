@@ -19,7 +19,7 @@ import { readMerchantTrades } from './merchant-journal.mjs';
 import { buildActivityDirectory, merchantActivityWindow, watchGuildShipActivity } from './activity-directory.mjs';
 import {readCatcherPlan} from './catcher-auto.mjs';
 import {readBlindBoxPlan} from './blind-box.mjs';
-import {readUltraPlan} from './ultra-auto.mjs';
+import {readUltraPlan,readUltraResultRecords} from './ultra-auto.mjs';
 import {readSnapPlan,snapBoardView,serviceSnap} from './snap-auto.mjs';
 import {activityAppointmentOptions,appointmentActivityPlan} from './appointment-activity.mjs';
 import {runHeroTicketRecruit} from './hero-ticket-recruit.mjs';
@@ -74,7 +74,7 @@ import { readSeasonTeam, runSeasonTeamOperation, seasonTeamOperation } from './s
 import {adRecruitCounts, merchantOverview, runtimeProgress} from './runtime-progress.mjs';
 import {watchTreasureTravel} from './treasure-follow.mjs';
 import {watchFleetMaintenance,fleetMaintenanceEnabled} from './fleet-maintenance.mjs';
-import {readPirateSweeps} from './pirate-sweeps.mjs';
+import {readPirateSweepRecords,readPirateSweeps} from './pirate-sweeps.mjs';
 import {readWorldTarget} from './world-target.mjs';
 import {runWorldCityAction} from './world-city-actions.mjs';
 import { readWorldBoss, runWorldBoss, worldBossQuote } from './world-boss.mjs';
@@ -173,8 +173,8 @@ import { createMainlineRun, createStageTask, nextMainlineStage, stageFailureLimi
 import { advanceRoundBlocker, advanceRoundsUsed, dailyAdvanceRound } from './advance-rounds.mjs';
 import { readMainlineFormation, switchMainlineFormation } from './mainline-formation.mjs';
 import { createLineupExecutor, lineupRole, selectedSavedLineup } from './lineup-execution.mjs';
-import { readLineupRuntime, recoverLineup, saveSharedGameFormation } from './lineup-runtime.mjs';
-import { formationSignature, getLineupCatalog, getLineupPets, normalizeFormation, readCurrentFleetLineup, readLineupEditor, validateEditorFormation } from './saved-lineups.mjs';
+import { readLineupRuntime, recoverLineup, saveSharedGameFormation, withLineupLock } from './lineup-runtime.mjs';
+import { formationSignature, getLineupCatalog, getLineupPets, normalizeFormation, readCurrentFleetLineup, readGameLineupPetChoices, readLineupAsset, readLineupEditor, rememberLineupPetRooms, validateEditorFormation, validateGameLineupChange } from './saved-lineups.mjs';
 import { bindChallengePacing, createChallengePacing } from './battle-pacing.mjs';
 import { runAction } from './actions.mjs';
 import { accountId as credentialAccountId, addRoleProfile, loginIdentity, loginProfiles, profileWorld, savedWorldRole,
@@ -1172,7 +1172,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     const requestOwner = auth.activePrincipal();
     const expectedOwner = assertRunnableAccount(session.id, requestOwner);
     const client = session.client, generation = session.generation;
-    if (!session.queueTail || !client?.connected || !client.interleaveRead) return enqueue(session, work);
+    if ((!session.queueTail && !options?.preferWindow) || !client?.connected || !client.interleaveRead) return enqueue(session, work);
     const read = () => client.interleaveRead(() => {
       checkAuth();
       assertRunnableAccount(session.id, expectedOwner);
@@ -1184,16 +1184,22 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   }
 
   const lineupReadLogAt = new WeakMap();
-  const lineupReadOptions = { acquireTimeout:5000, allowedRequests:new Set([
+  const lineupReadOptions = { acquireTimeout:5000, preferWindow:true, replyGraceMs:2000, allowedRequests:new Set([
     'GetFormationRequest','OnWaterRequest','AllHeroRequest','AllPetRequest',
   ]) };
-  function readLineupJob(session, res, route, work) {
+  const lineupEditorOptions = { ...lineupReadOptions, allowedRequests:new Set([
+    ...lineupReadOptions.allowedRequests, 'MyFormationPresetRequest', 'MyFleetsRequest',
+  ]) };
+  const lineupSaveOptions = { ...lineupReadOptions, allowedRequests:new Set([
+    'GetFormationRequest', 'AllHeroRequest', 'MyFormationPresetRequest', 'OnWaterRequest', 'SaveFormationRequest',
+  ]) };
+  function readLineupJob(session, res, route, work, options = lineupReadOptions) {
     const started = performance.now(), samples = [];
     let entered;
     return readJob(session, () => {
       entered = performance.now();
       return measureGameRequests(work, sample => samples.push(sample));
-    }, lineupReadOptions).finally(() => {
+    }, options).finally(() => {
       const now = performance.now(), total = Math.round(now-started), queue = Math.round((entered ?? now)-started);
       const sum = (field, outcome) => Math.round(samples.reduce((ms, row) =>
         (!outcome || row.outcome === outcome) ? ms + row[field] : ms, 0));
@@ -1228,7 +1234,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     return { ...roster, guildId:guild, reason:redactText(roster.reason ?? ''), refreshError:redactText(roster.refreshError) };
   }
 
-  function queueManualAction(session, work, label) {
+  function queueManualAction(session, work, label, options) {
     const queue = session.manualPriorityQueue ??= createManualPriorityQueue();
     const checkAuth = auth.requestCheck(), owner = assertRunnableAccount(session.id,auth.activePrincipal());
     const generation = session.generation;
@@ -1238,7 +1244,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       if (closing || session.paused || session.disconnecting || session.generation !== generation)
         throw Error('账号已暂停或断开，已取消手动操作');
       return work();
-    }, {independent:true}));
+    }, {independent:true}), options);
   }
 
   async function manualGuildTechJob(session, work) {
@@ -3251,7 +3257,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           if(category==='catcher'){const state=await readCatcherPlan(client,config,settings.catcher);return {...output(state,{candidates:state.actions.length},'海底捞月'),physicsStatus:catcherPlayStatus(usageFor(session),session.player),viewOnly:true,notes:[...state.notes,'执行时还会核对当日次数及未决账本。']};}
           if(category==='blindBox'){const state=await readBlindBoxPlan(client,config,settings.blindBox);return {...output(state,{candidates:state.actions.length},'双节盲盒'),viewOnly:true,notes:[...state.notes,'执行时还会核对当日次数及未决账本。']};}
           if(category==='ultra'){
-            const state=dailyPreview(await readUltraPlan(client,config,session.player,settings.ultra,usageFor(session).keyRecords()),'ultra','ultra','lv');
+            const state=dailyPreview(await readUltraPlan(client,config,session.player,settings.ultra,readUltraResultRecords(usageFor(session))),'ultra','ultra','lv');
             return {...output(state,{candidates:state.actions.length},'极限试炼'),viewOnly:true,candidates:state.candidates??[],notes:[...state.notes,'执行时还会核对当日次数、未决账本及活动窗口。']};
           }
           if(category==='snap'){const state=await readSnapPlan(client,config,settings.snap);return {...output(state,{candidates:state.actions.length},'水世界牌'),viewOnly:true,notes:[...state.notes,'执行时还会核对当日次数、未决账本及资源预算。']};}
@@ -3286,7 +3292,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             const[label,load,counter,limit]=additions[category],state=await load(),notes=[...(state.notes??[])],used=usage.counters?.[counter]??0;
             if(!settings[category].enabled)notes.unshift('本模块未启用；预览不会开启或执行');
             if(used>=limitOrUnlimited(limit))notes.push('今日额度不足：'+used+'/'+limit);
-            const pending=Object.values(usageFor(session).keyRecords()).filter(r=>!r.confirmed&&r.details?.scope?.startsWith(({'petRoom':'pet-room:','trialAuto':'trial-auto:','guildRecruit':'guild-recruit:'})[category]));
+            const scopePrefix=({'petRoom':'pet-room:','trialAuto':'trial-auto:','guildRecruit':'guild-recruit:'})[category];
+            const pending=Object.values(usageFor(session).keyRecords({scopePrefix,unconfirmedOnly:true}))
+              .filter(r=>!r.confirmed&&r.details?.scope?.startsWith(scopePrefix));
             if(pending.length)notes.push('有'+pending.length+'笔结果待核实，执行器会先核实，不提交新动作');
             return output({actions:used<limitOrUnlimited(limit)&&!pending.length?(state.actions??[]):[],notes},{candidates:state.actions?.length??0,pending:pending.length},label);
           }
@@ -3303,7 +3311,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             return {...output({actions:[],notes:['任务顺序：'+dispatchOrder(settings).map(k=>dispatchLabels[k]).join(' → '),'意向仅表示配置允许；派遣前仍核对目标和费用，正在执行的任务不抢占。']},{fleets:table.length},'舰队调度'),viewOnly:true,dispatch:{fleets:table.map(f=>({name:f.buildingId,reason:[f.reason,...f.reserved.map(r=>'预留给'+r),'允许顺序：'+(f.intents.map(i=>i.label).join(' → ')||'无'),'当前目标：'+(f.targetGrid??'主城')].filter(Boolean).join('；')}))}};
           }
           if(category==='pirateSweep'){
-            const state=await readPirateSweeps(client,config,session.player,settings,usageFor(session).keyRecords());
+            const state=await readPirateSweeps(client,config,session.player,settings,readPirateSweepRecords(usageFor(session),session.player?.worldId));
             const notes=['今日已用 '+(state.used??'未同步')+'/'+(state.limit??'未同步')+' 次，剩余 '+(state.left??'未同步')+' 次'];
             for(const row of state.allocations) notes.push(row.name+' · 控制台已确认 '+(row.used-row.pending)+' 次'
               +(row.pending?' · 待核对 '+row.pending+' 次':'')+' · '
@@ -3394,7 +3402,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           }
           if (category === 'antique') {
             const state = await readAntiqueUpgrade(client, protocolFor(client), config, session.player);
-            const plan = planAntiqueUpgrade(state, config, settings, { usage, keys: usageFor(session).keyRecords() });
+            const plan = planAntiqueUpgrade(state, config, settings,
+              { usage, keys:usageFor(session).keyRecords({prefixes:['antique:'],unconfirmedOnly:true}) });
             return { ...output(plan, { antiques: state.antiques.length, suits: state.suits.length }, '藏品养成'),
               antique: { count: state.antiques.length, suits: state.suits.length, masterLv: state.masterLv, gold: state.gold } };
           }
@@ -3489,7 +3498,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
               const account = scoped_(parsed).account, ledger = usageFor(session);
               for (const id of settings.trials.raidIds) {
                 const state = await readTrialSweeps(client, protocolFor(client), config, session.player, settings, Number(id), {
-                  channel:{clientInfo:account.login?.eworldClientInfo,language:account.login?.language},usage,records:ledger.keyRecords(),pendingDiamonds:ledger.pendingCounters().diamonds ?? 0 });
+                  channel:{clientInfo:account.login?.eworldClientInfo,language:account.login?.language},usage,
+                  records:readTrialSweepRecords(ledger,session.player),pendingDiamonds:ledger.pendingCounters().diamonds ?? 0 });
                 for (const mode of ['ad','paid']) {
                   if (!(mode==='paid'?settings.trials.paid:settings.trials.ads)) continue;
                   const option=state[mode], label=state.name+(mode==='paid'?'钻石扫荡':'免广告扫荡');
@@ -5263,12 +5273,12 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           if (!enabled()) throw Error('请连接当前账号后编排舰队');
           const options = { ...payload, generation:RUN_VERSION + ':' + generation, enabled, blocked:id => fleetEditBlock(session, client, id) };
           const config = loadConfigSafe();
-          if (!saving) return readFleetFormationEditor(client, config, player, options);
+          if (!saving) return readFleetFormationEditor(client, config, player, { ...options, reuseAssets:true });
           const result = await saveFleetFormation(client, config, player, options);
           emit(session, 'info', payload.buildingId + ' · ' + result.label);
           return result;
         };
-        json(await (saving ? enqueue(session, run, '保存舰队编队') : readJob(session, run)));
+        json(await (saving ? enqueue(session, run, '保存舰队编队') : readLineupJob(session, res, route, run, lineupEditorOptions)));
         return;
       }
       if (route === 'GET /api/guild') {
@@ -6723,9 +6733,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           const { client, player, generation } = session;
           const connected = client && lineupConnection(session, client, player);
           const active = () => stageFormationReady(session) && connected?.() && generation === session.generation;
-          json(await readJob(session, async () => {
+          json(await readLineupJob(session, res, route, async () => {
             if (!active()) throw Error('请连接当前账号后查看海兽');
-            const { pets } = await client.request('AllPetRequest', {}, 'AllPetResponse');
+            const pets = await readLineupAsset(client, 'pets', true);
             if (!active()) throw Error('账号或连接已变化');
             return { pets:getLineupPets(loadConfigSafe(), pets) };
           }));
@@ -6756,8 +6766,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
               .then(({formation})=>({formation:normalizeFormation(formation,{allowEmpty:true})}))
               .catch(()=>({reason:'主线阵容暂未同步'}));
             const water = targets.length > 1 ? await client.request('OnWaterRequest',{},'OnWaterResponse').catch(()=>null) : null;
-            const heroes = await client.request('AllHeroRequest',{},'AllHeroResponse').catch(()=>null);
-            const preview = getLineupCatalog(config, Array.isArray(heroes?.heroes) ? heroes.heroes : []);
+            if (water && gameLineupReady()) rememberLineupPetRooms(client, water.building);
+            const heroes = await readLineupAsset(client,'heroes',true).catch(()=>[]);
+            const preview = getLineupCatalog(config, heroes);
             const teams = [];
             for (const row of targets) {
               let team = shared;
@@ -6769,8 +6780,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
               teams.push({ ...row, formation, signature:formation ? formationSignature(formation) : null, state:team.state, reason:team.reason });
             }
             if (teams.some(team=>team.formation && team.formation.petUid !== '0')) {
-              preview.pets = await client.request('AllPetRequest',{},'AllPetResponse')
-                .then(({pets})=>getLineupPets(config,pets)).catch(()=>null);
+              preview.pets = await readLineupAsset(client,'pets',true)
+                .then(pets=>getLineupPets(config,pets)).catch(()=>null);
             }
             result = { teams, preview };
           } else if (target === 'shared') {
@@ -6790,20 +6801,25 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           json(await readLineupJob(session, res, route, () => readGameLineup(parsed.searchParams.get('target') ?? 'shared',overview)));
           return;
         }
+        const gamePreviewKey = (version, formation) => createHash('sha256').update(JSON.stringify([
+          RUN_VERSION, session.id, generation, epoch, version, formationSignature(formation),
+        ])).digest('hex');
         const readEditor = async () => {
           if (!current()) throw new Error('账号连接已变化，请重新读取阵容');
           if (session.lineupJob || readLineupRuntime(session.id).pending) throw new Error('挑战阵容尚待恢复，请在「我的阵容」处理');
+          if (session.stageFormationSaving) throw new Error('游戏阵容正在保存，请稍后重新读取');
           const version = session.stageFormationVersion;
-          const editor = await readLineupEditor(client, loadConfigSafe(), player, { includeRecommendations: req.method === 'GET' });
-          if (!current() || session.lineupJob || version !== session.stageFormationVersion || readLineupRuntime(session.id).pending)
+          const viewing = req.method === 'GET';
+          const gameEditor = viewing && parsed.searchParams.get('target') === 'shared';
+          const editor = await readLineupEditor(client, loadConfigSafe(), player, {includeRecommendations:viewing && !gameEditor,reuseAssets:viewing});
+          if (gameEditor) Object.assign(editor, await readGameLineupPetChoices(client, editor.pets));
+          if (!current() || session.lineupJob || session.stageFormationSaving || version !== session.stageFormationVersion || readLineupRuntime(session.id).pending)
             throw new Error('游戏阵容已变化，请重新读取');
-          const gamePreviewKey = createHash('sha256').update(JSON.stringify([RUN_VERSION, session.id, generation, client.connectionEpoch,
-            version, formationSignature(editor.formation)])).digest('hex');
-          return { ...editor, gamePreviewKey };
+          return { ...editor, gamePreviewKey:gamePreviewKey(version,editor.formation) };
         };
         if (req.method === 'GET') {
-          // 共享阵容会在挑战中临时替换，游戏阵容的读取需等战后恢复完成。
-          json(await enqueue(session, readEditor));
+          // 挑战中的共享阵容仍须等恢复。普通托管则只等下一个协议请求间隙。
+          json(await (session.lineupJob ? enqueue(session, readEditor) : readLineupJob(session, res, route, readEditor, lineupEditorOptions)));
           return;
         }
         if (route === 'POST /api/lineup-game/save') {
@@ -6815,25 +6831,28 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           if (session.stageFormationSaving || !canSave()) throw Error('挑战或阵容保存进行中，请稍后编辑游戏阵容');
           session.stageFormationSaving = true;
           try {
-            json(await enqueue(session, async () => {
+            const save = () => withLineupLock(session.id, async () => {
               if (!canSave()) throw Error('账号或挑战状态已变化，请重新编辑');
               const version = session.stageFormationVersion;
-              const editor = await readEditor();
-              if (payload.previewKey !== editor.gamePreviewKey) throw Error('游戏阵容已变化，请重新编辑');
-              const formation = validateEditorFormation(payload.formation, editor);
-              if (formationSignature(formation) === formationSignature(editor.formation)) return { label:'游戏阵容与当前一致' };
-              if (!canSave()) throw Error('账号或挑战状态已变化，请重新编辑');
-              const { formation:fresh } = await client.request('GetFormationRequest',{module:1},'GetFormationResponse');
-              if (formationSignature(normalizeFormation(fresh,{allowEmpty:true})) !== formationSignature(editor.formation)) {
-                throw Error('游戏阵容已变化，请重新编辑');
-              }
               const beforeSend = () => canSave() && version === session.stageFormationVersion;
+              const { formation:raw } = await client.request('GetFormationRequest',{module:1},'GetFormationResponse',8000,{beforeSend});
+              const fresh = normalizeFormation(raw,{allowEmpty:true});
+              if (payload.previewKey !== gamePreviewKey(version,fresh)) throw Error('游戏阵容已变化，请重新编辑');
+              const target = normalizeFormation(payload.formation);
+              if (formationSignature(target) === formationSignature(fresh)) return { label:'游戏阵容与当前一致' };
+              const formation = await validateGameLineupChange(client, loadConfigSafe(), player, fresh, target);
               if (!beforeSend()) throw Error('账号或游戏阵容已变化，请重新编辑');
               try { await saveSharedGameFormation(client, formation, { beforeSend, enabled:canSave }); }
               finally { session.stageFormationVersion++; }
               emit(session, 'info', '已保存主线与试炼通用阵容');
               return { label:'已保存游戏阵容' };
-            }, '保存游戏阵容'));
+            });
+            json(await queueManualAction(session, async () => {
+              const result = client.protocolWindow
+                ? await client.protocolWindow(save, { ...lineupSaveOptions, whileCurrent:canSave }) : await save();
+              if (!result) throw Error('账号或挑战状态已变化，未保存阵容');
+              return result;
+            }, '保存游戏阵容', {startTimeout:5000}));
           } finally { session.stageFormationSaving = false; }
           return;
         }
@@ -7055,7 +7074,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       }
       if (error.code === 'SYSTEM_AUTH') { auth.reject(req, res, error); return; }
       const entry = emit(scoped, 'error', (operationLabels[parsed.pathname] ?? '控制台操作') + '失败：' + error.message, { diagnostic: route });
-      json({ error: redactText(error.message), ...(error.fields ? { fields: redactLog(error.fields) } : {}), log: entry }, 400);
+      const detail = redactText(error.message);
+      const message = route === 'POST /api/lineup-game/save' && error.prompt ? describeLogError(detail).message : detail;
+      json({ error: message, ...(error.fields ? { fields: redactLog(error.fields) } : {}), log: entry }, 400);
     } finally {
       releaseWrite?.();
       if (manualSlots) for (const release of manualSlots) release();

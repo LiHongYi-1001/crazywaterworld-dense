@@ -197,11 +197,18 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
   for (const item of data.pets) pet.add(new Option(item.name, item.uid));
   pet.value = draft.petUid;
   if (!pet.value) {
-    const unavailable = new Option('原海兽未同步，请重新选择', draft.petUid); unavailable.disabled = true;
+    const unavailable = new Option(gameEditor ? '原海兽当前不可随队' : '原海兽未同步，请重新选择', draft.petUid);
+    unavailable.disabled = true;
     pet.add(unavailable); pet.value = draft.petUid;
   }
+  const petNote = el('p', 'dim lineup-pet-note');
+  petNote.id = 'lineup-pet-note'; petNote.hidden = true;
   options.append(formationControl, effect);
   if (!fleetEditor) options.append(petControl);
+  if (gameEditor && !fleetEditor) {
+    pet.setAttribute('aria-describedby', petNote.id);
+    options.append(petNote);
+  }
   workspace.append(field, options);
 
   const rosterSection = el('section', 'lineup-roster-section');
@@ -332,6 +339,17 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
     roster.scrollTop = scrollTop;
   }
 
+  function syncSave() {
+    const unavailable = gameEditor && !fleetEditor && (!pet.value || pet.selectedOptions[0]?.disabled);
+    save.disabled = !formations.get(draft.presetId)?.unlocked || !draft.heroPositions.length || unavailable;
+    if (!gameEditor || fleetEditor) return;
+    petNote.textContent = data.petRoomsKnown === false ? '战备室状态未同步，可选不携带海兽'
+      : unavailable ? '请选择在岗海兽或不携带海兽'
+      : !data.pets.length ? '战备室暂无在岗海兽' : '';
+    petNote.hidden = !petNote.textContent;
+  }
+  pet.onchange = syncSave;
+
   function paint() {
     const definition = formations.get(draft.presetId);
     const positions = definition?.positions ?? draft.heroPositions.map(slot => slot.pos);
@@ -354,7 +372,7 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
     hint.textContent = selectedHero ? '已选 ' + (heroes.get(selectedHero)?.name ?? selectedHero) + '，点阵位放置'
       : selectedPosition ? '已选空位，点英雄上阵' : '点选英雄和阵位';
     remove.hidden = !draft.heroPositions.some(slot => slot.heroId === selectedHero);
-    save.disabled = !definition?.unlocked || !draft.heroPositions.length;
+    syncSave();
     paintRoster();
   }
 

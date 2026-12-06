@@ -6,7 +6,7 @@ const ticketItem = '抽卡券';
 const request = 'RecruitStartRequest';
 const label = '使用 1 张英雄招募卡单抽';
 const recruitmentScope = player => heroTicketRecruitScope(player, { military:true });
-const pendingRecruitment = (ledger, scope) => Object.entries(ledger.keyRecords())
+const pendingRecruitment = (ledger, scope) => Object.entries(ledger.keyRecords({ details:{scope}, pendingOnly:true }))
   .find(([,row]) => !row.confirmed && !row.expired && row.details?.scope === scope);
 const matches = (expected, after) => after.recruits === expected?.recruits && after.balance === expected?.balance;
 

@@ -151,7 +151,8 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
     if (!settings.antique.starQualities.length && !(settings.antique.suit && settings.antique.suitQualities.length))
       result.notes.push('请在「藏品养成」选择升星或已授权升级的套装品质');
     else {
-      const plan = planAntiqueUpgrade(await readAntiqueUpgrade(client, protocol, config, player), config, settings, { usage, keys:ledger.keyRecords() });
+      const plan = planAntiqueUpgrade(await readAntiqueUpgrade(client, protocol, config, player), config, settings,
+        { usage, keys:ledger.keyRecords({prefixes:['antique:'],unconfirmedOnly:true}) });
       add(plan.actions, plan.notes);
     }
   } else if (kind === 'hero') {
@@ -199,7 +200,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
         const allowed = step => kind === 'order' ? orderWorldActions.has(step) : step === 'farm';
         const plan = planWorld(survey, { config, settings, usage, enabled:allowed, allowSpeedUp:factorySpeed,
           militarySpeedUp:spending, pendingDiamonds:ledger.pendingCounters().diamonds ?? 0,
-          farmSpeedArchiveKeys:kind === 'farm' ? ledger.keyRecords() : undefined,
+          farmSpeedArchiveKeys:kind === 'farm' ? ledger.keyRecords({kinds:['farmSpeedRebased']}) : undefined,
           extraDemand:baseDemands(snapshot,config,settings), factoryDemandKnown:snapshot.demandKnown });
         if (plan.farmSpeedArchiveBlockers) result.notes.unshift(...plan.farmSpeedArchiveBlockers);
         add(plan.actions.filter(action => kind === 'order' ? orderWorldActions.has(action.kind) : action.request === 'FarmSpeedUpRequest'), []);
@@ -243,7 +244,7 @@ export async function planMilitaryScoring(client, protocol, config, player, sour
   }
   if (preview) {
     const pending = pendingBaseMaterialSpends(ledger, player);
-    const keys = ledger?.keyRecords();
+    const keys = ledger?.keyRecords({kinds:['factoryRebased']});
     const blockers = new Set();
     const hadFarmSpeedUp = result.actions.some(step => step.request === 'FarmSpeedUpRequest');
     result.actions = result.actions.filter(step => {

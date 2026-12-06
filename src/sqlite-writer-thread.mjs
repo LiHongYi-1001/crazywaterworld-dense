@@ -1,7 +1,8 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { acceptDatabaseWriter, canonicalDatabasePath } from './sqlite-writer-owner.mjs';
-import { connectUsageSQLite, setUsageSQLiteJournal, sqliteLedgerPath, sqliteUsageStorage } from './usage-ledger-sqlite.mjs';
+import { connectUsageSQLite, initialiseUsageFleetKeyIndexes, initialiseUsagePlanningKeyIndexes, initialiseUsageScopeKeyIndex, setUsageSQLiteJournal, sqliteLedgerPath,
+  sqliteUsageStorage, usageSQLiteTransaction } from './usage-ledger-sqlite.mjs';
 
 const { file, kind, token, previousCloses = [] } = workerData;
 for (const wake of previousCloses) Atomics.wait(wake,0,0);
@@ -55,6 +56,17 @@ async function dispatch(command,args) {
       verificationReady = true;
     }
     return verification.writeVerification(db,command.slice('verification-'.length),args);
+  }
+  if (kind === 'usage' && command === 'usage-fleet-index') {
+    const target = connection(false);
+    return usageSQLiteTransaction(target,true,() => initialiseUsageFleetKeyIndexes(target));
+  }
+  if (kind === 'usage' && command === 'usage-scope-index') {
+    const target = connection(false);
+    return usageSQLiteTransaction(target,true,() => {
+      initialiseUsageScopeKeyIndex(target);
+      initialiseUsagePlanningKeyIndexes(target);
+    });
   }
   if (kind === 'usage' && ['usage-index','usage-trim'].includes(command)) {
     history ??= await import('./verification-history.mjs');

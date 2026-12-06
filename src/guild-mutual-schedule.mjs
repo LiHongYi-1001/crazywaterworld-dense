@@ -94,11 +94,11 @@ function startRun(context, key, settings, options, triggerIds) {
   return trackedRun(ledger, key);
 }
 
-function selectSingleRun(context, settings, records) {
-  const {client, player} = context, actor = scope(player);
+function selectSingleRun(context, settings) {
+  const {client, player, ledger} = context, actor = scope(player);
   const {day, open, start, now} = activeWindow(client, settings);
   if (settings.guildMutual.singleTrigger === 'active') {
-    const key = activeKey(actor, day), saved = records[key];
+    const key = activeKey(actor, day), saved = ledger.keyRecord(key);
     if (saved) {
       if (saved.details.status !== 'running') return {reason:saved.details.reason};
       if (saved.details.signature !== signature(settings) || saved.details.guildId !== actor.guildId)
@@ -109,6 +109,8 @@ function selectSingleRun(context, settings, records) {
       : '今日发起时间已过，下次在设定时间检查'};
   }
   const used = new Set(), interrupted = [];
+  const records = ledger.keyRecords({kinds:['guildAidGift','guildAidGiftRejected','guildAidRun'],
+    details:{worldId:actor.worldId,playerId:actor.playerId}});
   for (const [key, row] of Object.entries(records)) {
     const saved = row.details;
     if (!scoped(saved, actor)) continue;
@@ -140,7 +142,7 @@ export async function readAutomaticGuildMutualPreview(context, settings, manualR
   let options;
   try { options = configuredSingleGuildMutual(config, player, settings.guildMutualOnce); }
   catch (error) { return idle(error.message); }
-  const selected = selectSingleRun(context, settings, ledger.keyRecords());
+  const selected = selectSingleRun(context, settings);
   if (selected.reason) return idle(selected.reason);
   const state = await readMutualAid(client, config, player, options);
   if (manualRunning()) return idle('单次互助运行中，常驻等待');
@@ -168,7 +170,7 @@ export async function serviceAutomaticGuildMutual(context, {
   let options;
   try { options = configuredSingleGuildMutual(config, player, settings.guildMutualOnce); }
   catch (error) { return reportSingle(report, {reason:error.message}); }
-  const selected = selectSingleRun(context, settings, ledger.keyRecords());
+  const selected = selectSingleRun(context, settings);
   if (selected.staleKey) trackedRun(ledger, selected.staleKey).finish(selected.reason, 'stopped');
   if (selected.reason) return reportSingle(report, {reason:selected.reason});
   const savedSignature = signature(settings), epoch = client.connectionEpoch, day = beijingDay(clock(client));

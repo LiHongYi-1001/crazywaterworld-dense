@@ -182,7 +182,8 @@ export function recoverPirateHunts(client, player, ledger, accountId, tracePath)
     offset = client.serverClockOffsetMs || 0,
     results = [];
   const pending = [];
-  for (const [key, record] of Object.entries(recordsInWorld(ledger.keyRecords(), world))) {
+  const candidates = ledger.keyRecords({kinds:['pirateFirst'],prefixes:['pirate-first:' + world + ':']});
+  for (const [key, record] of Object.entries(recordsInWorld(candidates, world))) {
     const d = record.details;
     if (
       record.expired ||

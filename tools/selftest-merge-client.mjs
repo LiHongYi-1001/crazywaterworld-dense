@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GameClient, measureGameRequests } from '../src/client.mjs';
+import { saveSharedGameFormation } from '../src/lineup-runtime.mjs';
+import { createManualShopQueue } from '../src/manual-shop-queue.mjs';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(){
@@ -168,6 +170,66 @@ await test('已发复核到期标为已发送并隔离旧连接，避免迟到�
     assert.equal(f.closed.length, 1);
     assert.equal(f.client.connected, false);
     assert.equal(f.client.pending.length, 0);
+  } finally { f.client.stop(); }
+});
+await test('阵容读回包稍迟时由原窗口接收，不断线且不混入后续请求', async () => {
+  const f = fixture();
+  try {
+    const reading=f.client.interleaveRead(()=>f.client.request('GetFormationRequest',{},'GetFormationResponse',25),{
+      allowedRequests:new Set(['GetFormationRequest']),replyGraceMs:150,
+    });
+    await turn();
+    const next=f.client.request('NextRequest',{},'NextResponse',1000);
+    await delay(55);
+    assert.deepEqual(f.sent.map(row=>row.name),['GetFormationRequest']);
+    f.reply('GetFormationResponse',{formation:{presetId:1}});
+    assert.deepEqual(await reading,{formation:{presetId:1}});
+    await turn();
+    assert.equal(f.sent.at(-1).name,'NextRequest');
+    f.reply('NextResponse',{ok:true});await next;
+    assert.equal(f.closed.length,0);
+  } finally { f.client.stop(); }
+});
+await test('手动阵容保存回执缺失，按实际阵容确认，只发送一次且连接保持', async () => {
+  const f = fixture();
+  const formation={presetId:1,heroPositions:[{heroId:'兰博',pos:{x:1,y:2}}],petUid:'0'};
+  try {
+    const options={beforeSend:()=>true,enabled:()=>f.client.connected};
+    const saved=f.client.protocolWindow(()=>saveSharedGameFormation(f.client,formation,options),{
+      allowedRequests:new Set(['SaveFormationRequest','GetFormationRequest']),
+    });
+    await turn();
+    assert.deepEqual(f.sent.map(row=>row.name),['SaveFormationRequest']);
+    const deadline=Date.now()+1000;
+    while(f.sent.length<2 && Date.now()<deadline)await delay(5);
+    assert.deepEqual(f.sent.map(row=>row.name),['SaveFormationRequest','GetFormationRequest']);
+    f.reply('GetFormationResponse',{formation});
+    assert.deepEqual(await saved,formation);
+    assert.equal(f.closed.length,0);
+  } finally { f.client.stop(); }
+});
+await test('手动阵容等待检查点超时，旧队列恢复后也不补发',async()=>{
+  const queue=createManualShopQueue(), ahead=deferred();
+  let waiting, starts=0;
+  const scheduled=queue.schedule(run=>waiting=ahead.promise.then(run),()=>{starts++;},{startTimeout:25});
+  await assert.rejects(scheduled,{notSent:true});
+  await queue.checkpoint();
+  ahead.resolve();
+  await assert.rejects(waiting,{notSent:true});
+  assert.equal(starts,0);
+});
+await test('迟到的海兽离岗拒绝仍报告原因，连接保留且不再次保存', async () => {
+  const f = fixture();
+  const formation={presetId:1,heroPositions:[{heroId:'兰博',pos:{x:1,y:2}}],petUid:'9007199254740993'};
+  try {
+    const result=saveSharedGameFormation(f.client,formation,{beforeSend:()=>true,enabled:()=>f.client.connected});
+    const rejected=assert.rejects(result,{message:'server prompt: pet not fighting',request:'GetFormationRequest'});
+    const deadline=Date.now()+1000;
+    while(f.sent.length<2 && Date.now()<deadline)await delay(5);
+    assert.deepEqual(f.sent.map(row=>row.name),['SaveFormationRequest','GetFormationRequest']);
+    f.reply('PromptResponse',{prompt:5,args:['pet not fighting']});
+    await rejected;
+    assert.equal(f.closed.length,0);
   } finally { f.client.stop(); }
 });
 await test('剩余预算不够完整观察时不发送，最终写入门也检查截止时间', async () => {

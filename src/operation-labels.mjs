@@ -69,6 +69,7 @@ export const operationLabels = {
   '/api/world/production-plan': '计算需求联合排产',
   '/api/world/chip-mine': '读取硅矿概览',
   '/api/lineup-presets': '查看保存阵容', '/api/lineup-editor': '读取阵容编辑资料',
+  '/api/lineup-game/save': '保存游戏阵容',
   '/api/lineup-presets/save': '保存自定义阵容', '/api/lineup-presets/capture': '保存当前游戏阵容',
   '/api/lineup-presets/delete': '删除保存阵容', '/api/lineup-presets/recover': '处理待恢复阵容',
   '/api/world/order/submit': '手动提交居民订单',

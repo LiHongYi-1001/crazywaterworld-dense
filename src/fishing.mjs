@@ -2,13 +2,14 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { displayMaterial } from './config.mjs';
 import { fishView } from './collections.mjs';
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 
 export async function fishOnce(client, config, enabled, { dryRun = false, fishBook = false, onBookComplete } = {}) {
   const skip = reason => ({ label: '钓鱼', skipped: true, reason });
   if (!enabled()) return skip('已暂停');
   const required = config?.tables?.FishParamCfg?.data.find(row => row.paramName === '自动钓鱼')?.paramValue;
   if (!(required > 0)) return skip('缺少自动钓鱼的解锁配置');
-  const water = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
+  const water = normalize(await readRoundSnapshot(client, 'OnWaterRequest'));
   if (!water.building?.some(row => row.level > 0 && /^\d+钓鱼椅$/.test(row.buildingId))) return skip('尚未建成钓鱼椅');
   const level = water.fishingLevel?.level ?? 0;
   if (level < required) return skip('钓具 ' + required + ' 级开放，当前 ' + level + ' 级');
@@ -17,7 +18,7 @@ export async function fishOnce(client, config, enabled, { dryRun = false, fishBo
   const effects = normalize(await client.request('GameEffectRequest', {}, 'GameEffectResponse'));
   const limit = effects.effects?.find(effect => effect.id === 16)?.value;
   if (!(limit > 0)) return skip('未能确认原料仓储上限');
-  const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
+  const bag = normalize(await readRoundSnapshot(client, 'AllItemRequest'));
   const stock = bag.items?.find(row => row.itemId === '鱼')?.num ?? 0;
   if (fishBook) {
     const book = await fishView(client, config);

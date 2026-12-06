@@ -2,6 +2,7 @@ import { normalizeAppointmentPriorities } from './appointment-priorities.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { createHash } from 'node:crypto';
 import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 
 // Match AppointUtil.appointGroup: keep positions together by effect, move
 // the player's pinned groups first, then order other groups by unlock level.
@@ -103,7 +104,7 @@ export async function serviceAppointments(client,config,{player,getSettings,ledg
     else return wait('前次常驻委任结果待确认');
     prior=ledger.keyRecord(key);
   }
-  const all=await client.request('AllHeroRequest',{},'AllHeroResponse');
+  const all=await readRoundSnapshot(client,'AllHeroRequest');
   if(!Array.isArray(all?.heroes))return wait('英雄状态未完整同步');
   const signature=createHash('sha256').update(JSON.stringify([pref.priorities,player.level,
     all.heroes.map(hero=>[hero.heroId,hero.level,hero.star,hero.skillLevels,hero.skillUpgrades,hero.exclusive]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])))])).digest('hex');

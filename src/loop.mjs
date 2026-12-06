@@ -99,6 +99,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { claimRewards } from './claim-rewards.mjs';
 import { claimWeekly, runLinkage } from './activities.mjs';
 import { automationTasks, dailyTaskKey, defaultFishingGoldReserve, worldTaskKey } from './automation.mjs';
+import { readRoundSnapshot, withRoundSnapshots } from './automation-round-snapshots.mjs';
 
 const defaultSleep = (ms, signal) => pause(ms, undefined, { signal });
 const dailyActionKeys = {
@@ -132,7 +133,7 @@ export async function runLoop(client, protocol, {
   roundOffset = 0,
   heroRaidBusy = () => false,
   getEveryMs = () => everyMs,
-  schedule = work => work(),
+  schedule: scheduleWork = work => work(),
   scheduleObservation,
   shouldYieldQueue = () => false,
   manualCheckpoint = () => null,
@@ -143,6 +144,7 @@ export async function runLoop(client, protocol, {
   checkPirateAdvance,
 } = {}) {
   if (!allowMutate) throw new Error('循环会持续改变账号状态，需要 --yes');
+  const schedule = work => scheduleWork(() => withRoundSnapshots(client, work));
   restoreHeroBadgeGoldReservations(player,usageLedger);
   const rejected = { tasks: new Set(), world: new Set() };
   const history = [];
@@ -514,11 +516,11 @@ export async function runLoop(client, protocol, {
       const includeCargo = cargoEnabled();
       const allow = kind => kind === 'finishOrder' && current() && (includeCargo || !cargoEnabled());
       try {
-        const survey = await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeCargo});
+        const survey = await surveyWorld(client,protocol,{config,player,ordersOnly:true,includeCargo,reuseRoundSnapshot:true});
         if (!current()) return;
         if (survey.orderCheckError) throw Error(survey.orderCheckError);
         const extra = preferences && allowWorld('startProduce') && (preferences.factory.demandFirst || preferences.factory.cooperateNative)
-          ? await surveyBaseAutomation(client,protocol,config,player,preferences,survey,{ledger:usageLedger,demandsOnly:true}) : null;
+          ? await surveyBaseAutomation(client,protocol,config,player,preferences,survey,{ledger:usageLedger,demandsOnly:true,reuseRoundSnapshot:true}) : null;
         if (!current()) return;
         const plan = planWorld(survey,{config,settings:preferences,usage:usage(),enabled:allow,
           extraDemand:extra ? baseDemands(extra,config,preferences) : [],minOrderExp:preferences?.resident.minExp ?? 0});
@@ -1216,7 +1218,7 @@ export async function runLoop(client, protocol, {
       const residentVersion = factorySchedule.residentVersion();
       if (groupEnabled('海面') || hasManualFactoryBatches()) {
         const usesOrders = allowWorld('finishOrder') || allowWorld('denyOrder');
-        survey = await surveyWorld(client, protocol, { config, player,
+        survey = await surveyWorld(client, protocol, { config, player, reuseRoundSnapshot:true,
           includeCargo: needsCargoDemand(settings) || redShipSupplyEnabled(settings) || (!!isEnabled && enabled('cargo') && (allowWorld('startProduce') || usesOrders)),
           includeWeekOrder: needsCargoDemand(settings) || usesOrders || allowWorld('startProduce') || allowWorld('weekFactory') || allowWorld('farm') || allowWorld('upgrade') })
           .catch(error => {
@@ -1230,7 +1232,7 @@ export async function runLoop(client, protocol, {
         await reconcileNativeTargets(client,survey);
         await verifyConstruction(survey,constructionCurrent);
         const extra = settings && ((allowWorld('startProduce') && (settings.factory.demandFirst || settings.factory.cooperateNative)) || settings.factory.speedUpSources.length > 0)
-          ? await surveyBaseAutomation(client, protocol, config, player, settings, survey, { ledger: usageLedger }) : null;
+          ? await surveyBaseAutomation(client, protocol, config, player, settings, survey, { ledger: usageLedger, reuseRoundSnapshot:true }) : null;
         const plan = planWorld(survey, { config, enabled: allowWorld,
           blockedCollectionTypes: getBlockedCollectionTypes(),
           farmSpeedArchiveKeys: usageLedger?.keyRecords({ kinds:['farmSpeedRebased'] }),
@@ -1295,7 +1297,8 @@ export async function runLoop(client, protocol, {
         if (isEnabled && (allowWorld('startProduce') || enabled('upgrade') || enabled('weekFactory') || factoryTouched)) {
           try {
             const factoryVersion = factorySchedule.version();
-            const after = normalize(await client.request('OnWaterRequest', {}));
+            const operated = summary.world.results.some(entry => entry.step && !entry.skipped);
+            const after = normalize(await readRoundSnapshot(client, 'OnWaterRequest', undefined, { fresh:operated || factoryTouched }));
             if (!Array.isArray(after?.building)) throw Error('海面建筑状态未同步');
             if (factorySchedule.active()) checkedFactory(after.building, factoryVersion, survey.factorySlots, summary.world.results);
             if (enabled('upgrade') || enabled('weekFactory')) {
@@ -1369,8 +1372,8 @@ export async function runLoop(client, protocol, {
       const latest = getSettings();
       if (latest && (hasExtraWork(latest) || (latest.loop.dailies && latest.gold.enabled))) {
         try {
-          const survey = await surveyWorld(client, protocol, { config, player, includeWeekOrder: false });
-          const extra = await surveyBaseAutomation(client, protocol, config, player, latest, survey, { ledger: usageLedger });
+          const survey = await surveyWorld(client, protocol, { config, player, includeWeekOrder:false, reuseRoundSnapshot:true });
+          const extra = await surveyBaseAutomation(client, protocol, config, player, latest, survey, { ledger:usageLedger, reuseRoundSnapshot:true });
           const plan = planBaseAutomation(extra, config, latest, usage(), { ledger: usageLedger });
           for (const reason of plan.moduleNotes?.gather ?? []) {
             const entry = { taskKey: 'gather.keyOpen', label: '钥匙开箱', skipped: true, reason };
@@ -1390,8 +1393,8 @@ export async function runLoop(client, protocol, {
       await manualCheckpoint();
       if (getSettings()?.loop.heroes && getSettings().heroes.enabled && !stop.aborted) {
         try {
-          const list = normalize(await client.request('AllHeroRequest', {}, 'AllHeroResponse'));
-          const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
+          const list = normalize(await readRoundSnapshot(client, 'AllHeroRequest'));
+          const bag = normalize(await readRoundSnapshot(client, 'AllItemRequest'));
           const inventory = new Map((bag.items ?? []).map(item => [item.itemId, Number(item.num)]));
           rewards?.observe('loop.heroes','已读取英雄与库存，检查养成条件');rewards?.expect('loop.heroes',rewards.now()+Math.ceil(getEveryMs()/1000));
           const plan = planHeroes({ config, heroes: list.heroes ?? [], itemNum: id => inventory.get(id) ?? 0, playerLevel: player?.level ?? 1, settings: getSettings() });
@@ -1484,7 +1487,7 @@ export async function runLoop(client, protocol, {
                 const beforeVersion = factorySchedule.version();
                 const constructionCurrent = constructionScope();
                 const holdForOrders = enabled('startProduce') || enabled('finishOrder') || checkUpgrade;
-                const survey = await surveyWorld(client, protocol, { config, player, includeWeekOrder: holdForOrders || needsCargoDemand(getSettings()),
+                const survey = await surveyWorld(client, protocol, { config, player, reuseRoundSnapshot:true, includeWeekOrder: holdForOrders || needsCargoDemand(getSettings()),
                   includeCargo: (enabled('cargo') && holdForOrders) || needsCargoDemand(getSettings()) ||
                     redShipSupplyEnabled(getSettings()) });
                 const orderRead = !survey.notes.some(note => note.startsWith('本轮未能读取周订单'));
@@ -1499,7 +1502,7 @@ export async function runLoop(client, protocol, {
                 await reconcileNativeTargets(client,survey);
                 await verifyConstruction(survey,constructionCurrent);
                 const extra = (settings?.factory.demandFirst || settings?.factory.cooperateNative) && allow('startProduce')
-                  ? await surveyBaseAutomation(client, protocol, config, player, settings, survey, { ledger: usageLedger }) : null;
+                  ? await surveyBaseAutomation(client, protocol, config, player, settings, survey, { ledger:usageLedger, reuseRoundSnapshot:true }) : null;
                 const plan = planWorld(survey, { config, enabled: allow, settings, blockedCollectionTypes: getBlockedCollectionTypes(), usage: usage(),
                   extraDemand: extra ? baseDemands(extra, config, settings) : [], factoryDemandKnown: extra?.demandKnown });
                 const freshGuard = createActionGuard(client, getSettings, usageLedger, { player, enabled: () => !stop.aborted && client.connected });

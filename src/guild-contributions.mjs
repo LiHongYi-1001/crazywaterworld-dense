@@ -55,7 +55,7 @@ export async function serviceGuildRecruit(client,config,{player,getSettings,ledg
  const settings=getSettings(),options=settings.guildRecruit;if(!options?.enabled||!ledger)return;const actor=exactAutomationId(player.guildId),day=dayOf(clock(client));
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().guildRecruit===options&&options.enabled&&exactAutomationId(player.guildId)===actor&&dayOf(clock(client))===day;
  const state=await readGuildRecruit(client,config,player,options),scope='guild-recruit:'+state.worldId+':'+exactAutomationId(player.playerId)+':'+actor,ctx={report,label:'联盟自助募兵'};
- for(const[key,record]of Object.entries(ledger.keyRecords())){if(record.confirmed||record.details?.scope!==scope)continue;if(record.details.day===day&&state.used>=record.details.expectedCount){ledger.resolveKey(key,true);report({label:ctx.label,ok:true,reason:'已核实前次募兵次数'});}else waiting(ctx,'前次募兵结果待核实，不重复交料');return;}
+ for(const[key,record]of Object.entries(ledger.keyRecords({details:{scope},unconfirmedOnly:true}))){if(record.confirmed||record.details?.scope!==scope)continue;if(record.details.day===day&&state.used>=record.details.expectedCount){ledger.resolveKey(key,true);report({label:ctx.label,ok:true,reason:'已核实前次募兵次数'});}else waiting(ctx,'前次募兵结果待核实，不重复交料');return;}
  if(!state.actions.length)return waiting(ctx,state.notes.join('；'));
  const action=state.actions[0],fresh=await readGuildRecruit(client,config,player,options);if(!allowed()||fresh.used!==state.used||!fresh.actions.some(a=>hash(a)===hash(action))||hash(fresh.order)!==hash(state.order))return;
  if(beforeAction)await beforeAction(action);

@@ -4,14 +4,19 @@ import { AsyncResource } from 'node:async_hooks';
 export function createManualShopQueue() {
   const waiting = new Set();
   return {
-    schedule(enqueue, work) {
+    schedule(enqueue, work, { startTimeout = 0 } = {}) {
       let resolve, reject;
       const result = new Promise((ok, fail) => { resolve = ok; reject = fail; });
       const run = AsyncResource.bind(() => {
-        if (waiting.delete(run)) Promise.resolve().then(work).then(resolve,reject);
+        if (waiting.delete(run)) {
+          clearTimeout(timer);
+          Promise.resolve().then(work).then(resolve,reject);
+        }
         return result;
       });
-      const cancel = error => { if (waiting.delete(run)) reject(error); };
+      const cancel = error => { if (waiting.delete(run)) { clearTimeout(timer); reject(error); } };
+      const timer = startTimeout > 0 ? setTimeout(() => cancel(Object.assign(
+        Error('账号忙，未取得安全操作时隙，请稍后重试'),{notSent:true})),startTimeout) : null;
       waiting.add(run);
       try { Promise.resolve(enqueue(run)).catch(cancel); }
       catch (error) { cancel(error); }

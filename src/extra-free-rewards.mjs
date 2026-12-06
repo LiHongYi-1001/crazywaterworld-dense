@@ -146,7 +146,8 @@ export async function recruitWithSkipAds(client,config,{player,clientInfo,langua
    const effects=water.adv?.filter(e=>e.id===id);if(!effects||effects.length!==1||!valid(effects[0].gotTimes)){report({label:title,skipped:true,reason:'今日广告招募次数未完整返回'});break;}
    const used=effects[0].gotTimes;if(used>=limit)break;
    const before=(await client.request('RecruitInfoRequest',{},'RecruitInfoResponse'))?.[kind];if(!valid(before?.recruitTimes))throw Error('招募次数未确认');
-   const unresolved=Object.entries(ledger.keyRecords()).filter(([savedKey,r])=>!r.confirmed&&r.details?.kind==='adRecruit'&&r.details.id===id&&savedKey.startsWith('ad-recruit:'+day+':'));
+   const unresolved=Object.entries(ledger.keyRecords({prefixes:['ad-recruit:'+day+':'],details:{id},unconfirmedOnly:true}))
+    .filter(([savedKey,r])=>!r.confirmed&&r.details?.kind==='adRecruit'&&r.details.id===id&&savedKey.startsWith('ad-recruit:'+day+':'));
    for(const [savedKey,r]of unresolved)if(savedKey.startsWith('ad-recruit:'+day+':') && used===r.details.used+1 && (before.recruitTimes===r.details.recruitTimes+1 || valid(r.details.taskTimes)&&before.task?.times===r.details.taskTimes+1))ledger.resolveKey(savedKey,true);
    if(unresolved.some(([savedKey])=>!ledger.keyRecord(savedKey).confirmed)){report({label:title,skipped:true,reason:'前次广告准备或招募结果未确认，暂停后续次数'});break;}
    const uniqueKey='ad-recruit:'+day+':'+id+':'+used;

@@ -3,7 +3,7 @@ import {createCatcherScene,solveCatcherScene,replayCatcherScene,catcherModelConf
 import {read,clock,dayOf,digest,itemBalance,natural,positive,waiting} from './activity-actions.mjs';import {exactAutomationId,automationWireId} from './automation-policy.mjs';
 const owners=new WeakMap(),timers=new WeakMap();
 export function cancelCatcherPhysics(client){const task=timers.get(client);if(task){task.clear(task.timer);timers.delete(client);}}
-function journal(ledger,base){return Object.entries(ledger.keyRecords()).filter(([,r])=>r.details?.kind==='catcherPlay'&&r.details.scope?.startsWith(base)&&r.details.phase!=='finished').at(-1);}
+function journal(ledger,base){return Object.entries(ledger.keyRecords({kinds:['catcherPlay'],scopePrefix:base})).filter(([,r])=>r.details?.kind==='catcherPlay'&&r.details.scope?.startsWith(base)&&r.details.phase!=='finished').at(-1);}
 export function catcherPlayStatus(ledger,player){const base='catcher:'+exactAutomationId(player.worldId)+':'+exactAutomationId(player.playerId)+':',entry=journal(ledger,base);return entry?{phase:entry[1].details.phase,stage:entry[1].details.stage,modelStars:entry[1].details.result?.stars,startedAtMs:entry[1].details.startedAtMs}:null;}
 export async function serviceCatcherPhysics(client,config,ctx){
  const {player,getSettings,ledger,enabled,report,currentWindow,readPlan,schedule=work=>work(),setTimer=setTimeout,clearTimer=clearTimeout,finishOnly=false,expectedKey}=ctx,settings=getSettings(),p=settings.catcher;
@@ -38,7 +38,7 @@ export async function serviceCatcherPhysics(client,config,ctx){
   return true;
  }
  if(finishOnly||!allowed()||!event)return false;
- const pending=Object.values(ledger.keyRecords()).some(r=>!r.confirmed&&r.details?.scope?.startsWith(base));if(pending)return false;
+ const pending=Object.values(ledger.keyRecords({scopePrefix:base,unconfirmedOnly:true})).some(r=>!r.confirmed&&r.details?.scope?.startsWith(base));if(pending)return false;
  const plan=await readPlan(),action=plan.actions.find(a=>a.kind==='playStart');if(!action)return false;if(!limitOrUnlimited(p.dailyLimit)){waiting(label,'每日耗钩上限为0，不开物理闯关新局');return true;}
  const spec=catcherModelConfig(config,action.body.stage),seed=parseInt(digest([actor,event,action.body.stage,dayOf(clock(client)),ledger.snapshot().counters.catcherHooks??0,Math.floor(clock(client)/300)]).slice(0,8),16),dummy=Array.from({length:spec.rewardCount},(_,i)=>({id:i+1,asset:{id:'模型占位，不发游戏',num:1}}));
  const predicted=solveCatcherScene(createCatcherScene(config,action.body.stage,dummy,seed));if(predicted.stars<p.playStars){waiting(label,'当前合法物理场景模型未达到目标星级，未消耗捞月钩；稍后重算');return true;}

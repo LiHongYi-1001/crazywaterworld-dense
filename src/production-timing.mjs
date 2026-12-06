@@ -1,14 +1,17 @@
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
+
 const table = (config, name) => config?.tables?.[name]?.data ?? [];
 const finiteAmount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const positiveInteger = value => Number.isSafeInteger(value) && value > 0;
 const effectIds = new Set([1, 2, 11]);
 
-export async function readProductionHeroes(client, protocol, watcher) {
+export async function readProductionHeroes(client, protocol, watcher, { reuseRoundSnapshot = false } = {}) {
   const cached = watcher?.heroes();
   if (cached) return cached;
   if (!protocol?.AllHeroRequest || !protocol.AllHeroResponse) return null;
   try {
-    const reply = await client.request('AllHeroRequest', {}, 'AllHeroResponse', 8000);
+    const reply = await (reuseRoundSnapshot ? readRoundSnapshot(client, 'AllHeroRequest', 8000)
+      : client.request('AllHeroRequest', {}, 'AllHeroResponse', 8000));
     return Array.isArray(reply?.heroes) ? reply.heroes : null;
   } catch { return null; }
 }
@@ -162,6 +165,17 @@ export function createProductionTiming({
 const timingWatchers = new WeakMap();
 const jobKey = job => JSON.stringify([job.idx ?? 0, job.productId]);
 const sampleKey = (buildingId, productId) => JSON.stringify([buildingId, productId]);
+const recipePrimitive = value => value == null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+
+function sameRecipeFields(rows, saved) {
+  if (!saved || !Array.isArray(rows) || rows.length !== saved.length) return false;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i], fields = saved[i];
+    if (!row || !fields || !Object.is(row.itemId, fields[0]) || !Object.is(row.buildType, fields[1])
+        || !Object.is(row.produceTime, fields[2])) return false;
+  }
+  return true;
+}
 
 // Observe existing traffic only. No protocol requests or writes originate here.
 export function watchProductionTimings(client, configGetter, {
@@ -171,7 +185,7 @@ export function watchProductionTimings(client, configGetter, {
   if (existing) return existing;
   const states = new Map(), measurements = new Map(), effectInputs = new Map();
   let disposed = false, offset = Number(client.serverClockOffsetMs) || 0;
-  let effectsSignature = null, recipeSignature = null, lastWallTime = null, lastMonotonicTime = null, heroes = null;
+  let effectsSignature = null, recipeSignature = null, recipeFields = null, lastWallTime = null, lastMonotonicTime = null, heroes = null;
 
   const clear = buildingId => {
     if (!buildingId) { states.clear(); measurements.clear(); return; }
@@ -179,7 +193,7 @@ export function watchProductionTimings(client, configGetter, {
     for (const [key, row] of measurements) if (row.buildingId === buildingId) measurements.delete(key);
   };
   const reset = () => {
-    clear(); effectInputs.clear(); effectsSignature = null; recipeSignature = null; heroes = null;
+    clear(); effectInputs.clear(); effectsSignature = null; recipeSignature = null; recipeFields = null; heroes = null;
     lastWallTime = null; lastMonotonicTime = null;
     offset = Number(client.serverClockOffsetMs) || 0;
   };
@@ -254,9 +268,15 @@ export function watchProductionTimings(client, configGetter, {
       lastMonotonicTime = monotonicTime;
       offset = currentOffset;
       const config = readConfig();
-      const signature = JSON.stringify(table(config, 'BuildingProduceCfg').map(row => [row.itemId, row.buildType, row.produceTime]));
-      if (recipeSignature !== null && signature !== recipeSignature) clear();
-      recipeSignature = signature;
+      const recipes = table(config, 'BuildingProduceCfg');
+      // 比较上次的字段值，不依赖配置对象身份。值变动仍按原签名决定是否清空观测。
+      if (!sameRecipeFields(recipes, recipeFields)) {
+        const fields = recipes.map(row => [row.itemId, row.buildType, row.produceTime]);
+        const signature = JSON.stringify(fields);
+        if (recipeSignature !== null && signature !== recipeSignature) clear();
+        recipeSignature = signature;
+        recipeFields = fields.every(row => row.every(recipePrimitive)) ? fields : null;
+      }
       if (!Array.isArray(body?.building)) { clear(); return; }
       const timestamp = (wallTime + currentOffset) / 1000;
       for (const building of body.building) if (building?.factory) observeBuilding(building, config, timestamp);

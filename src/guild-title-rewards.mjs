@@ -23,7 +23,8 @@ export async function claimGuildTitleReward(client,config,{player,enabled,ledger
  try{
   const state=await readGuildTitleReward(client,config,player),today=day(state.checkedAt);
   if(!ledger){report({label,skipped:true,status:'pending',reason:'领取记录不可用'});return;}
-  for(const[key,record]of Object.entries(ledger.keyRecords())){
+  const lookup={prefixes:['guild-title:'],unconfirmedOnly:true,...(state.guildId?{details:{guildId:state.guildId}}:{})};
+  for(const[key,record]of Object.entries(ledger.keyRecords(lookup))){
    if(!key.startsWith('guild-title:')||record.confirmed||record.details?.guildId!==state.guildId)continue;
    if(state.claimedAt>0&&day(state.claimedAt)===record.details.day&&state.claimedAt>record.details.beforeTime)ledger.resolveKey(key,true);
    else{report({label,skipped:true,status:'pending',reason:'前次职级礼包结果待确认，未重复领取'});return;}

@@ -6,8 +6,14 @@ const rows=(c,n)=>c?.tables?.[n]?.data??[];
 const valid=n=>Number.isSafeInteger(n)&&n>=0;
 const now=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
 const day=t=>Math.floor((t+28800)/86400);
+const recordPrefix=world=>'pirate-sweep:'+world+':';
 const active=new WeakSet(),rejections=new WeakMap();
 const reward=r=>r?.reward?.asset?.some(a=>Number(a.num)>0)||['hero','antique','equipIds','badge','supply'].some(k=>r?.[k]?.length>0);
+export function readPirateSweepRecords(ledger,worldId){
+ const world=exactAutomationId(worldId);
+ // 按旧键前缀读取，不依赖 kind。保留跨日未确认记录，以及可被新计数核销的过期记录。
+ return world?ledger.keyRecords({prefixes:[recordPrefix(world)]}):{};
+}
 export async function readPirateSweeps(client,config,player,settings,keyRecords={}){
  const sweep=settings.pirateSweep, legacyType=Number(sweep.type), time=now(client);
  const state={day:day(time),used:null,limit:null,left:null,level:null,target:null,reason:'',allocations:[]};
@@ -41,7 +47,7 @@ export async function readPirateSweeps(client,config,player,settings,keyRecords=
  state.limit=limit;state.used=all.sweepTimes;state.left=Math.max(0,limit-state.used);
  const season=Math.floor(Number(world)/1e6)%1000;
  const definitions=rows(config,'WorldPirateCfg').filter(row=>Number(row.season)===season);
- const records=Object.entries(keyRecords).filter(([key,r])=>key.startsWith('pirate-sweep:'+world+':')&&!r.expired);
+ const records=Object.entries(keyRecords).filter(([key,r])=>key.startsWith(recordPrefix(world))&&!r.expired);
  const today=records.filter(([,r])=>r.details?.day===state.day);
  const uidCounts=new Map();
  for(const pirate of all.pirates)uidCounts.set(pirate.uid,(uidCounts.get(pirate.uid)??0)+1);
@@ -79,17 +85,17 @@ export async function runPirateSweeps(client,config,player,{getSettings,ledger,e
  const title='海盗日常扫荡',emit=e=>report({...e,label:e.label??title,taskKey:'pirate'});
  try{
   for(let attempts=0;attempts<100&&enabled();attempts++){
-   const settings=getSettings(),records=ledger.keyRecords();
+   const settings=getSettings(),records=readPirateSweepRecords(ledger,player?.worldId);
    const state=await readPirateSweeps(client,config,player,settings,records);
-   const prefix='pirate-sweep:'+state.world+':';
+   const prefix=recordPrefix(state.world);
    for(const [key,r]of Object.entries(records))if(key.startsWith(prefix)&&!r.confirmed&&r.details?.day===state.day&&valid(state.used)&&state.used>r.details.used)ledger.resolveKey(key,true);
-   if(Object.entries(ledger.keyRecords()).some(([key,r])=>key.startsWith(prefix)&&!r.confirmed&&!r.expired)){emit({skipped:true,status:'pending',reason:'前次扫荡次数尚未确认，未重复提交'});return;}
+   if(Object.entries(ledger.keyRecords({prefixes:[prefix],pendingOnly:true})).some(([key,r])=>key.startsWith(prefix)&&!r.confirmed&&!r.expired)){emit({skipped:true,status:'pending',reason:'前次扫荡次数尚未确认，未重复提交'});return;}
    if(state.reason){emit({skipped:true,reason:state.reason});if(state.left===0)scheduler?.defer('pirate',scheduler.nextDay());return;}
    const key=prefix+state.day+':'+state.used;
    if(ledger.hasKey(key)){emit({skipped:true,reason:'本次扫荡次数已记录，等待服务器计数更新'});return;}
    const signature=key+':'+state.target.uid,rejected=rejections.get(client);
    if(rejected?.signature===signature&&rejected.until>Date.now()){emit({skipped:true,reason:'服务器此前拒绝此目标，稍后核对再试'});return;}
-   const fresh=await readPirateSweeps(client,config,player,getSettings(),ledger.keyRecords());
+   const fresh=await readPirateSweeps(client,config,player,getSettings(),readPirateSweepRecords(ledger,player?.worldId));
    if(!enabled()||getSettings()!==settings||day(now(client))!==state.day||exactAutomationId(player.worldId)!==state.world)return;
    if(fresh.reason||fresh.day!==state.day||fresh.world!==state.world||fresh.used!==state.used||fresh.target?.uid!==state.target.uid
     ||fresh.target.cityId!==state.target.cityId||fresh.type!==state.type||fresh.level!==state.level){

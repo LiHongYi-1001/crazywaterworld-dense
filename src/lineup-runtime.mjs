@@ -132,16 +132,21 @@ async function saveFormation(client, formation, beforeSend, enabled = () => true
 }
 
 export async function saveSharedGameFormation(client, formation, { beforeSend, enabled }) {
+  const request = 'SaveFormationRequest';
   try {
-    await saveFormation(client, formation, beforeSend, enabled);
+    // 手动保存以实际回读为准。单独等待保存回执会在回执丢失时拖住全部账号操作。
+    await client.sendWatch(request, { module:1, formation:wireFormation(formation) }, { beforeSend });
   } catch (error) {
-    if (error.notSent || error.prompt && error.request === 'SaveFormationRequest') throw error;
-    const after = enabled() ? await readFormation(client).catch(() => null) : null;
-    if (!after || formationSignature(after) !== formationSignature(formation)) {
-      throw new Error('游戏阵容保存结果待确认，请刷新后查看');
-    }
+    if (error.notSent || error.prompt && error.request === request) throw error;
   }
-  if (!enabled()) throw new Error('角色连接已变化，请重新读取阵容');
+  const after = enabled() ? await readFormation(client).catch(error => {
+    // 迟到的保存拒绝也可能落在回读请求上，仍按游戏拒绝展示。
+    if (error.prompt && error.message === 'server prompt: pet not fighting') throw error;
+    return null;
+  }) : null;
+  if (!enabled() || !after || formationSignature(after) !== formationSignature(formation))
+    throw new Error('游戏阵容保存结果待确认，请刷新后查看');
+  return after;
 }
 
 async function recover(client, { accountId, role, resolution = 'auto', expectedTransactionId, onPhase, canRestore = () => client.connected !== false }) {

@@ -1,5 +1,6 @@
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { makeTypeResolver } from './world.mjs';
 import { gatherEnabled } from './automation-policy.mjs';
 
@@ -90,7 +91,7 @@ async function enhance(client, boat, info, cfg, next, buildingCount, enabled, op
 
 async function gather(client, config, boat, cfg, capacity, enabled, { dryRun = false } = {}) {
   if (capacity === null) return { reason: '游戏原料仓储上限未同步' };
-  const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
+  const bag = normalize(await readRoundSnapshot(client, 'AllItemRequest'));
   if (!Array.isArray(bag?.items)) return { reason: '原料库存未同步' };
   const stock = new Map();
   for (const row of bag.items) {
@@ -133,7 +134,7 @@ export async function serviceBoats(client, config, enabled, report, options = {}
   const selected = boats.filter(boat => enabled(boat.enhance) || enabled(boat.collect));
   if (!selected.length) return;
   const read = () => client.request('OnWaterRequest', {}, 'OnWaterResponse');
-  let water = await read();
+  let water = await readRoundSnapshot(client, 'OnWaterRequest');
   const resolve = boatTypeResolver(config);
   const boatCount = (state, boat) => Array.isArray(state?.building)
     ? state.building.filter(row => row?.level > 0 && resolve(row) === boat.type).length : 0;

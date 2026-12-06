@@ -13,6 +13,34 @@ const plain = value => value !== null && typeof value === 'object' && Object.get
 const text = value => JSON.stringify(value);
 const data = value => JSON.parse(value);
 const sqliteVersion = db => db.prepare('SELECT sqlite_version() AS version').get().version;
+const createTicketLookupIndex = "CREATE INDEX IF NOT EXISTS ledger_key_account_ticket ON ledger_key(account,json_extract(payload,'$.id'))";
+const scopeKeyExpression = "json_extract(payload, '$.details.scope')";
+const scopeKeyIndex = 'ledger_key_account_scope';
+const requestKeyExpression = "json_extract(payload, '$.details.request')";
+const returnKeyExpression = "json_extract(payload, '$.details.returnKey')";
+const worldKeyExpression = "json_extract(payload, '$.details.worldId')";
+const playerKeyExpression = "json_extract(payload, '$.details.playerId')";
+const falseyField = field => `COALESCE(json_extract(payload, '$.${field}'), 0) IN (0, '')`;
+const homeExpected = field => `json_extract(payload, '$.details.expected.${field}')`;
+const homeType = field => `json_type(payload, '$.details.expected.${field}')`;
+const homeLive = `name GLOB 'homeland:*' AND ${falseyField('expired')}`;
+const homeOrder = `${homeLive} AND (${homeExpected('kind')}='submitOrders' OR ${homeType('retained')}='array')`;
+const homeCheckpoint = field => `${homeLive} AND NOT (${falseyField('confirmed')}) AND ${homeExpected(field + '.after')} IS NOT NULL`;
+const planningKeyIndexes = [
+  ['ledger_key_unconfirmed_name', `(account,name) WHERE ${falseyField('confirmed')}`],
+  ['ledger_key_unconfirmed_request', `(account,${requestKeyExpression}) WHERE ${falseyField('confirmed')}`],
+  ['ledger_key_unconfirmed_actor', `(account,${worldKeyExpression},${playerKeyExpression}) WHERE ${falseyField('confirmed')}`],
+  ['ledger_key_return_link', `(account,${returnKeyExpression}) WHERE ${returnKeyExpression} IS NOT NULL`],
+  ['ledger_key_homeland_order', `(account,${homeExpected('order')},name) WHERE ${homeOrder}`],
+  ...['spaceRecovery','rewardSpace'].map((field,index) => [
+    'ledger_key_homeland_' + (index ? 'reward' : 'space'),
+    `(account,${homeExpected(field + '.after')},name) WHERE ${homeCheckpoint(field)}`,
+  ]),
+];
+const fleetKeyIndexes = [
+  ['ledger_key_account_building', "json_extract(payload, '$.details.buildingId')"],
+  ['ledger_key_account_fleet', "json_extract(payload, '$.details.fleetId')"],
+];
 export const diamondLedgerEntry = "(json_extract(payload,'$.business.quotedCost.id')='RUBY' OR json_extract(payload,'$.business.actualCost.id')='RUBY')";
 
 export const sqliteLedgerPath = file => path.resolve(file) + '.sqlite';
@@ -98,6 +126,33 @@ export function setUsageSQLiteJournal(db, mode) {
   return version;
 }
 
+export function initialiseUsageFleetKeyIndexes(db) {
+  db.exec(fleetKeyIndexes.map(([name, expression]) =>
+    `CREATE INDEX IF NOT EXISTS ${name} ON ledger_key(account,${expression})`).join(';'));
+}
+
+export function usageFleetKeyIndexesReady(db) {
+  return db.prepare(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='index' AND tbl_name='ledger_key'
+    AND name IN (?,?)`).get(...fleetKeyIndexes.map(([name]) => name)).n === fleetKeyIndexes.length;
+}
+
+export function initialiseUsageScopeKeyIndex(db) {
+  db.exec(`CREATE INDEX IF NOT EXISTS ${scopeKeyIndex} ON ledger_key(account,${scopeKeyExpression})`);
+}
+
+export function usageScopeKeyIndexReady(db) {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='ledger_key' AND name=?").get(scopeKeyIndex);
+}
+
+export function initialiseUsagePlanningKeyIndexes(db) {
+  db.exec(planningKeyIndexes.map(([name, columns]) => `CREATE INDEX IF NOT EXISTS ${name} ON ledger_key${columns}`).join(';'));
+}
+
+export function usagePlanningKeyIndexesReady(db) {
+  return db.prepare(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='index' AND tbl_name='ledger_key'
+    AND name IN (${placeholders(planningKeyIndexes)})`).get(...planningKeyIndexes.map(([name]) => name)).n === planningKeyIndexes.length;
+}
+
 export function initialiseUsageSQLite(db) {
   const version = setUsageSQLiteJournal(db, 'delete');
   db.exec(`
@@ -120,6 +175,7 @@ export function initialiseUsageSQLite(db) {
       kind TEXT, payload TEXT NOT NULL, UNIQUE (account,name)
     );
     CREATE INDEX ledger_key_kind ON ledger_key (account,kind);
+    ${createTicketLookupIndex};
     CREATE TABLE ledger_event (
       seq INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES ledger_account(account),
       operation TEXT NOT NULL, phase TEXT NOT NULL, payload TEXT NOT NULL,
@@ -128,6 +184,9 @@ export function initialiseUsageSQLite(db) {
     CREATE INDEX ledger_event_recent ON ledger_event (account,seq DESC);
     CREATE INDEX ledger_event_scope ON ledger_event (account,json_extract(payload,'$.business.scope'),seq DESC);
   `);
+  initialiseUsageFleetKeyIndexes(db);
+  initialiseUsageScopeKeyIndex(db);
+  initialiseUsagePlanningKeyIndexes(db);
   return version;
 }
 
@@ -210,10 +269,29 @@ function readCounters(query, account, day, bucket) {
 }
 
 const placeholders = values => values.map(() => '?').join(',');
-const falseyField = field => `COALESCE(json_extract(payload, '$.${field}'), 0) IN (0, '')`;
+const namePrefix = prefix => prefix.replace(/[?*\[]/g, char => '[' + char + ']') + '*';
 
-function selectKeyRecords(query, account, { kinds, prefixes, names, fleetIds = [], pendingOnly, unconfirmedOnly,
-  details = {}, omitClosedKinds, fleetOccupancy, fieldReturnWindow }) {
+function homelandContinuationRows(query, account, indexed, { prefix, orderIds, spaceStamp, rewardStamp }) {
+  const glob = namePrefix(prefix), branches = [], bindings = [];
+  function add(index, where, ...args) {
+    branches.push(`SELECT rowid FROM ledger_key${indexed ? ' INDEXED BY ' + index : ''} WHERE account=? AND name GLOB ? AND ${where}`);
+    bindings.push(account, glob, ...args);
+  }
+  if (orderIds.length) add('ledger_key_homeland_order', `${homeOrder} AND ${homeExpected('order')} IN (${placeholders(orderIds)})`, ...orderIds);
+  add('ledger_key_homeland_space', `${homeCheckpoint('spaceRecovery')} AND ${homeExpected('spaceRecovery.after')}=?`, spaceStamp);
+  if (rewardStamp !== undefined) add('ledger_key_homeland_reward', `${homeCheckpoint('rewardSpace')} AND ${homeExpected('rewardSpace.after')}=?`, rewardStamp);
+  const candidate = field => `${homeType(field)} NOT IN ('null','false')`;
+  add('ledger_key_unconfirmed_name', `${homeLive} AND ${falseyField('confirmed')} AND (${candidate('spaceRecovery')}${rewardStamp === undefined
+    ? '' : ' OR ' + candidate('rewardSpace')})`);
+  // 续接顺序仍按原 rowid，订单、腾位和待回读证据可能匹配同一条记录。
+  return query(`SELECT name,payload FROM ledger_key WHERE rowid IN (${branches.join(' UNION ALL ')}) ORDER BY rowid`)
+    .all(...bindings);
+}
+
+function selectKeyRecords(query, account, indexedFleetKeys, indexedPlanningKeys, { kinds, prefixes, names, fleetIds = [], scopes = [], requests = [],
+  scopePrefix, pendingOnly, unconfirmedOnly, confirmedOnly, details = {}, omitClosedKinds, fleetOccupancy, fieldReturnWindow, homelandContinuation }) {
+  if (homelandContinuation) return Object.fromEntries(homelandContinuationRows(query,account,indexedPlanningKeys(),homelandContinuation)
+    .map(({ name, payload }) => [name, data(payload)]));
   const selectors = [];
   if (kinds.length) {
     selectors.push({ where:`kind IN (${placeholders(kinds)})`, values:kinds });
@@ -221,13 +299,25 @@ function selectKeyRecords(query, account, { kinds, prefixes, names, fleetIds = [
   if (names.length) {
     selectors.push({ where:`name IN (${placeholders(names)})`, values:names });
   }
+  if (scopes.length) {
+    selectors.push({ where:`${scopeKeyExpression} IN (${placeholders(scopes)})`, values:scopes });
+  }
+  if (requests.length) {
+    const pending = unconfirmedOnly || pendingOnly ? ' AND ' + falseyField('confirmed') : '';
+    selectors.push({ where:`${requestKeyExpression} IN (${placeholders(requests)})${pending}`, values:requests });
+  }
   if (fleetIds.length) {
     const ids = placeholders(fleetIds);
-    selectors.push({ where:`(json_extract(payload, '$.details.buildingId') IN (${ids}) OR
-      json_extract(payload, '$.details.fleetId') IN (${ids}))`, values:[...fleetIds, ...fleetIds] });
+    if (indexedFleetKeys()) {
+      // 分开点查，沿用外层 rowid IN 去重，避免 OR 只走账号索引而逐行读 JSON。
+      for (const [,expression] of fleetKeyIndexes) selectors.push({ where:`${expression} IN (${ids})`, values:fleetIds });
+    } else {
+      selectors.push({ where:`(json_extract(payload, '$.details.buildingId') IN (${ids}) OR
+        json_extract(payload, '$.details.fleetId') IN (${ids}))`, values:[...fleetIds, ...fleetIds] });
+    }
   }
   for (const prefix of prefixes) {
-    selectors.push({ where:'name GLOB ?', values:[prefix.replace(/[?*\[]/g, char => '[' + char + ']') + '*'] });
+    selectors.push({ where:'name GLOB ?', values:[namePrefix(prefix)] });
   }
   const conditions = ['account=?'];
   let args = [account];
@@ -241,12 +331,32 @@ function selectKeyRecords(query, account, { kinds, prefixes, names, fleetIds = [
     args = selectors.flatMap(({ values }) => [account, ...values]);
   }
   if (unconfirmedOnly || pendingOnly) conditions.push(falseyField('confirmed'));
+  if (confirmedOnly) conditions.push(`NOT (${falseyField('confirmed')})`);
   if (pendingOnly) conditions.push(falseyField('expired'));
+  if (scopePrefix) {
+    // 当前活动作用域前缀以冒号结尾，用上下界命中 scope 表达式索引。
+    if (scopePrefix.endsWith(':')) {
+      conditions.push(`${scopeKeyExpression}>=? AND ${scopeKeyExpression}<?`);
+      args.push(scopePrefix, scopePrefix.slice(0,-1) + ';');
+    } else {
+      conditions.push(`${scopeKeyExpression} GLOB ?`);
+      args.push(namePrefix(scopePrefix));
+    }
+  }
   for (const [field, value] of Object.entries(details)) {
     const values = Array.isArray(value) ? value : [value];
     if (!values.length) return {};
-    conditions.push(`json_extract(payload, ?) IN (${placeholders(values)})`);
-    args.push('$.details.' + field, ...values);
+    const expression = field === 'scope' ? scopeKeyExpression : field === 'request' ? requestKeyExpression
+      : field === 'returnKey' ? returnKeyExpression : field === 'worldId' ? worldKeyExpression
+      : field === 'playerId' ? playerKeyExpression : null;
+    if (expression) {
+      if (field === 'returnKey') conditions.push(`${expression} IS NOT NULL`);
+      conditions.push(`${expression} IN (${placeholders(values)})`);
+      args.push(...values);
+    } else {
+      conditions.push(`json_extract(payload, ?) IN (${placeholders(values)})`);
+      args.push('$.details.' + field, ...values);
+    }
   }
   if (omitClosedKinds.length) {
     conditions.push(`NOT (kind IS NOT NULL AND kind IN (${placeholders(omitClosedKinds)})
@@ -279,7 +389,7 @@ function selectKeyRecords(query, account, { kinds, prefixes, names, fleetIds = [
   return Object.fromEntries(rows.map(({ name, payload }) => [name, data(payload)]));
 }
 
-function accountView(query, account) {
+function accountView(query, account, indexedFleetKeys, indexedPlanningKeys) {
   const found = query('SELECT payload,key_shape FROM ledger_account WHERE account=?').get(account);
   const metadata = found ? data(found.payload) : {};
   const before = Object.fromEntries(buckets.map(bucket => [bucket, readCounters(query, account, metadata.day, bucket)]));
@@ -295,10 +405,14 @@ function accountView(query, account) {
         .all(account).map(row => [row.name, data(row.payload)]);
     },
     selectKeys(selection) {
-      return found?.key_shape === 'object' ? selectKeyRecords(query, account, selection) : {};
+      return found?.key_shape === 'object' ? selectKeyRecords(query, account, indexedFleetKeys, indexedPlanningKeys, selection) : {};
     },
-    findKeyById(id) {
+    hasKey(name) {
+      return found?.key_shape === 'object' && !!query('SELECT 1 FROM ledger_key WHERE account=? AND name=?').get(account,name);
+    },
+    findKeyById(id, ensureTicketIndex) {
       if (found?.key_shape !== 'object') return [];
+      ensureTicketIndex();
       const match = query("SELECT name FROM ledger_key WHERE account=? AND json_extract(payload,'$.id')=? ORDER BY rowid LIMIT 1").get(account, id);
       return match ? [match.name, keys.rows[match.name]] : [];
     },
@@ -329,6 +443,11 @@ function accountView(query, account) {
 
 export function sqliteUsageStorage(db) {
   const statements = new Map();
+  let ticketIndexReady = false;
+  let fleetIndexesReady = false;
+  const indexedFleetKeys = () => fleetIndexesReady || (fleetIndexesReady = usageFleetKeyIndexesReady(db));
+  let planningIndexesReady = false;
+  const indexedPlanningKeys = () => planningIndexesReady || (planningIndexesReady = usagePlanningKeyIndexesReady(db));
   const query = sql => {
     if (!statements.has(sql)) statements.set(sql, db.prepare(sql));
     return statements.get(sql);
@@ -378,22 +497,32 @@ export function sqliteUsageStorage(db) {
     read(marker, account, visit) {
       return usageSQLiteTransaction(db, false, () => {
         checked(marker);
-        const view = accountView(query, account);
-        return visit(view.raw, view.taskEntries, view.selectKeys);
+        const view = accountView(query, account, indexedFleetKeys, indexedPlanningKeys);
+        return visit(view.raw, view.taskEntries, view.selectKeys, view.hasKey);
       });
     },
     mutate(marker, account, visit) {
-      return usageSQLiteTransaction(db, true, () => {
+      let checkedTicketIndex = false;
+      const result = usageSQLiteTransaction(db, true, () => {
         checked(marker);
-        const view = accountView(query, account);
+        const view = accountView(query, account, indexedFleetKeys, indexedPlanningKeys);
         return visit(view.raw, view.save, event => {
           query(`INSERT INTO ledger_event(seq,account,operation,phase,payload)
             SELECT MAX(COALESCE((SELECT MAX(seq) FROM ledger_event),0),
               COALESCE((SELECT CAST(payload AS INTEGER) FROM ledger_meta WHERE name='retired-event-seq'),0))+1,?,?,?,?
             ON CONFLICT(account,operation,phase) DO NOTHING`)
             .run(account, event.operationId, event.phase, text(event));
-        }, view.selectKeys, view.findKeyById);
+        }, view.selectKeys, id => view.findKeyById(id, () => {
+          // 旧分库在第一次回查时，由当前写事务补齐索引；只读连接不会升级。
+          if (!ticketIndexReady && !checkedTicketIndex) {
+            db.exec(createTicketLookupIndex);
+            checkedTicketIndex = true;
+          }
+        }));
       });
+      // 索引也随事务回滚，只有提交成功后才缓存就绪状态。
+      if (checkedTicketIndex) ticketIndexReady = true;
+      return result;
     },
     diamondDebits(marker, account, firstAt, lastAt) {
       return usageSQLiteTransaction(db,false,() => {

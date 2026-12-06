@@ -132,7 +132,8 @@ function stepConfirmed(expected, state) {
 }
 
 function preview(state, ledger) {
-  const records = Object.entries(ledger.keyRecords()).filter(([key,row])=>
+  const records = Object.entries(ledger.keyRecords({ scopes:[state.scope,'welfare-extra:'+state.actor.join(':')],
+    names:state.freeGift?[state.giftKey]:[] })).filter(([key,row])=>
     row.details?.scope !== state.scope || row.details.expected.kind !== 'gift' || key === state.giftKey);
   const pending = records.filter(([,row])=>!row.confirmed && !row.expired && row.details?.scope === state.scope);
   const blocked = pending.some(([,row])=>!stepConfirmed(row.details.expected,state)) || records.some(([key,row])=>{

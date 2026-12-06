@@ -6,7 +6,7 @@ import {mapPosition} from './world-map-geometry.mjs';
 import {read,table,clock,dayOf,natural,positive,moduleOpen,moduleUnlockLevel,waiting,waitingForOpening,digest} from './activity-actions.mjs';
 import {exactAutomationId} from './automation-policy.mjs';
 import {fleetAtHome, limitedBossDeparture} from './fleet-settlement.mjs';
-import {fleetRecordReason,readFleetPlanRecords,dispatchReservationReason,reserveDispatch,higherDispatchDemand,dispatchLabels,miningFleetCanYield,recordDispatchDemand} from './fleet-availability.mjs';
+import {fleetRecordReason,readFleetPlanRecords,readFleetOccupancyRecords,dispatchReservationReason,reserveDispatch,higherDispatchDemand,dispatchLabels,miningFleetCanYield,recordDispatchDemand} from './fleet-availability.mjs';
 import {pendingPetrol} from './dispatch-preview.mjs';
 import {limitedBossEventName} from './activity-directory.mjs';
 import { gameplayOpenDay, seasonOf, worldOpenDays } from './reward-calendar.mjs';
@@ -23,8 +23,8 @@ async function fleetStock(client,config,player,settings,ledger,group,manual=fals
  assertActor(player,actor);
  if(![own.fleets,water.building,bag.items].every(Array.isArray))throw Error('舰队、编队或库存未完整返回');
  const fuel=bag.items.filter(r=>r.itemId==='汽油').reduce((n,r)=>n+count(r.num,'汽油数量'),0);count(fuel,'汽油总量');
- const p = settings[group], records = group === 'chipMine'
-   ? readFleetPlanRecords(ledger, actor[0], own.fleets.map(f=>f.buildingId)) : ledger.keyRecords();
+ const p = settings[group], fleetIds=own.fleets.map(f=>f.buildingId), records = group === 'chipMine'
+   ? readFleetPlanRecords(ledger, actor[0], fleetIds) : readFleetOccupancyRecords(ledger, actor[0], fleetIds);
  const fleets = own.fleets.map(f => {
   const formed = water.building.some(b => b.buildingId === f.buildingId && b.level > 0 &&
     b.fleet?.formation?.heroPositions?.some(h => h.heroId));
@@ -288,7 +288,8 @@ async function planLimitedBossSpeed(client, config, state, settings, ledger, not
     && positive(open.activityStartTs) && time >= open.activityStartTs && time < open.activityEndTs && left > 0n && max >= left;
   const tail = outboundOpen && p.tailSpeed && left * 100n <= max * BigInt(p.lastHpPercent);
   const ordinary = outboundOpen && p.speed && time >= boss.todayStartTs + p.speedAfterMinutes * 60;
-  const departures = Object.values(ledger.keyRecords()).filter(r => r.confirmed && !r.expired && r.details?.kind === 'limitedBoss'
+  const departures = Object.values(ledger.keyRecords({kinds:['limitedBoss'],confirmedOnly:true,
+    details:{world:state.world,player:state.actor[1]}})).filter(r => r.confirmed && !r.expired && r.details?.kind === 'limitedBoss'
     && r.details.world === state.world && r.details.player === state.actor[1] && r.details.active !== false).map(r => r.details);
   let candidate;
   for (const fleet of state.fleets) {
@@ -374,7 +375,8 @@ export async function readLimitedBoss(client,config,player,settings,ledger,{mapL
  const rewardRows=table(config,'LimitedBossChallengeRewardCfg'),season=Math.floor(Number(state.world)/1e6)%1000,tierSeason=Math.max(...rewardRows.filter(r=>r.season<=season).map(r=>r.season));
  const tiers=rewardRows.filter(r=>r.season===tierSeason&&r.challengeTimes<=troops&&r.challengeTimes>got);
  if(p.claimRewards&&tiers.length)actions.push({kind:'limitedBossClaim',label:'领取'+activityName+'参与奖励',target:Math.max(...tiers.map(r=>r.challengeTimes)),costs:[]});
- const sceneRecords=Object.values(ledger.keyRecords()).filter(r=>!r.expired&&r.details?.kind==='limitedBoss'&&r.details.world===state.world&&r.details.player===state.actor[1]&&r.details.expected?.start===boss?.todayStartTs);
+ const sceneRecords=Object.values(ledger.keyRecords({kinds:['limitedBoss'],details:{world:state.world,player:state.actor[1]}}))
+  .filter(r=>!r.expired&&r.details?.kind==='limitedBoss'&&r.details.world===state.world&&r.details.player===state.actor[1]&&r.details.expected?.start===boss?.todayStartTs);
  if(p.mode==='repeat'&&(!limitOrUnlimited(p.perSceneLimit)||!limitOrUnlimited(p.perFleetSceneLimit)||sceneRecords.length>=limitOrUnlimited(p.perSceneLimit)))notes.push('本场反复派遣上限为0或已耗尽');
  const unused=f=>p.mode==='repeat'?sceneRecords.filter(r=>r.details.buildingId===f.buildingId).length<limitOrUnlimited(p.perFleetSceneLimit):!ledger.hasKey('limited-boss:'+state.world+':'+state.actor[1]+':'+boss?.todayStartTs+':'+digest(f.buildingId));
  const fleet=state.fleets.find(f=>!f.reason&&unused(f));
@@ -399,7 +401,8 @@ export async function readLimitedBoss(client,config,player,settings,ledger,{mapL
   }
  }
  await planLimitedBossSpeed(client,config,state,settings,ledger,notes,actions);
- if(Object.values(ledger.keyRecords()).some(r=>!r.confirmed&&!r.expired&&['limitedBoss','limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(r.details?.kind)&&r.details.world===state.world&&r.details.player===state.actor[1])){notes.push('前次入侵首领派遣待核实');actions.length=0;delete state.mineDemand;}
+ if(Object.values(ledger.keyRecords({kinds:['limitedBoss','limitedBossStage','limitedBossSpeed','limitedBossRecall'],pendingOnly:true,
+  details:{world:state.world,player:state.actor[1]}})).some(r=>!r.confirmed&&!r.expired&&['limitedBoss','limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(r.details?.kind)&&r.details.world===state.world&&r.details.player===state.actor[1])){notes.push('前次入侵首领派遣待核实');actions.length=0;delete state.mineDemand;}
  return{...state,actions,notes};
 }
 const extraPolls=new WeakMap();
@@ -471,7 +474,8 @@ export async function serviceWorldExtra(client,config,player,{group,getSettings,
  if (group==='limitedBoss'&&!manual) recordDispatchDemand(client,group,state.mineDemand?[state.mineDemand]:[]);
  settle(ledger,state,kind);
  if(state.activityName)ctx.label=state.activityName;
- if(group==='limitedBoss')for(const[key,r]of Object.entries(ledger.keyRecords())){const d=r.details,e=d?.expected;if(r.confirmed||d?.world!==state.world||d.player!==actor[1]||!['limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(d.kind))continue;const f=state.fleets.find(f=>f.buildingId===d.buildingId);let done=false;
+ if(group==='limitedBoss')for(const[key,r]of Object.entries(ledger.keyRecords({kinds:['limitedBossStage','limitedBossSpeed','limitedBossRecall'],
+  details:{world:state.world,player:actor[1]},unconfirmedOnly:true}))){const d=r.details,e=d?.expected;if(r.confirmed||d?.world!==state.world||d.player!==actor[1]||!['limitedBossStage','limitedBossSpeed','limitedBossRecall'].includes(d.kind))continue;const f=state.fleets.find(f=>f.buildingId===d.buildingId);let done=false;
   if(d.kind==='limitedBossStage')done=!!f&&(f.state===2&&f.targetCityId===e.cityId||fleetAtHome(f)&&f.cityId===e.cityId);
   else if(d.kind==='limitedBossRecall')done=!!f&&(fleetAtHome(f)||f.state===2&&f.targetGridIdx!==e.grid);
   let debit;

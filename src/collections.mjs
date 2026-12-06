@@ -1,4 +1,5 @@
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { displayMaterial } from './config.mjs';
 
 const now = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
@@ -47,7 +48,7 @@ export async function collectFloaters(client, config, floaters, enabled, report,
     const effects = normalize(await client.request('GameEffectRequest', {}, 'GameEffectResponse'));
     capacity = effects.effects?.find(effect => effect.id === 16)?.value;
     if (!(capacity > 0)) { report({ label: '海面漂浮物', skipped: true, reason: '未能确认原料仓储上限' }); return; }
-    const bag = normalize(await client.request('AllItemRequest', {}, 'AllItemResponse'));
+    const bag = normalize(await readRoundSnapshot(client, 'AllItemRequest'));
     if (!Array.isArray(bag.items)) { report({ label: '海面漂浮物', skipped: true, reason: '未能确认当前库存' }); return; }
     for (const item of bag.items) projected.set(item.itemId, Number(item.num ?? 0));
   }

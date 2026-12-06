@@ -28,7 +28,7 @@ export function heroTicketRecruitScope(player, { military = false } = {}) {
 export function hasPendingHeroTicketRecruit(ledger, player) {
   const scope = heroTicketRecruitScope(player);
   const militaryScope = heroTicketRecruitScope(player, { military:true });
-  return !!scope && Object.values(ledger?.keyRecords?.() ?? {}).some(row => !row.confirmed && !row.expired
+  return !!scope && Object.values(ledger?.keyRecords?.({ details:{scope:[scope,militaryScope]}, pendingOnly:true }) ?? {}).some(row => !row.confirmed && !row.expired
     && [scope, militaryScope].includes(row.details?.scope));
 }
 

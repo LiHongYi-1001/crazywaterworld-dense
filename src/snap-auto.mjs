@@ -14,9 +14,11 @@ export function snapWindow(client){
 const matchId=v=>exactAutomationId(v)||'0';
 export function snapFreeAllowance(ledger,scope,day,remaining,maximum){
  if(!natural(remaining)||!positive(maximum)||remaining>maximum)return {remaining:0,reason:'服务器免费次数与当前配置不一致'};
- const key='snap-free:'+digest([scope,day]),records=ledger.keyRecords();
+ const key='snap-free:'+digest([scope,day]);
+ const select=view=>({records:view.keyRecords({details:{scope,day}}),baseline:view.keyRecords({names:[key]})[key]?.details});
+ const saved=ledger.withReadView?ledger.withReadView(select):select(ledger),records=saved.records;
  const used=Object.values(records).filter(r=>r.details?.scope===scope&&r.details.day===day&&r.details.expected?.kind==='match'&&r.details.expected.body.useDiamond===false).length;
- let baseline=records[key]?.details;
+ let baseline=saved.baseline;
  if(!baseline){const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{kind:'snapFreeBaseline',initial:remaining,last:remaining,used}});ledger.confirm(ticket);baseline=ledger.keyRecord(key).details;}
  if(remaining>baseline.last)return {remaining:0,reason:'本日服务器免费次数回涨，保留原基线等待核实'};
  if(remaining<baseline.last)ledger.updateKeyDetails(key,{...baseline,last:remaining});
@@ -121,7 +123,7 @@ export async function serviceSnap(client,config,{player,getSettings,ledger,enabl
  const ctx={report,label:'水世界牌'},plan=await readSnapPlan(client,config,options);if(!plan.event)return waiting(ctx,plan.notes.join('；'));
  const scope='snap:'+actor.join(':')+':'+plan.event.id+':'+plan.event.start,day=dayOf(clock(client));
  const allowed=()=>enabled()&&client.connected&&getSettings()===settings&&getSettings().snap===options&&options.enabled&&dayOf(clock(client))===day&&digest(snapWindow(client))===digest(plan.event)&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':');
- for(const[key,r]of Object.entries(ledger.keyRecords())){if(r.confirmed||!r.details?.scope?.startsWith('snap:'+actor.join(':')+':'))continue;
+ for(const[key,r]of Object.entries(ledger.keyRecords({scopePrefix:'snap:'+actor.join(':')+':',unconfirmedOnly:true}))){if(r.confirmed||!r.details?.scope?.startsWith('snap:'+actor.join(':')+':'))continue;
   const e=r.details.expected;
   if(r.details.scope===scope&&confirmed(e,plan)&&(!e.rate||await itemBalance(client,'活动26中秋_打牌券')<=e.stock-e.rate)){
    const ruby=e.diamonds?await diamondBalance(client).catch(()=>null):null;

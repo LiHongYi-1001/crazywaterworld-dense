@@ -10,6 +10,7 @@ const requestLabels = new Map([
   ['HeroStarUpRequest', '英雄升星'],
 ]);
 
+export const petNotFightingMessage = '所选海兽未在海兽战备室上阵，请选择在岗海兽或不携带海兽';
 const promptLabels = new Map([
   ['building not built', '所需建筑尚未建造'],
   ['feature locked', '该账号尚未解锁这项功能'],
@@ -18,6 +19,7 @@ const promptLabels = new Map([
   ['no chance left', '可用次数已用完'],
   ['too early', '尚未到可执行时间'],
   ['breed queue full', '海兽培育队列已满，等待完成并领取后再培育'],
+  ['pet not fighting', petNotFightingMessage],
 ]);
 
 const connectionLabels = new Map([

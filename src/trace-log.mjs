@@ -14,7 +14,10 @@ const chatTrace = new Set([
 const secretField = /(?:password|passwd|pwd|token|secret|sign|signature|sessionkey|sessionid|apikey|authorization|cookie|openid|unionid|phone|mobile|credentials|login|loginframehex|anonymouscode|cloudcode|logincode|authorizationcode|qrimage)$/i;
 
 export function redactText(value) {
-  return String(value ?? '')
+  const text = String(value ?? '');
+  // 现有脱敏规则都需要键值分隔符、URL 的冒号或 Bearer 前缀。
+  if (!text.includes(':') && !text.includes('=') && !/\bBearer\s/i.test(text)) return text;
+  return text
     .replace(/(^|\n)([\t ]*(?:set-cookie|cookie)\s*:\s*)[^\r\n]+/gi, '$1$2[已脱敏]')
     .replace(/\b(Bearer\s+)[^\s"'<>]+/gi, '$1[已脱敏]')
     .replace(/(["']?)\b((?:[\w-]*token|password|passwd|pwd|secret|sign|signature|(?:host[_-]?)?session[_-]?(?:key|id)|api[_-]?key|authorization|(?:set-)?cookie|open[_-]?id|union[_-]?id|phone|mobile|login[_-]?frame[_-]?hex|(?:cloud[_-]?)?anonymous[_-]?code|(?:cloud|login|authorization)[_-]?code|qr[_-]?image))\1(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|data:image\/[^\s"'&;]+;base64,[a-z\d+/=]+|[^\s&,;]+)/gi,

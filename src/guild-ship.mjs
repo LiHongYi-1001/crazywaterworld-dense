@@ -460,7 +460,7 @@ export async function runGuildShipAutomation(client, config, ctx) {
 
   // 前次占舱结果未知时核对原船和舱位，兼容早期仅记录船号的账本。
   if (ctx.ledger) {
-    for (const [key, record] of Object.entries(ctx.ledger.keyRecords())) {
+    for (const [key, record] of Object.entries(ctx.ledger.keyRecords({ prefixes:['guild-ship:'], unconfirmedOnly:true }))) {
       if (record.confirmed || !String(key).startsWith('guild-ship:')) continue;
       const detail = record.details ?? {};
       if (String(detail.scope ?? '').startsWith('board:')) {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
-import { dispatchReservationReason, fleetRecordReason } from './fleet-availability.mjs';
+import { dispatchReservationReason, fleetRecordReason, readFleetPlanRecords } from './fleet-availability.mjs';
 import { normalizeFormation, formationSignature, readLineupEditor, validateEditorFormation } from './saved-lineups.mjs';
 
 const busy = new WeakSet();
@@ -336,7 +336,7 @@ export async function prepareWorldBossLineups(client, config, player, {
       return { kind: 'worldBossLineup', role, buildingId: binding.buildingId, original, target,
         phase: 'prepared', active: true, startedAt: Date.now(), presetId: preset.id, reason: '' };
     });
-    const records = ledger.keyRecords();
+    const records = readFleetPlanRecords(ledger,role.worldId,state.fleets.map(f=>f.buildingId));
     const changes = borrowedChanges(state,proposed,assigned,editor,id=>{
       if (!home(state.fleets.find(row=>row.buildingId===id))) throw Error(id+'有在途任务，不能借用英雄');
       const reason = fleetRecordReason(records,id,role.worldId) || dispatchReservationReason(client,settings,'worldBoss',id);

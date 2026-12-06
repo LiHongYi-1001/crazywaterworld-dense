@@ -317,7 +317,7 @@ async function upgradeBadge(client, config, player, settings, step, beforeSend, 
     if (!Array.isArray(heroes)) throw Error('英雄徽章归属待同步');
     return readWornBadgePlan(client,config,player,manualBadgeSettings(settings,[step.heroId]),heroes);
   };
-  for (const [key,record] of Object.entries(ledger.keyRecords())) {
+  for (const [key,record] of Object.entries(ledger.keyRecords({details:{scope},unconfirmedOnly:true}))) {
     if (record.confirmed || record.details?.scope !== scope) continue;
     const old = record.details.expected;
     if (old?.kind === 'badge' && badgeGrowthMatched(old,await readBadges())) ledger.resolveKey(key,true);
@@ -350,7 +350,7 @@ async function upgradeBadge(client, config, player, settings, step, beforeSend, 
 
 function checkPendingAutomaticWeapon(player, step, snapshot, ledger) {
   const scope = 'hero-extra:' + [exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':');
-  const pending = Object.entries(ledger.keyRecords()).filter(([,record]) => {
+  const pending = Object.entries(ledger.keyRecords({details:{scope},unconfirmedOnly:true})).filter(([,record]) => {
     const expected = record.details?.expected;
     return !record.confirmed && record.details?.scope === scope && Object.hasOwn(exclusiveUpgradeFields, expected?.request)
       && (expected.heroId === step.heroId || expected.costs?.some(old => step.costs.some(cost => cost.id === old.id)));

@@ -223,7 +223,7 @@ export async function readPetRerolls(client, config, player, { enabled, ledger }
     readBag(client,petStones), rows.some(row=>row.quotes.length) ? readPetAutoEntitlement(client,config) : { reason:'' },
   ]) : [{}, { reason:'' }];
   if (!enabled() || gearRole(player)!==role) throw Error('账号已切换，请刷新战备室');
-  const records = ledger?.keyRecords() ?? {};
+  const records = rows.length ? ledger?.keyRecords({names:rows.map(row => gearActionKey(role,row.uid,'pet'))}) ?? {} : {};
   for (const row of rows) {
     const record = records[gearActionKey(role,row.uid,'pet')];
     if (record && !record.confirmed && !observed(record.details,row,balances)) row.blocked = '前次洗炼待核对，请刷新查看结果';
@@ -269,7 +269,8 @@ export async function readGearWarehouse(client, config, player, { enabled, ledge
   const rows = [...equips.filter(selected).map(row => gearRow(row,'equipment',config,catalog,role,client.protocol,listOnly)),
     ...badges.filter(selected).map(row => gearRow(row,'badge',config,catalog,role,client.protocol,listOnly))];
   if (detail && rows.length > 1) throw Error('物品编号重复，请刷新仓库');
-  const records = listOnly ? {} : ledger?.keyRecords() ?? {};
+  const names = listOnly ? [] : rows.filter(row => row.kind === 'equipment').map(row => gearActionKey(role,row.uid));
+  const records = names.length ? ledger?.keyRecords({names}) ?? {} : {};
   for (const row of rows) {
     row.owner = owned.get(row.kind + ':' + row.uid) ?? '';
     if (listOnly) continue;

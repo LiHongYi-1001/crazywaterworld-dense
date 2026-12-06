@@ -17,6 +17,7 @@ import { limitOrUnlimited } from './configured-limits.mjs';
 
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { FREE_DAILY_PACK_ID } from './actions.mjs';
 import { AutomationSkip, automationWireId, exactAutomationId } from './automation-policy.mjs';
 import { beijingDay } from './automation-settings.mjs';
@@ -420,7 +421,7 @@ export async function surveyDailies(client, protocol, { config = null, player = 
   const rewardRequested = arenaRewards && includeTask(1005);
   const sweepRequested = applyArenaDailyLimit && includeTask(1005) && arenaOptions(settings).sweepLimit>0;
   const probeArena = climbRequested || rewardRequested || sweepRequested || readArena;
-  const itemList = !idle || unfinished(1002) ? await client.request('AllItemRequest', {}, 'AllItemResponse', timeout) : null;
+  const itemList = !idle || unfinished(1002) ? await readRoundSnapshot(client, 'AllItemRequest', timeout) : null;
   const items = new Map();
   for (const item of itemList?.items ?? []) {
     const id = item.itemId ?? item.id;
@@ -437,7 +438,8 @@ export async function surveyDailies(client, protocol, { config = null, player = 
     const responseName = `${name.slice(0, -7)}Response`;
     let value = null;
     try {
-      value = await client.request(name, body ?? {}, responseName, timeout);
+      value = name === 'OnWaterRequest' ? await readRoundSnapshot(client, name, timeout)
+        : await client.request(name, body ?? {}, responseName, timeout);
     } catch {
       value = null;
     }

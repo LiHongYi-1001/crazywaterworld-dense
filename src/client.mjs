@@ -311,7 +311,7 @@ export class GameClient extends EventEmitter {
     ]) });
   }
 
-  protocolWindow(work, { acquireTimeout = READ_GATE_LIMIT_MS, whileCurrent = () => true, allowedRequests = null } = {}) {
+  protocolWindow(work, { acquireTimeout = READ_GATE_LIMIT_MS, whileCurrent = () => true, allowedRequests = null, replyGraceMs = 0 } = {}) {
     const parent = readScope.getStore();
     if (parent?.client === this && parent.active) {
       if (allowedRequests) return Promise.reject(new Error('联盟科技时隙不能在其他协议时隙中启动'));
@@ -324,7 +324,7 @@ export class GameClient extends EventEmitter {
       if (epoch !== this.connectionEpoch) throw new Error('旧连接读取已取消');
       let open;
       this.readGate = new Promise(resolve => { open = resolve; });
-      const context = { client: this, active: true, epoch, allowedRequests };
+      const context = { client: this, active: true, epoch, allowedRequests, replyGraceMs };
       let started = false;
       try {
         while (epoch === this.connectionEpoch && this.connected && (this.pending.length || this.watchers.length)) {
@@ -419,7 +419,9 @@ export class GameClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       assertSendTime(name, sendDeadline);
       assertBeforeSend(name, beforeSend);
-      const replyTimeout = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
+      // 有限延迟仍由原请求在独占窗口内接收，防止与后续同名回包混淆。显式执行期限不延长。
+      const grace = context?.client === this && context.allowedRequests?.has(name) ? context.replyGraceMs : 0;
+      const replyTimeout = deadline === undefined ? Number(timeout) + grace : Math.min(timeout, deadline - Date.now());
       const entry = { name, responseName, resolve, reject, timer: null, order: this.sendOrder, guildChat:guildChat(name,body) };
       entry.timer = setTimeout(() => {
         this.pending = this.pending.filter((item) => item !== entry);
@@ -427,7 +429,7 @@ export class GameClient extends EventEmitter {
           code:'REQUEST_RESPONSE_TIMEOUT', request:name, sent:true,
         }));
         // 读取超时后旧回包可能迟到；断开旧连接，避免被归到后续写操作。
-        if (context?.client === this || deadline !== undefined) this.failConnection('请求复核超时，已关闭旧连接以隔离迟到回包');
+        if (context?.client === this || deadline !== undefined) this.failConnection('请求复核超时（'+name+'），已关闭旧连接以隔离迟到回包');
       }, replyTimeout);
       this.pending.push(entry);
       this.sendOrder += 1;

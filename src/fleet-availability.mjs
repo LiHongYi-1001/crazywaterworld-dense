@@ -32,10 +32,10 @@ export function fleetRecordReason(records,buildingId,worldId,{ignoreMineReturn=f
  return '';
 }
 
-export function readFleetPlanRecords(ledger, worldId, buildingIds, { kinds = [], prefixes = [], fleetOccupancy } = {}) {
+export function readFleetPlanRecords(ledger, worldId, buildingIds, { kinds = [], prefixes = [], names:extraNames = [], fleetOccupancy } = {}) {
  const fleetIds = [...new Set(buildingIds.filter(id => typeof id === 'string' && id))];
- if (!fleetIds.length && !prefixes.length && !kinds.length) return {};
- const names = [], legacyPrefixes = [...prefixes];
+ if (!fleetIds.length && !prefixes.length && !kinds.length && !extraNames.length) return {};
+ const names = [...extraNames], legacyPrefixes = [...prefixes];
  if (fleetIds.length) {
   const world = worldId ? String(worldId) + ':' : '';
   // 旧派遣和维修凭据可能只有键名带舰队编号。

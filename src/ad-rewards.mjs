@@ -1,5 +1,6 @@
 // 挂机收益与工厂/建筑/博物馆加速的广告入口，广告次数读 OnWaterResponse.adv。
 import { normalize } from './worlds.mjs';
+import { readRoundSnapshot } from './automation-round-snapshots.mjs';
 import { displayMaterial } from './config.mjs';
 import { makeTypeResolver } from './world.mjs';
 import { captureSpendEvidence, confirmsSpend } from './spend-evidence.mjs';
@@ -19,7 +20,8 @@ const rows = (config, name) => config?.tables?.[name]?.data ?? [];
 const clock = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
 const dayOf = time => Math.floor((time + 28800) / 86400);
 const natural = n => Number.isSafeInteger(n) && n >= 0;
-const readWater = async client => normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
+const readWater = async (client, reuse = false) => normalize(await (reuse
+  ? readRoundSnapshot(client, 'OnWaterRequest') : client.request('OnWaterRequest', {}, 'OnWaterResponse')));
 const blockedBy = (list, building) => !!list?.some(id => id === building.type || id === building.buildingId);
 
 function effectTimes(config, water, effectId) {
@@ -32,7 +34,7 @@ function effectTimes(config, water, effectId) {
 // 次数已增加说明前次已生效；前一天的未知记录不占用当天次数。
 function hasUnresolved(ledger, effectId, day, used) {
   let unresolved = false;
-  for (const [key, record] of Object.entries(ledger.keyRecords())) {
+  for (const [key, record] of Object.entries(ledger.keyRecords({kinds:['adEffect'],details:{effectId,day},pendingOnly:true}))) {
     const details = record.details;
     if (record.confirmed || record.expired || details?.kind !== 'adEffect' || details.effectId !== effectId || details.day !== day) continue;
     if (used > details.used) ledger.resolveKey(key, true);
@@ -106,7 +108,7 @@ export async function claimAfkAd(client, config, ctx) {
     deferUnavailable(ctx, [key]);
     return;
   }
-  const { used, limit } = effectTimes(config, await readWater(client), EFFECT_AFK);
+  const { used, limit } = effectTimes(config, await readWater(client, true), EFFECT_AFK);
   if (used >= limit) {
     ctx.report({ label, taskKey: key, skipped: true, reason: '今日广告次数已用完' });
     ctx.scheduler?.defer?.(key, ctx.scheduler.nextDay());
@@ -225,7 +227,7 @@ async function runSpeedUps(client, config, ctx, access, effectId, keys, pick) {
   for (let attempt = 0; attempt <= limit; attempt++) {
     const active = keys.filter(ctx.enabled);
     if (!active.length) return;
-    const water = await readWater(client);
+    const water = await readWater(client, attempt === 0);
     const { used, limit: daily } = effectTimes(config, water, effectId);
     if (used >= daily) {
       for (const key of active) {
@@ -262,7 +264,7 @@ export async function claimAdSpeedUps(client, config, ctx) {
     return target && productionSpec(client, target, factoryEnabled);
   });
   if (ctx.enabled('adSpeedUpMuseum')) {
-    const water = await readWater(client);
+    const water = await readWater(client, true);
     if (museumReady(config, water)) await finishMuseumCases(client, ctx, await readMuseumCases(client), clock(client));
   }
   await runSpeedUps(client, config, ctx, access, EFFECT_BUILDING, ['adSpeedUpBuilding', 'adSpeedUpMuseum'], async (water, active) => {

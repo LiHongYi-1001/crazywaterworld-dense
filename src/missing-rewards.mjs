@@ -149,7 +149,7 @@ export async function claimLeagueCollect(client,config,{enabled,ledger,report}){
   const readState=async()=>{const state=await read(client,'LeagueInfo');if(!integer(state.bonusItemNum)||!integer(state.settleTime)||state.settleTime<=0)throw Error('积分赛累计收集状态未确认');return state;};
   const state=await readState();
   // 旧版按金额生成的未确认记录也必须阻断，不能换一个金额或跨日就绕过。
-  for(const [saved,record]of Object.entries(ledger.keyRecords({unconfirmedOnly:true}))){
+  for(const [saved,record]of Object.entries(ledger.keyRecords({prefixes:['league-collect:'],requests:[request],unconfirmedOnly:true}))){
    if(record.confirmed||!(saved.startsWith('league-collect:')||record.details?.request===request))continue;
    const period=record.details?.settleTime??Number(saved.split(':')[1]);
    if(state.bonusItemNum===0&&period===state.settleTime){

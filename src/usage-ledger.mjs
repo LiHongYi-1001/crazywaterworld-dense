@@ -83,20 +83,36 @@ function fleetOccupancyCandidate(name, record, names, { activeKinds, pirateKinds
   return (pirateKinds.includes(kind) || !kind && name.startsWith('pirate-first:')) && !finishedOutcomes.includes(details?.outcome);
 }
 
+function homelandContinuationCandidate(name, record, { prefix, orderIds, spaceStamp, rewardStamp }) {
+  if (!name.startsWith(prefix) || record.expired) return false;
+  const expected = record.details?.expected;
+  if (!expected) return false;
+  const { spaceRecovery, rewardSpace, order, kind, retained } = expected;
+  return (record.confirmed ? spaceRecovery?.after === spaceStamp : !!spaceRecovery)
+    || rewardStamp !== undefined && (record.confirmed ? rewardSpace?.after === rewardStamp : !!rewardSpace)
+    || orderIds.includes(order) && (kind === 'submitOrders' || Array.isArray(retained));
+}
+
 function usageKeyRecords(entry, selectKeys, selection) {
   if (!selection) return selectKeys ? { ...entry.keys } : copy(entry.keys);
-  const { kinds = [], prefixes = [], names = [], fleetIds = [], pendingOnly = false, unconfirmedOnly = false,
-    details:fields = {}, omitClosedKinds = [], fleetOccupancy, fieldReturnWindow } = selection;
-  if (selectKeys) return selectKeys({ kinds, prefixes, names, fleetIds, pendingOnly, unconfirmedOnly,
-    details:fields, omitClosedKinds, fleetOccupancy, fieldReturnWindow });
-  const scoped = kinds.length || prefixes.length || names.length || fleetIds.length;
+  const { kinds = [], prefixes = [], names = [], fleetIds = [], scopes = [], requests = [], scopePrefix,
+    pendingOnly = false, unconfirmedOnly = false, confirmedOnly = false,
+    details:fields = {}, omitClosedKinds = [], fleetOccupancy, fieldReturnWindow, homelandContinuation } = selection;
+  if (selectKeys) return selectKeys({ kinds, prefixes, names, fleetIds, scopes, requests, scopePrefix, pendingOnly, unconfirmedOnly, confirmedOnly,
+    details:fields, omitClosedKinds, fleetOccupancy, fieldReturnWindow, homelandContinuation });
+  if (homelandContinuation)
+    return copy(Object.fromEntries(Object.entries(entry.keys).filter(([name, record]) =>
+      homelandContinuationCandidate(name, record, homelandContinuation))));
+  const scoped = kinds.length || prefixes.length || names.length || fleetIds.length || scopes.length || requests.length;
   const checks = Object.entries(fields).map(([field, value]) => [field.split('.'), Array.isArray(value) ? value : [value]]);
   return copy(Object.fromEntries(Object.entries(entry.keys).filter(([name, record]) => {
     const details = record?.details, kind = details?.kind;
-    if (scoped && !kinds.includes(kind) && !names.includes(name) &&
+    if (scoped && !kinds.includes(kind) && !names.includes(name) && !scopes.includes(details?.scope) && !requests.includes(details?.request) &&
         !fleetIds.includes(details?.buildingId) && !fleetIds.includes(details?.fleetId) &&
         !prefixes.some(prefix => name.startsWith(prefix))) return false;
+    if (scopePrefix && (typeof details?.scope !== 'string' || !details.scope.startsWith(scopePrefix))) return false;
     if ((pendingOnly || unconfirmedOnly) && record?.confirmed) return false;
+    if (confirmedOnly && !record?.confirmed) return false;
     if (pendingOnly && record?.expired) return false;
     if (checks.some(([path, values]) => !values.includes(path.reduce((value, part) => value?.[part], details)))) return false;
     if (fleetOccupancy && !fleetOccupancyCandidate(name, record, names, fleetOccupancy)) return false;
@@ -109,6 +125,18 @@ function usageKeyRecords(entry, selectKeys, selection) {
 
 const usageSummary = entry => ({ day:entry.day, counters:copy(entry.counters), uncertain:Object.keys(entry.pending).length });
 const findUsageKeyById = (entry, id) => Object.entries(entry.keys).find(([, record]) => record.id === id) ?? [];
+
+function usagePendingCounters(entry) {
+  const totals = {};
+  for (const reservation of Object.values(entry.pending)) {
+    const record = entry.keys[reservation.uniqueKey];
+    // 超时加速留在原日的用量和防重记录内，跨日按新回读的实际余额计算。
+    if (record?.expired && record.details?.timedOutAt && ['cityWarSpeed', 'treasureSpeed'].includes(record.details.kind)
+      && reservation.day !== entry.day) continue;
+    for (const [name, amount] of Object.entries(reservation.counters)) totals[name] = (totals[name] ?? 0) + amount;
+  }
+  return totals;
+}
 
 function usageSnapshot(entry, taskEntries, options) {
   const summary = usageSummary(entry);
@@ -176,7 +204,7 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
     if (isSQLiteUsageMarker(store)) {
       const storage = openSQLiteUsageStorage(target,{readOnly:target !== file,idleClose:true});
       if (readSQLite) return readSQLite(storage, store);
-      return storage.read(store, key, (original, taskEntries, selectKeys) => visit(prepare(original), taskEntries, selectKeys));
+      return storage.read(store, key, (original, taskEntries, selectKeys, hasKey) => visit(prepare(original), taskEntries, selectKeys, hasKey));
     }
     return visit(legacyEntry(store));
   };
@@ -274,9 +302,11 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
     },
     confirmedCounters() { return inspect(entry => copy(entry.confirmed)); },
     withReadView(work) {
-      return inspect((entry, taskEntries, selectKeys) => work({
+      return inspect((entry, taskEntries, selectKeys, hasKey) => work({
         snapshot:options => usageSnapshot(entry, taskEntries, options),
         confirmedCounters:() => copy(entry.confirmed),
+        pendingCounters:() => usagePendingCounters(entry),
+        hasKey:hasKey ?? (name => Object.hasOwn(entry.keys, name)),
         keyRecords:selection => usageKeyRecords(entry, selectKeys, selection),
         petFeedHandoffCandidates:(worldId, playerId) => petFeedHandoffs(entry, selectKeys, worldId, playerId),
       }));
@@ -314,7 +344,7 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
         return taskEntries ? entry.keys[uniqueKey] : copy(entry.keys[uniqueKey]);
       });
     },
-    // 类型、键名、前缀和关联舰队取并集，再按记录字段和状态筛选。
+    // 类型、键名、键前缀、舰队、scopes 和 requests 取并集，再按字段、scope 前缀和状态筛选。
     keyRecords(selection) {
       return inspect((entry, _tasks, selectKeys) => usageKeyRecords(entry, selectKeys, selection));
     },
@@ -327,17 +357,7 @@ export function createUsageLedger(accountId, { file, now = Date.now, sqliteStora
     petFeedHandoffCandidates(worldId, playerId) {
       return inspect((entry, _tasks, selectKeys) => petFeedHandoffs(entry, selectKeys, worldId, playerId));
     },
-    pendingCounters: () => inspect(entry => {
-      const totals = {};
-      for (const reservation of Object.values(entry.pending)) {
-        const record = entry.keys[reservation.uniqueKey];
-        // 超时加速留在原日的用量和防重记录内，跨日按新回读的实际余额计算。
-        if (record?.expired && record.details?.timedOutAt && ['cityWarSpeed', 'treasureSpeed'].includes(record.details.kind)
-          && reservation.day !== entry.day) continue;
-        for (const [name, amount] of Object.entries(reservation.counters)) totals[name] = (totals[name] ?? 0) + amount;
-      }
-      return totals;
-    }),
+    pendingCounters: () => inspect(usagePendingCounters),
     resolveKey: mutate('resolveKey', ({ save, entry, audit }, uniqueKey, confirmed, details,
       { expectedPendingId, expectedRecordId, releaseCompleted = false, observation } = {}) => {
       if (!Object.hasOwn(entry.keys, uniqueKey)) return false;

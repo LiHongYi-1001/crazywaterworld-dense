@@ -27,7 +27,7 @@ export async function serviceBlindBox(client,config,{player,getSettings,ledger,e
  const base='blind-box:'+actor.join(':')+':',scope=base+plan.event.id+':'+plan.event.start;
  const actionDay=dayOf(clock(client));
  const allowed=()=>dayOf(clock(client))===actionDay&&enabled()&&client.connected&&getSettings()===settings&&getSettings().blindBox===options&&options.enabled&&digest(windowFor(client))===digest(plan.event)&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':');
- for(const[key,r]of Object.entries(ledger.keyRecords())){if(r.confirmed||!r.details?.scope?.startsWith(base))continue;const e=r.details.expected;
+ for(const[key,r]of Object.entries(ledger.keyRecords({scopePrefix:base,unconfirmedOnly:true}))){if(r.confirmed||!r.details?.scope?.startsWith(base))continue;const e=r.details.expected;
   if(r.details.scope===scope&&matches(e,plan.state)&&(e.kind!=='start'||await itemBalance(client,'活动26中秋_盲盒卡')<=e.stock-1)){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次盲盒操作');}
   return waiting(ctx,'前次盲盒结果待核实，不重复开局或开盒');
  }

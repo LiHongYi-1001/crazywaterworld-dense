@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';import fs from 'node:fs';import os from 
 import {EventEmitter} from 'node:events';
 import {loadProtocol} from '../src/proto.mjs';
 import {defaultSettings,createUsageLedger,importAutomationSettings,SETTINGS_FORMAT} from '../src/automation-settings.mjs';
-import {readPirateSweeps,runPirateSweeps} from '../src/pirate-sweeps.mjs';
+import {readPirateSweepRecords,readPirateSweeps,runPirateSweeps} from '../src/pirate-sweeps.mjs';
+import {prepareUsageLedgerSQLite,activateUsageLedgerSQLite} from '../src/usage-ledger-migration.mjs';
 import {runLoop} from '../src/loop.mjs';
 const p=loadProtocol(),root=fs.mkdtempSync(path.join(os.tmpdir(),'pirate-sweep-'));let count=0,serial=0;
 const test=async(name,fn)=>{await fn();count++;console.log('通过：'+name);};
@@ -51,5 +52,72 @@ await test('缺少最高等级目标时保留固定次数，刷新后按原配�
  f.state.pirates.push(missing);
  await runPirateSweeps(f.client,f.config,f.player,f.options);
  assert.deepEqual(f.calls.filter(row=>row.n==='PirateSweepRequest').map(row=>row.b.uid),[205,105,105]);
+});
+function seededLedger(keys,sqlite){
+ const file=path.join(root,++serial+'.json'),today=new Date(Date.now()+28800000).toISOString().slice(0,10);
+ fs.writeFileSync(file,JSON.stringify({version:1,accounts:{fake:{day:today,counters:{},pending:{},confirmed:{},keys}}}));
+ if(sqlite){prepareUsageLedgerSQLite(file,{journalMode:'wal'});activateUsageLedgerSQLite(file);}
+ return createUsageLedger('fake',{file});
+}
+const dayId=()=>Math.floor((Date.now()+28800000)/86400000);
+await test('SQLite 和旧 JSON 保留旧键顺序、当日次数和跨日待确认',async()=>{
+ const d=dayId(),prefix='pirate-sweep:1001001:';
+ const row=(id,day,type,flags={})=>({id,details:{day,type,used:1},...flags});
+ const keys={
+  [prefix+d+':z']:row('one',d,1,{confirmed:true}),
+  [prefix+d+':a']:row('two',d,2),
+  [prefix+d+':expired']:row('expired',d,3,{expired:true}),
+  [prefix+(d-1)+':old']:row('old',d-1,1),
+  'pirate-sweep:10010010:other':row('other',d,3),
+ };
+ for(const sqlite of [false,true]){
+  const f=setup(),ledger=seededLedger(keys,sqlite);f.settings.pirateSweep.allocateByType=true;f.state.used=1;
+  const scoped=readPirateSweepRecords(ledger,f.player.worldId);
+  assert.deepEqual(Object.keys(scoped),Object.keys(keys).filter(key=>key.startsWith(prefix)));
+  const original=await readPirateSweeps(f.client,f.config,f.player,f.settings,ledger.keyRecords());
+  const selected=await readPirateSweeps(f.client,f.config,f.player,f.settings,scoped);
+  assert.deepEqual(selected,original);
+  assert.deepEqual(selected.allocations.map(r=>[r.used,r.pending]),[[1,0],[1,1],[0,0]]);
+  assert.equal(selected.pending,true);
+ }
+});
+await test('复查和发送前计划各自新读，均阻断新出现的待确认记录',async()=>{
+ for(const phase of ['after-first-read','before-fresh-plan']){
+  const f=setup(),ledger=seededLedger({},true),queries=[],prefix='pirate-sweep:'+f.player.worldId+':';
+  let inserted=false,settingsReads=0;
+  const insert=()=>{
+   if(inserted)return;
+   inserted=true;
+   ledger.reserve({pirateSweeps:1},{},{},{uniqueKey:prefix+'previous-day',details:{day:dayId()-1,type:1,used:0}});
+  };
+  const request=f.client.request;
+  f.client.request=async(name,...args)=>{
+   if(phase==='after-first-read'&&name==='MonthCardRequest')insert();
+   return request(name,...args);
+  };
+  const scopedLedger={...ledger,keyRecords(selection){
+   assert.deepEqual(selection?.prefixes,[prefix]);
+   queries.push(Boolean(selection.pendingOnly));
+   return ledger.keyRecords(selection);
+  }};
+  await runPirateSweeps(f.client,f.config,f.player,{...f.options,ledger:scopedLedger,getSettings(){
+   if(++settingsReads===2&&phase==='before-fresh-plan')insert();
+   return f.settings;
+  }});
+  assert.deepEqual(queries,phase==='after-first-read'?[false,true]:[false,true,false]);
+  assert(!f.calls.some(c=>c.n==='PirateSweepRequest'));
+  assert.match(f.events.at(-1).reason,/尚未确认/);
+ }
+});
+await test('过期但未确认的旧扫荡键仍能用当日计数核销',async()=>{
+ const f=setup(),key='pirate-sweep:1001001:'+dayId()+':legacy';
+ const ledger=seededLedger({[key]:{id:'old-expired',expired:true,details:{day:dayId(),used:0,type:1}}},true);
+ f.state.used=1;let settled=false;
+ await runPirateSweeps(f.client,f.config,f.player,{...f.options,enabled:()=>!settled,ledger:{...ledger,resolveKey(name,confirmed){
+  assert.equal(name,key);assert.equal(confirmed,true);ledger.resolveKey(name,confirmed);settled=true;
+ }}});
+ assert(settled);
+ assert.equal(ledger.keyRecord(key).confirmed,true);
+ assert(!f.calls.some(c=>c.n==='PirateSweepRequest'));
 });
 console.log('海盗免费扫荡专项 '+count+'/'+count+' 通过');

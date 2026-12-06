@@ -2,7 +2,7 @@ import { exactAutomationId } from './automation-policy.mjs';
 import { readCityWar } from './city-war.mjs';
 import { CITY_WAR_CHECK_MS, CITY_WAR_CONFIRM_MS, cityWarDeadlineError, cityWarReadTimeout } from './city-war-budget.mjs';
 import { cityWarFleetAssignments, cityWarSettingsForWindow } from './city-war-assignment.mjs';
-import { dispatchReservationReason, fleetRecordReason } from './fleet-availability.mjs';
+import { dispatchReservationReason, fleetRecordReason, readFleetOccupancyRecords } from './fleet-availability.mjs';
 import { settleFleetSnapshot } from './fleet-settlement.mjs';
 import { conclusivelyUnsent,sceneVerification } from './scene-verification.mjs';
 
@@ -64,7 +64,6 @@ async function declarationReason(client, protocol, config, state, deadline) {
 }
 
 function availableFleets(client, state, settings, ledger) {
-  const records = ledger.keyRecords();
   const matches = new Map();
   for (const fleet of state.fleets) {
     if (!fleetNumber(fleet.buildingId)) continue;
@@ -72,6 +71,7 @@ function availableFleets(client, state, settings, ledger) {
     sameId.push(fleet);
     matches.set(fleet.buildingId, sameId);
   }
+  const records = readFleetOccupancyRecords(ledger,state.worldId,[...matches.keys()]);
   return [...matches].map(([id, fleets]) => {
     const fleet = fleets[0], building = state.buildings.find(row => row.buildingId === id);
     let reason = '';
@@ -243,7 +243,8 @@ export async function runWorldCityAction(client, protocol, config, player, setti
     }
     const own = current() ? await read(client, 'MyFleets', {}, confirmBy()).catch(() => null) : null;
     if (current() && Array.isArray(own?.fleets)) settleFleetSnapshot(ledger, { ...fleetSnapshot, fleets: own.fleets, now: clock(client) });
-    const keys = ledger.keyRecords();
+    const names = [...tickets.keys()];
+    const keys = names.length ? ledger.keyRecords({names}) : {};
     const confirmed = [...tickets.keys()].filter(key => !keys[key] || keys[key].confirmed).length;
     return { status: confirmed === fleetIds.length ? 'confirmed' : 'pending', petrol, confirmed, count: fleetIds.length,
       label: label + (confirmed === fleetIds.length ? '已确认 · ' + confirmed + ' 队' : '已确认 ' + confirmed + ' 队，其余待确认') };

@@ -14,7 +14,7 @@ export function ultraFormationSnapshot(forms){
 }
 const same=(a,b)=>digest(a)===digest(b),content=f=>digest({...f,index:0});
 const activeConnections=new WeakMap();
-export function ultraFormationJournal(ledger,scope){return Object.entries(ledger.keyRecords()).filter(([,r])=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='ultraFormation'&&r.details.phase!=='restored').at(-1);}
+export function ultraFormationJournal(ledger,scope){return Object.entries(ledger.keyRecords({kinds:['ultraFormation'],details:{scope},confirmedOnly:true})).filter(([,r])=>r.confirmed&&r.details?.scope===scope&&r.details.kind==='ultraFormation'&&r.details.phase!=='restored').at(-1);}
 // 只调整已有队伍的出战次序；恢复前比对完整英雄、位置、预设及海兽编号。
 export async function serviceUltraFormation(client,{player,settings,getSettings,ledger,enabled,report,plan,forceRestore=false}){
  const actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)],scope='ultra-formation:'+actor.join(':'),options=settings.ultra,ctx={report,label:'极限试炼阵容恢复'};
@@ -44,7 +44,7 @@ export async function serviceUltraFormation(client,{player,settings,getSettings,
  else{
   const heroes=await read(client,'AllHero');if(!Array.isArray(heroes.heroes))throw Error('极限试炼队伍战力未同步');
   const heroFingerprint=digest(heroes.heroes.map(h=>[h.heroId,h.power,h.level,h.star,h.exclusive,h.skillLevels,h.skillUpgrades]).sort((a,b)=>a[0].localeCompare(b[0])));
-  if(Object.values(ledger.keyRecords()).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.phase==='restored'&&r.details.completed&&r.details.raidId===plan.open.raidId&&r.details.startTime===plan.open.startTime&&r.details.lv===action.lv&&r.details.heroFingerprint===heroFingerprint&&same(r.details.before,current))){waiting(ctx,'本阵容的排序挑战已结束并恢复，等待实际阵容或养成变化');return{handled:true,done:true};}
+  if(Object.values(ledger.keyRecords({details:{scope,phase:'restored'},confirmedOnly:true})).some(r=>r.confirmed&&r.details?.scope===scope&&r.details.phase==='restored'&&r.details.completed&&r.details.raidId===plan.open.raidId&&r.details.startTime===plan.open.startTime&&r.details.lv===action.lv&&r.details.heroFingerprint===heroFingerprint&&same(r.details.before,current))){waiting(ctx,'本阵容的排序挑战已结束并恢复，等待实际阵容或养成变化');return{handled:true,done:true};}
   const power=f=>f.heroPositions.reduce((n,h)=>{const hero=heroes.heroes.find(v=>v.heroId===h.heroId);if(!Number.isSafeInteger(hero?.power)||hero.power<0)throw Error('参战英雄战力未确认');return n+hero.power;},0);
   order=current.map((f,i)=>({index:i+1,power:power(f)})).sort((a,b)=>b.power-a.power||a.index-b.index).map(r=>r.index);
   target=order.map((index,i)=>({...current[index-1],index:i+1}));if(same(current,target))return{handled:false,done:true};

@@ -54,12 +54,24 @@ export async function readUltraPlan(client,config,player,options,records={}){
  return{open,state,actions,notes,candidates,fingerprint,eligibleLvs};
 }
 const matches=(e,plan)=>e.kind==='claim'?e.ids.every(id=>plan.state?.gotScoreId?.includes(id)):plan.state?.score?.some(s=>s.lv===e.lv&&s.score>=e.score);
+export const readUltraResultRecords=ledger=>ledger.keyRecords({kinds:['ultraResult'],confirmedOnly:true});
+
+function readUltraRunRecords(ledger,base){
+ const load=view=>{
+  const pending=view.keyRecords({scopePrefix:base,unconfirmedOnly:true});
+  const names=Object.entries(pending).filter(([,r])=>!r.confirmed&&r.details?.scope?.startsWith(base)).map(([key])=>key+':result');
+  return {pending,receipts:names.length?view.keyRecords({names}):{},results:readUltraResultRecords(view)};
+ };
+ return ledger.withReadView?ledger.withReadView(load):load(ledger);
+}
+
 export async function serviceUltra(client,config,{player,getSettings,ledger,enabled,report,forceRestore=false,advanceRounds}){
  const settings=getSettings(),options=settings?.ultra;if(!options||!ledger||!enabled()||!client.connected)return {done:true};
  const actor=[exactAutomationId(player.worldId),exactAutomationId(player.playerId)];if(actor.some(v=>!v))return;
  const journal=ultraFormationJournal(ledger,'ultra-formation:'+actor.join(':')),tacticsJournal=ultraTacticsJournal(ledger,'ultra-tactics:'+actor.join(':')),useTactics=options.normalSwap||options.hardBalance||options.initializeEmpty;
  if(!options.enabled&&!journal&&!tacticsJournal)return {done:true};
- const base='ultra:'+actor.join(':')+':',records=ledger.keyRecords(),plan=options.enabled&&!forceRestore?await readUltraPlan(client,config,player,options,records):null,ctx={report,label:'极限试炼'};
+ const base='ultra:'+actor.join(':')+':',records=options.enabled&&!forceRestore?readUltraRunRecords(ledger,base):null;
+ const plan=records?await readUltraPlan(client,config,player,options,records.results):null,ctx={report,label:'极限试炼'};
  const usage=ledger.snapshot(),blockedLv=lv=>advanceRoundBlocker(usage,advanceRounds,player,'ultra',lv,options.oncePerDay);
  if(plan&&options.oncePerDay){
   const groups=new Set([...(plan.eligibleLvs??[]),...plan.actions.filter(action=>action.kind==='battle').map(action=>action.lv)]);
@@ -75,12 +87,12 @@ export async function serviceUltra(client,config,{player,getSettings,ledger,enab
  const scope=base+plan.open.raidId+':'+plan.open.startTime;
  const actionDay=dayOf(clock(client));
  const allowed=()=>dayOf(clock(client))===actionDay&&enabled()&&client.connected&&getSettings()===settings&&getSettings().ultra===options&&options.enabled&&clock(client)<plan.open.endTime&&actor.join(':')===[exactAutomationId(player.worldId),exactAutomationId(player.playerId)].join(':');
- for(const[key,r]of Object.entries(records)){if(r.confirmed||!r.details?.scope?.startsWith(base))continue;
-  if(r.details.scope===scope&&(records[key+':result']?.confirmed||matches(r.details.expected,plan))){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次极限试炼操作');}
+ for(const[key,r]of Object.entries(records.pending)){if(r.confirmed||!r.details?.scope?.startsWith(base))continue;
+  if(r.details.scope===scope&&(records.receipts[key+':result']?.confirmed||matches(r.details.expected,plan))){ledger.resolveKey(key,true);return waiting(ctx,'已核实前次极限试炼操作');}
   return waiting(ctx,'前次极限试炼结果待核实，暂停重复挑战');
  }
  if(!limitOrUnlimited(options.dailyLimit))return waiting(ctx,'每日极限试炼操作上限为0');const action=plan.actions[0];if(!action)return waiting(ctx,plan.notes.join('；'));
- const fresh=await readUltraPlan(client,config,player,options,records);
+ const fresh=await readUltraPlan(client,config,player,options,records.results);
  const verified=fresh.actions.find(row=>row.kind!=='battle'||!blockedLv(row.lv));
  if(!allowed()||digest(verified)!==digest(action)||digest(fresh.open)!==digest(plan.open))return waiting(ctx,'极限试炼活动、阵容或积分已变化');
  const daily=action.kind==='battle'?dailyAdvanceRound(ledger,advanceRounds,player,'ultra',action.lv,options.oncePerDay):null;
