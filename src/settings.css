@@ -48,11 +48,11 @@
 .config-fleet-choice { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,10rem); align-items:center; gap:8px; }
 .config-fleet-plan { display:grid; gap:4px; min-width:0; padding:4px 0 6px; border-bottom:1px solid var(--line); }
 .config-fleet-plan:last-child { border-bottom:0; padding-bottom:0; }
-.config-war-role-row { grid-template-columns:auto minmax(78px,24%) minmax(0,1fr); align-items:center; gap:4px 6px; }
+.config-war-role-row { grid-template-columns:auto minmax(88px,24%) minmax(0,1fr); align-items:center; gap:4px 6px; }
+.config-war-role-name { white-space:nowrap; }
+.config-war-follow-row { grid-template-columns:max-content minmax(56px,min(18%,96px)) minmax(0,1fr) minmax(82px,min(24%,132px)); position:relative; }
+.config-war-follow-row > :is(.config-select,.config-player-picker) { min-width:0; }
 .config-war-role-row .config-fleet-temporary { grid-column:1 / -1; }
-.config-war-follow-targets:not([hidden]) { grid-column:1 / -1; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,40%); align-items:start; gap:6px; }
-.config-war-follow-targets > * { min-width:0; }
-.config-war-follow-targets select { width:100%; min-width:0; }
 .config-fleet-city-targets { min-width:0; }
 .config-fleet-speed-limits { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
 .config-fleet-speed-limits label { display:grid; gap:2px; min-width:0; font-size:12px; color:var(--muted); }
@@ -89,6 +89,17 @@
 .config-multi summary { cursor:pointer; min-height:36px; padding:6px 8px; list-style-position:inside; line-height:1.5; font-size:13px; overflow-wrap:anywhere; }
 .config-multi[open] summary { border-bottom:1px solid var(--line); background:#f1f7f5; }
 .config-multi-panel { padding:7px; }
+.config-player-picker-compact > .config-multi { position:static; border-radius:5px; }
+.config-player-picker-compact > .config-multi > summary { display:block; position:relative; min-height:24px; padding:3px 18px 3px 6px; line-height:18px; border-bottom:0; border-radius:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.config-player-picker-compact summary::-webkit-details-marker { display:none; }
+.config-player-picker-compact summary::after { content:""; position:absolute; inset-inline-end:8px; top:50%; width:5px; height:5px; border:solid currentColor; border-width:0 1px 1px 0; transform:translateY(-70%) rotate(45deg); }
+.config-player-picker-compact[hidden] { display:none; }
+.config-war-follow-row .config-player-picker-compact .config-multi-panel { position:absolute; inset-inline:0; inset-block-start:calc(100% + 3px); z-index:4; background:#fff; border:1px solid #9db5b4; border-radius:5px; box-shadow:0 4px 12px #102d3926; }
+.config-player-picker-compact .config-multi-panel > button + button { margin-inline-start:4px; }
+@media(pointer:coarse) {
+  .config-war-follow-row > .config-select { min-height:44px; }
+  .config-player-picker-compact > .config-multi > summary { min-height:42px; line-height:34px; }
+}
 .config-option-list { max-height:224px; overflow:auto; scrollbar-width:thin; scrollbar-color:#91a9ac transparent; margin-top:8px; }
 .config-option { display:flex; align-items:flex-start; gap:6px; padding:5px 4px; cursor:pointer; font-size:13px; min-height:32px; border-radius:4px; }
 .config-option:hover { background:#edf4f1; }

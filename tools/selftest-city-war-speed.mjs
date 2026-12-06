@@ -973,6 +973,50 @@ try {
     assert.equal(f.client.writes.filter(row => row.name === 'SpeedUpRepairRequest').length, 1);
     assert.equal(f.ledger.confirmedCounters().diamonds, 20);
   });
+  await test('指定盟友舰队行军推送立即启动串行复核，不等固定延时或例行间隔', async () => {
+    const f=warForgeFixture(), settings=warForgeSettings(), stop=new AbortController();
+    f.client.setMaxListeners(50); // 与实际 GameClient 的监听配置一致。
+    const usage=createUsageLedger('跟随即时调度隔离样本',{file:path.join(folder,'follow-wake-'+(++sequence)+'.json')});
+    const allyId='9007199254744551';
+    settings.forge.enabled=false;
+    Object.assign(settings.cityWar,{mode:'follow',fleetIds:['1远征船'],followPlayerId:allyId,followDefault:'3远征船',
+      nativeCount:0,checkEverySeconds:60});
+    let reported=[], observations=0, outcome;
+    const request=f.client.request;
+    f.client.request=async (name,...args)=>{
+      const reply=await request(name,...args);
+      if(name==='WorldInfoRequest')reply.fleets.push(...reported);
+      return reply;
+    };
+    const publish=buildingId=>{
+      const now=Math.floor(Date.now()/1000), type=f.protocol.SCFleet;
+      const msg=type.decode(type.encode({fleets:[{owner:{playerId:allyId,guildId:f.player.guildId},
+        buildingId,state:2,cityId:1,startCityId:1,targetCityId:2,moveStartTs:now-1,moveEndTs:now+36}]}).finish());
+      reported.push(...msg.fleets);
+      f.client.emit('message',{name:'SCFleet',body:msg});
+    };
+    const watchdog=setTimeout(()=>stop.abort(),4500);
+    try {
+      await runLoop(f.client,f.protocol,{
+        config:f.config,player:f.player,getSettings:()=>settings,usageLedger:usage,
+        allowMutate:true,isEnabled:()=>false,rounds:0,everyMs:60000,stop:stop.signal,
+        sleep(_ms, signal){
+          if(observations++){stop.abort();return Promise.resolve();}
+          const before=fleetScanView(f.client,'城战接续');
+          assert(before && !before.due);
+          publish('2远征船');
+          assert.equal(fleetScanView(f.client,'城战接续').nextCheck,before.nextCheck,'不跟随的舰队不提前触发检查');
+          publish('3远征船');
+          assert.equal(fleetScanView(f.client,'城战接续').due,true,'指定舰队在收到推送当轮即可检查');
+          return new Promise(resolve=>{if(signal?.aborted)resolve();else signal?.addEventListener('abort',resolve,{once:true});});
+        },
+        onStep(entry){if(entry.step?.follow){outcome=entry;stop.abort();}},
+      });
+    } finally { clearTimeout(watchdog); }
+    assert.equal(outcome?.status,'confirmed');
+    assert.equal(outcome.step.follow.trip.fleetId,'3远征船');
+    assert.deepEqual(f.client.writes,[{name:'MoveFleetsToCityRequest',body:{buildingId:['1远征船'],cityId:2}}]);
+  });
   await test('预算预留按实际额核销幂等，非法回填不改额度，跨日不计入新日', () => {
     const f = fixture();
     const ticket = f.ledger.reserve({ diamonds:40 }, {}, {}, { uniqueKey:'speed-ledger-test' });

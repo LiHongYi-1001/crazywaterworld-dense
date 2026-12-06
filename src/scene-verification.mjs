@@ -10,7 +10,7 @@ import { claimTenantStorage,tenantAccountDirectory,tenantAccounts,tenantLayout,t
 import { resolveTenantVerification,verifyTenantVerificationFile } from './tenant-verification.mjs';
 import { sqliteWriterRegistered, registerSQLiteWriter, writeSQLite } from './sqlite-writers.mjs';
 import { readJson } from './json-store.mjs';
-import { readUnresolvedVerification,recentVerificationRows,verificationHistoryRows,verificationKinds,hasVerificationTable,usesVerificationGuard,readVerificationGuardKeys,verificationTrimReady } from './verification-db.mjs';
+import { readUnresolvedVerification,readVerificationOperation,recentVerificationRows,verificationHistoryRows,verificationKinds,hasVerificationTable,usesVerificationGuard,readVerificationGuardKeys,verificationTrimReady } from './verification-db.mjs';
 import { readVerificationHistory, usageHistoryIndexesReady, usageHistoryTrimReady, verificationHistoryTrimReady } from './verification-history.mjs';
 
 const bindings = new WeakMap();
@@ -76,6 +76,7 @@ export function sceneVerification(client, kind, scope, origin = '挂机', {readO
   const view = {
     world,player:actor,
     pending: () => binding.ledgers.read(file,db=>readUnresolvedVerification(db,{...owner,scope})) ?? [],
+    find: id => binding.ledgers.read(file,db=>readVerificationOperation(db,{...owner,scope,id})),
     handled: guardKey => binding.ledgers.read(file,db=>hasVerificationTable(db)
       && usesVerificationGuard(db,{...owner,guardKey,at:Date.now()})) ?? false,
     handledKeys: keys => binding.ledgers.read(file,db=>readVerificationGuardKeys(db,{...owner,keys,at:Date.now()})) ?? [],

@@ -260,6 +260,17 @@ export async function readCityWar(client, protocol, config, player, preferences,
     const activePreferences = cityWarSettingsForWindow({ cityWar:preferences }, snapshot).cityWar;
     if (snapshot.inWindow && cityWarDirectionEnabled(activePreferences, 'follow')) {
       snapshot.follow = readCityWarFollow(client, world.fleets, world.cities, snapshot, exactAutomationId(activePreferences.followPlayerId), followRead);
+      // 己方城的非战斗调防仅供跟随舰队选择，不扩展常规防守范围。
+      snapshot.followMoveTargets = [];
+      const friendlyMoves = new Set(snapshot.follow.trips.filter(trip => trip.direction === 'defence' && trip.state === '行军中')
+        .map(trip => trip.cityId));
+      for (const id of friendlyMoves) {
+        const definition = cities.find(row => row.id === id);
+        if (defenceCities.has(id) || !definition || !integer(map.cityInfo?.[id]?.gridIdx)) continue;
+        snapshot.followMoveTargets.push({ id, ref: scenarioId + ':' + id, name: definition.name || '城市' + id, owner: snapshot.guildIdx,
+          defence: true, alliedTransfer: true, petrol: 0, assemble: war.assembleCityId === id,
+          distanceFrom: Object.fromEntries([...origins].map(origin => [origin,cityDistance(map,origin,id)])) });
+      }
     }
     for (const id of preferences?.fleetIds ?? []) {
       const fleet = snapshot.fleets.find(row => row.buildingId === id);
@@ -321,13 +332,20 @@ export function cityWarTargetSelected(preferences, target, fleetId) {
   return (mode ?? 'alliance') === 'alliance' || (mode === 'selected' && !!refs?.includes(target.ref));
 }
 
+const followMovesForReservation = snapshot => snapshot.followMovesForReservation ?? (snapshot.follow?.trips ?? [])
+  .filter(trip => snapshot.followMoveTargets?.some(target => target.id === trip.cityId));
+
 export function cityWarReservedFleets(snapshot, settings, now = snapshot?.now) {
   settings = cityWarSettingsForWindow(settings, snapshot, now);
   const p = settings?.cityWar;
   if (!cityWarEnabled(settings) || !p.reserveDuringWar || snapshot?.reason || !(snapshot?.startTime <= now && now < snapshot.endTime)) return [];
   const targets = [...(snapshot.targets ?? []), ...(snapshot.defenceTargets ?? [])];
-  return p.fleetIds.filter(id => cityWarFollowFleet(p, id) ? targets.length > 0 :
-    targets.some(target => cityWarTargetSelected(p, target, id)));
+  const moves = followMovesForReservation(snapshot);
+  return p.fleetIds.filter(id => {
+    const follow = cityWarFollowFleet(p, id);
+    return follow ? targets.length > 0 || moves.some(trip => trip.fleetId === follow && trip.validUntil > now) :
+      targets.some(target => cityWarTargetSelected(p, target, id));
+  });
 }
 
 export function reserveCityWarFleets(client, preferences, snapshot, ids) {
@@ -390,7 +408,7 @@ function followTarget(snapshot, preferences, buildingId, allyFleetId, attack, de
 function sameFollowTrip(left, right) {
   if (!left || !right) return left === right;
   return left.allyId === right.allyId && left.trip.fleetId === right.trip.fleetId &&
-    left.trip.startedAt === right.trip.startedAt && left.trip.cityId === right.trip.cityId &&
+    left.trip.startedAt === right.trip.startedAt && left.trip.fromCityId === right.trip.fromCityId && left.trip.cityId === right.trip.cityId &&
     left.trip.direction === right.trip.direction;
 }
 
@@ -401,6 +419,8 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
   const plan = { actions: [], nativeOff: [], notes: [], reservedFleetIds: [], fleets: [], targets: snapshot.targets, nativeLimit: snapshot.nativeLimit,
     defenceTargets: snapshot.defenceTargets ?? [], defenceReservedFleetIds: [], startTime: snapshot.startTime, endTime: snapshot.endTime,
     fuel: snapshot.fuel, inWindow: snapshot.inWindow, reason: snapshot.reason };
+  const moves = followMovesForReservation(snapshot);
+  if (moves.length) plan.followMovesForReservation = moves.map(({fleetId,validUntil})=>({fleetId,validUntil}));
   const currentKeys = Object.entries(keys).filter(([key, value]) => key.startsWith('cityWar:' + snapshot.worldId + ':') && !value.expired);
   for (const [, record] of currentKeys) if (!record.confirmed && record.details?.buildingId) plan.reservedFleetIds.push(record.details.buildingId);
   if (!p) return plan;
@@ -444,7 +464,8 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
     const origin = fleet?.cityId || snapshot.homeCityId;
     const allyFleet = follows.get(id);
     let attack = attackTargets.filter(row => row.id !== fleet?.cityId && (allyFleet || cityWarTargetSelected(p, row, id)));
-    let defence = defenceTargets.filter(row => row.id !== origin && Number.isFinite(row.distanceFrom?.[origin]) &&
+    const defenceChoices = allyFleet ? [...defenceTargets, ...(snapshot.followMoveTargets ?? [])] : defenceTargets;
+    let defence = defenceChoices.filter(row => row.id !== origin && Number.isFinite(row.distanceFrom?.[origin]) &&
       (allyFleet || cityWarTargetSelected(p, row, id)));
     const follow = allyFleet ? followTarget(snapshot, p, id, allyFleet, attack, defence, keys) : null;
     if (follow) {
@@ -562,10 +583,12 @@ export function planCityWar(snapshot, settings, { usage = { counters: {} }, keys
     }
     const followLabel = follow ? '跟随' + follow.name + ' ' + nameOf(follow.trip.fleetId) + ' · ' : '';
     plan.actions.push({ kind, request, body, buildingId: id, cityId: target.id, cost, ...(target.defence ? { defence: true } : {}),
+      ...(kind === 'cityDispatch' && target.alliedTransfer && {alliedTransfer:true}),
       ...(follow && {follow}),
       uniqueKey: keyOf(snapshot.worldId, id), beforeDurability: fleet.durability,
       label: view.name + (followLabel ? ' · ' + followLabel : '') +
-        (kind === 'cityRepair' ? '维修后继续城战' : (target.defence ? '接续防守' : '接续进攻') + target.name), costs: cost ? [{ id: '汽油', num: cost }] : [] });
+        (kind === 'cityRepair' ? '维修后继续城战' : (target.alliedTransfer ? '盟内调防' : target.defence ? '接续防守' : '接续进攻') + target.name),
+      costs: cost ? [{ id: '汽油', num: cost }] : [] });
     fuel -= cost; spent += cost;
     if (kind === 'cityDispatch') {
       dispatches++;
@@ -706,7 +729,8 @@ export async function runCityWar(client, protocol, config, player, {
       const reviewedSettings = cityWarSettingsForWindow(settings, fresh);
       const reviewed = makePlan(fresh, reviewedSettings);
       const step = reviewed.actions.find(row => row.uniqueKey === proposed.uniqueKey && row.kind === proposed.kind && row.cityId === proposed.cityId
-        && row.defence === proposed.defence && row.cost === proposed.cost && sameFollowTrip(row.follow, proposed.follow));
+        && row.defence === proposed.defence && row.alliedTransfer === proposed.alliedTransfer && row.cost === proposed.cost
+        && sameFollowTrip(row.follow, proposed.follow));
       if (!step || !fleetAvailable(step.buildingId) || settings !== getSettings() || !enabled() ||
           !cityWarActorMatches(player, fresh) || fleetObserver.fleetVersion(step.buildingId) !== fleetVersion) continue;
       const currentVip = rows(config, 'VipLevelCfg').find(row => row.level === player.vip?.vipLevel);
@@ -742,7 +766,7 @@ export async function runCityWar(client, protocol, config, player, {
       if (!canSend()) continue;
       const details = { kind: step.kind, buildingId: step.buildingId, cityId: step.cityId, beforeDurability: step.beforeDurability, queuedAt:fresh.now,
         playerId: fresh.playerId, worldId: fresh.worldId, guildId: fresh.guildId, scenarioId:fresh.scenarioId, warStartTime: fresh.startTime, warEndTime:fresh.endTime,
-        ...(step.defence ? { defence: true } : {}) };
+        ...(step.defence ? { defence: true } : {}), ...(step.alliedTransfer && {alliedTransfer:true}) };
       if (step.kind === 'cityDispatch') {
         details.fromCityId = fresh.fleets.find(row => row.buildingId === step.buildingId).cityId || fresh.homeCityId;
         if (step.follow) {

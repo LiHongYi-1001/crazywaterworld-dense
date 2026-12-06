@@ -1,9 +1,10 @@
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
 import { formationSignature, normalizeFormation, readLineupEditor, validateEditorFormation } from './saved-lineups.mjs';
-import { readWorldBoss, runWorldBoss, worldBossFirstBattleRule, worldBossQuote } from './world-boss.mjs';
+import { readWorldBoss, runWorldBoss, worldBossFirstBattleRule, worldBossQuote, pickWorldBossFleet } from './world-boss.mjs';
 import { dispatchReservationReason, fleetRecordReason, readFleetPlanRecords, recordDispatchDemand } from './fleet-availability.mjs';
 import { resourceFieldFleetIdle } from './fleet-settlement.mjs';
 import { bindWorldBossFleetLock, ownWorldBossFleetLock, readWorldBossAutoBatch, worldBossAutoBatchKey } from './world-boss-fleet-lock.mjs';
+import { applyWorldBossPetSwap, planWorldBossPetSwap, restoreWorldBossPetSwap } from './world-boss-pets.mjs';
 
 const kind='worldBossAutoBatch', label='世界Boss自动连战';
 const running=new WeakMap(), busy=new WeakSet();
@@ -18,7 +19,7 @@ const pin=(settings,rule)=>JSON.stringify([settings.worldBoss,rule.presets]);
 function savedFormation(raw) {
   if (!raw) return null;
   const data=normalizeFormation(raw,{allowEmpty:true});
-  // 不把旧协议未提供的字段改写成显式的 0，也不把预设海兽换进舰队。
+  // 保留原舰队字段。临时海兽由战备室单独回读和更换。
   if (!Object.hasOwn(raw,'petUid')) delete data.petUid;
   return data;
 }
@@ -122,6 +123,32 @@ async function configureRound(ctx,preset,allowed,settings) {
     await changeFormation(ctx,lender,{...original,heroPositions:original.heroPositions.filter(p=>!used.has(p.heroId))},allowed,settings);
   }
   await changeFormation(ctx,id,{...target.current,presetId:preset.formation.presetId,heroPositions:preset.formation.heroPositions},allowed,settings);
+  const swap=await planWorldBossPetSwap(ctx.client,id,preset.formation.petUid,null,allowed,ctx.report);
+  if(swap){
+    persistPetSwap(ctx,swap);
+    await applyWorldBossPetSwap(ctx.client,swap,{check:allowed,persist:value=>persistPetSwap(ctx,value)});
+  }
+}
+
+function persistPetSwap(ctx,value) {
+  ctx.data.petSwap=value;ctx.save();
+}
+
+async function restoreRoundPet(ctx) {
+  const swap=ctx.data.petSwap;
+  if(!swap)return;
+  const id=ctx.data.fleetId;
+  if(id!=='1远征船')throw Error('世界Boss海兽恢复记录对应舰队不正确');
+  const {fleets}=await ctx.client.request('MyFleetsRequest',{},'MyFleetsResponse',8000);
+  const fleet=Array.isArray(fleets)?fleets.find(f=>f.buildingId===id):null;
+  if(!resourceFieldFleetIdle(fleet)||fleet?.autoFight?.isOn)throw Error('舰队 1 尚未返航，暂不恢复海兽');
+  const verified=await restoreWorldBossPetSwap(ctx.client,swap,{check:ctx.check,persist:value=>persistPetSwap(ctx,value),report:ctx.report});
+  if(verified===false){
+    ctx.data.petCultivationPending=true;
+    ctx.data.abort='海兽岗位已恢复，养成待核验，停止本批后续挑战';
+    ctx.save();
+  }
+  return verified;
 }
 
 async function restore(ctx) {
@@ -135,6 +162,7 @@ async function restore(ctx) {
     }
     row.current=change.target;row.changed=true;d.pendingWrite=null;ctx.save();
   }
+  await restoreRoundPet(ctx);
   const changed=(d.snapshots??[]).filter(row=>row.changed), wanted=new Map(changed.map(row=>[row.id,row.original]));
   if(changed.length){
     const state=await readFleets(ctx.client), owners=heroOwners(state.forms), finalOwners=heroOwners(wanted);
@@ -167,7 +195,8 @@ async function restore(ctx) {
   ctx.ledger.resolveKey(worldBossAutoBatchKey,true,d,{expectedRecordId:ctx.record.id,releaseCompleted:true});
   if(readWorldBossAutoBatch(ctx.ledger)?.id===ctx.record.id)throw Error('原阵容已恢复，批次保护仍待解除');
   running.delete(ctx.client);
-  ctx.report({label,ok:true,status:'confirmed',reason:(d.abort||'已完成 '+d.index+' 场')+' · 原阵容已核对，已解除舰队保护'});
+  ctx.report({label,ok:!d.petCultivationPending,status:d.petCultivationPending?'pending':'confirmed',
+    reason:(d.abort||'已完成 '+d.index+' 场')+' · 原阵容已核对，已解除舰队保护'});
 }
 
 function matchesFight(record,d,id) {
@@ -203,13 +232,15 @@ async function advance(ctx,config,getSettings,enabled,recoveryOnly) {
     d.fight=null;ctx.save();
   }
   if(d.abort||d.index>=d.presets.length){await restore(ctx);return;}
+  if(await restoreRoundPet(ctx)===false){await restore(ctx);return;}
   if(!d.snapshots){
     const settings=getSettings(), editor=await readLineupEditor(ctx.client,config,ctx.player);
     const state=await readFleets(ctx.client), owners=heroOwners(state.forms);
     d.snapshots=[...state.forms].map(([id,original])=>({id,original,current:original,changed:false}));
     // 须等整批会借用的舰队可修改才开始，不为 Boss 强行撤回在途舰队。
     for(const preset of d.presets){
-      preset.formation=validateEditorFormation({...preset.formation,petUid:'0'},editor);
+      const petUid=exactAutomationId(preset.formation.petUid)??'0';
+      preset.formation={...validateEditorFormation({...preset.formation,petUid:'0'},editor),petUid};
       for(const {heroId} of preset.formation.heroPositions) {
         const id=owners.get(heroId);
         if(id)safeFleet(ctx,state,id,settings);
@@ -228,6 +259,7 @@ async function advance(ctx,config,getSettings,enabled,recoveryOnly) {
       matches:quote=>!!quote&&['worldId','playerId','day','bossId','grid','cost'].every(k=>quote[k]===d.quote[k])
         &&(d.index===0?quote.count===d.quote.count:quote.count>d.lastCount),
       prepare:allowed=>configureRound(ctx,preset,allowed,getSettings()),
+      petSwap:()=>d.petSwap,
       recordAttempt(key,beforeCount){d.fight={key,beforeCount,mayBeSent:false,accepted:false};ctx.save();},
       markSending(){d.fight.mayBeSent=true;ctx.save();},
       accepted(){d.fight.accepted=true;ctx.save();},
@@ -257,7 +289,7 @@ async function service(client,config,player,{ledger,getSettings,enabled,canResto
       }
       const state=await readWorldBoss(client,config,player,settings,ledger);
       if(state.reason){report({label,skipped:true,reason:state.reason});return;}
-      const fleet=state.fleets.find(f=>!f.reason&&resourceFieldFleetIdle(f)&&!f.autoFight?.isOn);
+      const fleet=pickWorldBossFleet(state.fleets,f=>!f.reason&&resourceFieldFleetIdle(f)&&!f.autoFight?.isOn);
       if(!fleet){report({label,skipped:true,reason:'未找到空闲返航且没有原生委任的出战舰队'});return;}
       if(!enabled()||!canRestore()||!sameRole(identity,role(player))||settings!==getSettings())return;
       const now=time(client), quote=worldBossQuote(state,player);

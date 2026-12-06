@@ -112,6 +112,7 @@ function lineupAccountChanged() {
     delete stageHost.savedPreferenceIds;
     if (stageHost.dropdown) stageHost.dropdown.open = false;
   }
+  if ($('modal').open && $('m-body').querySelector('.lineup-pet-picker')) closeModal();
   if ($('lineup-dialog').open) $('lineup-dialog').close();
   clear($('lineup-form'));
   clear($('lineup-game-view'));
@@ -120,28 +121,48 @@ function lineupAccountChanged() {
   $('lineup-game-refresh').disabled = !current;
   $('lineup-game-status').textContent = current ? '' : '请先选择账号';
   lineupGameLoad = null;
-  lineupPetCatalog = null;
+  lineupPetCatalog = lineupPetsLoad = null;
   paintLineupPresets();
   if (current && !$('lineup-game-panel').hidden && !$('tab-heroes').classList.contains('hidden')) void refreshGameLineup();
   if (current && (!$('tab-heroes').classList.contains('hidden') || !$('tab-stages').classList.contains('hidden'))) void refreshLineupPresets();
 }
 
-let lineupGameLoad = null, lineupPetCatalog = null;
+let lineupGameLoad = null, lineupPetCatalog = null, lineupPetsLoad = null;
 
 function lineupPetName(petUid, pets) {
   if (petUid === '0') return '未携带海兽';
   return pets?.find(pet => pet.uid === petUid)?.name ?? '海兽资料待同步';
 }
 
-function renderGameLineupTeam(team, preview, heroes, active) {
+function loadLineupPetCatalog(queryApi = call) {
+  if (lineupPetCatalog) return Promise.resolve(lineupPetCatalog);
+  if (lineupPetsLoad) return lineupPetsLoad;
+  const account = current, selection = consoleAccountSelection.signal;
+  const load = Promise.resolve().then(() => queryApi('/api/lineup-presets?view=pets', undefined, { quiet:true })).then(data => {
+    if (current !== account || selection.aborted || lineupPetsLoad !== load || !Array.isArray(data.pets)) return null;
+    lineupPetCatalog = data.pets;
+    paintLineupPresets();
+    return lineupPetCatalog;
+  }).catch(() => null).finally(() => { if (lineupPetsLoad === load) lineupPetsLoad = null; });
+  return lineupPetsLoad = load;
+}
+
+function preloadLineupPetNames(queryApi = call) {
+  if (lineupOwner === current && lineupView?.ready && !snapshot.paused && !$('tab-heroes').classList.contains('hidden') &&
+      !$('lineup-preset-panel').hidden && lineupView.presets.some(row=>row.formation.petUid !== '0'))
+    void loadLineupPetCatalog(queryApi);
+}
+
+function renderGameLineupTeam(team, preview, heroes, active, suppliedActions) {
   const row = el('article', 'game-lineup-team');
   row.dataset.lineupTeam = team.id;
-  const name = team.id === 'shared' ? team.title : team.title.replace(/^远征舰队\s*/, '');
+  const name = suppliedActions || team.id === 'shared' ? team.title : team.title.replace(/^远征舰队\s*/, '');
   const heading = el('div', 'game-lineup-summary');
   heading.append(el('h4', 'game-lineup-title', name));
   row.append(heading);
   const actions = el('div', 'game-lineup-actions');
-  if (!team.reason || team.state === 'unassigned') {
+  if (suppliedActions) actions.append(...suppliedActions);
+  else if (!team.reason || team.state === 'unassigned') {
     const edit = smallButton('编辑阵容');
     edit.setAttribute('aria-label', '编辑阵容 · ' + team.title);
     edit.onclick = () => { if (active()) void openGameFormationEditor(team, edit); };
@@ -155,26 +176,29 @@ function renderGameLineupTeam(team, preview, heroes, active) {
   }
 
   const type = preview.formations.find(item => item.presetId === formation.presetId);
-  heading.append(el('p', 'dim', (type?.name || '阵型 ' + formation.presetId) + ' · ' + lineupPetName(formation.petUid, preview.pets)));
+  const pet = formation.petUid === '0' ? lineupPetName('0') : preview.pets?.find(item=>item.uid===formation.petUid)?.name;
+  heading.append(el('p', 'dim', [type?.name || '阵型 ' + formation.presetId, pet].filter(Boolean).join(' · ')));
   const members = el('ul', 'game-lineup-members');
   members.setAttribute('role', 'list');
   for (const { heroId } of formation.heroPositions) {
     const hero = heroes.get(heroId) ?? { name:heroId };
     const member = el('li', 'game-lineup-member');
-    paintLineupHero(member, hero, false);
+    paintLineupHero(member, hero, false,'',Boolean(suppliedActions));
     members.append(member);
   }
 
-  const save = smallButton('另存为预设');
-  save.setAttribute('aria-label', '另存为预设 · ' + team.title);
-  save.onclick = async () => {
-    if (!active() || lineupSaving) return;
-    const name = await accountDialog('另存游戏阵容','输入预设名称','');
-    if (name === null || !active()) return;
-    if (!name.trim()) { save.title = '请填写阵容名称'; return; }
-    await writeLineup('capture',{name:name.trim(),target:team.id,signature:team.signature},'已保存所选玩法阵容');
-  };
-  actions.append(save);
+  if (!suppliedActions) {
+    const save = smallButton('另存为预设');
+    save.setAttribute('aria-label', '另存为预设 · ' + team.title);
+    save.onclick = async () => {
+      if (!active() || lineupSaving) return;
+      const name = await accountDialog('另存游戏阵容','输入预设名称','');
+      if (name === null || !active()) return;
+      if (!name.trim()) { save.title = '请填写阵容名称'; return; }
+      await writeLineup('capture',{name:name.trim(),target:team.id,signature:team.signature},'已保存所选玩法阵容');
+    };
+    actions.append(save);
+  }
   row.append(members, actions);
   return row;
 }
@@ -232,7 +256,7 @@ function selectLineupSource(game) {
   $('lineup-preset-actions').hidden=game;
   $('lineup-game-refresh').hidden=!game;
   $('lineup-status').hidden=game;
-  if (!game) lineupGameLoad = null;
+  if (!game) { lineupGameLoad = null; paintLineupPresets(); preloadLineupPetNames(); }
   if (game) void refreshGameLineup();
 }
 
@@ -269,11 +293,9 @@ function paintLineupPresets() {
     }
   }
   if (!view.presets.length) list.append(el('p', 'dim', '尚无保存的阵容'));
+  const preview = { ...view.preview, pets:lineupPetCatalog };
+  const heroes = new Map((preview.heroes ?? []).map(hero=>[hero.heroId,hero]));
   for (const preset of view.presets) {
-    const row = el('div', 'lineup-list-row');
-    const name = el('strong', 'lineup-list-name', preset.name); name.title = preset.name;
-    const count = el('span', 'dim lineup-list-count', preset.formation.heroPositions.length + ' 名英雄');
-    const actions = el('div', 'lineup-list-actions');
     const inspect = smallButton('查看');
     inspect.setAttribute('aria-label', '查看 ' + preset.name);
     inspect.onclick = () => openSavedLineup(preset, inspect);
@@ -288,7 +310,8 @@ function paintLineupPresets() {
       if (await accountDialog('删除阵容', '删除「' + preset.name + '」并解除对应的挂机绑定？') === null || current !== account) return;
       await writeLineup('delete', { id: preset.id }, '已删除阵容');
     };
-    actions.append(inspect, edit, remove); row.append(name, count, actions); list.append(row);
+    list.append(renderGameLineupTeam({id:preset.id,title:preset.name,formation:preset.formation},preview,heroes,
+      ()=>lineupView===view&&lineupOwner===current,[inspect,edit,remove]));
   }
 }
 
@@ -311,7 +334,7 @@ async function refreshLineupPresets(queryApi = call) {
       lineupMessage(error.message, true);
     }
   } finally {
-    if (lineupLoad === ticket) { lineupLoad = null; paintLineupPresets(); }
+    if (lineupLoad === ticket) { lineupLoad = null; paintLineupPresets(); preloadLineupPetNames(); }
   }
 }
 
@@ -346,6 +369,7 @@ function closeLineupEditor() {
   lineupEdit?.remember?.();
   const opener = lineupEdit?.opener;
   lineupEdit = null;
+  if ($('modal').open && $('m-body').querySelector('.lineup-pet-picker')) closeModal();
   const dialog = $('lineup-dialog');
   if (dialog.open) dialog.close();
   clear($('lineup-form'));
@@ -364,19 +388,15 @@ async function openSavedLineup(preset, opener) {
   shell.title.focus({ preventScroll: true });
   const { petUid } = preset.formation;
   if (petUid === '0' || lineupPetCatalog?.some(item=>item.uid===petUid) || !snapshot.connected || snapshot.paused) return;
-  try {
-    const data = await call('/api/lineup-presets?view=pets', undefined, { quiet:true });
-    if (current !== account || lineupEdit !== ticket) return;
-    lineupPetCatalog = data.pets;
-    pet.textContent = lineupPetName(petUid, lineupPetCatalog);
-  } catch { /* 连接或海兽未同步时保留只读阵型。 */ }
+  const pets = await loadLineupPetCatalog();
+  if (pets && current === account && lineupEdit === ticket) pet.textContent = lineupPetName(petUid, pets);
 }
 
-async function openGameFormationEditor(team, opener) {
+async function openGameFormationEditor(team, opener, league = null) {
   if (!current || lineupEdit || lineupSaving) return;
-  const account = current, ticket = { opener }, fleet = team.id !== 'shared';
+  const account = current, ticket = { opener }, fleet = !league && team.id !== 'shared';
   lineupEdit = ticket;
-  const title = '编辑阵容 · ' + team.title;
+  const title = '编辑阵容 · ' + (league ? '积分赛 ' : '') + team.title;
   const shell = lineupEditorShell(title);
   $('lineup-dialog').showModal();
   sizeLineupDialog();
@@ -389,24 +409,31 @@ async function openGameFormationEditor(team, opener) {
     message.textContent = error.message;
   };
   try {
-    const fleetPath = '/api/fleets/formation-editor';
-    const data = await call(fleet ? fleetPath + '?buildingId=' + encodeURIComponent(team.id) : '/api/lineup-editor?target=shared');
+    const fleetPath = '/api/fleets/formation-editor', leaguePath = '/api/league/formation';
+    const data = await call(league ? leaguePath+'?index='+team.index+'&token='+encodeURIComponent(league.token) :
+      fleet ? fleetPath + '?buildingId=' + encodeURIComponent(team.id) : '/api/lineup-editor?target=shared');
     if (current !== account || lineupEdit !== ticket) return;
     message.textContent = '';
     const preset = data.formation.presetId ? { formation:data.formation } : null;
-    renderLineupEditor(shell, data, preset, false, null, { title, fleet, async save(formation) {
+    renderLineupEditor(shell, data, preset, false, null, { title, fleet, saveLabel:league ? '保存积分赛阵容' : undefined, async save(formation) {
       if (current !== account || lineupEdit !== ticket || lineupSaving) return;
       lineupSaving = ticket;
       message.classList.replace('warn', 'dim');
       message.textContent = '正在核对阵容并等待游戏确认…';
       try {
-        const payload = { confirm:true, formation, ...(fleet ? { buildingId:team.id, previewKey:data.previewKey } : { previewKey:data.gamePreviewKey }) };
-        const result = await call(fleet ? fleetPath : '/api/lineup-game/save', { method:'POST', body:JSON.stringify(payload) });
+        const payload = { confirm:true, formation, ...(league ? { index:team.index,token:league.token } :
+          fleet ? { buildingId:team.id, previewKey:data.previewKey } : { previewKey:data.gamePreviewKey }) };
+        const result = await call(league ? leaguePath : fleet ? fleetPath : '/api/lineup-game/save', { method:'POST', body:JSON.stringify(payload) });
         if (current !== account || lineupEdit !== ticket) return;
         lineupSaving = null;
         closeLineupEditor();
-        showFeedback('lineup-list', result.label, 'success');
-        await refreshGameLineup();
+        if (league) {
+          paintLeagueOrder(result,account);
+          showFeedback('league-order-list',result.label,'success');
+        } else {
+          showFeedback('lineup-list', result.label, 'success');
+          await refreshGameLineup();
+        }
       } catch (error) {
         if (current === account && lineupEdit === ticket) reportError(error);
       } finally { if (lineupSaving === ticket) lineupSaving = null; }

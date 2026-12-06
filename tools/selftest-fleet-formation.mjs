@@ -79,7 +79,9 @@ console.log('fleet formation ok: empty map/first save, dock roles, occupied hero
   const options = { buildingId, generation:3 };
   const read = (extra = {}) => readFleetFormationEditor(f, config, role, { ...options, ...extra });
   const preview = await read();
-  assert.deepEqual(preview.heroes.map(row=>row.heroId), ['h1','h2','h3']);
+  assert.deepEqual(preview.heroes.map(row=>row.heroId), ['h0','h1','h2','h3']);
+  assert.deepEqual(preview.heroes.find(row=>row.heroId==='h0').occupiedFleets, ['1远征船']);
+  assert.equal(preview.heroes.find(row=>row.heroId==='h1').occupiedFleets,undefined);
   assert.equal(preview.formation.heroPositions[0].heroId, 'h1');
   assert(!f.calls.includes('AllPetRequest') && !f.calls.includes('GetFormationRequest'));
   const save = (extra = {}) => saveFleetFormation(f, config, role, { ...options, previewKey:preview.previewKey, formation, ...extra });

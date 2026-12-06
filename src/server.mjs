@@ -39,7 +39,7 @@ import {readPetRoomTargets} from './pet-room-targets.mjs';
 import { executeHomeland, readHomeland } from './homeland.mjs';
 import {readTrialTargetRecords,readTrialTargets} from './trial-targets.mjs';
 import {readLeagueBattles, readPendingLeagueFights} from './league-battles.mjs';
-import { moveLeagueTeam, readLeagueTeamOrder, recoverLeagueOrder } from './league-order.mjs';
+import { moveLeagueTeam, readLeagueTeamEditor, readLeagueTeamOrder, recoverLeagueOrder, saveLeagueTeamFormation } from './league-order.mjs';
 import {readGuildRecruit,readGuildFort} from './guild-contributions.mjs';
 import { createReconnectController, pendingKickRecovery } from './reconnect.mjs';
 import {checkFleetSettlement,fleetRecoveryNeeded,invalidateFleetReports} from './fleet-settlement.mjs';
@@ -79,6 +79,7 @@ import {readPirateSweepRecords,readPirateSweeps} from './pirate-sweeps.mjs';
 import {readWorldTarget} from './world-target.mjs';
 import {runWorldCityAction} from './world-city-actions.mjs';
 import { readWorldBoss, readWorldBossReturn, runWorldBoss, worldBossFirstBattleRule, worldBossQuote } from './world-boss.mjs';
+import { readWorldBossReportList, readWorldBossReportDetail, worldBossReportRequests } from './world-boss-reports.mjs';
 import { recoverWorldBossLineups } from './world-boss-lineups.mjs';
 import { recoverWorldBossAutoBatch, worldBossAutoBatchView } from './world-boss-auto-batch.mjs';
 import { bindWorldBossFleetLock, readWorldBossAutoBatch } from './world-boss-fleet-lock.mjs';
@@ -177,7 +178,7 @@ import { advanceRoundBlocker, advanceRoundsUsed, dailyAdvanceRound } from './adv
 import { readMainlineFormation, switchMainlineFormation } from './mainline-formation.mjs';
 import { createLineupExecutor, lineupRole, selectedSavedLineup } from './lineup-execution.mjs';
 import { readLineupRuntime, recoverLineup, saveSharedGameFormation, withLineupLock } from './lineup-runtime.mjs';
-import { formationSignature, getLineupCatalog, getLineupPets, normalizeFormation, readCurrentFleetLineup, readGameLineupPetChoices, readLineupAsset, readLineupEditor, rememberLineupPetRooms, validateEditorFormation, validateGameLineupChange } from './saved-lineups.mjs';
+import { formationSignature, getLineupCatalog, getLineupPets, normalizeFormation, readCurrentFleetLineup, readLineupAsset, readLineupEditor, readLineupPetChoices, rememberLineupPetRooms, validateEditorFormation, validateGameLineupChange } from './saved-lineups.mjs';
 import { bindChallengePacing, createChallengePacing } from './battle-pacing.mjs';
 import { runAction } from './actions.mjs';
 import { accountId as credentialAccountId, addRoleProfile, loginIdentity, loginProfiles, profileWorld, savedWorldRole,
@@ -4716,17 +4717,20 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         json({ rows: activityHistory(account.id, world, now, {includeCurrent:parsed.searchParams.get('includeCurrent')==='1'}) });
         return;
       }
-      if (route === 'GET /api/league/order' || route === 'POST /api/league/order') {
+      if (['GET /api/league/order','POST /api/league/order','GET /api/league/formation','POST /api/league/formation'].includes(route)) {
         const { session } = scoped_(parsed);
         const { client, player, generation } = session;
+        const editing = parsed.pathname === '/api/league/formation', epoch = client?.connectionEpoch;
         const current = () => client?.connected && session.client === client && session.player === player
-          && session.generation === generation && !session.paused;
-        if (!player || !current()) throw Error('请先连接当前账号，再核对积分赛队序');
+          && session.generation === generation && client.connectionEpoch === epoch && !session.paused;
+        if (!player || !current()) throw Error('请先连接当前账号，再核对积分赛阵容');
         const config = loadConfigSafe();
         if (!config) throw Error('游戏配置尚未同步');
         if (req.method === 'GET') json(await readJob(session, async () => {
           if (!current()) throw Error('账号连接已变化');
-          const state = await readLeagueTeamOrder(client,config,player,usageFor(session));
+          const state = editing ? await readLeagueTeamEditor(client,config,player,{
+            index:Number(parsed.searchParams.get('index')), token:parsed.searchParams.get('token'),
+          },current) : await readLeagueTeamOrder(client,config,player,usageFor(session));
           if (!current()) throw Error('账号连接已变化');
           return state;
         }));
@@ -4735,8 +4739,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           needConfirm(payload);
           json(await enqueue(session, async () => {
             if (!current()) throw Error('账号连接已变化');
-            return moveLeagueTeam(client,config,player,usageFor(session),payload,current);
-          }, '积分赛队序换位'));
+            return editing ? saveLeagueTeamFormation(client,config,player,usageFor(session),payload,current)
+              : moveLeagueTeam(client,config,player,usageFor(session),payload,current);
+          }, editing ? '积分赛阵容保存' : '积分赛队序换位'));
         }
         return;
       }
@@ -6455,6 +6460,24 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         for (const row of rows) if (row.raidId != null) row.task = session.heroRaids.get(row.raidId)?.view() ?? { running: false, reason: '尚未开启', wins: 0, failures: 0 };
         json(rows); return;
       }
+      if (route === 'GET /api/world-boss/reports' || route === 'GET /api/world-boss/report-detail') {
+        const {session} = scoped_(parsed), {client,player,generation} = session;
+        const epoch = client?.connectionEpoch, checkAuth = auth.requestCheck();
+        const active = () => {
+          checkAuth();
+          return client?.connected && player && client === session.client && player === session.player &&
+            generation === session.generation && epoch === client.connectionEpoch && !session.paused && !session.disconnecting;
+        };
+        if (!active()) throw Error('请连接当前账号后读取世界 Boss 战报');
+        const data = await readJob(session, () => {
+          const config = loadConfigSafe();
+          return route.endsWith('/report-detail')
+            ? readWorldBossReportDetail(client,config,player,{id:parsed.searchParams.get('id'),battle:parsed.searchParams.get('battle'),active})
+            : readWorldBossReportList(client,config,player,{page:parsed.searchParams.get('page'),active});
+        }, {preferWindow:true,acquireTimeout:5000,replyGraceMs:2000,allowedRequests:worldBossReportRequests});
+        if (!active()) throw Error('账号连接已变化，请重新打开战报');
+        json(data); return;
+      }
       if (route === 'GET /api/world-boss' || route === 'POST /api/world-boss/challenge') {
         const { session, account } = scoped_(parsed), ledger = usageFor(session);
         if (req.method === 'GET' && parsed.searchParams.get('returnOnly') === '1') {
@@ -6836,8 +6859,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           json(await readLineupJob(session, res, route, async () => {
             if (!active()) throw Error('请连接当前账号后查看海兽');
             const pets = await readLineupAsset(client, 'pets', true);
+            const data = await readLineupPetChoices(client,getLineupPets(loadConfigSafe(),pets));
             if (!active()) throw Error('账号或连接已变化');
-            return { pets:getLineupPets(loadConfigSafe(), pets) };
+            return data;
           }));
         } else json(lineupPresetsView(session));
         return;
@@ -6912,7 +6936,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           const viewing = req.method === 'GET';
           const gameEditor = viewing && parsed.searchParams.get('target') === 'shared';
           const editor = await readLineupEditor(client, loadConfigSafe(), player, {includeRecommendations:viewing && !gameEditor,reuseAssets:viewing});
-          if (gameEditor) Object.assign(editor, await readGameLineupPetChoices(client, editor.pets));
+          if (viewing) Object.assign(editor, await readLineupPetChoices(client,editor.pets,{servingOnly:gameEditor}));
           if (!current() || session.lineupJob || session.stageFormationSaving || version !== session.stageFormationVersion || readLineupRuntime(session.id).pending)
             throw new Error('游戏阵容已变化，请重新读取');
           return { ...editor, gamePreviewKey:gamePreviewKey(version,editor.formation) };

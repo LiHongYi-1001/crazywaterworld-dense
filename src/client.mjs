@@ -262,7 +262,7 @@ export class GameClient extends EventEmitter {
   send(name, body, { beforeSend, onSent, deadline } = {}) {
     assertSendTime(name, deadline);
     assertBeforeSend(name, beforeSend);
-    assertWorldBossFleetWrite(this,name);
+    assertWorldBossFleetWrite(this,name,body);
     if (this.heldByRead()) throw new Error('页面读取进行中，直接发送已拒绝，请通过请求队列重试');
     const context = readScope.getStore();
     if (context?.client === this && (!context.active || context.epoch !== this.connectionEpoch)) {
@@ -283,7 +283,7 @@ export class GameClient extends EventEmitter {
     this.emit('frame', { dir: 'out', name, seq, bytes: frame, body });
     try {
       assertBeforeSend(name, this.authorizeSend);
-      assertWorldBossFleetWrite(this,name);
+      assertWorldBossFleetWrite(this,name,body);
       assertBeforeSend(name, beforeSend);
       assertSendTime(name, deadline);
     }
@@ -296,7 +296,7 @@ export class GameClient extends EventEmitter {
 
   sendNoSeq(name, body) {
     if (!this.connected) return false;
-    assertWorldBossFleetWrite(this,name);
+    assertWorldBossFleetWrite(this,name,body);
     const frame = this.codec.encode(name, 0, body || {});
     this.emit('frame', { dir: 'out', name, seq: 0, bytes: frame, body });
     this.socket.send(frame);

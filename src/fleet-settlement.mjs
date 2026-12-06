@@ -591,7 +591,7 @@ export function settleFleetSnapshot(
               fleet.durability > d.beforeDurability)
           : (fleet.state === 2 && fleet.targetCityId === d.cityId) ||
             (fleet.cityId === d.cityId &&
-              ([3, 5].includes(fleet.state) || (fleet.state === 1 && (fleet.curGridIdx > 0 || d.manual === true))));
+              ([3, 5].includes(fleet.state) || (fleet.state === 1 && (fleet.curGridIdx > 0 || d.manual === true || following && d.alliedTransfer === true))));
         if (!observed) continue;
         const repairStart = fleet.repairing?.startTs;
         const observedRepair = repairKinds.has(d.kind) && fleet.state === 4 && integer(d.sentAt)

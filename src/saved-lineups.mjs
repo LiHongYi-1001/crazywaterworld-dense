@@ -172,7 +172,8 @@ export function getLineupPets(config, petList) {
     if (!Number.isSafeInteger(star) || star < 0 || !Number.isSafeInteger(level) || level < 0) throw new Error('海兽星级或等级无效');
     const speciesName = definition?.name || pet.petId;
     const details = [qualityNames[quality] || quality, star + '星', level + '级'].filter(Boolean).join(' · ');
-    return { uid, petId:pet.petId, speciesName, quality, star, level, name:speciesName + '（' + details + '）', icon:iconEntry(definition?.icon) };
+    return { uid, petId:pet.petId, speciesName, quality, qualityName:qualityNames[quality] || quality,
+      star, level, name:speciesName + '（' + details + '）', icon:iconEntry(definition?.icon) };
   });
 }
 
@@ -232,7 +233,7 @@ export function rememberLineupPetRooms(client, buildings) {
   const {entries} = lineupAssetCache(client);
   entries.delete('petRooms');
   if (!Array.isArray(buildings)) return null;
-  const uids = new Set(), rooms = new Set();
+  const uids = new Map(), rooms = new Set();
   for (const room of buildings) {
     if (!room?.petServe || room.level === 0) continue;
     if (!object(room.petServe) || !Number.isSafeInteger(room.level) || room.level < 0
@@ -242,7 +243,7 @@ export function rememberLineupPetRooms(client, buildings) {
     try { uid = petUid(room.petServe.petUid); } catch { return null; }
     if (uid === '0') continue;
     if (uids.has(uid)) return null;
-    uids.add(uid);
+    uids.set(uid,room.buildingId);
   }
   entries.set('petRooms', { value:uids, expires:Date.now() + editorAssetTtl });
   return uids;
@@ -257,9 +258,16 @@ async function readLineupPetRooms(client, reuse = false) {
   return rememberLineupPetRooms(client, building);
 }
 
-export async function readGameLineupPetChoices(client, pets) {
-  const assigned = pets.length ? await readLineupPetRooms(client, true).catch(() => null) : new Set();
-  return { pets:assigned ? pets.filter(pet => assigned.has(pet.uid)) : [], petRoomsKnown:assigned !== null };
+export async function readLineupPetChoices(client, pets, { servingOnly = false } = {}) {
+  const assigned = pets.length ? await readLineupPetRooms(client, true).catch(() => null) : new Map();
+  return { pets:pets.filter(pet => !servingOnly || assigned?.has(pet.uid)).map(pet => ({
+    ...pet, serving:assigned ? assigned.has(pet.uid) : null,
+    roomPosition:Number(/^([1-9]\d*)/.exec(assigned?.get(pet.uid) ?? '')?.[1]) || null,
+  })), petRoomsKnown:assigned !== null };
+}
+
+export function readGameLineupPetChoices(client, pets) {
+  return readLineupPetChoices(client, pets, { servingOnly:true });
 }
 
 export async function readLineupAsset(client, key, reuse = false) {
@@ -287,9 +295,9 @@ function lineupCapacity(config, player) {
   return capacity;
 }
 
-export async function readLineupEditor(client, config, player, { includeRecommendations = false, fleetFormation, reuseAssets = false } = {}) {
+export async function readLineupEditor(client, config, player, { includeRecommendations = false, fleetFormation, initialFormation, reuseAssets = false } = {}) {
   // PromptResponse has no request ID. Keep these reads sequential.
-  const rawFormation = fleetFormation ?? (await client.request('GetFormationRequest', { module: 1 }, 'GetFormationResponse')).formation;
+  const rawFormation = fleetFormation ?? initialFormation ?? (await client.request('GetFormationRequest', { module: 1 }, 'GetFormationResponse')).formation;
   const formation = normalizeFormation(rawFormation, { allowEmpty: true });
   const roster = await readLineupAsset(client, 'heroes', reuseAssets);
   const unlocked = new Set(await readLineupAsset(client, 'presets', reuseAssets));

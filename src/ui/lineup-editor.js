@@ -38,19 +38,55 @@ function lineupPortrait(hero, size) {
   return portrait;
 }
 
-function paintLineupHero(card, hero, deployed) {
+function paintLineupHero(card, hero, deployed, occupied = '', hideUnknownStats = false) {
   const stats = Number.isSafeInteger(hero.level) && Number.isSafeInteger(hero.star)
-    ? hero.level + '级·' + hero.star + '星' : '等级星级待同步';
+    ? hero.level + '级·' + hero.star + '星' : hideUnknownStats ? '' : '等级星级待同步';
   const portrait = lineupPortrait(hero, 32);
   if (deployed) {
     card.classList.add('is-deployed');
     portrait.append(el('span', 'lineup-hero-deployed', '上阵'));
-  }
-  card.setAttribute('aria-description', stats + (deployed ? '，已上阵' : ''));
+  } else if (occupied) portrait.append(el('span','lineup-hero-deployed is-occupied',occupied));
+  const description = [stats,deployed ? '已上阵' : occupied ? '已在' + occupied + '上阵' : ''].filter(Boolean).join('，');
+  if (description) card.setAttribute('aria-description',description);
   const name = el('span', 'lineup-hero-name', hero.name);
   name.title = hero.name;
-  card.append(portrait, name, el('small', 'dim', stats));
+  card.append(portrait, name);
+  if (stats) card.append(el('small','dim',stats));
   return portrait;
+}
+
+const worldBossPetHelp = '世界 Boss 由舰队 1 出战时，可使用 1 号位或未上阵海兽，返航后恢复。已在 2、3 号位的海兽不会调动。';
+
+function openLineupPetPicker(pets, selected, opener, choose, servingOnly) {
+  const picker = el('div','hero-gear-picker pet-room-picker lineup-pet-picker');
+  const select = uid => {
+    closeModal();
+    if (!$('lineup-dialog').open || !opener.isConnected) return;
+    choose(uid);
+    opener.focus({preventScroll:true});
+  };
+  const none = el('button','lineup-pet-card','不携带海兽'); none.type = 'button';
+  none.setAttribute('aria-pressed', String(selected === '0'));
+  none.onclick = () => select('0');
+  picker.append(none);
+  for (const pet of pets) {
+    const card = el('button','lineup-pet-card'); card.type = 'button';
+    card.dataset.pet = pet.uid;
+    const position = pet.roomPosition ? pet.roomPosition + '号位' : pet.serving ? '上阵' : '';
+    const picture = lineupPortrait(pet,34);
+    if (position) picture.append(el('span','lineup-hero-deployed lineup-pet-seat',position));
+    const title = pet.speciesName || pet.name;
+    const detail = [pet.qualityName || pet.quality, pet.star + '星', pet.level + '级'].filter(Boolean).join(' · ');
+    card.setAttribute('aria-label', [title,detail,position].filter(Boolean).join('，'));
+    card.setAttribute('aria-pressed', String(selected === pet.uid));
+    card.title = [title,detail,position].filter(Boolean).join(' · ');
+    const info = el('span','lineup-pet-card-info');
+    info.append(el('strong','',title),el('small','dim',detail));
+    card.append(picture,info); card.onclick = () => select(pet.uid);
+    picker.append(card);
+  }
+  const note = servingOnly ? '游戏阵容只能携带战备室上阵的海兽，也可选择不携带。' : worldBossPetHelp;
+  openConfirm('选择随队海兽',[el('p','dim',note),picker],null,undefined,{cancelText:'关闭'});
 }
 
 const lineupPositionKey = ({ x, y }) => `${x},${y}`;
@@ -71,8 +107,8 @@ function paintLineupBoard(board, positions, heroPositions, heroes, createSlot) {
     slot.style.top = (10 + (maxY - position.y) / (maxY - minY) * 80) + '%';
     const label = '阵位 ' + (index + 1) + ' · ' + (hero?.name ?? '空位');
     if (createSlot) slot.setAttribute('aria-label', label);
-    else slot.title = label;
-    if (hero) slot.append(lineupPortrait(hero, 38), el('span', 'lineup-slot-name', hero.name));
+    slot.title = label;
+    if (hero) slot.append(lineupPortrait(hero, createSlot ? 32 : 38), el('span', 'lineup-slot-name', hero.name));
     else slot.append(el('span', 'lineup-slot-empty', '空位'));
     board.append(slot);
     if (key === focused) slot.focus({ preventScroll: true });
@@ -156,6 +192,9 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
   const fleetEditor = gameEditor?.fleet;
   const editorTitle = gameEditor?.title ?? (preset ? '编辑阵容' : '新建阵容');
   const heroes = new Map(data.heroes.map(hero => [hero.heroId, hero]));
+  const power = hero => Number.isFinite(hero.power) ? hero.power : -1;
+  const rosterHeroes = [...data.heroes].sort((left,right)=>power(right)-power(left));
+  const occupiedBy = hero => (hero?.occupiedFleets ?? []).map(id=>'队' + id.replace(/远征船$/,'')).join('·');
   const formations = new Map(data.formations.map(formation => [formation.presetId, formation]));
   const initial = data.formations.find(formation => formation.unlocked);
   const active = formations.get(data.formation.presetId);
@@ -191,21 +230,20 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
   }
   formation.value = String(draft.presetId ?? '');
   const effect = el('p', 'dim lineup-formation-effect');
-  const petControl = component('ui-select');
-  const pet = petControl.querySelector('select'); pet.add(new Option('不携带海兽', '0'));
+  const pet = lineupEditorButton('');
+  pet.classList.add('lineup-pet-select');
   pet.setAttribute('aria-label', '随队海兽');
-  for (const item of data.pets) pet.add(new Option(item.name, item.uid));
-  pet.value = draft.petUid;
-  if (!pet.value) {
-    const unavailable = new Option(gameEditor ? '原海兽当前不可随队' : '原海兽未同步，请重新选择', draft.petUid);
-    unavailable.disabled = true;
-    pet.add(unavailable); pet.value = draft.petUid;
-  }
+  pet.setAttribute('aria-haspopup','dialog');
+  const chosenPet = () => data.pets.find(item => item.uid === draft.petUid);
+  pet.onclick = () => openLineupPetPicker(data.pets,draft.petUid,pet,uid=>{
+    draft.petUid=uid;
+    syncSave();
+  },Boolean(gameEditor));
   const petNote = el('p', 'dim lineup-pet-note');
   petNote.id = 'lineup-pet-note'; petNote.hidden = true;
   options.append(formationControl, effect);
-  if (!fleetEditor) options.append(petControl);
-  if (gameEditor && !fleetEditor) {
+  if (!fleetEditor) {
+    options.append(pet);
     pet.setAttribute('aria-describedby', petNote.id);
     options.append(petNote);
   }
@@ -221,7 +259,7 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
   const roster = el('div', 'lineup-roster');
   rosterSection.append(rosterTools, roster); editor.append(workspace, rosterSection);
   const name = el('input'); name.required = true; name.maxLength = 60; name.value = stored?.name ?? preset?.name ?? '';
-  const save = component('ui-primary-button'); save.type = 'submit'; save.textContent = gameEditor ? '保存游戏阵容' : '保存阵容'; save.classList.add('lineup-save');
+  const save = component('ui-primary-button'); save.type = 'submit'; save.textContent = gameEditor?.saveLabel ?? (gameEditor ? '保存游戏阵容' : '保存阵容'); save.classList.add('lineup-save');
   const cancel = lineupEditorButton('取消'); cancel.onclick = closeLineupEditor;
   const footerActions = el('div', 'lineup-footer-actions'); footerActions.append(save, cancel);
   if (gameEditor) shell.footer.classList.add('lineup-fleet-footer');
@@ -257,6 +295,10 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
 
   function placeHero(heroId, position) {
     if (!heroes.has(heroId)) return;
+    if (occupiedBy(heroes.get(heroId))) {
+      lineupEditorMessage('该英雄已在其他舰队上阵，请先从原舰队下阵',true);
+      return;
+    }
     const from = draft.heroPositions.find(slot => slot.heroId === heroId);
     const to = draft.heroPositions.find(slot => lineupPositionKey(slot.pos) === lineupPositionKey(position));
     if (!from && !to && draft.heroPositions.length >= data.capacity) {
@@ -320,18 +362,25 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
     clear(roster);
     const query = search.value.trim().toLocaleLowerCase();
     const used = new Set(draft.heroPositions.map(slot => slot.heroId));
-    for (const hero of data.heroes) {
+    for (const hero of rosterHeroes) {
       if (!hero.name.toLocaleLowerCase().includes(query) || (career.value && career.value !== hero.career)) continue;
       const card = el('button', 'lineup-hero'); card.type = 'button'; card.dataset.hero = hero.heroId;
       card.setAttribute('aria-pressed', String(selectedHero === hero.heroId));
       card.setAttribute('aria-label', '选择英雄 ' + hero.name);
-      const portrait = paintLineupHero(card, hero, used.has(hero.heroId));
-      draggable(card, hero.heroId, portrait);
-      card.onclick = () => {
-        if (selectedPosition) return placeHero(hero.heroId, selectedPosition);
-        selectedHero = selectedHero === hero.heroId ? null : hero.heroId;
-        paint();
-      };
+      const occupied = occupiedBy(hero);
+      const portrait = paintLineupHero(card, hero, used.has(hero.heroId),occupied);
+      if (occupied) {
+        card.disabled = true;
+        card.classList.add('is-occupied');
+        card.title = '已在' + occupied + '上阵';
+      } else {
+        draggable(card, hero.heroId, portrait);
+        card.onclick = () => {
+          if (selectedPosition) return placeHero(hero.heroId, selectedPosition);
+          selectedHero = selectedHero === hero.heroId ? null : hero.heroId;
+          paint();
+        };
+      }
       roster.append(card);
       if (focused === hero.heroId) card.focus({ preventScroll: true });
     }
@@ -340,15 +389,18 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
   }
 
   function syncSave() {
-    const unavailable = gameEditor && !fleetEditor && (!pet.value || pet.selectedOptions[0]?.disabled);
+    const item = chosenPet();
+    const unavailable = !fleetEditor && draft.petUid !== '0' && !item;
     save.disabled = !formations.get(draft.presetId)?.unlocked || !draft.heroPositions.length || unavailable;
-    if (!gameEditor || fleetEditor) return;
-    petNote.textContent = data.petRoomsKnown === false ? '战备室状态未同步，可选不携带海兽'
-      : unavailable ? '请选择在岗海兽或不携带海兽'
-      : !data.pets.length ? '战备室暂无在岗海兽' : '';
+    if (fleetEditor) return;
+    pet.textContent = item?.name ?? (unavailable ? '原海兽当前不可选' : '不携带海兽');
+    if (item?.roomPosition) pet.textContent += ' · ' + item.roomPosition + '号位';
+    pet.title = pet.textContent;
+    petNote.textContent = data.petRoomsKnown === false ? '战备室状态未同步。' + (gameEditor ? '可选择不携带海兽。' : '')
+      : unavailable ? (gameEditor ? '请选择在岗海兽或不携带海兽。' : '请重新选择随队海兽。')
+      : gameEditor && !data.pets.length ? '战备室暂无在岗海兽。' : '';
     petNote.hidden = !petNote.textContent;
   }
-  pet.onchange = syncSave;
 
   function paint() {
     const definition = formations.get(draft.presetId);
@@ -404,9 +456,9 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
     save.disabled = cancel.disabled = shell.close.disabled = modeButton.disabled = name.disabled = true;
     shell.body.inert = true;
     lineupEditorMessage(gameEditor ? '正在保存游戏阵容…' : '正在保存阵容…');
-    if (gameEditor) await gameEditor.save({ ...draft, petUid:fleetEditor ? '0' : pet.value });
+    if (gameEditor) await gameEditor.save({ ...draft, petUid:fleetEditor ? '0' : draft.petUid });
     else await writeLineup('save', { id: preset?.id, name: name.value.trim(),
-      formation: { ...draft, petUid: pet.value } }, '已保存阵容');
+      formation: { ...draft } }, '已保存阵容');
     cancel.disabled = shell.close.disabled = modeButton.disabled = name.disabled = false;
     shell.body.inert = false;
     paint();
@@ -423,7 +475,7 @@ function renderLineupEditor(shell, data, preset, startInGuides, stored, gameEdit
   if (!inGuides) roster.scrollTop = editorScroll;
   if (stored && !startInGuides) lineupEditorMessage('已恢复未保存草稿');
   return () => {
-    const formation = { ...draft, petUid: pet.value };
+    const formation = { ...draft };
     if (name.value === (preset?.name ?? '') && JSON.stringify(formation) === JSON.stringify(initialFormation)) return null;
     return { name: name.value, formation, scrollTop: inGuides ? editorScroll : roster.scrollTop };
   };

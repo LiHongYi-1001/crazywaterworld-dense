@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { exactAutomationId } from './automation-policy.mjs';
 import { dispatchReservationReason, fleetRecordReason, readFleetPlanRecords } from './fleet-availability.mjs';
 import { normalizeFormation, formationSignature, readLineupEditor, validateEditorFormation } from './saved-lineups.mjs';
+import { ownWorldBossFleetLock } from './world-boss-fleet-lock.mjs';
+import { applyWorldBossPetSwap, planWorldBossPetSwap, restoreWorldBossPetSwap } from './world-boss-pets.mjs';
 
 const busy = new WeakSet();
 const prefix = 'world-boss-lineup:';
@@ -17,8 +19,7 @@ function roleOf(player) {
   return { playerId, worldId };
 }
 
-// FleetFormation does not contain a pet field. Saved lineup pets belong to
-// other game modes and must never be serialized into the fleet protocol.
+// The native fleet editor writes heroes and formation, not the room occupant.
 function fleetFormation(value, allowEmpty = false) {
   const normalized = normalizeFormation({ ...value, petUid: '0' }, { allowEmpty });
   return { presetId: normalized.presetId, heroPositions: normalized.heroPositions };
@@ -82,6 +83,20 @@ function currentRecord(ledger, key, expected) {
   const current = ledger.keyRecord(key);
   if (!current || current.id !== expected.id) throw new Error('世界Boss阵容恢复记录已变化');
   return current;
+}
+
+function changeLineupPet(client, ledger, key, record, details, allowed, action, report) {
+  if (!details.petSwap) return;
+  if (details.buildingId !== '1远征船' || details.support) throw Error('世界Boss海兽恢复记录对应舰队不正确');
+  return ownWorldBossFleetLock(client,record.id,()=>action(client,details.petSwap,{
+    report,origin:details.petSwap.origin??'手动',
+    check:()=>allowed() && ledger.keyRecord(key)?.id===record.id,
+    persist:petSwap=>{
+      const journal=currentRecord(ledger,key,record);
+      ledger.updateKeyDetails(key,{...journal.details,petSwap});
+      details.petSwap=petSwap;
+    },
+  }));
 }
 
 async function saveAndConfirm(client, buildingId, formation, enabled) {
@@ -224,6 +239,11 @@ async function recover(client, player, ledger, { enabled, report, onlyKeys }) {
           if (dispatch?.details?.kind !== 'worldBoss' || dispatch.details.buildingId !== details.buildingId
             || dispatch.details.active !== false) throw Error('世界Boss派遣尚未确认结束，返航后归还借用英雄');
         }
+        for (const {key,record,details} of group) if (details.petSwap) {
+          if (!home((await snapshot(client)).fleets.find(row=>row.buildingId===details.buildingId)))
+            throw Error('舰队 1 尚未返航，暂不恢复海兽');
+          await changeLineupPet(client,ledger,key,record,details,allowed,restoreWorldBossPetSwap,report);
+        }
         await transferGroup(client,ledger,group,allowed,true);
         for (const {key,record,details} of group) {
           currentRecord(ledger,key,record);
@@ -253,8 +273,11 @@ async function recover(client, player, ledger, { enabled, report, onlyKeys }) {
         if (!dispatch || dispatch.details?.kind !== 'worldBoss' || dispatch.details.buildingId !== details.buildingId
           || dispatch.details.active !== false) throw new Error('世界Boss派遣尚未确认结束，返航后恢复阵容');
       }
+      const epoch = client.connectionEpoch;
       const state = await snapshot(client);
       if (!home(state.fleets.find(row => row.buildingId === details.buildingId))) throw new Error('舰队尚未空闲返航，暂不恢复阵容');
+      if (details.petSwap) await changeLineupPet(client,ledger,key,record,details,
+        ()=>active(client,enabled)&&client.connectionEpoch===epoch&&sameRole(roleOf(player),role),restoreWorldBossPetSwap,report);
       const current = fleetFormation(dockFor(state, details.buildingId).fleet?.formation, true);
       const currentSignature = signature(current);
       if (currentSignature !== signature(details.original)) {
@@ -299,7 +322,7 @@ export async function recoverWorldBossLineups(client, player, ledger, { enabled 
 }
 
 export async function prepareWorldBossLineups(client, config, player, {
-  settings, ledger, fleetIds, bindings = [], enabled = () => true, report = () => {},
+  settings, ledger, fleetIds, bindings = [], enabled = () => true, report = () => {}, origin = '手动',
 }) {
   if (busy.has(client)) throw new Error('世界Boss舰队阵容正在核对');
   busy.add(client);
@@ -337,12 +360,21 @@ export async function prepareWorldBossLineups(client, config, player, {
         phase: 'prepared', active: true, startedAt: Date.now(), presetId: preset.id, reason: '' };
     });
     const records = readFleetPlanRecords(ledger,role.worldId,state.fleets.map(f=>f.buildingId));
-    const changes = borrowedChanges(state,proposed,assigned,editor,id=>{
+    const possible = borrowedChanges(state,proposed,assigned,editor,id=>{
       if (!home(state.fleets.find(row=>row.buildingId===id))) throw Error(id+'有在途任务，不能借用英雄');
       const reason = fleetRecordReason(records,id,role.worldId) || dispatchReservationReason(client,settings,'worldBoss',id);
       if (reason) throw Error(id+' · '+reason);
       if (!dockFor(state,id).fleet?.formation?.presetId) throw Error(id+'原阵容尚未同步');
-    }).filter(change=>signature(change.original)!==signature(change.target));
+    });
+    const epoch = client.connectionEpoch;
+    const allowed = () => active(client,enabled) && client.connectionEpoch===epoch && sameRole(roleOf(player),role);
+    const first = possible.find(change=>change.buildingId==='1远征船' && !change.support);
+    if (first) {
+      const preset = settings.lineups.presets.find(row=>row.id===first.presetId);
+      const petSwap = await planWorldBossPetSwap(client,first.buildingId,preset?.formation?.petUid,editor.pets,allowed,report);
+      if (petSwap) first.petSwap={...petSwap,origin};
+    }
+    const changes = possible.filter(change=>change.petSwap || signature(change.original)!==signature(change.target));
     if (!active(client, enabled) || !sameRole(roleOf(player), role)) throw new Error('换阵前账号状态已变化');
     for (const details of changes) {
       const key = journalKey(role, details.buildingId);
@@ -351,19 +383,20 @@ export async function prepareWorldBossLineups(client, config, player, {
       ledger.confirm(ticket);
     }
     if (changes[0]?.transferId) {
-      const epoch = client.connectionEpoch;
       const group = changes.map((details,i)=>({details,key:keys[i],record:ledger.keyRecord(keys[i])}));
-      await transferGroup(client,ledger,group,()=>active(client,enabled)&&client.connectionEpoch===epoch&&sameRole(roleOf(player),role),false);
-      return keys;
-    }
-    for (const details of changes) {
+      await transferGroup(client,ledger,group,allowed,false);
+    } else for (const details of changes) {
       const fresh = await snapshot(client);
       if (!home(fresh.fleets.find(row => row.buildingId === details.buildingId))) throw new Error('换阵前舰队已离港');
       const current = fleetFormation(dockFor(fresh, details.buildingId).fleet?.formation, true);
       if (signature(current) !== signature(details.original)) throw new Error('换阵前游戏阵容已变化，未覆盖');
       assertHeroesFree(details.target, details.buildingId, fresh.docks);
-      if (!active(client, enabled) || !sameRole(roleOf(player), role)) throw new Error('换阵前账号状态已变化');
-      await saveAndConfirm(client, details.buildingId, details.target, () => active(client, enabled) && sameRole(roleOf(player), role));
+      if (!allowed()) throw new Error('换阵前账号状态已变化');
+      if (signature(current)!==signature(details.target)) await saveAndConfirm(client, details.buildingId, details.target, allowed);
+    }
+    if (first?.petSwap) {
+      const key = journalKey(role,first.buildingId);
+      await changeLineupPet(client,ledger,key,ledger.keyRecord(key),first,allowed,applyWorldBossPetSwap);
     }
     return keys;
   } catch (error) {

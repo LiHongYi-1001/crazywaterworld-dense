@@ -6,7 +6,8 @@ import { createUsageLedger, defaultSettings, validateSettings } from '../src/aut
 import { exactAutomationId } from '../src/automation-policy.mjs';
 import { settleFleetSnapshot } from '../src/fleet-settlement.mjs';
 import { fieldReturnReview } from '../src/resource-fields.mjs';
-import { moveLeagueTeam, readLeagueTeamOrder, recoverLeagueOrder, withLeagueOrder } from '../src/league-order.mjs';
+import { moveLeagueTeam, readLeagueTeamEditor, readLeagueTeamOrder, recoverLeagueOrder, saveLeagueTeamFormation, withLeagueOrder } from '../src/league-order.mjs';
+import { loadProtocol } from '../src/proto.mjs';
 import { readLeagueBattles, serviceLeagueBattles } from '../src/league-battles.mjs';
 import { shopCatalog } from '../src/shop-types.mjs';
 import { readShopCatalog } from '../src/shop-catalog.mjs';
@@ -60,6 +61,36 @@ function leagueFixture() {
     },
   };
   return { client,config,state,info,orderName,usage:ledger() };
+}
+
+function leagueEditorFixture() {
+  const f=leagueFixture(), protocol=loadProtocol(), uid='9007199254740997';
+  Object.assign(f.config.tables,{
+    FormationTypePositionCfg:{data:[{id:1,index:1,position:[0,0]},{id:1,index:2,position:[1,0]}]},
+    FormationHeroNumCfg:{data:[{mainlineStage:0,heroNum:2}]},
+    PetBreedCfg:{data:[{petId:'p1',spId:1,quality:'ORANGE'}]}, PetSpeciesCfg:{data:[{spId:1,name:'测试海兽'}]},
+  });
+  f.config.tables.HeroCfg.data.push({id:'后备英雄',name:'后备英雄'});
+  const request=f.client.request.bind(f.client);
+  f.client.request=async(name,body,response,timeout,options)=>{
+    if(name==='AllHeroRequest')return {heroes:[{heroId:'强队',power:220},{heroId:'弱队',power:120},{heroId:'后备英雄',power:320}]};
+    if(name==='MyFormationPresetRequest')return {ids:[]};
+    if(name==='AllPetRequest')return {pets:[{uid,petId:'p1',star:2,level:3}]};
+    if(name==='OnWaterRequest')return {building:[{buildingId:'3宠物战备室',level:1,petServe:{petUid:uid}}]};
+    if(name==='LeagueSaveFormationRequest'){
+      assert.equal(response,'LeagueFormationResponse');
+      assert(options.beforeSend());
+      const {formation}=protocol[name].decode(protocol[name].encode(body).finish());
+      f.state.writes.push(name);
+      assert.equal(formation.index,1);
+      assert.equal(exactAutomationId(formation.petUid),uid);
+      if(f.state.unapplied)throw Error('模拟写入结果未知');
+      f.state.formations[0]={...formation,petUid:uid};
+      throw Error('模拟回包丢失，实际已保存');
+    }
+    return request(name,body,response,timeout,options);
+  };
+  return {...f,player:{...player,mainlineStage:99},uid};
 }
 
 try {
@@ -139,6 +170,38 @@ try {
     assert.deepEqual(next.teams,[['弱队英雄'],['强队英雄']]);
     assert.deepEqual(f.state.writes,['LeagueFormationSequenceRequest']);
     assert.deepEqual(f.usage.keyRecords(),{});
+  });
+  await test('积分赛按原生单队协议编辑，过滤他队英雄并回读整组确认',async()=>{
+    const f=leagueEditorFixture(), active=()=>true;
+    const original=await readLeagueTeamOrder(f.client,f.config,f.player,f.usage);
+    assert.equal(original.teamDetails[0].formation.heroPositions[0].heroId,'强队');
+    const editor=await readLeagueTeamEditor(f.client,f.config,f.player,{index:1,token:original.token},active);
+    assert.deepEqual(editor.heroes.map(row=>row.heroId),['强队','后备英雄']);
+    assert.equal(editor.pets[0].roomPosition,3);
+    const payload={index:1,token:original.token,formation:{...editor.formation,
+      heroPositions:[{heroId:'后备英雄',pos:{x:0,y:0}}]}};
+    await assert.rejects(saveLeagueTeamFormation(f.client,f.config,f.player,f.usage,{...payload,token:'旧快照'},active),/已变化/);
+    await assert.rejects(saveLeagueTeamFormation(f.client,f.config,f.player,f.usage,{...payload,
+      formation:{...payload.formation,heroPositions:[{heroId:'弱队',pos:{x:0,y:0}}]}},active),/其他积分赛队伍/);
+    assert.deepEqual(f.state.writes,[]);
+    const other=structuredClone(f.state.formations[1]);
+    const next=await saveLeagueTeamFormation(f.client,f.config,f.player,f.usage,payload,active);
+    assert.deepEqual(f.state.formations[1],other);
+    assert.deepEqual(next.teams,[['后备英雄'],['弱队英雄']]);
+    assert.notEqual(next.token,original.token);
+    assert.deepEqual(f.state.writes,['LeagueSaveFormationRequest']);
+    assert.deepEqual(f.usage.keyRecords(),{});
+  });
+  await test('积分赛编辑结果未知时保留核验记录，恢复只回读不补发',async()=>{
+    const f=leagueEditorFixture(), active=()=>true;
+    const state=await readLeagueTeamOrder(f.client,f.config,f.player,f.usage);
+    f.state.unapplied=true;
+    const payload={index:1,token:state.token,formation:{presetId:1,petUid:f.uid,heroPositions:[{heroId:'后备英雄',pos:{x:0,y:0}}]}};
+    await assert.rejects(saveLeagueTeamFormation(f.client,f.config,f.player,f.usage,payload,active),/模拟写入结果未知/);
+    assert.equal((await readLeagueTeamOrder(f.client,f.config,f.player,f.usage)).recoveryPending,true);
+    await recoverLeagueOrder(f.client,f.config,f.player,f.usage,active);
+    assert.deepEqual(f.usage.keyRecords(),{});
+    assert.deepEqual(f.state.writes,['LeagueSaveFormationRequest']);
   });
 
   await test('积分赛挂机在额度内临时换位，挑战完恢复，由已花挑战券确认', async () => {

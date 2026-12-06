@@ -98,6 +98,7 @@ async function refreshSnowballView(queryApi=call){
   if(mark)mark.textContent='已刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
 }
 for(const id of ['trial','hero-raid','world-boss','guild','guild-tech'])$(id+'-refresh').onclick=()=>refreshProgression(id,{interactive:true,queryApi:manualRefreshCall});
+$('world-boss-reports-open')?.addEventListener('click',openWorldBossReports);
 $('guild-ship-refresh').onclick=()=>refreshGuildShipView(true,manualRefreshCall);
 setInterval(()=>{if(!document.hidden&&(!$('tab-guild').classList.contains('hidden') || activityHubContent('guild-ship')))refreshGuildShipView();},60000);
 $('snowball-refresh').onclick=()=>refreshSnowballView(manualRefreshCall);
@@ -389,6 +390,85 @@ async function runWorldBossBatch(batch, view, onResult) {
   return true;
 }
 
+function openWorldBossReports() {
+  const owner = current, selection = consoleAccountSelection.signal;
+  if (!owner || snapshot.paused || disconnected.has(owner)) {
+    showFeedback('world-boss-reports','请连接当前账号后读取战报','info');
+    return;
+  }
+  const panel = el('div','world-boss-report-panel');
+  const active = () => !selection.aborted && owner === current && $('modal').open && panel.isConnected;
+  const time = seconds => new Date(seconds * 1000).toLocaleString('zh-CN',
+    {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  const damage = row => /^\d+$/.test(row.damage ?? '') ? BigInt(row.damage).toLocaleString('zh-CN') : '未记录';
+  const button = (label,action) => {const b=smallButton(label);b.onclick=action;return b;};
+  let view = null, sequence = 0;
+
+  async function fetchReport(path, message, render, retry, back) {
+    const ticket = ++sequence, progress = el('p','dim',message);
+    progress.setAttribute('role','status');
+    clear(panel).append(progress);
+    try {
+      const data = await manualRefreshCall(path,{signal:selection},{quiet:true});
+      if (active() && ticket === sequence) render(data);
+    } catch(error) {
+      if (!active() || ticket !== sequence) return;
+      const actions = el('div','bar');
+      if (back) actions.append(button('返回列表',back));
+      actions.append(button('重试',retry));
+      clear(panel).append(el('p','warn',error.message),actions);
+    }
+  }
+
+  function loadPage(page) {
+    return fetchReport('/api/world-boss/reports?page='+page,'正在读取世界 Boss 战报…',paintList,()=>loadPage(page),view?()=>paintList(view):null);
+  }
+
+  function paintList(data) {
+    view = data;
+    clear(panel).append(el('p','dim','点开战报查看当时的己方参战海兽。'));
+    for (const row of data.reports) {
+      const line = el('div','world-boss-report-row'), summary=el('div');
+      summary.append(el('strong','',row.name),el('p','dim',time(row.time)+' · 伤害 '+damage(row)));
+      const detail = button('明细',()=>loadDetail(row,0));
+      detail.setAttribute('aria-label','查看 '+time(row.time)+' '+row.name+' 战报明细');
+      line.append(summary,detail);
+      panel.append(line);
+    }
+    if (!data.reports.length) panel.append(el('p','dim',data.hasNext?'这页没有世界 Boss 战报，可继续下一页。':'没有找到更多世界 Boss 战报。'));
+    const nav=el('div','bar'),prev=button('上一页',()=>loadPage(data.page-1)),next=button('下一页',()=>loadPage(data.page+1));
+    prev.disabled=data.page===0;next.disabled=!data.hasNext;
+    nav.append(prev,el('span','dim','第 '+(data.page+1)+' 页'),next);
+    panel.append(nav);
+  }
+
+  function loadDetail(row, battle) {
+    return fetchReport('/api/world-boss/report-detail?id='+encodeURIComponent(row.id)+'&battle='+battle,
+      '正在读取本场战斗回放…',paintDetail,()=>loadDetail(row,battle),()=>paintList(view));
+  }
+
+  function paintDetail(data) {
+    const {report:row,pet,evidence,battle,battleCount}=data;
+    clear(panel).append(el('strong','',row.name),el('p','dim',time(row.time)+' · 伤害 '+damage(row)));
+    const whom=el('div','world-boss-report-pet');
+    whom.append(el('strong','','己方参战海兽'));
+    if (evidence==='replay' && pet) {
+      whom.append(el('p','',pet.name),el('p','dim','海兽编号 '+pet.uid+' · 来自本场战斗回放'));
+    } else whom.append(el('p','dim',evidence==='none'?'本场回放的己方队伍未携带海兽。':data.reason || '回放未提供足够信息，无法确认。'));
+    panel.append(whom);
+    const actions=el('div','bar');
+    actions.append(button('返回列表',()=>paintList(view)));
+    if (battleCount>1) {
+      const prev=button('上一段',()=>loadDetail(row,battle-1)),next=button('下一段',()=>loadDetail(row,battle+1));
+      prev.disabled=battle===0;next.disabled=battle+1>=battleCount;
+      actions.append(prev,el('span','dim',(battle+1)+' / '+battleCount+' 段'),next);
+    }
+    panel.append(actions);
+  }
+  openConfirm('世界 Boss 战报明细',[panel],null,undefined,{cancelText:'关闭'});
+  void loadPage(0);
+}
+
 function renderWorldBossChallenge(box, data, account) {
   let draft = worldBossManual.get(account);
   if (!draft) {
@@ -404,7 +484,7 @@ function renderWorldBossChallenge(box, data, account) {
   const presets = (data.lineups || []).filter(item => item && typeof item.id === 'string' && item.id);
   const title = id => id.replace(/^(\d+)远征船$/, '舰队 $1');
   if (fleets.length || presets.length || data.bossId) {
-    const fleetId = fleets.find(fleet=>!fleet.reason)?.id;
+    const fleetId = (fleets.find(fleet=>fleet.id==='1远征船'&&!fleet.reason) ?? fleets.find(fleet=>!fleet.reason))?.id;
     draft.lineupIds = draft.lineupIds.filter(id => presets.some(p => p.id === id));
     const info = el('p','dim');
     info.setAttribute('aria-label','世界 Boss 挑战摘要');
@@ -443,7 +523,7 @@ function renderWorldBossChallenge(box, data, account) {
       row.append(check, el('span', '', preset.name));
       list.append(row);
     }
-    panel.append(list, el('p', 'config-help', '同一支舰队返航并恢复后，按勾选顺序换预设。90 秒内未返航就停止，不换舰队。'));
+    panel.append(list, el('p', 'config-help', '同一支舰队返航并恢复后，按勾选顺序换预设。90 秒内未返航就停止，不换舰队。舰队 1 可临时使用 1 号位或未上阵海兽，2、3 号位不会调动。'));
     dropdown.append(summary, panel);
     lineupPicker.append(dropdown);
     if (presets.length) box.append(lineupPicker);

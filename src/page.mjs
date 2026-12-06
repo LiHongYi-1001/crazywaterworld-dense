@@ -4175,9 +4175,14 @@ function resetLeagueOrder() {
 function paintLeagueOrder(state, owner) {
   if (current !== owner) return;
   const root = clear($('league-order-list'));
-  $('league-order-status').textContent = state.recoveryPending ? '前次换位待核对' : '';
-  root.append(table(['队伍','英雄','换位'], state.teams.map((team,index) => {
-    const controls = el('div','bar');
+  $('league-order-status').textContent = state.recoveryPending ? '前次队伍操作待核对' : '';
+  const preview = { ...(state.preview ?? {formations:[]}), pets:lineupPetCatalog };
+  const heroes = new Map((preview.heroes ?? []).map(hero=>[hero.heroId,hero]));
+  for (const [index,team] of (state.teamDetails ?? []).entries()) {
+    const edit = smallButton('编辑阵容');
+    edit.setAttribute('aria-label','编辑积分赛 ' + team.title);
+    edit.onclick = () => { if (current === owner) void openGameFormationEditor(team,edit,state); };
+    const controls = [edit];
     for (const offset of [-1,1]) {
       const to = index + offset, move = smallButton(offset < 0 ? '↑' : '↓');
       move.setAttribute('aria-label',(offset < 0 ? '上移' : '下移') + '第 ' + (index+1) + ' 队');
@@ -4193,10 +4198,10 @@ function paintLeagueOrder(state, owner) {
         } catch (error) { if (current === owner && version === leagueOrderVersion) $('league-order-status').textContent = error.message; }
         finally { if (version === leagueOrderVersion) $('league-order-read').disabled = false; }
       }, '确认换位');
-      controls.append(move);
+      controls.push(move);
     }
-    return ['第 '+(index+1)+' 队',team.join('、'),controls];
-  })));
+    root.append(renderGameLineupTeam(team,preview,heroes,()=>current===owner,controls));
+  }
 }
 $('league-order-read').onclick = async () => {
   resetLeagueOrder();

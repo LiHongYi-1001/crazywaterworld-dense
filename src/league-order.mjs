@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { automationWireId, exactAutomationId } from './automation-policy.mjs';
 import { rewardData } from './missing-rewards.mjs';
-import { formationSignature } from './saved-lineups.mjs';
+import { formationSignature, getLineupCatalog, normalizeFormation, readGameLineupPetChoices, readLineupAsset, readLineupEditor, validateGameLineupChange } from './saved-lineups.mjs';
 
 const orders = { 2:[[1,2],[2,1]], 3:[[1,2,3],[1,3,2],[2,1,3],[3,2,1],[2,3,1],[3,1,2]] };
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
@@ -172,16 +172,74 @@ export async function withLeagueOrder(client,config,player,ledger,proposal,allow
   }
 }
 
-function orderView(config, state) {
+async function orderView(client, config, state) {
   const names = new Map(config?.tables?.HeroCfg?.data?.map(row => [row.id,row.name]));
-  return { token:state.token, teams:state.teams.map(team => team.heroPositions.map(slot => names.get(slot.heroId) || slot.heroId)) };
+  const teamDetails = state.teams.map(team => ({
+    id:'league-' + team.index, index:team.index, title:'第 ' + team.index + ' 队', formation:normalizeFormation(team),
+  }));
+  const used = new Set(teamDetails.flatMap(team=>team.formation.heroPositions.map(slot=>slot.heroId)));
+  const roster = await readLineupAsset(client,'heroes',true).catch(()=>[]);
+  const catalog = getLineupCatalog(config,roster);
+  return { token:state.token, teams:state.teams.map(team => team.heroPositions.map(slot => names.get(slot.heroId) || slot.heroId)),
+    teamDetails, preview:{heroes:catalog.heroes.filter(hero=>used.has(hero.heroId)),formations:catalog.formations} };
 }
 
 export async function readLeagueTeamOrder(client, config, player, ledger) {
   const level = config?.tables?.ModuleOpenCfg?.data?.find(row => row.moduleId === '跨服积分赛')?.playerLevel;
   if (!positive(level) || !(player.level >= level)) throw Error('跨服积分赛尚未开放');
-  return { ...orderView(config,leagueOrderState(config,player,await readLeagueInfo(client))),
+  return { ...await orderView(client,config,leagueOrderState(config,player,await readLeagueInfo(client))),
     recoveryPending:ledger.hasKey(orderKey(player)) };
+}
+
+async function readLeagueEditState(client, config, player, { index, token }, allowed) {
+  const level = config?.tables?.ModuleOpenCfg?.data?.find(row => row.moduleId === '跨服积分赛')?.playerLevel;
+  if (!positive(level) || !(player.level >= level)) throw Error('跨服积分赛尚未开放');
+  if (!allowed()) throw Error('积分赛账号连接已变化');
+  const state = leagueOrderState(config,player,await readLeagueInfo(client));
+  if (!allowed() || token !== state.token) throw Error('积分赛赛期或队伍已变化，请重新读取');
+  const team = state.teams.find(row=>row.index===index);
+  if (!team) throw Error('请选择当前积分赛队伍');
+  const occupied = new Set(state.teams.filter(row=>row.index!==index).flatMap(row=>row.heroPositions.map(slot=>slot.heroId)));
+  return { state, team, occupied };
+}
+
+export async function readLeagueTeamEditor(client, config, player, payload, allowed) {
+  const { team, occupied } = await readLeagueEditState(client,config,player,payload,allowed);
+  const editor = await readLineupEditor(client,config,player,{ initialFormation:team,reuseAssets:true });
+  const pets = await readGameLineupPetChoices(client,editor.pets);
+  if (!allowed()) throw Error('积分赛账号连接已变化');
+  return { ...editor, ...pets, heroes:editor.heroes.filter(hero=>!occupied.has(hero.heroId)) };
+}
+
+export async function saveLeagueTeamFormation(client, config, player, ledger, payload, allowed) {
+  await recoverLeagueOrder(client,config,player,ledger,allowed);
+  const { state, team, occupied } = await readLeagueEditState(client,config,player,payload,allowed);
+  const target = normalizeFormation(payload.formation), signature = formationSignature(target);
+  if (signature === formationSignature(team)) return { ...await orderView(client,config,state), label:'积分赛队伍与当前阵容一致' };
+  if (target.heroPositions.some(slot=>occupied.has(slot.heroId))) throw Error('所选英雄已在其他积分赛队伍上阵，请先在原队伍下阵');
+  await validateGameLineupChange(client,config,player,normalizeFormation(team),target);
+  // 资料读取期间可能已换队或结算。再核对整组，单次发包，不重写其他队。
+  const { state:reviewed } = await readLeagueEditState(client,config,player,payload,allowed);
+  const expected = [...reviewed.signatures]; expected[team.index-1] = signature;
+  if (!allowed()) throw Error('积分赛账号连接已变化');
+  const ticket = ledger.reserve({}, {}, {}, { uniqueKey:orderKey(player),
+    details:{kind:'leagueOrder',role:reviewed.role,settle:reviewed.settle,signatures:reviewed.signatures,
+      temporary:expected,restore:false,editIndex:team.index} });
+  const name = 'LeagueSaveFormationRequest';
+  const formation = { ...target,index:team.index,petUid:target.petUid === '0' ? 0 : automationWireId(target.petUid) };
+  let failure;
+  try {
+    await client.request(name,{formation},'LeagueFormationResponse',8000,{beforeSend:allowed});
+  } catch (error) {
+    if (error.notSent || error.prompt && error.request === name) { ledger.cancel(ticket); throw error; }
+    failure = error;
+  }
+  if (!allowed()) throw Error('积分赛连接已变化，本次阵容待核对');
+  const after = leagueOrderState(config,player,await readLeagueInfo(client));
+  if (!allowed() || !stillOnSeason(reviewed,after) || !same(after.signatures,expected))
+    throw failure ?? Error('游戏尚未确认本次积分赛阵容，请重新读取');
+  ledger.cancel(ticket);
+  return { ...await orderView(client,config,after), label:'已保存积分赛第 ' + team.index + ' 队' };
 }
 
 export async function moveLeagueTeam(client, config, player, ledger, payload, allowed) {
@@ -199,7 +257,7 @@ export async function moveLeagueTeam(client, config, player, ledger, payload, al
   try {
     const after = await writeOrder(client,config,player,before,order,allowed);
     ledger.cancel(ticket);
-    return orderView(config,after);
+    return orderView(client,config,after);
   } catch (error) {
     if (error.notSent || error.prompt && error.request === 'LeagueFormationSequenceRequest') ledger.cancel(ticket);
     throw error;

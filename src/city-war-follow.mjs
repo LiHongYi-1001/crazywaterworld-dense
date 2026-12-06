@@ -26,21 +26,23 @@ const signature = row => row && [row.guildId, row.state, row.atCity, row.fromCit
 function flight(row, previous, now) {
   if (!integer(row.fromCity) || !integer(row.toCity) || row.fromCity === row.toCity
       || !integer(row.startedAt) || row.startedAt > now || !integer(row.arrivesAt, row.startedAt + 1)) return null;
-  const repeated = previous?.startedAt === row.startedAt && previous.fromCity === row.fromCity && previous.cityId === row.toCity;
-  const reverse = repeated ? previous.reverse : Boolean(previous && row.startedAt > previous.startedAt
-    && previous.cityId === row.fromCity && previous.fromCity === row.toCity);
-  return { fromCity: row.fromCity, cityId: row.toCity, startedAt: row.startedAt, arrivesAt: row.arrivesAt, reverse };
+  const last = previous?.lastLeg;
+  const repeated = last?.startedAt === row.startedAt && last.fromCity === row.fromCity && last.cityId === row.toCity;
+  // 只按起讫点对调会把返航后的新进攻、盟内调防误判为返航。
+  const returning = repeated ? last.returning : Boolean(last && previous.leg === last &&
+    [3,5].includes(previous.row?.state) && previous.seenAt + freshnessSeconds > now &&
+    row.startedAt > last.startedAt && last.cityId === row.fromCity && last.fromCity === row.toCity);
+  return { fromCity: row.fromCity, cityId: row.toCity, startedAt: row.startedAt, arrivesAt: row.arrivesAt, returning };
 }
 
 function observedLeg(row, previous, now) {
   if (!row || row.otherTask) return null;
-  const last = previous?.lastLeg;
-  if (row.state === 2) return flight(row, last, now);
+  if (row.state === 2) return flight(row, previous, now);
   if (![3, 5].includes(row.state) || !integer(row.atCity)) return null;
   // 排队或交战的地点须和同一趟已观察的去程对得上。
   const beforeFight = previous?.seenAt + freshnessSeconds > now ? previous.leg : null;
   if (beforeFight?.cityId === row.atCity && (!integer(row.startedAt) || row.startedAt === beforeFight.startedAt)) return beforeFight;
-  const onSite = flight(row, last, now);
+  const onSite = flight(row, previous, now);
   return onSite?.cityId === row.atCity && onSite.arrivesAt <= now ? onSite : null;
 }
 
@@ -95,7 +97,7 @@ function watcherFor(client) {
       const row = observeFleet(raw), id = raw.buildingId;
       updates.set(id, updates.has(id) && signature(updates.get(id)) !== signature(row) ? null : row);
     }
-    let changed = false;
+    const changed = [];
     const now = nowOf(client);
     for (const [id, row] of updates) {
       const previous = fleets.get(id);
@@ -113,17 +115,17 @@ function watcherFor(client) {
       const different = !previous || previous.conflicted || signature(previous.row) !== signature(row);
       const revision = different ? ++version : previous.revision;
       fleets.set(id, { row, leg, lastLeg: leg ?? last, revision, seenAt:observedAt, order:eventOrder, push });
-      changed ||= different && (Boolean(leg) || Boolean(previous?.leg));
+      if (push && different && (leg || previous?.leg)) changed.push(id);
     }
     if (!push) {
-      // 回读缺少该舰队时暂停跟随。保留历史去程判断返航，也保留回读发出后收到的推送。
+      // 回读缺少该舰队时暂停跟随。保留近一次航程次序及回读发出后收到的推送。
       for (const [id, entry] of fleets) {
         if (updates.has(id) || entry.order > eventOrder) continue;
         const revision = entry.conflicted || !entry.leg ? entry.revision : ++version;
         fleets.set(id, { ...entry, order:eventOrder, push:false, conflicted:true, revision });
       }
     }
-    if (push && changed) for (const listener of listeners) listener({ playerId, guildId });
+    if (changed.length) for (const listener of listeners) listener({ playerId, guildId, fleetIds:changed });
   }
   const watcher = {
     beginRead,
@@ -173,7 +175,7 @@ export function readCityWarFollow(client, worldFleets, worldCities, snapshot, al
   for (const [fleetId, entry] of watcher.fleets) {
     const { row, leg, seenAt, revision } = entry;
     if (row?.guildId === snapshot.guildId && row.name) result.name = row.name;
-    if (entry.conflicted || !leg || leg.reverse || leg.startedAt < snapshot.startTime || seenAt + freshnessSeconds <= now
+    if (entry.conflicted || !leg || leg.startedAt < snapshot.startTime || seenAt + freshnessSeconds <= now
       || cities.get(leg.fromCity)?.guildIdx !== snapshot.guildIdx) continue;
     const city = cities.get(leg.cityId), owner = city?.guildIdx;
     const attackQueue = integer(city?.attackFleetNum, 0) && integer(city?.priorityAtkFleetNum, 0)
@@ -183,12 +185,12 @@ export function readCityWarFollow(client, worldFleets, worldCities, snapshot, al
     let direction;
     if (integer(owner, 0) && owner !== snapshot.guildIdx && attacks.get(leg.cityId) === owner
       && (row.state === 2 || row.state === 5 && attackQueue || row.state === 3 && sideFighting('leftFighter'))) direction = 'attack';
-    else if (owner === snapshot.guildIdx && defences.has(leg.cityId)
-      && (row.state === 2 || row.state === 5 && defences.get(leg.cityId).queued > 0 || row.state === 3 && sideFighting('rightFighter'))) direction = 'defence';
+    else if (owner === snapshot.guildIdx && !leg.returning && (row.state === 2 || defences.has(leg.cityId)
+      && (row.state === 5 && defences.get(leg.cityId).queued > 0 || row.state === 3 && sideFighting('rightFighter')))) direction = 'defence';
     if (!direction) continue;
     const validUntil = Math.min(snapshot.endTime, seenAt + freshnessSeconds, row.state === 2 ? leg.arrivesAt : Infinity);
     if (validUntil <= now) continue;
-    result.trips.push({ fleetId, cityId: leg.cityId, direction, startedAt: leg.startedAt, validUntil,
+    result.trips.push({ fleetId, fromCityId: leg.fromCity, cityId: leg.cityId, direction, startedAt: leg.startedAt, validUntil,
       state: row.state === 3 ? '交战中' : row.state === 5 ? '排队中' : '行军中', revision });
   }
   if (!result.trips.length) result.reason = watcher.fleets.size ? '所选盟友尚无可确认的城战行程' : '所选盟友舰队状态未同步';

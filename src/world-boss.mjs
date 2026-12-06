@@ -4,12 +4,17 @@ import { fleetRecordReason, dispatchReservationReason, reserveDispatch, reconcil
 import { pendingPetrol } from './dispatch-preview.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
 import { prepareWorldBossLineups, markWorldBossLineupsDispatched, markWorldBossLineupsCancelled, recoverWorldBossLineups } from './world-boss-lineups.mjs';
+import { worldBossPetSwapMatches } from './world-boss-pets.mjs';
+import { pendingWorldBossPetAudit } from './world-boss-pet-audit.mjs';
 
 const now=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
 const day=t=>Math.floor((t+28800)/86400);
 const integer=n=>Number.isSafeInteger(n)&&n>=0;
 const read=(c,n)=>c.request(n+'Request',{},n+'Response').then(rewardData);
 const dispatchKey=(worldId,time,count=0)=>'world-boss:'+worldId+':'+day(time)+(count ? ':'+count : '');
+
+export const pickWorldBossFleet = (fleets, available = f=>!f.reason) =>
+ fleets.find(f=>f.buildingId==='1远征船'&&available(f))??fleets.find(available);
 
 export function worldBossFirstBattleRule(settings,checkedAt){
  const p=settings?.worldBoss;
@@ -34,16 +39,19 @@ function dailyCount(counters,time){
  if(r.num>0&&r.updateTime===0)throw Error('世界Boss计数日期未确认');
  return day(r.updateTime)===day(time)?r.num:0;
 }
-export async function readWorldBoss(client,config,player,settings,ledger,{cityReservedFleetIds=null,manual=false,continuation=false,ignoreLineupKeys=[]}={}){
+export async function readWorldBoss(client,config,player,settings,ledger,{cityReservedFleetIds=null,manual=false,continuation=false,ignoreLineupKeys=[],petSwap=null}={}){
  const snapshot={checkedAt:now(client),boss:null,count:null,fleets:[],fuel:null,cost:null,reason:''};
  const worldId=exactAutomationId(player?.worldId);
  if(!worldId||manual&&!exactAutomationId(player?.playerId??player?.id))return {...snapshot,reason:'角色或区服身份未同步'};
  const required=config?.tables?.ModuleOpenCfg?.data?.find(r=>r.moduleId==='世界')?.playerLevel;
  if(!required||!(player?.level>=required))return {...snapshot,reason:'尚未确认世界玩法开放'};
- const [boss,counters,own,water,bag]=await Promise.all(['WorldBossInfo','CounterInfo','MyFleets','OnWater','AllItem'].map(n=>read(client,n)));
+ // 房间回读须保留 int64 海兽编号，不能经过奖励展示使用的数字转换。
+ const [boss,counters,own,water,bag]=await Promise.all(['WorldBossInfo','CounterInfo','MyFleets','OnWater','AllItem'].map(n=>
+  n==='OnWater'?client.request('OnWaterRequest',{},'OnWaterResponse'):read(client,n)));
  snapshot.boss=boss.info;snapshot.count=dailyCount(counters.counters,snapshot.checkedAt);
  if(!boss.info||!integer(boss.info.bossId)||boss.info.bossId<1||!integer(boss.info.gridIdx)||boss.info.gridIdx<1)snapshot.reason='当前没有开放的世界Boss';
  if(![own.fleets,water.building,bag.items].every(Array.isArray))throw Error('世界Boss派遣所需舰队、建筑或库存未同步');
+ if(petSwap&&!worldBossPetSwapMatches(water.building,petSwap))snapshot.reason||='出征前 1 号位海兽已变化，未派遣';
  const fuel=bag.items.filter(r=>r.itemId==='汽油');
  snapshot.fuel=fuel.every(r=>integer(r.num))?fuel.reduce((n,r)=>n+r.num,0):null;
  snapshot.cost=config?.tables?.WorldParamCfg?.data?.find(r=>r.paramName==='进攻首领消耗汽油')?.paramValue;
@@ -95,7 +103,10 @@ export async function readWorldBossReturn(client,player,ledger,fleetIds) {
  });
  if(!home)return {...scope,ready:false};
  const records=readFleetPlanRecords(ledger,worldId,fleetIds);
- return {...scope,ready:fleetIds.every(id=>!fleetRecordReason(records,id,worldId))};
+ const ready=fleetIds.every(id=>!fleetRecordReason(records,id,worldId));
+ if(ready&&fleetIds.includes('1远征船')&&pendingWorldBossPetAudit(client))
+  return {...scope,ready:false,reason:'海兽养成仍待核验，已停止后续连战'};
+ return {...scope,ready};
 }
 
 export async function runWorldBoss(client,config,player,{getSettings,ledger,enabled,report,manualQuote=null,readCityReserved,canRestore=enabled,autoRound=null}){
@@ -112,8 +123,8 @@ export async function runWorldBoss(client,config,player,{getSettings,ledger,enab
  }
  const worldId=exactAutomationId(player.worldId);
  const timeStillAllowed=second=>rule?.startAt==null||(second>=rule.startAt&&day(second)===day(rule.startAt));
- const inspect=async (preferences,ignoreLineupKeys=[])=>readWorldBoss(client,config,player,preferences,ledger,
-  {manual,continuation,ignoreLineupKeys,cityReservedFleetIds:readCityReserved?await readCityReserved(preferences):null});
+ const inspect=async (preferences,ignoreLineupKeys=[],petSwap=null)=>readWorldBoss(client,config,player,preferences,ledger,
+  {manual,continuation,ignoreLineupKeys,petSwap,cityReservedFleetIds:readCityReserved?await readCityReserved(preferences):null});
  const state=await inspect(settings);
  if(!timeStillAllowed(now(client))){
   recordDispatchDemand(client,'worldBoss',[]);
@@ -133,7 +144,7 @@ export async function runWorldBoss(client,config,player,{getSettings,ledger,enab
   const quote=worldBossQuote(next,player);
   return quote&&Object.entries(quote).every(([key,value])=>manualQuote[key]===value);
  };
- const ids=autoRound?[autoRound.fleetId]:manual?(manualQuote.fleetIds??[manualQuote.fleetId]):[state.fleets.find(f=>!f.reason).buildingId];
+ const ids=autoRound?[autoRound.fleetId]:manual?(manualQuote.fleetIds??[manualQuote.fleetId]):[pickWorldBossFleet(state.fleets).buildingId];
  const viable=next=>ids.every(id=>next.fleets.some(f=>f.buildingId===id&&!f.reason))
   && (ids.length===1 || next.availableFuel>=next.cost*ids.length);
  if(manual&&(!matchesQuote(state)||!ids.length||new Set(ids).size!==ids.length||!viable(state)||
@@ -157,8 +168,10 @@ export async function runWorldBoss(client,config,player,{getSettings,ledger,enab
  try{
   if(autoRound)await autoRound.prepare(eligible);
   else lineupKeys=await prepareWorldBossLineups(client,config,player,{settings,ledger,fleetIds:ids,
-   bindings:manual?(manualQuote.lineups??[]):[{buildingId:ids[0],presetId:rule.preset.id}],enabled:eligible,report});
-  const fresh=await inspect(settings,lineupKeys);
+   bindings:manual?(manualQuote.lineups??[]):[{buildingId:ids[0],presetId:rule.preset.id}],enabled:eligible,report,origin:manual?'手动':'挂机'});
+  const petSwap=autoRound?.petSwap?.() ?? (lineupKeys.length
+    ? Object.values(ledger.keyRecords({names:lineupKeys})).find(row=>row.details?.petSwap)?.details.petSwap : null);
+  const fresh=await inspect(settings,lineupKeys,petSwap);
   if(!eligible()){report({label,skipped:true,reason:'账号、配置或挑战日期已变化，请刷新后重试'});return state;}
   if(fresh.reason||fresh.boss.bossId!==state.boss.bossId||fresh.boss.gridIdx!==state.boss.gridIdx||
     manual&&!matchesQuote(fresh)||autoRound&&(!autoRound.matches(worldBossQuote(fresh,player))||fresh.count!==state.count)||!viable(fresh)){

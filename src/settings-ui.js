@@ -1693,7 +1693,7 @@ const configGroups = [
     configField('cityWar.fleetIds', '城战参与舰队', 'multi', { catalog: 'expeditionFleets', empty: '请选择参与城战的舰队',
       help: '清空参与舰队即可停止派遣，并保留目标设置。本场临时指派单独显示在上方。' }),
     configField('cityWar.fleetModes', '逐队模式和目标', 'cityWarModes', { wide: true,
-      help: '每队可沿用全局，或单独设进攻、防守、跟随。进攻和防守选择城池，跟随选择盟友舰队。' }),
+      help: '每队可沿用全局，或单独设进攻、防守、跟随。进攻和防守选择城池。跟随盟友由各队共用，盟友舰队可分别选择。' }),
     configField('cityWar.followPlayerId', '跟随盟友', 'players', { single: true,
       when: d => configCityWarUsesGlobal(d.cityWar, 'follow') }),
     configField('cityWar.followDefault', '全局跟随目标来源', 'choice', { when: d => configCityWarUsesGlobal(d.cityWar, 'follow'),
@@ -2977,7 +2977,8 @@ function configRenderField(spec) {
       configSet('worldBoss.presetId',ids[0]??'');
       configSet(spec.key,ids);
     },{ordered:true});
-    control=stagePicker.picker;control.id=id;refresh=stagePicker.refresh;box.append(control);
+    control=stagePicker.picker;control.id=id;refresh=stagePicker.refresh;
+    box.append(control,el('p','config-help','舰队 1 可临时使用 1 号位或未上阵海兽，返航后恢复。2、3 号位不会调动。'));
   } else if (spec.kind === 'trialSettings') {
     control = el('div', 'config-order-list config-trial-settings'); control.id = id; control.tabIndex = -1;
     control.setAttribute('role','group');control.setAttribute('aria-label',spec.label);
@@ -3388,6 +3389,7 @@ function configCityWarModePicker(id) {
       if (!ids.length) control.append(el('p','config-help','请先选择参与舰队。'));
       for (const fleetId of ids) {
         const fleetName = configEditor.data.catalog.expeditionFleets?.find(row => row.value === fleetId)?.label ?? fleetId;
+        const shortName = '舰队 ' + fleetId.replace(/远征船$/, '');
         const row = el('div','config-fleet-plan config-war-role-row');
         const mode = el('select','config-select');
         const placeholder = new Option('请选择逐队模式','');
@@ -3415,26 +3417,21 @@ function configCityWarModePicker(id) {
           configSet('cityWar.fleetTargets',targets);
           recordMode(direction);
         };
-        const following = el('div','config-war-follow-targets');
         let paintAlly;
-        const ally = configPlayerPicker({key:'cityWar.followPlayerId',label:fleetName+'跟随盟友',single:true},
+        const ally = configPlayerPicker({key:'cityWar.followPlayerId',label:fleetName+'跟随盟友',single:true,compact:true},
           id + '-ally-' + fleetId, paint => { paintAlly = paint; });
         const follow = el('select','config-select');
-        follow.append(new Option('盟友同号舰队','same'),
-          ...configCityWarFollowFleets().map(([value,label]) => new Option(label,value)));
+        follow.append(new Option('同号舰队','same'),
+          ...configCityWarFollowFleets().map(([value]) => new Option('舰队 ' + value.slice(0, -3),value)));
         follow.setAttribute('aria-label',fleetName+'盟友舰队');
         follow.onchange = () => {
           configSet('cityWar.fleetFollow',{...configGet('cityWar.fleetFollow'),[fleetId]:follow.value});
           recordMode('follow');
         };
         const temporary = el('p','dim config-fleet-temporary');
-        const allyField = el('div'), fleetField = el('label');
-        allyField.append(el('span','config-help','跟随盟友（各队共用）'), ally);
-        fleetField.append(el('span','config-help','盟友舰队'), follow);
-        following.append(allyField, fleetField);
         options.append(city);
-        row.append(el('span','',fleetName),mode,options,following,temporary); control.append(row);
-        rows.set(fleetId,{fleetName,mode,options,city,following,follow,paintAlly,temporary});
+        row.append(el('span','config-war-role-name',shortName),mode,options,ally,follow,temporary); control.append(row);
+        rows.set(fleetId,{row,fleetName,mode,options,city,ally,follow,paintAlly,temporary});
       }
     }
     for (const [fleetId, row] of rows) {
@@ -3443,7 +3440,9 @@ function configCityWarModePicker(id) {
       const hasCity = setting === 'attack' || setting === 'defence';
       row.city.hidden = row.city.disabled = !hasCity;
       row.options.hidden = !hasCity;
-      row.following.hidden = row.follow.disabled = setting !== 'follow';
+      const following = setting === 'follow';
+      row.row.classList.toggle('config-war-follow-row',following);
+      row.ally.hidden = row.follow.hidden = row.follow.disabled = !following;
       if (hasCity) {
         const value = war.fleetTargets?.[fleetId]?.[setting] ?? '';
         row.city.setAttribute('aria-label',row.fleetName + (setting === 'attack' ? '进攻城市' : '防守城市'));
@@ -3451,7 +3450,7 @@ function configCityWarModePicker(id) {
           row.city.add(new Option(value + '（未同步）',value));
         row.city.value = value;
         row.city.title = row.city.selectedOptions[0]?.text ?? '';
-      } else if (setting === 'follow') {
+      } else if (following) {
         const value = war.fleetFollow?.[fleetId];
         row.follow.value = /^[1-9]\d{0,8}远征船$/.test(value) ? value : 'same';
         row.paintAlly();
@@ -3462,7 +3461,7 @@ function configCityWarModePicker(id) {
     }
   }
   configEditor.playerWidgets.push(() => {
-    for (const row of rows.values()) if (!row.following.hidden) row.paintAlly();
+    for (const row of rows.values()) if (!row.ally.hidden) row.paintAlly();
   });
   refresh();
   return {control,refresh};
@@ -3557,12 +3556,14 @@ function guildRosterSyncText(data) {
 }
 
 function configPlayerPicker(spec, id, register = paint => configEditor.playerWidgets.push(paint)) {
-  const root = el('div', 'config-player-picker'); root.id = id; root.tabIndex = -1; root.setAttribute('role', 'group'); root.setAttribute('aria-label', spec.label);
+  const compact = spec.single && spec.compact === true;
+  const root = el('div', 'config-player-picker' + (compact ? ' config-player-picker-compact' : '')); root.id = id; root.tabIndex = -1; root.setAttribute('role', 'group'); root.setAttribute('aria-label', spec.label);
   const world = spec.worldPlayers === true, labelKind = world ? '玩家' : '盟友';
   const prefix = world ? 'worldPlayer' : 'player';
   const currentList = () => configEditor[prefix + 'Data'];
-  const selected = el('div', 'config-player-tags');
+  const selected = compact ? null : el('div', 'config-player-tags');
   const details = el('details', 'config-multi'); const summary = el('summary', '', '选择' + labelKind); summary.setAttribute('aria-label', '选择' + spec.label); details.append(summary);
+  if (compact) details.setAttribute('name', 'config-compact-' + spec.key);
   const panel = el('div', 'config-multi-panel'); const search = el('input', 'config-input'); search.type = 'search'; search.placeholder = '搜索昵称或角色 ID'; search.setAttribute('aria-label', '搜索' + spec.label);
   const status = el('p', 'config-help'); status.setAttribute('role', 'status');
   const list = el('div', 'config-option-list');
@@ -3574,10 +3575,11 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
   const manualError = el('p', 'config-field-error'); manualError.hidden = true;
   const limit = spec.key === 'treasure.followPlayerIds' ? 30 : 100;
   const selections = () => spec.single ? [configGet(spec.key)].filter(Boolean) : configGet(spec.key);
+  const clearSelection = compact ? configButton('清除选择', () => change('', false)) : null;
   function change(value, checked) {
     if (spec.single) {
       configSet(spec.key, checked ? value : '');
-      if (checked) { details.open = false; summary.focus(); }
+      if (checked || compact) { details.open = false; summary.focus(); }
       paint();
       return;
     }
@@ -3623,7 +3625,13 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
   function paint() {
     const values = selections(), members = currentList()?.members ?? [], labels = currentList()?.selectedLabels ?? [];
     if (!values) return;
-    clear(selected);
+    if (selected) clear(selected);
+    else {
+      summary.textContent = '选择' + labelKind;
+      summary.removeAttribute('title');
+      summary.setAttribute('aria-label', '选择' + spec.label);
+      clearSelection.hidden = !values.length;
+    }
     for (const [index, value] of values.entries()) {
       const candidate = members.find(row => row.id === value);
       const member = candidate ?? labels.find(row => row.id === value);
@@ -3631,6 +3639,12 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
       const name = member ? member.name + (duplicateName ? ' · ' + configPlayerPowerLabel(member.power) : '')
         : '角色 ID ' + value;
       const historical = member && !candidate;
+      if (compact) {
+        summary.textContent = name;
+        summary.title = name + (historical ? '（上次同步）' : '');
+        summary.setAttribute('aria-label', '选择' + spec.label + '，当前' + name);
+        continue;
+      }
       const tag = el('span', 'config-player-tag');
       const text = el('span', '', name + (historical ? (!world && currentList()?.state === 'member' ? ' · 名单外' : ' · 上次同步') : ''));
       if (member) text.title = historical ? '上次同步 · ' + configPlayerPowerLabel(member.power) : configPlayerPowerLabel(member.power);
@@ -3638,8 +3652,10 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
       remove.setAttribute('aria-label', '从' + spec.label + '移除' + name + (duplicateName ? ' · 第 ' + (index + 1) + ' 位' : ''));
       tag.append(text, remove); selected.append(tag);
     }
-    selected.hidden = !values.length;
-    summary.textContent = values.length ? spec.single ? '更换盟友' : '选择' + labelKind + ' · 已选 ' + values.length + ' 位' : '选择' + labelKind;
+    if (selected) {
+      selected.hidden = !values.length;
+      summary.textContent = values.length ? spec.single ? '更换盟友' : '选择' + labelKind + ' · 已选 ' + values.length + ' 位' : '选择' + labelKind;
+    }
     const request = configEditor[prefix + 'Request'], data = currentList();
     refresh.disabled = !!request; refresh.textContent = request ? (world ? '正在读取…' : '更新中…') : refreshLabel;
     nextRank.hidden=!world || !(data?.rankPage>0 && data.rankPage<data.rankPages);
@@ -3665,9 +3681,12 @@ function configPlayerPicker(spec, id, register = paint => configEditor.playerWid
   };
   details.onkeydown = event => { if (event.key === 'Escape') { details.open = false; summary.focus(); event.stopPropagation(); } };
   panel.append(search, status, list, refresh);
+  if (clearSelection) panel.append(clearSelection);
   if(world)panel.append(nextRank);
   if (!spec.single) panel.append(manual, manualError);
-  details.append(panel); root.append(selected, details);
+  details.append(panel);
+  if (selected) root.append(selected);
+  root.append(details);
   register(paint); paint(); return root;
 }
 

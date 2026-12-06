@@ -120,7 +120,11 @@ async function fleetEditorSnapshot(client, config, player, buildingId, blocked) 
     || new Set(fleets.map(row => row.buildingId)).size !== fleets.length) throw new Error('无法确认当前舰队');
   const reason = fleetEditReason(dock, fleets.find(row => row.buildingId === buildingId), blocked);
   if (reason) throw new Error(reason);
-  const occupied = new Set(docks.filter(row => row !== dock).flatMap(row => readDockFormation(row).heroPositions.map(slot => slot.heroId)));
+  const occupied = new Map();
+  for (const row of docks) if (row !== dock) for (const slot of readDockFormation(row).heroPositions) {
+    if (!occupied.has(slot.heroId)) occupied.set(slot.heroId, []);
+    occupied.get(slot.heroId).push(row.buildingId);
+  }
   return { formation: readDockFormation(dock), occupied };
 }
 
@@ -134,7 +138,8 @@ export async function readFleetFormationEditor(client, config, player, { buildin
   const snapshot = await fleetEditorSnapshot(client, config, player, buildingId, blocked);
   const editor = await readLineupEditor(client, config, player, { fleetFormation:snapshot.formation, reuseAssets });
   if (!enabled()) throw new Error('账号或连接已变化，请重新打开舰队编排');
-  return { ...editor, heroes:editor.heroes.filter(hero => !snapshot.occupied.has(hero.heroId)),
+  return { ...editor, heroes:editor.heroes.map(hero => snapshot.occupied.has(hero.heroId)
+    ? { ...hero, occupiedFleets:snapshot.occupied.get(hero.heroId) } : hero),
     previewKey:fleetEditKey(client, player, buildingId, snapshot.formation, generation) };
 }
 

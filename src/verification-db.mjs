@@ -8,7 +8,7 @@ export const verificationKinds = Object.freeze({
   petRoomAssignment:['core','战备室海兽上阵'],
   mail:['rewards','邮件附件'], orderReward:['rewards','居民订单档位领奖'],
   mainline:['challenge','主线挑战'], heroRaid:['challenge','限时英雄副本'], trialChallenge:['challenge','试炼推关'],
-  snowball:['challenge','雪球出招'],
+  snowball:['challenge','雪球出招'], worldBossPetRestore:['challenge','世界 Boss 海兽养成恢复'],
 });
 
 const open = ['prepared','sent','unknown'];
@@ -79,6 +79,13 @@ export function readUnresolvedVerification(db, { account, world, player, kind, s
     FROM verification_operation WHERE account=? AND world=? AND player=? AND kind=? AND closed_at IS NULL`;
   return (scope === undefined ? db.prepare(sql + ' ORDER BY created_at').all(account,world,player,kind)
     : db.prepare(sql + ' AND scope=?').all(account,world,player,kind,scope)).map(unpack);
+}
+
+export function readVerificationOperation(db, { account, world, player, kind, scope, id }) {
+  if (!hasVerificationTable(db)) return null;
+  return unpack(db.prepare(
+    'SELECT id,scope,status,created_at,closed_at,payload FROM verification_operation WHERE id=? AND account=? AND world=? AND player=? AND kind=? AND scope=?'
+  ).get(id,account,world,player,kind,scope)) ?? null;
 }
 
 export function writeVerification(db, command, input) {

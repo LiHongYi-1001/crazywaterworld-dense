@@ -3,6 +3,7 @@ import { clock, natural, positive, table } from './activity-actions.mjs';
 import { gameplayOpenDay, seasonOf, worldOpenDays } from './reward-calendar.mjs';
 import { tournamentRunning } from './side-rewards.mjs';
 import { readLineupRuntime, withLineupLock } from './lineup-runtime.mjs';
+import { worldBossPetSwaps } from './world-boss-fleet-lock.mjs';
 
 const zero = n => n === 0 || n === '0' || (n?.low === 0 && n?.high === 0);
 const baseLevel = n => n === 0 || n === 1;
@@ -104,6 +105,10 @@ function recoveryPets(ledger, role, shared) {
   if (shared.pending && shared.role.worldId === role.worldId && shared.role.playerId === role.playerId) {
     markUsed(used, shared.original.petUid);
     markUsed(used, shared.target.petUid);
+  }
+  for (const {details:{petSwap}} of worldBossPetSwaps(ledger)) {
+    markUsed(used,petSwap.originalUid);
+    markUsed(used,petSwap.targetUid);
   }
   const actor = role.worldId + ':' + role.playerId;
   const league = ledger.keyRecord('league-order:' + actor);

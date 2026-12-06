@@ -90,6 +90,7 @@ import {watchFleetMaintenance,fleetMaintenanceEnabled,fleetMaintenanceInterval,r
 import { cityWarDirectionEnabled, cityWarEnabled, cityWarReservedFleets, eligibleWarFleets, reserveCityWarFleets, runCityWar } from './city-war.mjs';
 import { CITY_WAR_CHECK_MS, CITY_WAR_READ_MS, CITY_WAR_RETRY_MS, cityWarDeadlineError } from './city-war-budget.mjs';
 import { subscribeCityWarFollow } from './city-war-follow.mjs';
+import { cityWarFollowFleet } from './city-war-assignment.mjs';
 import { cityWarSpeedEnabled, watchCityWarSpeed, runCityWarSpeed } from './city-war-speed.mjs';
 import { fleetSpeedControlKey } from './fleet-speed.mjs';
 import { nextFleetSpeedDeadline } from './fleet-speed.mjs';
@@ -387,11 +388,12 @@ export async function runLoop(client, protocol, {
     if(stop.aborted||!client.connected||!treasureAutomationEnabled(getSettings())||!treasureWindow().open||!matchesFollowDeparture(fleet,preferences,exactAutomationId(player?.playerId),travel.current()))return;
     treasureScan.invalidate();
   });
-  const unsubscribeCityFollow = subscribeCityWarFollow(client, ({playerId, guildId}) => {
+  const unsubscribeCityFollow = subscribeCityWarFollow(client, ({playerId, guildId, fleetIds}) => {
     const settings = getSettings(), war = settings?.cityWar;
     if (stop.aborted || !client.connected || scanEpoch !== client.connectionEpoch || !cityWarEnabled(settings)
-      || !cityWarDirectionEnabled(war, 'follow') || exactAutomationId(war.followPlayerId) !== playerId || exactAutomationId(player?.guildId) !== guildId) return;
-    cityWarScan.invalidate(1000);
+      || exactAutomationId(war.followPlayerId) !== playerId || exactAutomationId(player?.guildId) !== guildId
+      || !war.fleetIds.some(id => fleetIds.includes(cityWarFollowFleet(war,id)))) return;
+    cityWarScan.invalidate();
   });
   const unsubscribeMaintenance=watchFleetMaintenance(client).subscribe(()=>{
     if(stop.aborted||!client.connected||!fleetMaintenanceEnabled(getSettings(),serverSeconds()))return;
