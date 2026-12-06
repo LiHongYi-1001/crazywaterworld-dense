@@ -20,14 +20,14 @@ function fillChallengeLineups(select) {
   select.lineupPreview.disabled = !select.value;
 }
 
-var lineupView = null, lineupOwner = null, lineupLoad = null, lineupEdit = null, lineupSaving = null;
+var lineupView = null, lineupOwner = null, lineupSelection = null, lineupLoad = null, lineupEdit = null, lineupSaving = null;
 const lineupDrafts = new Map();
 const lineupDraftKey = (account, id) => JSON.stringify([account, id ?? '']);
 
 function renderStageChallengeLineups() {
   const host = $('stage-challenge-lineups');
   if (!host) return;
-  const hasView = lineupOwner === current && lineupView;
+  const hasView = lineupOwner === current && lineupSelection === consoleAccountSelection.signal && lineupView;
   const presets = hasView ? lineupView.presets ?? [] : [];
   const validIds = new Set(presets.map(p => p.id));
   if (hasView && Array.isArray(host.savedPreferenceIds)) {
@@ -47,7 +47,7 @@ function renderStageChallengeLineups() {
     const panel = el('div', 'config-multi-panel');
     panel.style.cssText = 'width:100%;max-width:100%;min-width:0;box-sizing:border-box;';
     const list = host.list = el('div', 'config-option-list');
-    const hint = el('p', 'config-help', '勾选多个阵容后，按勾选顺序轮流尝试推关（单套战败后自动换下一套，所选阵容均达失败上限才停止），战后自动恢复原游戏阵容；未勾选时使用当前游戏阵容。');
+    const hint = el('p', 'config-help', '战败后按勾选顺序换下一套。同一关所有阵容共用连败上限，通关后清零，0 不限。未勾选时使用当前游戏阵容，临时阵容战后恢复。');
     hint.style.cssText = 'white-space:normal;word-break:break-word;';
     panel.append(list, hint);
     dropdown.append(summary, panel);
@@ -58,13 +58,14 @@ function renderStageChallengeLineups() {
     const chosen = (host.selectedIds || []).map(id => presets.find(p => p.id === id)).filter(Boolean);
     host.summary.textContent = chosen.length
       ? '已选 ' + chosen.length + ' 套阵容：' + chosen.map((p, idx) => (idx + 1) + '.' + p.name).join('  ')
-      : (presets.length ? '选择阵容（下拉勾选多个阵容，默认当前游戏阵容）' : '当前游戏阵容（暂无已保存预设）');
-    if (typeof renderStages === 'function' && window.lastStageData) renderStages(window.lastStageData);
+      : host.savedPreferenceIds?.length ? '正在核对已保存阵容'
+      : presets.length ? '选择阵容（下拉勾选多个阵容，默认当前游戏阵容）' : '当前游戏阵容';
+    updateStageCommands();
   };
 
   host.list.replaceChildren();
   if (!presets.length) {
-    host.list.append(el('p', 'dim', '暂未保存任何阵容预设，请在「我的阵容」中新建预设后勾选。'));
+    host.list.append(el('p', 'dim', hasView ? '暂无已保存预设，可在「我的阵容」新建。' : '预设阵容尚未同步。'));
   } else {
     for (const preset of presets) {
       const row = el('div', 'bar');
@@ -103,13 +104,14 @@ function renderStageChallengeLineups() {
 function lineupAccountChanged() {
   lineupEdit?.remember?.();
   lineupOwner = current;
+  lineupSelection = consoleAccountSelection.signal;
+  lineupView = lineupLoad = lineupEdit = lineupSaving = null;
   const stageHost = $('stage-challenge-lineups');
   if (stageHost) {
     stageHost.selectedIds = [];
     delete stageHost.savedPreferenceIds;
-    renderStageChallengeLineups();
+    if (stageHost.dropdown) stageHost.dropdown.open = false;
   }
-  lineupView = lineupLoad = lineupEdit = lineupSaving = null;
   if ($('lineup-dialog').open) $('lineup-dialog').close();
   clear($('lineup-form'));
   clear($('lineup-game-view'));
@@ -291,7 +293,8 @@ function paintLineupPresets() {
 }
 
 async function refreshLineupPresets(queryApi = call) {
-  if (lineupOwner !== current) return lineupAccountChanged();
+  const selection = consoleAccountSelection.signal;
+  if (lineupOwner !== current || lineupSelection !== selection) return lineupAccountChanged();
   if (!current || lineupLoad || lineupSaving) return;
   const account = current, ticket = {};
   lineupLoad = ticket;
@@ -299,11 +302,11 @@ async function refreshLineupPresets(queryApi = call) {
   paintLineupPresets();
   try {
     const view = await queryApi('/api/lineup-presets');
-    if (current !== account || lineupLoad !== ticket) return;
+    if (selection.aborted || current !== account || lineupLoad !== ticket) return;
     lineupView = view;
     lineupMessage(view.busy ? '正在结算挑战阵容' : !view.ready ? '连接后可编辑阵容' : '');
   } catch (error) {
-    if (current === account && lineupLoad === ticket) {
+    if (!selection.aborted && current === account && lineupLoad === ticket) {
       lineupMessage('阵容读取失败');
       lineupMessage(error.message, true);
     }

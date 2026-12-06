@@ -77,7 +77,7 @@ import {watchFleetMaintenance,fleetMaintenanceEnabled} from './fleet-maintenance
 import {readPirateSweepRecords,readPirateSweeps} from './pirate-sweeps.mjs';
 import {readWorldTarget} from './world-target.mjs';
 import {runWorldCityAction} from './world-city-actions.mjs';
-import { readWorldBoss, runWorldBoss, worldBossQuote } from './world-boss.mjs';
+import { readWorldBoss, readWorldBossReturn, runWorldBoss, worldBossQuote } from './world-boss.mjs';
 import { recoverWorldBossLineups } from './world-boss-lineups.mjs';
 import { readWeekCalendar, claimReportRewards, rewardData } from './missing-rewards.mjs';
 import { readWorldOverviewDisplay, invalidateWorldOverviewDisplay } from './world-overview.mjs';
@@ -6393,7 +6393,24 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         json(rows); return;
       }
       if (route === 'GET /api/world-boss' || route === 'POST /api/world-boss/challenge') {
-        const { session, account } = scoped_(parsed), config = loadConfigSafe(), ledger = usageFor(session);
+        const { session, account } = scoped_(parsed), ledger = usageFor(session);
+        if (req.method === 'GET' && parsed.searchParams.get('returnOnly') === '1') {
+          const ids = parsed.searchParams.getAll('fleet');
+          if (!ids.length || ids.length>10 || new Set(ids).size!==ids.length || ids.some(id=>!/^[1-9]\d*远征船$/.test(id)))
+            throw Error('请选择需要等待返航的舰队');
+          const state = await readJob(session, async () => {
+            const {client,player,generation} = session;
+            if (!client?.connected || !player || session.paused || session.disconnecting)
+              return {ready:false,reason:'账号未连接或已暂停'};
+            const data = await readWorldBossReturn(client,player,ledger,ids);
+            if (client!==session.client || player!==session.player || generation!==session.generation
+              || session.paused || session.disconnecting || !client.connected)
+              return {ready:false,reason:'账号连接已变化，请刷新后再试'};
+            return data;
+          }, {preferWindow:true,acquireTimeout:5000,replyGraceMs:2000,allowedRequests:new Set(['MyFleetsRequest'])});
+          json(state); return;
+        }
+        const config = loadConfigSafe();
         const getBossSettings = () => currentPreferences(session) ?? DEFAULT_SETTINGS;
         const readCityReserved = async (client, settings) => {
           if (!cityWarEnabled(settings) || !settings.cityWar.reserveDuringWar) return [];

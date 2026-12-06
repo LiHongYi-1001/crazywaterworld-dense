@@ -308,16 +308,18 @@ try {
     assert.equal(discounted.discountShop.enabled,true);assert.equal(discounted.schedule.shop,true);
     assert.equal(setAutomationControl(settings,'schedule.adShop',true).schedule.adShop,true);
   });
-  await test('折扣选项保留白名单并加入真实工厂产物，当前货架与旧规则不受影响', async()=>{
+  await test('折扣选项保留白名单和工厂产物，仅加入真实货架观察，兼容旧规则', async()=>{
     const f=fixture(), {tables}=f.config;
     tables.ItemCfg={data:[{id:'精铁',show_name:'强化石'},{id:'抽卡券',show_name:'招募卡'},{id:'原料自选包'},{id:'玉米'},{id:'日礼包'},{id:'产品甲',show_name:'工厂产品甲'}]};
     tables.ResourceCfg={data:[{id:'GOLD',show_name:'金币'}]};
     tables.ItemJumpCfg={data:[{id:'日礼包',accessList:['折扣商店']}]};
+    tables.FarmlandPlantCfg={data:[{id:'玉米'},{id:'小麦'},{id:'不完整',itemId:'日礼包'}]};
     tables.BuildingProduceCfg={data:[{buildType:'建材厂',itemId:'产品甲'},{buildType:'建材厂',itemId:'产品甲'},{buildType:'建材厂',itemId:''}]};
     const request=f.client.request;
+    let shelfId='玉米';
     f.client.request=async (name,...args)=>{
       const result=await request(name,...args);
-      if(name==='DiscountShopRequest') result.shopItem[0].reward={asset:[{id:'玉米',num:1}]};
+      if(name==='DiscountShopRequest') result.shopItem[0].reward={asset:[{id:shelfId,num:1}]};
       return result;
     };
     const initial=[{value:'GOLD',label:'金币'},{value:'抽卡券',label:'招募卡'},{value:'精铁',label:'强化石'},{value:'产品甲',label:'工厂产品甲'}];
@@ -325,9 +327,16 @@ try {
     const shelf=await readShopCatalog(f.client,f.config,f.player,'discount');
     assert.deepEqual(shelf.products.flatMap(item=>item.rewards.map(reward=>reward.id)),['玉米']);
     const catalog=settingsCatalog(f.config,{client:f.client});
-    assert.deepEqual(catalog.discountProducts,initial);
+    const observed=[...initial,{value:'玉米',label:'玉米'}];
+    assert.deepEqual(catalog.discountProducts,observed);
+    shelfId='GOLD';
+    await readShopCatalog(f.client,f.config,f.player,'discount');
+    assert.deepEqual(settingsCatalog(f.config,{client:f.client}).discountProducts,observed);
+    assert.deepEqual(settingsCatalog(f.config,{client:fixture().client}).discountProducts,initial);
+    f.client.connectionEpoch=1;
+    assert.deepEqual(settingsCatalog(f.config,{client:f.client}).discountProducts,initial);
     f.settings.discountShop.rules=[{id:'玉米',maxPercent:50,maxDiamonds:null}];
-    assert.deepEqual(validateSettings(f.settings,{catalog}).discountShop.rules,f.settings.discountShop.rules);
+    assert.deepEqual(validateSettings(f.settings,{catalog:settingsCatalog(f.config,{client:f.client})}).discountShop.rules,f.settings.discountShop.rules);
     f.settings.discountShop.rules.push({id:'产品甲',maxPercent:30,maxDiamonds:null});
     assert.deepEqual(validateSettings(f.settings,{catalog}).discountShop.rules,f.settings.discountShop.rules);
     f.settings.schedule.shop=true;

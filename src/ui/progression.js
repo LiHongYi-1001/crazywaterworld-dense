@@ -313,10 +313,87 @@ async function refreshTrialTasks() {
 setInterval(refreshTrialTasks, 3000);
 
 const worldBossManual = new Map();
+const worldBossBatchScope = ['worldId','playerId','day','bossId','grid','cost'];
+
+function checkWorldBossBatchAccount(batch) {
+  if (batch.selection.aborted || batch.account !== current || snapshot.paused || disconnected.has(batch.account))
+    throw Error('账号已切换、暂停或断开，已停止剩余挑战');
+}
+
+async function waitWorldBossBatchReturn(batch, accountQuery) {
+  const query = new URLSearchParams(accountQuery);
+  query.set('returnOnly', '1');
+  for (const id of batch.fleetIds) query.append('fleet', id);
+  const deadline = performance.now() + 90000;
+  const timeout = AbortSignal.timeout(90000);
+  const signal = AbortSignal.any([batch.selection, timeout]);
+  const check = () => {
+    checkWorldBossBatchAccount(batch);
+    if (timeout.aborted || performance.now() >= deadline)
+      throw Error('90 秒内原舰队未全部返航并通过核验，已停止剩余挑战');
+  };
+  for (;;) {
+    check();
+    await new Promise(resolve => setTimeout(resolve, Math.min(2500, deadline - performance.now())));
+    check();
+    try {
+      const status = await call('/api/world-boss?' + query, {signal}, {quiet:true});
+      check();
+      if (status.reason) throw Error(status.reason);
+      if (['worldId','playerId','day'].some(key => status[key] !== batch.quote[key]))
+        throw Error('角色、区服或挑战日期已变化，请重新确认');
+      if (!status.ready) continue;
+      const next = await call('/api/world-boss?' + accountQuery, {signal}, {quiet:true});
+      check();
+      return next;
+    } catch (error) {
+      check();
+      if (['ACCOUNT_RESOURCE_BUSY','READ_ACQUIRE_TIMEOUT'].includes(error.code)) continue;
+      throw error;
+    }
+  }
+}
+
+function worldBossRoundQuote(batch, view, previousCount, lineup) {
+  const next = view.quote;
+  if (!next) throw Error(view.reason || '世界 Boss 状态已变化，请重新确认');
+  if (worldBossBatchScope.some(key => next[key] !== batch.quote[key]))
+    throw Error('角色、Boss、挑战日期或单次汽油已变化，请重新确认');
+  if (batch.lineups.length && (view.presetRevision !== batch.presetRevision ||
+    batch.lineups.some(preset => !view.lineups?.some(row => row.id === preset.id))))
+    throw Error('出战阵容已变化，请重新确认');
+  if (!Number.isSafeInteger(next.count) || (previousCount == null ? next.count !== batch.quote.count : next.count <= previousCount))
+    throw Error('挑战计数未确认，已停止剩余挑战');
+  if (!batch.fleetIds.every(id => view.fleets?.some(fleet => fleet.id === id && !fleet.reason)))
+    throw Error('原舰队暂不可出战，已停止剩余挑战');
+  if (!Number.isSafeInteger(view.availableFuel) || view.availableFuel < batch.roundCost)
+    throw Error('可用汽油不足，已停止剩余挑战');
+  return { ...batch.quote, count:next.count, fleetIds:batch.fleetIds, totalCost:batch.roundCost,
+    ...(lineup && {presetRevision:batch.presetRevision, lineups:[{buildingId:batch.fleetIds[0],presetId:lineup.id}]}) };
+}
+
+async function runWorldBossBatch(batch, view, onResult) {
+  const accountQuery = 'account=' + encodeURIComponent(batch.account);
+  let previousCount = null;
+  for (let round = 0; round < batch.times; round++) {
+    const lineup = batch.lineups.length ? batch.lineups[round % batch.lineups.length] : null;
+    const quote = worldBossRoundQuote(batch, view, previousCount, lineup);
+    checkWorldBossBatchAccount(batch);
+    const result = await call('/api/world-boss/challenge?' + accountQuery, { method:'POST', body:JSON.stringify({confirm:true,quote}) });
+    onResult(round + 1, lineup, result);
+    if (result.status !== 'confirmed') return false;
+    previousCount = quote.count;
+    if (round + 1 < batch.times) view = await waitWorldBossBatchReturn(batch, accountQuery);
+  }
+  return true;
+}
+
 function renderWorldBossChallenge(box, data, account) {
   let draft = worldBossManual.get(account);
-  if (!draft) { draft = { fleets:null, lineupIds:[], times:1, busy:false, message:'', failed:false }; worldBossManual.set(account, draft); }
-  if (!Number.isInteger(draft.times) || draft.times < 1) draft.times = 1;
+  if (!draft) {
+    draft = { mode:'fleet', fleets:null, lineupIds:[], times:1, busy:false, message:'', failed:false };
+    worldBossManual.set(account, draft);
+  }
   const name = data.name || ('世界 Boss ' + data.bossId);
   if (data.bossId) {
     const text = [name, data.count == null ? '' : '今日已挑战 ' + data.count + ' 次',
@@ -324,13 +401,14 @@ function renderWorldBossChallenge(box, data, account) {
       data.cost == null ? '' : '单次汽油 ' + fmt(data.cost)].filter(Boolean).join('  ');
     box.append(el('p', 'dim', text));
   }
-  const fleets = data.fleets.filter(fleet => typeof fleet.id === 'string' && fleet.id);
-  const presets = Array.isArray(data.lineups) ? data.lineups.filter(item => item && typeof item.id === 'string' && item.id) : [];
+  const fleets = (data.fleets || []).filter(fleet => typeof fleet.id === 'string' && fleet.id);
+  const presets = (data.lineups || []).filter(item => item && typeof item.id === 'string' && item.id);
   const title = id => id.replace(/^(\d+)远征船$/, '舰队 $1');
   if (fleets.length) {
     const available = fleets.filter(fleet=>!fleet.reason).map(fleet=>fleet.id);
-    if (draft.fleets === null) draft.fleets = new Set(available.slice(0,1));
-    draft.lineupIds = (draft.lineupIds || []).filter(id => presets.some(p => p.id === id));
+    if (draft.fleets === null && available.length) draft.fleets = new Set(available.slice(0,1));
+    draft.lineupIds = draft.lineupIds.filter(id => presets.some(p => p.id === id));
+    if (!presets.length) draft.mode = 'fleet';
 
     const bar = el('div', 'bar');
     const timesLabel = el('label', 'bar');
@@ -343,215 +421,120 @@ function renderWorldBossChallenge(box, data, account) {
     timesInput.style.width = '64px';
     timesInput.setAttribute('aria-label', '世界Boss挑战次数');
     timesLabel.append(el('span', '', '次数'), timesInput);
-
     const cost = el('span','dim');
     const challenge = component('ui-primary-button');
     challenge.type = 'button';
     challenge.textContent = '发起挑战';
 
-    const useLineupMode = presets.length > 0;
-    const selectedFleets = () => available.filter(id=>draft.fleets.has(id));
-    const selectedLineups = () => draft.lineupIds.map(id => presets.find(p => p.id === id)).filter(Boolean);
+    const mode = el('select', 'config-select');
+    mode.add(new Option('直接选舰队', 'fleet'));
+    mode.add(new Option('按预设轮换', 'lineup'));
+    mode.value = draft.mode;
+    mode.setAttribute('aria-label', '世界 Boss 出战方式');
+    if (presets.length) {
+      const modeLabel = el('label','bar');
+      modeLabel.append(el('span','','出战方式'), mode);
+      box.append(modeLabel);
+    }
+    const fleetPicker = el('fieldset', 'world-boss-fleet-picker');
+    fleetPicker.append(el('legend', '', '选择舰队'));
+    for (const fleet of fleets) {
+      const row = el('div','world-boss-fleet-choice'), label = el('label');
+      const check = el('input');
+      check.type = 'checkbox';
+      check.disabled = !!fleet.reason;
+      check.checked = !fleet.reason && !!draft.fleets?.has(fleet.id);
+      check.setAttribute('aria-label', title(fleet.id));
+      label.append(check,el('span','',title(fleet.id)+'  耐久 '+fmt(fleet.durability)+'/'+fmt(fleet.maxDura)));
+      row.append(label);
+      if (fleet.reason) row.append(el('span','dim',fleet.reason));
+      check.onchange = () => {
+        if (check.checked) draft.fleets.add(fleet.id); else draft.fleets.delete(fleet.id);
+        update();
+      };
+      fleetPicker.append(row);
+    }
+    box.append(fleetPicker);
+    const lineupPicker = el('fieldset', 'world-boss-fleet-picker');
+    const dropdown = el('details', 'config-multi');
+    const summary = el('summary', '', '选择阵容（下拉勾选多个阵容）');
+    const panel = el('div', 'config-multi-panel');
+    const list = el('div', 'config-option-list');
+    for (const preset of presets) {
+      const row = el('label', 'config-option'), check = el('input');
+      check.type = 'checkbox';
+      check.checked = draft.lineupIds.includes(preset.id);
+      check.onchange = () => {
+        if (check.checked) {
+          if (!draft.lineupIds.includes(preset.id)) draft.lineupIds.push(preset.id);
+        } else draft.lineupIds = draft.lineupIds.filter(id => id !== preset.id);
+        update();
+      };
+      row.append(check, el('span', '', preset.name));
+      list.append(row);
+    }
+    panel.append(list, el('p', 'config-help', '同一支舰队返航并恢复后，按勾选顺序换预设。90 秒内未返航就停止，不换舰队。'));
+    dropdown.append(summary, panel);
+    lineupPicker.append(dropdown);
+    if (presets.length) box.append(lineupPicker);
+
+    const selectedFleets = () => draft.mode === 'lineup' ? available.slice(0,1) : available.filter(id=>draft.fleets?.has(id));
+    const selectedLineups = () => draft.mode === 'lineup' ? draft.lineupIds.map(id=>presets.find(p=>p.id===id)).filter(Boolean) : [];
     const getTimes = () => Math.max(1, Math.min(50, Math.floor(Number(timesInput.value) || 1)));
-
-    const update = () => {
-      const times = getTimes();
-      draft.times = times;
-      if (useLineupMode) {
-        const chosen = selectedLineups();
-        const total = times * (data.cost ?? 0);
-        const enough = data.availableFuel == null || total <= data.availableFuel;
-        const noFleet = !available.length;
-        cost.textContent = (chosen.length ? '已选 ' + chosen.length + ' 套阵容  挑战 ' + times + ' 次' : '请勾选出战阵容')
-          + (data.cost == null ? '' : '  预计总汽油 ' + fmt(total))
-          + (noFleet ? '  暂无空闲舰队' : enough ? '' : '  可用汽油不足');
-        challenge.disabled = !data.quote || !chosen.length || noFleet || !enough || draft.busy;
-      } else {
-        const ids = selectedFleets();
-        const total = ids.length * times * (data.cost ?? 0);
-        const enough = data.availableFuel == null || total <= data.availableFuel;
-        cost.textContent = '已选 ' + ids.length + ' 队  挑战 ' + times + ' 次'
-          + (data.cost == null ? '' : '  总汽油 ' + fmt(total))
-          + (enough ? '' : '  可用汽油不足');
-        challenge.disabled = !data.quote || !ids.length || !enough || draft.busy;
-      }
-    };
-
+    function update() {
+      const rotate = draft.mode === 'lineup';
+      fleetPicker.hidden = rotate;
+      lineupPicker.hidden = !rotate;
+      mode.disabled = fleetPicker.disabled = lineupPicker.disabled = timesInput.disabled = draft.busy;
+      const ids = selectedFleets(), lineups = selectedLineups(), times = draft.times = getTimes();
+      const total = ids.length * times * (data.quote?.cost ?? 0);
+      const enough = Number.isSafeInteger(total) && Number.isSafeInteger(data.availableFuel) && data.availableFuel >= total;
+      summary.textContent = lineups.length ? '已选 ' + lineups.length + ' 套阵容：' + lineups.map(p=>p.name).join('、')
+        : '选择阵容（下拉勾选多个阵容）';
+      const pickText = rotate ? (lineups.length ? '已选 ' + lineups.length + ' 套阵容' : '请勾选出战阵容')
+        + (ids.length ? ' · ' + title(ids[0]) : ' · 暂无空闲舰队') : '已选 ' + ids.length + ' 队';
+      cost.textContent = pickText + ' · 挑战 ' + times + ' 次'
+        + (data.quote && ids.length ? ' · 总汽油 ' + fmt(total) + (enough ? '' : ' · 可用汽油不足') : '');
+      challenge.disabled = !data.quote || !ids.length || rotate && !lineups.length || !enough || draft.busy;
+    }
+    mode.onchange = () => { draft.mode = mode.value; update(); };
     timesInput.oninput = update;
     timesInput.onchange = () => { timesInput.value = String(getTimes()); update(); };
-
-    if (useLineupMode) {
-      const pick = el('div', 'world-boss-fleet-picker');
-      const dropdown = el('details', 'config-multi');
-      const summary = el('summary', '', '选择阵容（下拉勾选多个阵容）');
-      const panel = el('div', 'config-multi-panel');
-      const list = el('div', 'config-option-list');
-      const hint = el('p', 'config-help', '勾选多个阵容后，使用单支空闲舰队按勾选顺序逐次轮换出战（一队打完返航后再换下一套阵容），战后自动恢复原舰队阵容，避免同英雄跨队冲突。');
-
-      const syncSummary = () => {
-        const chosen = selectedLineups();
-        summary.textContent = chosen.length
-          ? '已选 ' + chosen.length + ' 套阵容：' + chosen.map((p, idx) => (idx + 1) + '.' + p.name).join('  ')
-          : '选择阵容（下拉勾选多个阵容）';
-      };
-
-      for (const preset of presets) {
-        const row = el('label', 'config-option');
-        const check = el('input');
-        check.type = 'checkbox';
-        check.checked = draft.lineupIds.includes(preset.id);
-        check.onchange = () => {
-          if (check.checked) {
-            if (!draft.lineupIds.includes(preset.id)) draft.lineupIds.push(preset.id);
-          } else {
-            draft.lineupIds = draft.lineupIds.filter(id => id !== preset.id);
-          }
-          syncSummary();
-          update();
-        };
-        row.append(check, el('span', '', preset.name));
-        list.append(row);
-      }
-      syncSummary();
-      panel.append(list, hint);
-      dropdown.append(summary, panel);
-      pick.append(dropdown);
-      box.append(pick);
-    } else {
-      const pick = el('fieldset', 'world-boss-fleet-picker');
-      pick.append(el('legend', '', '选择舰队（未配置预设阵容）'));
-      for (const fleet of fleets) {
-        const row = el('div','world-boss-fleet-choice'), label = el('label');
-        const check = el('input'); check.type='checkbox'; check.disabled=!!fleet.reason; check.checked=!fleet.reason&&draft.fleets.has(fleet.id);
-        check.setAttribute('aria-label', title(fleet.id));
-        label.append(check,el('span','',title(fleet.id)+'  耐久 '+fmt(fleet.durability)+'/'+fmt(fleet.maxDura)));
-        row.append(label);
-        if (fleet.reason) row.append(el('span','dim',fleet.reason));
-        check.onchange = () => {
-          if (check.checked) draft.fleets.add(fleet.id); else draft.fleets.delete(fleet.id);
-          update();
-        };
-        pick.append(row);
-      }
-      box.append(pick);
-    }
-
-    const waitReadyState = async (targetFleetId) => {
-      const deadline = Date.now() + 90000;
-      while (Date.now() < deadline) {
-        if (account !== current || snapshot.paused || disconnected.has(account)) return null;
-        await new Promise(r => setTimeout(r, 2500));
-        const next = await call('/api/world-boss');
-        const readyFleets = (next.fleets || []).filter(f => typeof f.id === 'string' && f.id && !f.reason);
-        const targetReady = targetFleetId ? readyFleets.some(f => f.id === targetFleetId) : readyFleets.length > 0;
-        if (next.quote && targetReady) {
-          await new Promise(r => setTimeout(r, 3500));
-          if (account !== current || snapshot.paused || disconnected.has(account)) return null;
-          return await call('/api/world-boss');
-        }
-      }
-      return await call('/api/world-boss');
-    };
-
     update();
+
+    const selection = consoleAccountSelection.signal;
     challenge.onclick = () => {
-      if (account !== current || snapshot.paused || challenge.disabled || draft.busy) return;
-      const times = getTimes();
-      if (useLineupMode) {
-        const chosen = selectedLineups();
-        const queue = Array.from({ length: times }, (_, idx) => chosen[idx % chosen.length]);
-        const totalCost = (data.cost ?? 0) * times;
-        const description = [
-          el('p', '', name + '  单队逐次出战  共 ' + times + ' 次  预计总汽油 ' + fmt(totalCost)),
-          el('p', '', '轮换顺序：' + chosen.map((p, i) => (i + 1) + '. ' + p.name).join('  '))
-        ];
-        openConfirm('发起世界 Boss 阵容挑战', description, async () => {
-          if (account !== current || snapshot.paused || disconnected.has(account) || draft.busy) return;
-          draft.busy = challenge.disabled = timesInput.disabled = true;
-          const logs = [];
-          let anyFailed = false;
-          try {
-            let latest = data;
-            let primaryFleetId = '';
-            for (let idx = 0; idx < queue.length; idx++) {
-              const preset = queue[idx];
-              const curFleets = (latest.fleets || []).filter(f => typeof f.id === 'string' && f.id && !f.reason).map(f => f.id);
-              const fleetId = (primaryFleetId && curFleets.includes(primaryFleetId)) ? primaryFleetId : curFleets[0];
-              if (!fleetId || !latest.quote) {
-                anyFailed = true;
-                logs.push('第 ' + (idx + 1) + ' 次（' + preset.name + '）时舰队未返航或不可出战，已停止剩余队列');
-                break;
-              }
-              primaryFleetId = fleetId;
-              const quote = {
-                ...latest.quote,
-                presetRevision: latest.presetRevision,
-                fleetIds: [fleetId],
-                lineups: [{ buildingId: fleetId, presetId: preset.id }],
-                totalCost: latest.cost ?? 0
-              };
-              const result = await call('/api/world-boss/challenge', { method:'POST', body:JSON.stringify({ confirm:true, quote }) });
-              logs.push('第 ' + (idx + 1) + ' 次（' + preset.name + '  ' + title(fleetId) + '）：' + (result.message || result.status));
-              if (result.status !== 'confirmed') {
-                anyFailed = true;
-                break;
-              }
-              if (idx + 1 < queue.length) {
-                latest = await waitReadyState(primaryFleetId);
-                if (!latest) { anyFailed = true; logs.push('已暂停或切换账号，停止剩余队列'); break; }
-              }
-            }
-            draft.message = logs.join('；');
-            draft.failed = anyFailed;
-          } catch (error) {
-            logs.push(error.message);
-            draft.message = logs.join('；');
-            draft.failed = true;
-          } finally {
-            draft.busy = timesInput.disabled = false;
-            if (account === current) {
-              delete $('world-boss-view').progressSnapshot;
-              await refreshProgression('world-boss');
-            }
+      if (selection.aborted || account !== current || snapshot.paused || disconnected.has(account) || challenge.disabled || draft.busy) return;
+      const fleetIds = selectedFleets(), lineups = selectedLineups(), times = getTimes();
+      const roundCost = fleetIds.length * data.quote.cost, totalCost = times * roundCost;
+      const batch = {account, selection, fleetIds, lineups, times, roundCost, quote:{...data.quote}, presetRevision:data.presetRevision};
+      const description = [
+        el('p', '', name + ' · ' + times + ' 次 · 总汽油 ' + fmt(totalCost)),
+        el('p', '', fleetIds.map(title).join('、')),
+      ];
+      if (lineups.length) description.push(el('p','', '轮换顺序：' + lineups.map(p=>p.name).join('、')));
+      openConfirm('发起世界 Boss 挑战', description, async () => {
+        if (draft.busy) return;
+        draft.busy = true;
+        update();
+        const logs = [];
+        try {
+          draft.failed = !await runWorldBossBatch(batch, data, (round, preset, result) => {
+            logs.push('第 ' + round + ' 次' + (preset ? '（' + preset.name + '）' : '') + '：' + (result.message || result.status));
+          });
+        } catch (error) {
+          logs.push(error.message);
+          draft.failed = true;
+        } finally {
+          draft.message = logs.join('；');
+          draft.busy = false;
+          update();
+          if (!selection.aborted && account === current) {
+            delete $('world-boss-view').progressSnapshot;
+            await refreshProgression('world-boss');
           }
-        });
-      } else {
-        const fleetIds = selectedFleets();
-        const totalCost = (data.cost ?? 0) * fleetIds.length * times;
-        const description = [
-          el('p', '', name + '  ' + fleetIds.length + ' 队  ' + times + ' 次  预计总汽油 ' + fmt(totalCost)),
-          el('p', '', fleetIds.map(title).join('、'))
-        ];
-        openConfirm('发起世界 Boss 挑战', description, async () => {
-          if (account !== current || snapshot.paused || disconnected.has(account) || draft.busy) return;
-          draft.busy = challenge.disabled = timesInput.disabled = true;
-          const logs = [];
-          let anyFailed = false;
-          try {
-            let latest = data;
-            for (let round = 1; round <= times; round++) {
-              if (!latest?.quote) { anyFailed = true; logs.push('第 ' + round + ' 次时挑战条件已变化，已停止'); break; }
-              const quote = { ...latest.quote, fleetIds, totalCost: (latest.cost ?? 0) * fleetIds.length };
-              const result = await call('/api/world-boss/challenge', { method:'POST', body:JSON.stringify({ confirm:true, quote }) });
-              logs.push('第 ' + round + ' 次：' + (result.message || result.status));
-              if (result.status !== 'confirmed') { anyFailed = true; break; }
-              if (round < times) latest = await waitReadyState(fleetIds[0]);
-            }
-            draft.message = logs.join('；');
-            draft.failed = anyFailed;
-          } catch (error) {
-            logs.push(error.message);
-            draft.message = logs.join('；');
-            draft.failed = true;
-          } finally {
-            draft.busy = timesInput.disabled = false;
-            if (account === current) {
-              delete $('world-boss-view').progressSnapshot;
-              await refreshProgression('world-boss');
-            }
-          }
-        });
-      }
+        }
+      });
     };
     bar.append(timesLabel, cost, challenge);
     box.append(bar);

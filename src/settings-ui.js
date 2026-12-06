@@ -4018,7 +4018,7 @@ function configShopRules(spec, id) {
     const picker=el('details','config-multi'), summary=el('summary','','选择折扣商品');
     const panel=el('div','config-multi-panel'), search=el('input','config-input'), choices=el('div','config-option-list');
     search.type='search'; search.placeholder='搜索商品'; search.setAttribute('aria-label','搜索折扣商品');
-    const pending=new Set(), status=el('p','config-help','可配置 '+catalog.size+' 项（含工厂产物），未上架也可预设。');
+    const pending=new Set(), status=el('p','config-help','可配置 '+catalog.size+' 项（已知商品、已见货架商品与工厂产物），未上架也可预设。');
     const add=configButton('添加商品',()=>{
       if (!pending.size) return;
       const rows=configGet(spec.key);

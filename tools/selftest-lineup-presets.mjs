@@ -61,7 +61,7 @@ function game(accountId) {
           {buildingId:'1海兽战备室',level:1,petServe:{petUid:this.roomPetUid}}] };
       }
       if (name === 'AllHeroRequest') return { heroes: [{ heroId: '兰博', level: 210, star: 25 }, { heroId: '蜜雪' }] };
-      if (name === 'MyFleetsRequest') return { fleets:[] };
+      if (name === 'MyFleetsRequest') return { fleets:this.fleetReply ?? [] };
       if (name === 'MyFormationPresetRequest') return { ids: [7] };
       if (name === 'AllPetRequest') return { pets: [
         { uid: { low: 1, high: 2097152 }, petId: 'p', star: 2, level: 10 },
@@ -135,6 +135,27 @@ try {
   session.client = client;
   session.player = { ...role, mainlineStage: 1, level: 20 };
   session.loop.tasks.afk = false;
+
+  // 新增的返航等待只允许读取本角色所选舰队，不复读 Boss、基地或库存。
+  const returnPath='world-boss?returnOnly=1&'+new URLSearchParams([['fleet','1远征船'],['fleet','2远征船']]);
+  client.fleetReply=[{buildingId:'1远征船',state:1,curGridIdx:0},{buildingId:'2远征船',state:2,curGridIdx:10}];
+  client.interleaveRead = async (work,{allowedRequests}) => {
+    assert.deepEqual([...allowedRequests],['MyFleetsRequest']);
+    return work();
+  };
+  assert.equal(ok(await request(returnPath)).ready,false);
+  client.fleetReply[1]={buildingId:'2远征船',state:1,curGridIdx:0};
+  const returned=ok(await request(returnPath));
+  assert.equal(returned.ready,true);
+  assert.equal(returned.playerId,role.playerId);
+  client.fleetReply.push(client.fleetReply[1]);
+  assert.equal(ok(await request(returnPath)).ready,false);
+  assert.equal((await request('world-boss?returnOnly=1')).status,400);
+  assert.deepEqual(client.editorReads,['MyFleetsRequest','MyFleetsRequest','MyFleetsRequest']);
+  assert.equal(client.saved.length,0);
+  client.editorReads.length=0;
+  delete client.fleetReply;
+  delete client.interleaveRead;
 
   const gameView = ok(await request('lineup-game'));
   assert.deepEqual(gameView.formation,original);

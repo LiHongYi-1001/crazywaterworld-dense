@@ -65,6 +65,24 @@ export function worldBossQuote(state,player) {
   day:day(state.checkedAt),bossId:state.boss.bossId,grid:state.boss.gridIdx,count:state.count,cost:state.cost};
 }
 
+// 返航等待不读取 Boss、计数、基地或背包，也不结算占用。仍由原有返航核验释放舰队。
+export async function readWorldBossReturn(client,player,ledger,fleetIds) {
+ const worldId=exactAutomationId(player?.worldId), playerId=exactAutomationId(player?.playerId??player?.id);
+ if(!worldId||!playerId)return {ready:false,reason:'角色或区服身份未同步'};
+ const {fleets}=await read(client,'MyFleets');
+ if(!Array.isArray(fleets))throw Error('舰队返航状态未同步');
+ const scope={worldId,playerId,day:day(now(client))};
+ const home=fleetIds.every(id=>{
+  const matches=fleets.filter(f=>f.buildingId===id);
+  const f=matches[0];
+  return matches.length===1&&f.state===1&&f.curGridIdx===0&&(!f.treasureLootUid||f.treasureLootUid==='0')
+   &&!f.chipWar?.rewardTs&&!f.autoFight?.isOn;
+ });
+ if(!home)return {...scope,ready:false};
+ const records=readFleetPlanRecords(ledger,worldId,fleetIds);
+ return {...scope,ready:fleetIds.every(id=>!fleetRecordReason(records,id,worldId))};
+}
+
 export async function runWorldBoss(client,config,player,{getSettings,ledger,enabled,report,manualQuote=null,readCityReserved,canRestore=enabled}){
  const manual=manualQuote!==null, label=manual?'世界Boss手动挑战':'世界Boss每日首战';
  if(!enabled()||!manual&&!getSettings().worldBoss.enabled)return;

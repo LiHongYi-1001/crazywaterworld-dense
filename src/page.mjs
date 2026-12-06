@@ -256,6 +256,14 @@ let consoleSuspended = document.hidden, consoleResumeTimer = 0, lastConsoleResum
 
 // 同一个页面只伺候一个账号：所有请求都带 ?account=<当前选中>。
 let current = null;
+let consoleAccountSelection = new AbortController();
+function selectConsoleAccount(account) {
+  if (current === account) return;
+  const previous = consoleAccountSelection;
+  current = account;
+  consoleAccountSelection = new AbortController();
+  previous.abort(Error('已切换账号'));
+}
 let accounts = [];
 let pendingAccounts = [];
 let stream = null;
@@ -1530,8 +1538,8 @@ async function loadAccounts(reload) {
   pendingAccounts = data.pendingAccounts ?? [];
   for (const id of parkedConfigDrafts.keys()) if (!accounts.some(account => account.id === id)) parkedConfigDrafts.delete(id);
   syncJournalAccounts();
-  if (!current && data.activeId) current = data.activeId;
-  if (current && !accounts.some((a) => a.id === current)) current = data.activeId;
+  if (!current && data.activeId) selectConsoleAccount(data.activeId);
+  if (current && !accounts.some((a) => a.id === current)) selectConsoleAccount(data.activeId);
   snapshot = accounts.find(a => a.id === current)?.status ?? {};
   renderAccountSelect();
   if (previous !== current || reload) refreshProgression();
@@ -1551,7 +1559,7 @@ async function loadAccounts(reload) {
 $('account').onchange = async () => {
   if (!configMayChangeAccount($('account').value)) { $('account').value = current || ''; return; }
   const account = $('account').value;
-  current = account;
+  selectConsoleAccount(account);
   accountStatusRevision++;
   giftAccountChanged();
   snapAccountChanged();
@@ -1737,7 +1745,10 @@ const HERO_STATUS = { ready: '可做', done: '已完成', blocked: '不可做' }
 
 let stageVersion = 0;
 let stageAccount = null;
+let stageSelection = null;
 let stagePreferencesReady = false;
+let stageData = null;
+let stageCommandPending = null;
 
 function ensureStageChallengeLineupsHost() {
   let host = $('stage-challenge-lineups');
@@ -1769,13 +1780,19 @@ function stagePreferences() {
     lineupPresetIds: ids,
   };
 }
+function updateStageCommands() {
+  const selected = stageAccount === current && stageSelection === consoleAccountSelection.signal;
+  const data = selected && stagePreferencesReady ? stageData : null;
+  const pending = stageCommandPending === consoleAccountSelection.signal;
+  const waitingPrefs = ($('stage-challenge-lineups')?.savedPreferenceIds?.length ?? 0) > 0;
+  $('stage-start').disabled = !data || pending || Boolean(data.running || data.automaticBusy || data.formationSaving) || waitingPrefs;
+  $('stage-stop').disabled = !data?.running || pending || Boolean(data.stopping);
+}
 function renderStages(data) {
-  window.lastStageData = data;
+  if (stageAccount !== current || stageSelection !== consoleAccountSelection.signal) return;
+  stageData = data;
   const host = ensureStageChallengeLineupsHost();
-  const waitingPrefs = Boolean(host?.savedPreferenceIds);
   $('stage-failures').min = '0';
-  $('stage-start').disabled = !current || data.running || data.automaticBusy || data.formationSaving || waitingPrefs;
-  $('stage-stop').disabled = !data.running || data.stopping;
   $('stage-failures').disabled = data.running;
   if (host) {
     const nextDisabled = String(Boolean(data.running || data.automaticBusy));
@@ -1792,30 +1809,36 @@ function renderStages(data) {
   if ($('stage-next').textContent !== nextText) $('stage-next').textContent = nextText;
   const status = compactChallengeStatus(data, { runningLabel:'推关中', showStage:true });
   if ($('stage-view').textContent !== status) $('stage-view').textContent = status;
+  updateStageCommands();
 }
 async function refreshStages() {
   if(document.hidden)return;
   if ($('tab-stages').classList.contains('hidden')) return;
   const version = ++stageVersion;
   const account = current;
-  if (stageAccount !== account) {
+  const selection = consoleAccountSelection.signal;
+  if (stageAccount !== account || stageSelection !== selection) {
     stageAccount = account;
+    stageSelection = selection;
+    stageData = null;
     stagePreferencesReady = false;
     $('stage-failures').value = 3;
+    $('stage-failures').disabled = true;
     const host = ensureStageChallengeLineupsHost();
     if (host) {
       host.selectedIds = [];
       delete host.savedPreferenceIds;
+      host.dataset.disabled = 'true';
       if (typeof renderStageChallengeLineups === 'function') renderStageChallengeLineups();
     }
-    $('stage-start').disabled = $('stage-stop').disabled = true;
+    updateStageCommands();
     $('stage-view').textContent = '正在读取状态';
     $('stage-next').textContent = '下一关未同步';
   }
   if (!account) { $('stage-view').textContent = '请先选择账号'; return; }
   try {
     const data = await call('/api/stages');
-    if (current !== account || stageVersion !== version) return;
+    if (selection.aborted || current !== account || stageVersion !== version) return;
     setExpeditionAccess(account, data.expeditionRequiredLevel);
     if (!stagePreferencesReady) {
       stagePreferencesReady = true;
@@ -1825,33 +1848,46 @@ async function refreshStages() {
         const savedList = Array.isArray(data.manualPreferences?.lineupPresetIds)
           ? data.manualPreferences.lineupPresetIds
           : (data.manualPreferences?.lineupPresetId ? [data.manualPreferences.lineupPresetId] : []);
-        host.savedPreferenceIds = savedList;
+        if (savedList.length) host.savedPreferenceIds = savedList;
+        else delete host.savedPreferenceIds;
         host.selectedIds = [...savedList];
         if (typeof renderStageChallengeLineups === 'function') renderStageChallengeLineups();
       }
     }
     renderStages(data);
   } catch (error) {
-    if (current === account && stageVersion === version) reportError(error, undefined, { notify:false });
+    if (!selection.aborted && current === account && stageVersion === version) reportError(error, undefined, { notify:false });
   }
 }
 async function stageCommand(start) {
   const account = current;
+  const selection = consoleAccountSelection.signal;
+  if (!account || stageSelection !== selection || $(start ? 'stage-start' : 'stage-stop').disabled) return;
   const prefs = stagePreferences();
   if (start && (!Number.isSafeInteger(prefs.maxFailures) || prefs.maxFailures < 0)) {
     reportError(new Error('失败上限请输入非负整数，0 不限'), '主线推关');
     return;
   }
   ++stageVersion;
-  $('stage-start').disabled = $('stage-stop').disabled = true;
+  stageCommandPending = selection;
+  updateStageCommands();
   try {
     const data = await call('/api/stages/' + (start ? 'start' : 'stop'), {
       method: 'POST', body: JSON.stringify({ confirm: true, ...prefs }),
     });
-    if (account === current) renderStages(data);
+    if (!selection.aborted && account === current) {
+      ++stageVersion;
+      renderStages(data);
+    }
   } catch (error) {
-    if (account === current) { reportError(error); }
-  } finally { refreshStages(); }
+    if (!selection.aborted && account === current) reportError(error);
+  } finally {
+    if (stageCommandPending === selection) stageCommandPending = null;
+    if (!selection.aborted && account === current) {
+      updateStageCommands();
+      refreshStages();
+    }
+  }
 }
 ensureStageChallengeLineupsHost();
 $('stage-start').onclick = () => stageCommand(true);
@@ -4671,7 +4707,7 @@ async function renderAccounts() {
     use.setAttribute('aria-label', title + ' · ' + use.title);
     use.onclick = async () => {
       if (!configMayChangeAccount(account.id)) return;
-      current = account.id;
+      selectConsoleAccount(account.id);
       snapshot=account.status??{};renderAccountSelect();
       giftAccountChanged();
       configAccountChanged();
@@ -5119,7 +5155,7 @@ $('phone-save').onclick = () => {
       const previous = current;
       const data = await call('/api/accounts/phone-login/save', { method: 'POST', body: JSON.stringify({ confirm: true, id, ...loginRolePayload(roles) }) });
       if (current === previous) {
-        current = data.account.id;
+        selectConsoleAccount(data.account.id);
         configAccountChanged();
         giftAccountChanged();
         snapAccountChanged();
@@ -5494,7 +5530,7 @@ window.addEventListener('cw-system-identity-invalidated', () => {
   logLabels.clear();
   accounts = [];
   pendingAccounts = [];
-  current = null;
+  selectConsoleAccount(null);
 });
 window.addEventListener('cw-system-auth-recovered', () => {
   if (!booted) { void boot(); return; }

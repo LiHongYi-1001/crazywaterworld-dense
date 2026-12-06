@@ -96,6 +96,27 @@ try {
     assert.equal(other.sends[0].at, 0);
   });
 
+  await check('手动主线按勾选顺序轮换并共用原连败上限，空选择使用当前阵容', async () => {
+    const f = fixture(), picked = [];
+    const presetIds = ['甲','乙','丙','丁'];
+    const executeBattle = (work, {presetId}) => { picked.push(presetId); return work(); };
+    const result = await runStages(f.client,f.player,config,{allowMutate:true,maxFailures:3,presetIds,executeBattle});
+    assert.match(result.reason,/连续战败 3 次/);
+    assert.deepEqual(picked,['甲','乙','丙']);
+    assert.deepEqual(f.sends.map(row=>row.at),[0,5000,10000]);
+    await runStages(f.client,f.player,config,{allowMutate:true,maxFailures:1,presetIds:[],executeBattle});
+    assert.equal(picked.at(-1),'');
+    assert.equal(f.sends.length,4);
+
+    const g = fixture(), controller = new AbortController();
+    const cycle = [];
+    await assert.rejects(runStages(g.client,g.player,config,{
+      allowMutate:true,maxFailures:0,presetIds,signal:controller.signal,
+      onBattle(row) { cycle.push(row.presetId); if (cycle.length===5) controller.abort(Error('已手动停止')); },
+    }),/已手动停止/);
+    assert.deepEqual(cycle,['甲','乙','丙','丁','甲']);
+  });
+
   await check('等待后重新核对开关、连接代次和已选关卡', async () => {
     const f = fixture();
     await runStages(f.client, f.player, config, { allowMutate: true, maxFailures: 1 });

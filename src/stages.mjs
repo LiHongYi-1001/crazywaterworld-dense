@@ -81,53 +81,35 @@ export async function runStages(client, player, config, {
   signal, wait, beforeBattle, enabled = () => true, schedule = work => work(), executeBattle = work => work(),
 } = {}) {
   maxFailures = stageFailureLimit(maxFailures);
+  const limit = limitOrUnlimited(maxFailures);
   const queue = Array.isArray(presetIds) && presetIds.length ? presetIds : [''];
   let stage = player?.mainlineStage;
   const rows = stageRows(player, config);
   let wins = 0;
   let failures = 0;
-  let lineupLosses = queue.map(() => 0);
   for (;;) {
     signal?.throwIfAborted();
     const reason = stageRestriction(rows, stage, player.level);
     if (reason) return { wins, reason };
-    if (!allowMutate) return { wins, reason: `可从第 ${stage} 关开始，同一关连续失败 ${maxFailures} 次停止。预览结束` };
-    const limit = limitOrUnlimited(maxFailures);
-    const candidates = queue
-      .map((presetId, index) => ({ presetId, index, losses: lineupLosses[index] ?? 0 }))
-      .filter(row => row.losses < limit)
-      .sort((a, b) => a.losses - b.losses || a.index - b.index);
-    const chosen = candidates[0];
-    if (!chosen) {
-      return {
-        wins,
-        reason: queue.length > 1
-          ? `第 ${stage} 关所选 ${queue.length} 套阵容均达到战败上限（各 ${maxFailures} 次），已停止`
-          : `第 ${stage} 关连续战败 ${failures} 次，已停止`,
-      };
+    if (!allowMutate) {
+      const stop = maxFailures ? `同一关连续失败 ${maxFailures} 次停止` : '不设连败次数上限';
+      return { wins, reason: `可从第 ${stage} 关开始，${stop}。预览结束` };
     }
+    const lineupIndex = failures % queue.length;
+    const presetId = queue[lineupIndex];
     const won = await schedule(() => executeBattle(() => challengeStage(client, player, stage, {
       signal, wait, enabled, prepare: beforeBattle ? async () => { await beforeBattle(signal); } : undefined,
-    }), { mode: 'mainline', presetId: chosen.presetId, enabled, signal }));
+    }), { mode: 'mainline', presetId, enabled, signal }));
     if (!won) {
       failures++;
-      lineupLosses[chosen.index] = chosen.losses + 1;
-      onBattle({ stage, won: false, wins, failures, presetId: chosen.presetId, lineupIndex: chosen.index });
-      if (lineupLosses.every(count => count >= limit)) {
-        return {
-          wins,
-          reason: queue.length > 1
-            ? `第 ${stage} 关所选 ${queue.length} 套阵容均达到战败上限（各 ${maxFailures} 次），已停止`
-            : `第 ${stage} 关连续战败 ${failures} 次，已停止`,
-        };
-      }
+      onBattle({ stage, won: false, wins, failures, presetId, lineupIndex });
+      if (failures >= limit) return { wins, reason: `第 ${stage} 关连续战败 ${failures} 次，已停止` };
       continue;
     }
     onStep(stage);
     wins++;
     failures = 0;
-    lineupLosses = queue.map(() => 0);
-    onBattle({ stage, won: true, wins, failures, presetId: chosen.presetId, lineupIndex: chosen.index });
+    onBattle({ stage, won: true, wins, failures, presetId, lineupIndex });
     stage++;
   }
 }
