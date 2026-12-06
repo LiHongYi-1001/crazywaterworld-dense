@@ -1730,6 +1730,23 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     return id;
   }
 
+  function manualLineupIds(session, payload) {
+    const settings = settingsView(session).settings;
+    if (Array.isArray(payload.lineupPresetIds)) {
+      const ids = [];
+      for (const raw of payload.lineupPresetIds) {
+        if (typeof raw !== 'string' || !raw) continue;
+        if (!ids.includes(raw)) {
+          selectedSavedLineup(settings, { presetId: raw });
+          ids.push(raw);
+        }
+      }
+      return ids;
+    }
+    const single = manualLineupId(session, payload);
+    return single ? [single] : [];
+  }
+
   function saveLineupPreferences(session, payload, change) {
     const current = settingsView(session);
     if (payload.revision !== current.revision || !current.revision && payload.baseRevision !== current.baseRevision) {
@@ -6929,18 +6946,19 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         if (session.paused) throw new Error('账号已暂停，请先恢复托管');
         if (session.stageFormationSaving) throw Error('正在切换主线阵型，请稍后开始推关');
         if (session.loop.mainline?.inFlight) throw new Error('随挂机的主线挑战正在等待战果，请稍后手动推关');
-        const lineupId = manualLineupId(session, payload);
+        const lineupIds = manualLineupIds(session, payload);
+        const lineupId = lineupIds[0] ?? '';
         const maxFailures = stageFailureLimit(payload.maxFailures);
         if (!session.stages.view().running)
-          saveManualStagePreferences(session, { maxFailures, lineupPresetId: lineupId });
+          saveManualStagePreferences(session, { maxFailures, lineupPresetId: lineupId, lineupPresetIds: lineupIds });
         const generation = session.generation;
-        session.stages.start({ maxFailures }, async () => {
+        session.stages.start({ maxFailures, presetIds: lineupIds }, async () => {
           const client = await ensureConnected(session, account);
           const player = session.player;
           const config = loadConfigSafe();
           let nextCheck = 0;
           return { client, player, config, schedule: work => enqueue(session, work),
-            executeBattle: sessionLineupExecutor(session, client, lineupId),
+            executeBattle: sessionLineupExecutor(session, client),
             enabled: () => !session.paused && session.generation === generation && session.client === client && session.player === player && client.connected,
             async beforeBattle(signal) {
             const enabled = key => key === 'afk' && session.loop.tasks.afk && !session.loop.running && !signal.aborted;
