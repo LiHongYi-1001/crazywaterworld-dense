@@ -33,6 +33,7 @@ import { readChipMineChoices, readChipMineOverview } from './chip-mine-overview.
 import {readHeroExtraGrowth} from './hero-extra-growth.mjs';
 import { changeHeroGear, readHeroDetails, readOwnedHeroOptions, upgradeHeroDetail } from './hero-details.mjs';
 import { gearOperation, gearRole, readGearWarehouse, readPetRerolls, runGearAutomation } from './gear-warehouse.mjs';
+import { changePetRoomOccupant, petRoomChangeRequest, readPetRoomChoices } from './pet-room-assignment.mjs';
 import { createGameChat } from './chat.mjs';
 import {readPetRoomTargets} from './pet-room-targets.mjs';
 import { executeHomeland, readHomeland } from './homeland.mjs';
@@ -77,8 +78,10 @@ import {watchFleetMaintenance,fleetMaintenanceEnabled} from './fleet-maintenance
 import {readPirateSweepRecords,readPirateSweeps} from './pirate-sweeps.mjs';
 import {readWorldTarget} from './world-target.mjs';
 import {runWorldCityAction} from './world-city-actions.mjs';
-import { readWorldBoss, readWorldBossReturn, runWorldBoss, worldBossQuote } from './world-boss.mjs';
+import { readWorldBoss, readWorldBossReturn, runWorldBoss, worldBossFirstBattleRule, worldBossQuote } from './world-boss.mjs';
 import { recoverWorldBossLineups } from './world-boss-lineups.mjs';
+import { recoverWorldBossAutoBatch, worldBossAutoBatchView } from './world-boss-auto-batch.mjs';
+import { bindWorldBossFleetLock, readWorldBossAutoBatch } from './world-boss-fleet-lock.mjs';
 import { readWeekCalendar, claimReportRewards, rewardData } from './missing-rewards.mjs';
 import { readWorldOverviewDisplay, invalidateWorldOverviewDisplay } from './world-overview.mjs';
 import { worldGuildChoices, worldGuildShortIndex } from './world-guild-names.mjs';
@@ -1193,6 +1196,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
   const lineupSaveOptions = { ...lineupReadOptions, allowedRequests:new Set([
     'GetFormationRequest', 'AllHeroRequest', 'MyFormationPresetRequest', 'OnWaterRequest', 'SaveFormationRequest',
   ]) };
+  const petRoomReadOptions = { ...lineupReadOptions, allowedRequests:new Set(['OnWaterRequest','AllPetRequest']) };
+  const petRoomWriteOptions = { ...petRoomReadOptions, allowedRequests:new Set([...petRoomReadOptions.allowedRequests,petRoomChangeRequest]) };
   function readLineupJob(session, res, route, work, options = lineupReadOptions) {
     const started = performance.now(), samples = [];
     let entered;
@@ -1473,6 +1478,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     const dispatchChanged = JSON.stringify([session.preferences?.treasure, session.preferences?.cityWar, session.preferences?.fleetDispatch, session.cityWarAssignment])
       !== JSON.stringify([entry.settings.treasure, entry.settings.cityWar, entry.settings.fleetDispatch, entry.cityWarAssignment ?? null]);
     const recheckChanged = session.preferences?.loop?.unavailableCheckMinutes !== entry.settings.loop.unavailableCheckMinutes;
+    const worldBossChanged = JSON.stringify(session.preferences?.worldBoss) !== JSON.stringify(entry.settings.worldBoss);
     const pirateAutoChanged = (session.preferences?.pirateHunt?.autoAdvance === true) !== entry.settings.pirateHunt.autoAdvance;
     const stopSingleMutual = singleMutualSettingsChanged(session.preferences, entry.settings);
     const mutualChanged = JSON.stringify([session.preferences?.guildMutual, session.preferences?.guildMutualOnce]) !==
@@ -1498,8 +1504,9 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     session.loop.fishingGoldReserve = entry.settings.gather.fishingGoldReserve;
     if (session.client) rewardSchedule(session.client).setUnavailableInterval(entry.settings.loop.unavailableCheckMinutes);
     if (adShopChanged && session.client) rewardSchedule(session.client).clearTask('adShop');
+    if (worldBossChanged && session.client) rewardSchedule(session.client).clearTask('worldBoss');
     const everyMs = entry.settings.loop.everySeconds * 1000;
-    if (session.loop.everyMs !== everyMs || recheckChanged || shopSweepChanged) {
+    if (session.loop.everyMs !== everyMs || recheckChanged || shopSweepChanged || worldBossChanged) {
       session.loop.everyMs = everyMs;
       session.client?.emit('loopIntervalChanged');
     }
@@ -1758,7 +1765,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     if (payload.revision !== current.revision || !current.revision && payload.baseRevision !== current.baseRevision) {
       throw new SettingsError({ revision: '账号配置已变化，请刷新阵容后再保存' });
     }
-    change(current.settings.lineups);
+    change(current.settings.lineups, current.settings);
     const entry = saveConsoleSettings(session, current.settings, { revision: current.revision, catalog: current.catalog });
     adoptPreferences(session, entry);
     return lineupPresetsView(session);
@@ -1886,8 +1893,13 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
                 { taskKey: row.kind === 'manualFleetSpeed' ? '舰队调度'
                   : fleetSpeedControlKey(row.kind === 'cityWarSpeed' ? 'cityWar' : 'treasure', row) });
             }
-            if(current())await recoverWorldBossLineups(instance,session.player,ledger,{enabled:current, report:entry=>
-              emit(session,entry.ok?'info':'warn',entry.label+' · '+(entry.reason||entry.error),{taskKey:'worldBoss'})});
+            if (current()) {
+              const report=entry=>emit(session,entry.ok?'info':'warn',entry.label+' · '+(entry.reason||entry.error),{taskKey:'worldBoss'});
+              if(readWorldBossAutoBatch(ledger)){
+                if(!session.loop.running||!session.preferences?.worldBoss?.enabled)
+                  await recoverWorldBossAutoBatch(instance,session.player,ledger,{enabled:current,report});
+              }else await recoverWorldBossLineups(instance,session.player,ledger,{enabled:current,report});
+            }
           }
         })).catch(error=>{if(current())emit(session,'warn','舰队归队状态待核对：'+error.message);}).finally(()=>{
           settlementBusy=false;
@@ -1908,7 +1920,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
       if(!current())return;
       try {
         const worldId = exactAutomationId(session.player.worldId), playerId = exactAutomationId(session.player.playerId);
-        if (fleetRecoveryNeeded(usageFor(session), { worldId, playerId })) scheduleSettlement();
+        const ledger=usageFor(session);
+        if (readWorldBossAutoBatch(ledger)||fleetRecoveryNeeded(ledger, { worldId, playerId })) scheduleSettlement();
       } catch(error) {emit(session,'warn','舰队待确认记录读取失败：'+error.message);}
     },15000);
     lineupRecoveryTimer.unref?.();
@@ -2128,6 +2141,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     if (session.client?.connected) throw new Error('这个账号已经连上了');
     const client = new GameClient({ url: account.url, protocol:refreshProtocol(), acquireRequestSlot:wireSlotsFor(account.id,owner),
       authorizeSend:() => session.client === client && assertRunnableAccount(account.id, owner) === owner });
+    bindWorldBossFleetLock(client,usageFor(session));
     bindChallengePacing(client, session.challengePacing);
     wire(session, client);
     cancelAdWaits(session.client);
@@ -2193,10 +2207,12 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
     try {
       const ledger = usageFor(session);
       await checkFleetSettlement(client,session.player,ledger);
-      await recoverWorldBossLineups(client,session.player,ledger,{
+      const options={
         enabled:()=>{checkAuth();return session.client===client&&valid()&&client.connected;},
         report:entry=>emit(session,entry.ok?'info':'warn',entry.label+' · '+(entry.reason||entry.error),{taskKey:'worldBoss'}),
-      });
+      };
+      if(readWorldBossAutoBatch(ledger))await recoverWorldBossAutoBatch(client,session.player,ledger,options);
+      else await recoverWorldBossLineups(client,session.player,ledger,options);
     }
     catch(error){emit(session,'warn','舰队历史占用待核对：'+error.message);}
     if (session.client !== client || !client.connected || !valid()) {
@@ -3338,11 +3354,18 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             return output({actions:!state.reason&&settings.schedule.pirate?[{kind:'pirateSweep',label:'优先扫荡'+state.name+' '+state.level+'级（逐次回读确认）',costs:[]}]:[],notes},{remaining:state.left},'海盗扫荡');
           }
           if(category==='worldBoss'){
-            const state=await readWorldBoss(client,config,session.player,settings,usageFor(session),{cityReservedFleetIds:previewCityReserved});
-            const plan={actions:[],notes:[state.reason||'当前可执行每日首战派遣']};
-            if(!settings.worldBoss.enabled)plan.notes.push('世界Boss自动首战未开启');
-            else if(!state.reason)plan.actions.push({kind:'worldBoss',label:state.fleets.find(f=>!f.reason).buildingId+' → 世界Boss '+state.boss.bossId,costs:[{id:'汽油',num:state.cost}]});
-            return {...output(plan,{fleets:state.fleets.length},'世界Boss首战'),dispatch:{fleets:state.fleets,fuel:state.fuel,pending:pendingPetrol(usageFor(session))}};
+            const ledger=usageFor(session), batch=worldBossAutoBatchView(ledger);
+            if(batch)return output({actions:[],notes:[batch.reason,'批次已完成 '+batch.completed+'/'+batch.total+' 场 · 全队保护中']},{},'世界Boss自动连战');
+            const state=await readWorldBoss(client,config,session.player,settings,ledger,{cityReservedFleetIds:previewCityReserved});
+            const rule=worldBossFirstBattleRule(settings,clock(client));
+            const plan={actions:[],notes:[
+              ...(rule.presets.length&&rule.presets.every(Boolean)?['出战顺序 '+rule.presets.map(p=>p.name).join(' → ')]:[]),
+              rule.time?'每日 '+rule.time+'（北京时间）':'随托管检查',
+              ...new Set([rule.reason,state.reason].filter(Boolean)),
+            ]};
+            if(!settings.worldBoss.enabled)plan.notes.push('世界Boss自动连战未开启');
+            else if(!state.reason&&!rule.reason)plan.actions.push({kind:'worldBoss',label:state.fleets.find(f=>!f.reason).buildingId+' · 原队返航后续接 '+rule.presets.length+' 场 → 世界Boss '+state.boss.bossId,costs:[{id:'汽油',num:state.cost*rule.presets.length}]});
+            return {...output(plan,{fleets:state.fleets.length},'世界Boss自动连战'),dispatch:{fleets:state.fleets,fuel:state.fuel,pending:pendingPetrol(ledger)}};
           }
           if (category === 'radar') {
             const ledger=usageFor(session),state=await readAllianceRadar(client,config,session.player,{settings,ledger,protocol:protocolFor(client)});
@@ -5017,6 +5040,46 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
         { read: true, connectedOnly: true }));
         return;
       }
+      if (route === 'GET /api/pet-room/assignment' || route === 'POST /api/pet-room/assignment') {
+        const {session} = scoped_(parsed), {client,player,generation} = session;
+        const saving = req.method === 'POST', data = saving ? jsonBody() : {};
+        if (saving) needConfirm(data);
+        const buildingId = saving ? data.buildingId : parsed.searchParams.get('buildingId');
+        if (typeof buildingId!=='string' || !buildingId || buildingId.length>128) throw Error('请选择战备室位置');
+        const connected = client && lineupConnection(session,client,player), checkAuth = auth.requestCheck();
+        const current = () => {
+          checkAuth();
+          return stageFormationReady(session) && connected?.() && generation===session.generation;
+        };
+        if (!current()) throw Error('连接当前角色后再安排海兽上阵');
+        const options = {...data,buildingId,generation:RUN_VERSION+':'+generation,enabled:current};
+        if (!saving) {
+          json(await readJob(session,async()=>{
+            if (!current()) throw Error('账号已切换，请刷新战备室');
+            return readPetRoomChoices(client,loadConfigSafe(),player,options);
+          },petRoomReadOptions));
+          return;
+        }
+        const blocked = () => session.gearAutomation?.running && session.gearAutomation.kind==='pet'
+          ? '请先停止海兽自动洗炼，再更换战备室海兽'
+          : session.lineupJob || session.stageFormationSaving || readLineupRuntime(session.id).pending
+            ? '当前挑战或阵容操作尚未结束，请稍后更换海兽' : '';
+        const execute = () => withLineupLock(session.id,()=>{
+          if (!current()) throw Error('账号已切换，请刷新战备室');
+          const reason = blocked();
+          if (reason) throw Error(reason);
+          return changePetRoomOccupant(client,loadConfigSafe(),player,{...options,enabled:()=>current() && !blocked()});
+        });
+        const result = await queueManualAction(session, async()=>{
+          const outcome = client.protocolWindow
+            ? await client.protocolWindow(execute,{...petRoomWriteOptions,whileCurrent:current}) : await execute();
+          if (!outcome) throw Error('账号状态已变化，未发送战备室操作');
+          return outcome;
+        },'安排战备室海兽',{startTimeout:5000});
+        emit(session,result.status==='confirmed'?'info':'warn',result.label,{taskKey:'petRoom.enabled'});
+        json(result);
+        return;
+      }
       if (route === 'GET /api/gear-warehouse' || route === 'GET /api/pet-reroll') {
         const { account, session } = scoped_(parsed);
         const pet = route === 'GET /api/pet-reroll';
@@ -6418,6 +6481,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           return war.reason ? eligibleWarFleets(settings.cityWar) : cityWarReservedFleets(war, settings);
         };
         if (req.method === 'GET') {
+          const batch=worldBossAutoBatchView(ledger);
+          if(batch){json({reason:batch.reason,fleets:[],batch});return;}
           const state = await readJob(session, async () => {
             const client = session.client, player = session.player;
             if (!client?.connected || !player || session.paused || session.disconnecting)
@@ -6437,21 +6502,22 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           json(state); return;
         }
         const payload = jsonBody(); needConfirm(payload);
+        if(readWorldBossAutoBatch(ledger))throw Error('世界Boss自动连战或原阵容待恢复，暂不可手动派遣');
         const { quote } = payload;
         const fleetIds = quote?.fleetIds ?? [quote?.fleetId], lineups = quote?.lineups ?? [];
-        if (!quote || !Array.isArray(fleetIds) || !fleetIds.length || fleetIds.length>10 ||
-          new Set(fleetIds).size !== fleetIds.length || fleetIds.some(id=>typeof id!=='string'||!/^[1-9]\d*远征船$/.test(id)) ||
+        if (!quote || !Array.isArray(fleetIds) || fleetIds.length!==1 ||
+          typeof fleetIds[0]!=='string'||!/^[1-9]\d*远征船$/.test(fleetIds[0]) ||
           !exactAutomationId(quote.worldId) || !exactAutomationId(quote.playerId) ||
           ['day', 'bossId', 'grid', 'count', 'cost'].some(key => !Number.isSafeInteger(quote[key]) || quote[key] < 0) ||
           (quote.totalCost ?? quote.cost) !== quote.cost*fleetIds.length ||
-          !Array.isArray(lineups) || lineups.length>fleetIds.length || new Set(lineups.map(row=>row?.buildingId)).size!==lineups.length ||
-          lineups.some(row=>!row||!fleetIds.includes(row.buildingId)||typeof row.presetId!=='string'||!row.presetId||row.presetId.length>120))
-          throw new Error('请刷新世界Boss状态并选择有效舰队');
+          !Array.isArray(lineups) || lineups.length!==1 || lineups[0]?.buildingId!==fleetIds[0] ||
+          typeof lineups[0].presetId!=='string'||!lineups[0].presetId||lineups[0].presetId.length>120)
+          throw new Error('请刷新世界Boss状态并选择有效阵容预设');
         if (!session.client?.connected || !session.player || session.paused || session.disconnecting)
           throw new Error('账号连接已变化，请重新连接后刷新');
         const result = await progressionJob(session, account, JSON.stringify([route, quote.day, quote.bossId, quote.count, fleetIds, lineups, quote.presetRevision]),
           '世界Boss手动挑战', async (client, enabled) => {
-            if(lineups.length&&quote.presetRevision!==session.preferencesRevision)throw Error('出战阵容已变化，请刷新后重新确认');
+            if(quote.presetRevision!==session.preferencesRevision)throw Error('出战阵容已变化，请刷新后重新确认');
             let outcome;
             await runWorldBoss(client, config, session.player, {
               getSettings: getBossSettings, ledger, enabled, manualQuote: quote,
@@ -6904,7 +6970,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
           return;
         }
         if (route.endsWith('/delete')) {
-          json(saveLineupPreferences(session, payload, lineups => {
+          json(saveLineupPreferences(session, payload, (lineups, settings) => {
             if (!lineups.presets.some(preset => preset.id === payload.id)) throw new Error('所选阵容已不存在');
             lineups.presets = lineups.presets.filter(preset => preset.id !== payload.id);
             lineups.trialPresets = lineups.trialPresets.flatMap(row => {
@@ -6914,6 +6980,8 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, reconne
             });
             if (lineups.mainlinePresetId === payload.id) lineups.mainlinePresetId = '';
             if (lineups.mainlinePresetIds) lineups.mainlinePresetIds = lineups.mainlinePresetIds.filter(id => id !== payload.id);
+            if (settings.worldBoss.presetId === payload.id) settings.worldBoss.presetId = '';
+            settings.worldBoss.presetIds = settings.worldBoss.presetIds.filter(id=>id!==payload.id);
           }));
           return;
         }

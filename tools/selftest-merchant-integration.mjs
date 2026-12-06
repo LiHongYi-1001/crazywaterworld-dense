@@ -8,7 +8,7 @@ import { accountKey, createUsageLedger, defaultSettings, exportAutomationSetting
   loadAutomationSettings, validateSettings, saveAutomationSettings, settingsCatalog,
 } from '../src/automation-settings.mjs';
 import { merchantActivity, readMerchantHistory, readMerchantPreview } from '../src/merchant-activity.mjs';
-import { readMerchantTrades, recordMerchantTrade } from '../src/merchant-journal.mjs';
+import { readMerchantTrades, recordMerchantSnapshot, recordMerchantTrade } from '../src/merchant-journal.mjs';
 import { buildActivityDirectory } from '../src/activity-directory.mjs';
 import { evaluateMerchantUpgrade } from '../src/merchant-upgrade.mjs';
 import { merchantTiming } from '../src/merchant-planner.mjs';
@@ -427,6 +427,100 @@ try {
       assert.equal(reads, 2);
       assert.deepEqual(f.state.writes, []);
       assert.match(f.reports.at(-1).reason, /目的港已变化/);
+    }
+  });
+
+  function emptyRelocationFixture() {
+    const f = fixture(), at = f.now + 15*60;
+    const [local,supply,other] = [1001,1002,1003].map(id=>f.config.tables.TradeGoodsCfg.data.find(good=>good.goodsId===id));
+    const setTime = at => { f.client.serverClockOffsetMs = at*1000-Date.now(); };
+    setTime(at);
+    Object.assign(f.settings.merchant,MERCHANT_PRESETS[2].rules,{shareOnArrival:false,upgrade:false,speedUpIntelPorts:0});
+    f.state.stock.海商王加速=25;
+    f.state.markets[10] = {...f.state.markets[10],specGoodsId:local.goodsId,rareGoodsId:0,
+      goods:[{goodsId:local.goodsId,price:local.unitPrice,stock:local.maxCount}]};
+    f.state.markets[20] = {...f.state.markets[20],specGoodsId:supply.goodsId,rareGoodsId:local.goodsId,
+      goods:[{goodsId:supply.goodsId,price:1,stock:0}]};
+    f.state.radar.radar = [
+      {cityId:10,specGoodsId:local.goodsId,rareGoodsId:0},
+      {cityId:20,specGoodsId:supply.goodsId,rareGoodsId:local.goodsId},
+      {cityId:30,specGoodsId:other.goodsId,rareGoodsId:supply.goodsId},
+    ];
+    const seed = (cityId,market,time) => assert.equal(recordMerchantSnapshot(f.ledger(),{
+      event:f.window,state:{...f.state.trade,cargo:{cityId,cargoLv:1,moveEndTime:0,moveToCityId:0}},
+      market,radar:f.state.radar,time,settings:f.settings,config:f.config,
+    }).recorded,true);
+    const request=f.client.request;
+    f.client.request=(name,body,response,timeout,options)=>{
+      options?.beforeSend?.();
+      return request(name,body,response,timeout,options);
+    };
+    seed(20,f.state.markets[20],at-7200-45);
+    return {...f,at,setTime,seed,local,supply,other};
+  }
+
+  await test('有限换港的只读预览与 SQLite 防重续接一致，航行不用针、到港不继续空驶', async () => {
+    const f = emptyRelocationFixture();
+    const seedLedger=f.ledger();
+    seedLedger.confirm(seedLedger.reserve({},{},{},{uniqueKey:'relocation-test-seed'}));
+    prepareUsageLedgerSQLite(f.file);
+    activateUsageLedgerSQLite(f.file);
+    try {
+      const {actions:[plan]} = await previewShare(f);
+      assert.deepEqual([plan.kind,plan.city,plan.destination,plan.emptyRelocation,plan.costs],['move',10,20,true,[]]);
+      assert.deepEqual(f.state.writes,[]);
+      assert.deepEqual(f.state.reads.filter(name=>name==='TradeCityRequest'),['TradeCityRequest']);
+      f.state.mode='lostAfterApply';
+      await f.run();
+      const move = () => Object.values(f.ledger().keyRecords()).find(row=>row.details?.expected?.emptyRelocation);
+      assert.deepEqual(f.state.writes,[{name:'TradeMoveRequest',body:{cityId:10,mvToCityId:20}}]);
+      assert.equal(move().confirmed,false);
+      f.state.mode='';
+      await f.run();
+      assert.equal(move().confirmed,true);
+      await f.run();
+      assert.equal(f.state.writes.length,1,'只确认原回包，不重发或花指针');
+      assert.equal(f.state.stock.海商王加速,25);
+      assert.equal(readMerchantHistory(f.config,f.ledger(),{event:f.window}).recent[0].goods,'空载换港');
+      assert.match((await previewShare(f)).status.evaluation.text,/空船换港自然航行/);
+
+      const arrived = f.at+7200+1;
+      f.setTime(arrived);
+      Object.assign(f.state.trade.cargo,{cityId:20,moveToCityId:0,moveEndTime:0});
+      f.state.markets[20].goods[0].stock=f.supply.maxCount;
+      f.state.radar.radar[0].rareGoodsId=f.other.goodsId;
+      f.seed(30,{specGoodsId:f.other.goodsId,goods:[{goodsId:f.other.goodsId,price:1,stock:0}]},arrived-7200-45);
+      assert.match((await previewShare(f)).notes.join(' '),/不连续空驶/);
+      await f.run();
+      assert.equal(f.state.writes.length,1);
+      f.state.markets[20].goods[0].stock=0;
+      await f.run();
+      await f.run();
+      assert.deepEqual(f.state.writes.map(row=>row.name),['TradeMoveRequest','TradeBuyRequest','TradeMoveRequest']);
+      assert.equal(f.state.writes[2].body.mvToCityId,30);
+    } finally { closeSQLiteUsageStorage(f.file); }
+  });
+
+  await test('本港普通货优先，空船换港发包前重核货源列表和本港库存', async () => {
+    for (const openReplacement of [false,true]) {
+      const f = emptyRelocationFixture();
+      if (openReplacement) f.settings.merchant.packing='optimized';
+      let radarReads = 0, marketReads = 0;
+      f.state.onRead = name => {
+        if (name === 'TradeCity' && ++marketReads === 2 && openReplacement)
+          f.state.markets[10].goods.push({goodsId:f.supply.goodsId,price:1,stock:0});
+        if (name === 'TradeGuildRadar' && ++radarReads === 2 && !openReplacement)
+          f.state.radar.radar=f.state.radar.radar.filter(row=>row.cityId!==20);
+      };
+      await f.run();
+      assert.deepEqual([marketReads,radarReads],[2,2]);
+      assert.deepEqual(f.state.writes,[]);
+      assert.match(f.reports.at(-1).reason,/目的港已变化/);
+      if (openReplacement) {
+        assert.deepEqual((await previewShare(f)).actions.map(plan=>[plan.kind,plan.goodsId]),[['buy',f.supply.goodsId]]);
+        await f.run();
+        assert.deepEqual(f.state.writes.map(row=>row.name),['TradeBuyRequest']);
+      }
     }
   });
 

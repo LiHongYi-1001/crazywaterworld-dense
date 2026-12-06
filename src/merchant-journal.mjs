@@ -326,8 +326,9 @@ export function replayMerchantJournal(config, entries, { variants = [{ name: 'шо
         const signature = hash([snapshot.state.player.coins, snapshot.state.player.goods]);
         const visited = pastTrades.filter(trade => trade.expected?.request === 'TradeMoveRequest' && !trade.expected.emptyRelocation && trade.before &&
           hash([trade.before.player.coins, trade.before.player.goods]) === signature).map(trade => trade.expected.city);
+        const relocationBlocked = pastTrades.findLast(trade => trade.expected?.request === 'TradeMoveRequest')?.expected.emptyRelocation === true;
         const plan = planner(config, event, snapshot.state, snapshot.market, snapshot.radar, snapshot.time, visited,
-          { settings, markets, actionSeconds: actionSeconds ?? snapshot.actionSeconds });
+          { settings, markets, actionSeconds: actionSeconds ?? snapshot.actionSeconds, relocationBlocked });
         history.set(identity + ':' + snapshot.market.cityId, snapshot.market);
         const nextObservation = snapshots.find(next => next.time > snapshot.time && eventId(next.event) === identity);
         const matching = trades.find(trade => !usedTrades.has(trade.id) && trade.status === 'confirmed' && trade.metrics?.unverifiedConfirmations === 0 &&

@@ -359,8 +359,8 @@ function worldBossRoundQuote(batch, view, previousCount, lineup) {
   if (!next) throw Error(view.reason || '世界 Boss 状态已变化，请重新确认');
   if (worldBossBatchScope.some(key => next[key] !== batch.quote[key]))
     throw Error('角色、Boss、挑战日期或单次汽油已变化，请重新确认');
-  if (batch.lineups.length && (view.presetRevision !== batch.presetRevision ||
-    batch.lineups.some(preset => !view.lineups?.some(row => row.id === preset.id))))
+  if (view.presetRevision !== batch.presetRevision ||
+    batch.lineups.some(preset => !view.lineups?.some(row => row.id === preset.id)))
     throw Error('出战阵容已变化，请重新确认');
   if (!Number.isSafeInteger(next.count) || (previousCount == null ? next.count !== batch.quote.count : next.count <= previousCount))
     throw Error('挑战计数未确认，已停止剩余挑战');
@@ -369,14 +369,15 @@ function worldBossRoundQuote(batch, view, previousCount, lineup) {
   if (!Number.isSafeInteger(view.availableFuel) || view.availableFuel < batch.roundCost)
     throw Error('可用汽油不足，已停止剩余挑战');
   return { ...batch.quote, count:next.count, fleetIds:batch.fleetIds, totalCost:batch.roundCost,
-    ...(lineup && {presetRevision:batch.presetRevision, lineups:[{buildingId:batch.fleetIds[0],presetId:lineup.id}]}) };
+    presetRevision:batch.presetRevision, lineups:[{buildingId:batch.fleetIds[0],presetId:lineup.id}] };
 }
 
 async function runWorldBossBatch(batch, view, onResult) {
+  if (batch.fleetIds.length!==1 || !batch.lineups.length) throw Error('请先选择出战阵容预设');
   const accountQuery = 'account=' + encodeURIComponent(batch.account);
   let previousCount = null;
   for (let round = 0; round < batch.times; round++) {
-    const lineup = batch.lineups.length ? batch.lineups[round % batch.lineups.length] : null;
+    const lineup = batch.lineups[round % batch.lineups.length];
     const quote = worldBossRoundQuote(batch, view, previousCount, lineup);
     checkWorldBossBatchAccount(batch);
     const result = await call('/api/world-boss/challenge?' + accountQuery, { method:'POST', body:JSON.stringify({confirm:true,quote}) });
@@ -391,24 +392,23 @@ async function runWorldBossBatch(batch, view, onResult) {
 function renderWorldBossChallenge(box, data, account) {
   let draft = worldBossManual.get(account);
   if (!draft) {
-    draft = { mode:'fleet', fleets:null, lineupIds:[], times:1, busy:false, message:'', failed:false };
+    draft = { lineupIds:[], times:1, busy:false, message:'', failed:false };
     worldBossManual.set(account, draft);
   }
   const name = data.name || ('世界 Boss ' + data.bossId);
-  if (data.bossId) {
-    const text = [name, data.count == null ? '' : '今日已挑战 ' + data.count + ' 次',
-      data.fuel == null ? '' : '汽油库存 ' + fmt(data.fuel),
-      data.cost == null ? '' : '单次汽油 ' + fmt(data.cost)].filter(Boolean).join('  ');
-    box.append(el('p', 'dim', text));
-  }
+  if (data.batch?.locked) box.append(el('p','dim','自动连战 · 已完成 '+data.batch.completed+'/'+data.batch.total+' 场 · 全队派遣与换阵保护中'));
+  const live = [data.bossId ? name : '', data.count == null ? '' : '今日已挑战 ' + data.count + ' 次',
+    data.fuel == null ? '' : '汽油库存 ' + fmt(data.fuel),
+    data.cost == null ? '' : '单次汽油 ' + fmt(data.cost)];
   const fleets = (data.fleets || []).filter(fleet => typeof fleet.id === 'string' && fleet.id);
   const presets = (data.lineups || []).filter(item => item && typeof item.id === 'string' && item.id);
   const title = id => id.replace(/^(\d+)远征船$/, '舰队 $1');
-  if (fleets.length) {
-    const available = fleets.filter(fleet=>!fleet.reason).map(fleet=>fleet.id);
-    if (draft.fleets === null && available.length) draft.fleets = new Set(available.slice(0,1));
+  if (fleets.length || presets.length || data.bossId) {
+    const fleetId = fleets.find(fleet=>!fleet.reason)?.id;
     draft.lineupIds = draft.lineupIds.filter(id => presets.some(p => p.id === id));
-    if (!presets.length) draft.mode = 'fleet';
+    const info = el('p','dim');
+    info.setAttribute('aria-label','世界 Boss 挑战摘要');
+    box.append(info);
 
     const bar = el('div', 'bar');
     const timesLabel = el('label', 'bar');
@@ -421,43 +421,13 @@ function renderWorldBossChallenge(box, data, account) {
     timesInput.style.width = '64px';
     timesInput.setAttribute('aria-label', '世界Boss挑战次数');
     timesLabel.append(el('span', '', '次数'), timesInput);
-    const cost = el('span','dim');
     const challenge = component('ui-primary-button');
     challenge.type = 'button';
     challenge.textContent = '发起挑战';
 
-    const mode = el('select', 'config-select');
-    mode.add(new Option('直接选舰队', 'fleet'));
-    mode.add(new Option('按预设轮换', 'lineup'));
-    mode.value = draft.mode;
-    mode.setAttribute('aria-label', '世界 Boss 出战方式');
-    if (presets.length) {
-      const modeLabel = el('label','bar');
-      modeLabel.append(el('span','','出战方式'), mode);
-      box.append(modeLabel);
-    }
-    const fleetPicker = el('fieldset', 'world-boss-fleet-picker');
-    fleetPicker.append(el('legend', '', '选择舰队'));
-    for (const fleet of fleets) {
-      const row = el('div','world-boss-fleet-choice'), label = el('label');
-      const check = el('input');
-      check.type = 'checkbox';
-      check.disabled = !!fleet.reason;
-      check.checked = !fleet.reason && !!draft.fleets?.has(fleet.id);
-      check.setAttribute('aria-label', title(fleet.id));
-      label.append(check,el('span','',title(fleet.id)+'  耐久 '+fmt(fleet.durability)+'/'+fmt(fleet.maxDura)));
-      row.append(label);
-      if (fleet.reason) row.append(el('span','dim',fleet.reason));
-      check.onchange = () => {
-        if (check.checked) draft.fleets.add(fleet.id); else draft.fleets.delete(fleet.id);
-        update();
-      };
-      fleetPicker.append(row);
-    }
-    box.append(fleetPicker);
     const lineupPicker = el('fieldset', 'world-boss-fleet-picker');
     const dropdown = el('details', 'config-multi');
-    const summary = el('summary', '', '选择阵容（下拉勾选多个阵容）');
+    const summary = el('summary', '', '选择阵容预设');
     const panel = el('div', 'config-multi-panel');
     const list = el('div', 'config-option-list');
     for (const preset of presets) {
@@ -477,27 +447,22 @@ function renderWorldBossChallenge(box, data, account) {
     dropdown.append(summary, panel);
     lineupPicker.append(dropdown);
     if (presets.length) box.append(lineupPicker);
+    else box.append(el('p','dim','请先在「我的阵容」保存出战预设。'));
 
-    const selectedFleets = () => draft.mode === 'lineup' ? available.slice(0,1) : available.filter(id=>draft.fleets?.has(id));
-    const selectedLineups = () => draft.mode === 'lineup' ? draft.lineupIds.map(id=>presets.find(p=>p.id===id)).filter(Boolean) : [];
+    const selectedLineups = () => draft.lineupIds.map(id=>presets.find(p=>p.id===id)).filter(Boolean);
     const getTimes = () => Math.max(1, Math.min(50, Math.floor(Number(timesInput.value) || 1)));
     function update() {
-      const rotate = draft.mode === 'lineup';
-      fleetPicker.hidden = rotate;
-      lineupPicker.hidden = !rotate;
-      mode.disabled = fleetPicker.disabled = lineupPicker.disabled = timesInput.disabled = draft.busy;
-      const ids = selectedFleets(), lineups = selectedLineups(), times = draft.times = getTimes();
-      const total = ids.length * times * (data.quote?.cost ?? 0);
+      lineupPicker.disabled = timesInput.disabled = draft.busy;
+      const lineups = selectedLineups(), times = draft.times = getTimes();
+      const total = times * data.quote?.cost;
       const enough = Number.isSafeInteger(total) && Number.isSafeInteger(data.availableFuel) && data.availableFuel >= total;
-      summary.textContent = lineups.length ? '已选 ' + lineups.length + ' 套阵容：' + lineups.map(p=>p.name).join('、')
-        : '选择阵容（下拉勾选多个阵容）';
-      const pickText = rotate ? (lineups.length ? '已选 ' + lineups.length + ' 套阵容' : '请勾选出战阵容')
-        + (ids.length ? ' · ' + title(ids[0]) : ' · 暂无空闲舰队') : '已选 ' + ids.length + ' 队';
-      cost.textContent = pickText + ' · 挑战 ' + times + ' 次'
-        + (data.quote && ids.length ? ' · 总汽油 ' + fmt(total) + (enough ? '' : ' · 可用汽油不足') : '');
-      challenge.disabled = !data.quote || !ids.length || rotate && !lineups.length || !enough || draft.busy;
+      summary.textContent = lineups.length ? lineups.map(p=>p.name).join('、') : '选择阵容预设';
+      info.textContent = [...live, lineups.length ? '已选 ' + lineups.length + ' 套阵容' : '未选阵容',
+        fleetId ? '预计' + title(fleetId) : '暂无空闲舰队', '本批 ' + times + ' 次',
+        Number.isSafeInteger(total) ? '总汽油 ' + fmt(total) : '',
+        data.quote && !enough ? '可用汽油不足' : ''].filter(Boolean).join(' · ');
+      challenge.disabled = !data.quote || !fleetId || !lineups.length || !enough || draft.busy;
     }
-    mode.onchange = () => { draft.mode = mode.value; update(); };
     timesInput.oninput = update;
     timesInput.onchange = () => { timesInput.value = String(getTimes()); update(); };
     update();
@@ -505,14 +470,14 @@ function renderWorldBossChallenge(box, data, account) {
     const selection = consoleAccountSelection.signal;
     challenge.onclick = () => {
       if (selection.aborted || account !== current || snapshot.paused || disconnected.has(account) || challenge.disabled || draft.busy) return;
-      const fleetIds = selectedFleets(), lineups = selectedLineups(), times = getTimes();
-      const roundCost = fleetIds.length * data.quote.cost, totalCost = times * roundCost;
+      const fleetIds = [fleetId], lineups = selectedLineups(), times = getTimes();
+      const roundCost = data.quote.cost, totalCost = times * roundCost;
       const batch = {account, selection, fleetIds, lineups, times, roundCost, quote:{...data.quote}, presetRevision:data.presetRevision};
       const description = [
         el('p', '', name + ' · ' + times + ' 次 · 总汽油 ' + fmt(totalCost)),
         el('p', '', fleetIds.map(title).join('、')),
       ];
-      if (lineups.length) description.push(el('p','', '轮换顺序：' + lineups.map(p=>p.name).join('、')));
+      description.push(el('p','', '轮换顺序：' + lineups.map(p=>p.name).join('、')));
       openConfirm('发起世界 Boss 挑战', description, async () => {
         if (draft.busy) return;
         draft.busy = true;
@@ -536,7 +501,7 @@ function renderWorldBossChallenge(box, data, account) {
         }
       });
     };
-    bar.append(timesLabel, cost, challenge);
+    bar.append(timesLabel, challenge);
     box.append(bar);
   }
   if (data.reason) box.append(el('p', 'dim', data.reason));

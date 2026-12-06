@@ -6,6 +6,7 @@ import { iconEntry, materialIcon } from './art.mjs';
 import { toNumber } from './client.mjs';
 import { displayMaterial } from './config.mjs';
 import { uidText } from './hero-equipment.mjs';
+import { pendingPetRoomAssignment, readPetRoomSlots } from './pet-room-assignment.mjs';
 import { writeLedgerJson, readLedgerJson, scopedBusinessFile, withLedgerLock } from './business-ledger-store.mjs';
 
 const stones = ['装备洗炼石', '红装备洗炼石', '锁定石'];
@@ -119,15 +120,8 @@ async function readEquipment(client) {
   return equip;
 }
 
-async function readPetAssignments(client, config) {
-  const roomIds = new Set(table(config,'BuildingUnlockCfg').filter(row=>row.buildingType==='宠物战备室').map(row=>row.buildingId));
-  if (!roomIds.size) throw Error('战备室配置未同步');
-  const { building } = await client.request('OnWaterRequest', {}, 'OnWaterResponse', 8000);
-  if (!Array.isArray(building)) throw Error('战备室状态未完整同步');
-  const rooms = building.filter(row=>roomIds.has(row.buildingId) && positive(row.level))
-    .map(row=>({ buildingId:row.buildingId, uid:uidText(row.petServe?.petUid) })).filter(row=>row.uid);
-  if (new Set(rooms.map(row=>row.buildingId)).size!==rooms.length || new Set(rooms.map(row=>row.uid)).size!==rooms.length)
-    throw Error('在岗海兽绑定有冲突，请刷新战备室');
+async function readPetAssignments(client, slots) {
+  const rooms = slots.filter(row=>row.uid);
   if (!rooms.length) return [];
   const { pets } = await client.request('AllPetRequest', {}, 'AllPetResponse', 8000);
   if (!Array.isArray(pets)) throw Error('海兽状态未完整同步');
@@ -217,7 +211,8 @@ function observed(details, item, balances) {
 export async function readPetRerolls(client, config, player, { enabled, ledger }) {
   if (!config) throw Error('游戏配置尚未同步');
   const role = gearRole(player), catalog = catalogue(config,client.protocol,'pet');
-  const assignments = await readPetAssignments(client,config);
+  const rooms = await readPetRoomSlots(client,config);
+  const assignments = await readPetAssignments(client,rooms);
   const rows = assignments.map(row=>petRerollRow(row,config,catalog,role,client.protocol));
   const [balances, entitlement] = rows.length ? await Promise.all([
     readBag(client,petStones), rows.some(row=>row.quotes.length) ? readPetAutoEntitlement(client,config) : { reason:'' },
@@ -228,7 +223,8 @@ export async function readPetRerolls(client, config, player, { enabled, ledger }
     const record = records[gearActionKey(role,row.uid,'pet')];
     if (record && !record.confirmed && !observed(record.details,row,balances)) row.blocked = '前次洗炼待核对，请刷新查看结果';
   }
-  return { rows, autoReason:entitlement.reason, materials:petStones.filter(id=>Object.hasOwn(balances,id)).map(id=>({
+  const pendingAssignment = await pendingPetRoomAssignment(client,rooms,enabled);
+  return { rows, rooms, pendingAssignment, autoReason:entitlement.reason, materials:petStones.filter(id=>Object.hasOwn(balances,id)).map(id=>({
     id, name:displayMaterial(config,id), num:balances[id], icon:materialIcon(id),
   })) };
 }
@@ -367,7 +363,7 @@ export async function gearOperation(client, config, player, ledger, action, payl
   const catalog = catalogue(config, client.protocol,kind), key = gearActionKey(role,uid,kind);
   const readItem = async () => {
     if (pet) {
-      const row = (await readPetAssignments(client,config)).find(room=>room.buildingId===payload.buildingId);
+      const row = (await readPetAssignments(client,await readPetRoomSlots(client,config))).find(room=>room.buildingId===payload.buildingId);
       if (!row || row.uid !== uid) throw Error('战备室在岗海兽已变化，请刷新后再试');
       return petRerollRow(row,config,catalog,role,client.protocol);
     }

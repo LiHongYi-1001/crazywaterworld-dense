@@ -151,6 +151,11 @@ try {
   client.fleetReply.push(client.fleetReply[1]);
   assert.equal(ok(await request(returnPath)).ready,false);
   assert.equal((await request('world-boss?returnOnly=1')).status,400);
+  const quote={worldId:role.worldId,playerId:role.playerId,day:1,bossId:7,grid:1,count:0,cost:300,
+    totalCost:300,fleetIds:['1远征船']};
+  const rejectedDirect=await request('world-boss/challenge',{confirm:true,quote});
+  assert.equal(rejectedDirect.status,400);
+  assert.match(rejectedDirect.data.error,/阵容预设/);
   assert.deepEqual(client.editorReads,['MyFleetsRequest','MyFleetsRequest','MyFleetsRequest']);
   assert.equal(client.saved.length,0);
   client.editorReads.length=0;
@@ -349,7 +354,13 @@ try {
   const backupMainlineId = additionalMainlinePresetView.presets.find(row=>row.id!==presetId).id;
   const multiMainlineSettings = ok(await request('settings'));
   multiMainlineSettings.settings.lineups.mainlinePresetIds = [presetId,backupMainlineId];
+  const bossPreferences={presetId,fixedTime:true,startMinute:495};
+  Object.assign(multiMainlineSettings.settings.worldBoss,bossPreferences);
   ok(await request('settings',{settings:multiMainlineSettings.settings,revision:multiMainlineSettings.revision}));
+  const savedBoss=ok(await request('settings')).settings.worldBoss;
+  for (const [key,value] of Object.entries(bossPreferences)) {
+    assert.equal(savedBoss[key],value);
+  }
   const savedMainlineView = ok(await request('lineup-presets'));
   assert.deepEqual(savedMainlineView.mainlinePresetIds,[presetId,backupMainlineId]);
   assert.equal(savedMainlineView.mainlinePresetId,presetId);
@@ -357,6 +368,10 @@ try {
   assert.deepEqual(afterFirstRemoval.trialPresets,[]);
   assert.deepEqual(afterFirstRemoval.mainlinePresetIds,[backupMainlineId]);
   assert.equal(afterFirstRemoval.mainlinePresetId,backupMainlineId);
+  const bossAfterDelete=ok(await request('settings')).settings.worldBoss;
+  assert.equal(bossAfterDelete.presetId,'');
+  assert.equal(bossAfterDelete.fixedTime,true);
+  assert.equal(bossAfterDelete.startMinute,495);
   const afterFinalRemoval = ok(await request('lineup-presets/delete',{id:backupMainlineId,revision:afterFirstRemoval.revision}));
   assert.deepEqual(afterFinalRemoval.mainlinePresetIds,[]);
   assert.equal(afterFinalRemoval.mainlinePresetId,'');

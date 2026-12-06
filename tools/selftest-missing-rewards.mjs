@@ -10,9 +10,9 @@ import {automationWireId,nativePreferenceEnabled} from '../src/automation-policy
 import {loadProtocol} from '../src/proto.mjs';
 import {createCodec} from '../src/codec.mjs';
 import {protocolFromWxapkgSchema} from '../src/wxapkg-protocol-schema.mjs';
-import {createUsageLedger,defaultSettings,importAutomationSettings,SETTINGS_FORMAT} from '../src/automation-settings.mjs';
+import {createUsageLedger,defaultSettings,importAutomationSettings,SETTINGS_FORMAT,validateSettings} from '../src/automation-settings.mjs';
 import {claimOpenRank,claimFestivalActive,claimReportRewards,claimLeagueCollect,claimLeaguePass,claimWeekSupply,readWeekCalendar,rewardData} from '../src/missing-rewards.mjs';
-import {runWorldBoss,claimWorldBossDamage,readWorldBoss,worldBossQuote} from '../src/world-boss.mjs';
+import {runWorldBoss,claimWorldBossDamage,readWorldBoss,worldBossFirstBattleRule,worldBossQuote} from '../src/world-boss.mjs';
 import {prepareWorldBossLineups,recoverWorldBossLineups} from '../src/world-boss-lineups.mjs';
 import {reserveDispatch,fleetRecordReason,reconcileBossFleets,dispatchOrder} from '../src/fleet-availability.mjs';
 const protocol=loadProtocol(),root=fs.mkdtempSync(path.join(os.tmpdir(),'cw-missing-rewards-'));let total=0,serial=0;
@@ -98,10 +98,46 @@ await test('积分赛累计收集后回读减少，零值不重复领取',async(
 await test('积分赛战令按roomDan和积分领取，仅已解锁奖励，不购买战令',async()=>{let got=[];const f=fixture((n,b,c)=>{if(n==='LeagueInfoRequest')return {roomDan:2,dan:3,settleTime:now()+3600};if(n==='LeagueBattlePassInfoRequest')return {score:100,got,activePay:false};assert.equal(n,'LeagueGotPassRewardRequest');got=[{id:1,freeGot:true,payGot:false}];c.writes.push(n);return {...reward,got};});const cfg={tables:{LeaguePassCfg:{data:[{dan:2,rwdId:1,reqScore:50,freeReward:[['RUBY',1]],payReward:[['RUBY',2]]},{dan:2,rwdId:2,reqScore:200,freeReward:[['RUBY',1]]}]}}};await claimLeaguePass(f.client,cfg,f.options);await claimLeaguePass(f.client,cfg,f.options);assert.equal(f.client.writes.length,1);});
 await test('日历展示当前阶段，转盘芯片翻牌三种补给仅领免费项',async()=>{for(const type of [4,6,7]){let got=false;const f=fixture((n,b,c)=>{if(n==='WeekInfoRequest')return {activityTime:[{type,startTime:now()-60,endTime:now()+3600,period:1}]};if(n==='WeekLotteryInfoRequest')return {gift:got?[{giftId:1000,gotTimes:1}]:[]};if(n==='WeekChipInfoRequest')return {gifts:got?[{giftId:1000,paidTimes:1}]:[]};if(n==='WeekUniqueLotteryRequest')return {gotFree:got};assert.equal(n,({4:'WeekLotteryFreePackRequest',6:'WeekChipGotFreeRequest',7:'GotUniqueLotteryFreeRequest'})[type]);got=true;c.writes.push(n);return reward;});const table=({4:'WeekLotteryPackCfg',6:'WeekChipPackCfg',7:'WeekUniquePackCfg'})[type],cfg={tables:{[table]:{data:[{packId:1000,price:0,limitedTimes:1},{packId:1001,price:30,limitedTimes:1}]}}};assert.equal((await readWeekCalendar(f.client))[0].stage,'进行中');await claimWeekSupply(f.client,cfg,f.options);await claimWeekSupply(f.client,cfg,f.options);assert.equal(f.client.writes.length,1);}});
 function bossFixture(mode='ok'){
- let count=0,damageGot=0;const fleet={buildingId:'1远征船',state:1,curGridIdx:0,durability:100,maxDura:100},settings=defaultSettings();settings.worldBoss.enabled=true;
- const config={tables:{ModuleOpenCfg:{data:[{moduleId:'世界',playerLevel:16}]},WorldParamCfg:{data:[{paramName:'进攻首领消耗汽油',paramValue:300}]},WorldBossDamageRewardCfg:{data:[{season:1,bossId:2,level:1,damage:100},{season:1,bossId:2,level:2,damage:1000}]}}};
- const f=fixture((n,b,c)=>{if(n==='WorldBossInfoRequest')return {info:{bossId:2,gridIdx:100,bestDamage:500,gotRewardLevel:damageGot}};if(n==='CounterInfoRequest')return {counters:[{type:'DAILY_WORLD_BOSS_TIMES',num:count,updateTime:now()}]};if(n==='MyFleetsRequest')return {fleets:[fleet]};if(n==='OnWaterRequest')return {building:[{buildingId:fleet.buildingId,level:1,fleet:{formation:{heroPositions:[{heroId:'瑞文',pos:{x:1,y:1}}]}}}]};if(n==='AllItemRequest')return {items:[{itemId:'汽油',num:1000}]};if(n==='WorldBossGetDamageRewardRequest'){damageGot=1;c.writes.push(n);return reward;}assert.equal(n,'ChallengeWorldBossRequest');assert.deepEqual(b,{bossId:2,fleetBuildingIds:['1远征船']});c.writes.push(n);if(mode==='unknown')throw Error('timeout');count++;Object.assign(fleet,{state:2,targetGridIdx:100});return {};});
- return {...f,fleet,settings,config,args:{...f.options,getSettings:()=>settings}};
+ let count=0,damageGot=0,lastFight=0;
+ const fleet={buildingId:'1远征船',state:1,curGridIdx:0,durability:100,maxDura:100},settings=defaultSettings();
+ const actor={...player,playerId:'21',mainlineStage:100};
+ const formation=heroId=>({presetId:1,heroPositions:[{heroId,pos:{x:1,y:1}}]});
+ const original=formation('瑞文'), picked=formation('测试英雄');
+ const dock={buildingId:fleet.buildingId,level:1,fleet:{formation:original}};
+ const roster=['瑞文','测试英雄'].map(heroId=>({heroId}));
+ Object.assign(settings.worldBoss,{enabled:true,presetId:'fixture-preset'});
+ settings.lineups.presets=[{id:'fixture-preset',name:'首战测试预设',formation:picked}];
+ const config={tables:{ModuleOpenCfg:{data:[{moduleId:'世界',playerLevel:16}]},WorldParamCfg:{data:[{paramName:'进攻首领消耗汽油',paramValue:300}]},
+  WorldBossDamageRewardCfg:{data:[{season:1,bossId:2,level:1,damage:100},{season:1,bossId:2,level:2,damage:1000}]},
+  HeroCfg:{data:roster.map(({heroId})=>({id:heroId}))},FormationTypePositionCfg:{data:[{id:1,index:1,position:[1,1]}]},
+  FormationHeroNumCfg:{data:[{mainlineStage:1,heroNum:1}]}}};
+ const reads=[], sent=[];
+ const f=fixture((name,body,client)=>{
+  const response={
+   WorldBossInfoRequest:{info:{bossId:2,gridIdx:100,bestDamage:500,gotRewardLevel:damageGot}},
+   CounterInfoRequest:{counters:[{type:'DAILY_WORLD_BOSS_TIMES',num:count,updateTime:lastFight}]},
+   MyFleetsRequest:{fleets:[fleet]},OnWaterRequest:{building:[dock]},AllItemRequest:{items:[{itemId:'汽油',num:1000}]},
+   GetFormationRequest:{formation:original},MyFormationPresetRequest:{ids:[1]},AllHeroRequest:{heroes:roster},AllPetRequest:{pets:[]},
+  };
+  if(response[name]){reads.push(name);return response[name];}
+  if(name==='WorldBossGetDamageRewardRequest'){damageGot=1;client.writes.push(name);return reward;}
+  assert.equal(name,'ChallengeWorldBossRequest');
+  assert.deepEqual(body,{bossId:2,fleetBuildingIds:['1远征船']});
+  sent.push({at:Date.now(),hero:dock.fleet.formation.heroPositions[0].heroId});
+  client.writes.push(name);
+  if(mode==='unknown')throw Error('timeout');
+  lastFight=Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000);count++;
+  Object.assign(fleet,{state:2,targetGridIdx:100});return {};
+ });
+ f.client.sendWatch=async(name,body,options)=>{
+  assert.equal(name,'FleetSaveFormationRequest');
+  assert(options.beforeSend());
+  const wire=protocol[name].decode(protocol[name].encode(body).finish());
+  assert.equal(wire.buildingId,fleet.buildingId);
+  dock.fleet.formation=wire.formation;
+  f.client.writes.push(name);
+ };
+ return {...f,actor,fleet,dock,settings,config,reads,sent,args:{...f.options,getSettings:()=>settings}};
 }
 await test('手动双队按总汽油核对，临时编队持久记录并在各队返航后恢复',async()=>{
  const actor={...player,playerId:123,mainlineStage:100}, settings=defaultSettings();
@@ -215,9 +251,66 @@ await test('世界Boss借用空闲舰队英雄，优先交换或补最强替补�
   assert.deepEqual(docks.map(row=>row.fleet.formation.heroPositions[0].heroId),roster.slice(0,2));
  }
 });
-await test('世界Boss每日仅首战一队，确认后不重派，返回主城才释放占用',async()=>{const f=bossFixture();await runWorldBoss(f.client,f.config,player,f.args);await runWorldBoss(f.client,f.config,player,f.args);assert.equal(f.client.writes.length,1);assert(f.output.some(e=>e.ok));assert(fleetRecordReason(f.ledger.keyRecords(),'1远征船'));Object.assign(f.fleet,{state:1,targetGridIdx:0});reconcileBossFleets(f.ledger,[f.fleet]);assert.equal(fleetRecordReason(f.ledger.keyRecords(),'1远征船'),'');});
-await test('世界Boss只读计划不写账本；城战预留、低耐久、汽油保留分别阻断',async()=>{for(const mode of ['reserved','durability','fuel']){const f=bossFixture();if(mode==='reserved'){f.settings.cityWar.enabled=true;f.settings.cityWar.fleetIds=['1远征船'];reserveDispatch(f.client,'cityWar',['1远征船']);}if(mode==='durability')f.fleet.durability=1;if(mode==='fuel')f.settings.worldBoss.petrolReserve=900;const before=JSON.stringify(f.ledger.keyRecords());await readWorldBoss(f.client,f.config,player,f.settings,f.ledger);assert.equal(JSON.stringify(f.ledger.keyRecords()),before);await runWorldBoss(f.client,f.config,player,f.args);assert.equal(f.client.writes.length,0);assert(f.output.some(e=>e.skipped));}});
-await test('世界Boss未知派遣保留汽油及舰队占用，重试不会再次发送',async()=>{const f=bossFixture('unknown');await runWorldBoss(f.client,f.config,player,f.args);await runWorldBoss(f.client,f.config,player,f.args);assert.equal(f.client.writes.length,1);assert.equal(f.ledger.pendingCounters().worldBossPetrol,300);assert(!f.output.some(e=>e.ok));});
+await test('世界Boss自动首战换入选定预设，确认后不重派，原队返航后恢复阵容',async()=>{
+ const f=bossFixture(), run=()=>runWorldBoss(f.client,f.config,f.actor,f.args);
+ await run();await run();
+ assert.deepEqual(f.client.writes,['FleetSaveFormationRequest','ChallengeWorldBossRequest']);
+ assert.equal(f.sent[0].hero,'测试英雄');assert(f.output.some(e=>e.ok));
+ assert(fleetRecordReason(f.ledger.keyRecords(),'1远征船'));
+ Object.assign(f.fleet,{state:1,targetGridIdx:0});
+ reconcileBossFleets(f.ledger,[f.fleet],String(f.actor.worldId));
+ assert.equal((await recoverWorldBossLineups(f.client,f.actor,f.ledger)).restored.length,1);
+ assert.equal(f.dock.fleet.formation.heroPositions[0].heroId,'瑞文');
+ assert.equal(fleetRecordReason(f.ledger.keyRecords(),'1远征船'),'');
+});
+await test('世界Boss未选或丢失预设时直接等待，旧设置补默认且保留舰队范围和油耗规则',async()=>{
+ const old=defaultSettings();
+ old.worldBoss={enabled:true,fleetIds:['2远征船'],minDurabilityPercent:60,petrolReserve:1200};
+ const settings=validateSettings(old);
+ assert.deepEqual(settings.worldBoss,{...old.worldBoss,presetId:'',presetIds:[],fixedTime:false,startMinute:0});
+ assert.throws(()=>validateSettings({...settings,worldBoss:{...settings.worldBoss,startMinute:1440}}),
+  error=>/0–1439/.test(error.fields?.['worldBoss.startMinute']));
+ for(const id of ['','gone']){
+  const f=bossFixture();f.settings.worldBoss.presetId=id;
+  await runWorldBoss(f.client,f.config,f.actor,f.args);
+  assert.deepEqual(f.reads,[]);assert.deepEqual(f.client.writes,[]);
+  assert.match(f.output[0].reason,id?/已失效/:/尚未选择/);
+ }
+});
+await test('世界Boss固定时点按北京时间和服务端时钟，不到点或回读跨日不出战',async()=>{
+ const f=bossFixture(), run=()=>runWorldBoss(f.client,f.config,f.actor,f.args);
+ Object.assign(f.settings.worldBoss,{fixedTime:true,startMinute:8*60+15});
+ const slot=Date.parse('2026-12-06T08:15:00+08:00');
+ const setTime=time=>{f.client.serverClockOffsetMs=time-Date.now();};
+ setTime(slot-1000);await run();
+ assert.match(f.output.at(-1).reason,/等待北京时间 08:15/);
+ assert.deepEqual(f.reads,[]);assert.equal(worldBossFirstBattleRule(f.settings,slot/1000).reason,'');
+ assert.match(worldBossFirstBattleRule(f.settings,slot/1000+23*3600).reason,/等待/);
+ const read=f.client.request;setTime(slot);
+ f.client.request=async(name,...args)=>{
+  const response=await read(name,...args);
+  if(name==='WorldBossInfoRequest')setTime(slot+23*3600000);
+  return response;
+ };
+ await run();
+ assert.deepEqual(f.client.writes,[]);
+ assert.match(f.output.at(-1).reason,/日期或时点已变化/);
+});
+await test('世界Boss固定时点可在两轮间唤醒，照常按每日首战防重',async()=>{
+ const slot=Date.parse('2026-12-06T08:15:00+08:00'), realNow=Date.now, f=bossFixture();
+ let time=slot-45000;
+ Object.assign(f.settings.worldBoss,{fixedTime:true,startMinute:8*60+15});
+ f.settings.loop.world=f.settings.loop.dailies=f.settings.loop.tasks=f.settings.loop.heroes=false;
+ try{
+  Date.now=()=>time;
+  await runLoop(f.client,protocol,{config:f.config,player:f.actor,rounds:2,everyMs:120000,
+   allowMutate:true,isEnabled:()=>false,getSettings:f.args.getSettings,usageLedger:f.ledger,
+   sleep:async ms=>{assert(Number.isFinite(ms));time+=Math.max(ms,1);}});
+  assert.deepEqual(f.sent,[{at:slot,hero:'测试英雄'}]);
+ }finally{Date.now=realNow;}
+});
+await test('世界Boss只读计划不写账本；城战预留、低耐久、汽油保留分别阻断',async()=>{for(const mode of ['reserved','durability','fuel']){const f=bossFixture();if(mode==='reserved'){f.settings.cityWar.enabled=true;f.settings.cityWar.fleetIds=['1远征船'];reserveDispatch(f.client,'cityWar',['1远征船']);}if(mode==='durability')f.fleet.durability=1;if(mode==='fuel')f.settings.worldBoss.petrolReserve=900;const before=JSON.stringify(f.ledger.keyRecords());await readWorldBoss(f.client,f.config,f.actor,f.settings,f.ledger);assert.equal(JSON.stringify(f.ledger.keyRecords()),before);await runWorldBoss(f.client,f.config,f.actor,f.args);assert.equal(f.client.writes.length,0);assert(f.output.some(e=>e.skipped));}});
+await test('世界Boss未知派遣保留汽油及舰队占用，重试不会再次发送',async()=>{const f=bossFixture('unknown');await runWorldBoss(f.client,f.config,f.actor,f.args);await runWorldBoss(f.client,f.config,f.actor,f.args);assert.deepEqual(f.client.writes,['FleetSaveFormationRequest','ChallengeWorldBossRequest']);assert.equal(f.ledger.pendingCounters().worldBossPetrol,300);assert(!f.output.some(e=>e.ok&&e.label.startsWith('世界Boss每日首战')));});
 await test('世界Boss手动挑战独立于自动首战，费用和计数变化拒绝旧确认',async()=>{
  const f=bossFixture(),actor={...player,playerId:21};
  f.settings.worldBoss.enabled=false; f.settings.worldBoss.fleetIds=['2远征船'];

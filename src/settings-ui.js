@@ -1842,9 +1842,11 @@ const configGroups = [
     ],
   })),
   { id:'worldBoss',title:'世界Boss',category:'world',fields:[
-    configField('worldBoss.enabled','每日首战自动派遣'),
+    configField('worldBoss.enabled','每日自动连战'),
     configField('schedule.worldBossRewards','领取伤害达标奖励'),
-    configField('worldBoss.fleetIds','首战可用舰队','multi',{catalog:'expeditionFleets',empty:'未选择，使用任意符合条件的空闲舰队',help:'每次仅派遣一队，遵守统一任务顺序和在途保护。'}),
+    configField('worldBoss.presetIds','自动连战预设顺序','worldBossLineups',{help:'按勾选顺序由原舰队逐套挑战，每套一场，返航核对后再打下一场。取消勾选再勾选可调顺序。未选择或预设失效时不派遣。'}),
+    configField('worldBoss.fixedTime','固定挑战时间','switch',{help:'关闭时沿用原检查节奏。开启时每天到达北京时间设定时点后才检查，若暂不能出战，当天可再查。'}),
+    configField('worldBoss.startMinute','每日挑战时间（北京时间）','time',{when:d=>d.worldBoss.fixedTime}),
     configField('worldBoss.minDurabilityPercent','最低耐久','number',{unit:'%',help:'0表示不设百分比门槛，仍须有耐久。'}),
     configField('worldBoss.petrolReserve','汽油保留量','number',{unit:'汽油',help:'0表示不保留，仍核对实际库存和其他任务待确认费用。'}),
   ]},
@@ -1867,15 +1869,22 @@ function configGet(key) { return configValueAt(configEditor.draft, key); }
 function configLineupOptions() {
   return [['', '当前游戏阵容'], ...(configGet('lineups.presets') ?? []).map(preset => [preset.id, preset.name])];
 }
-function configStageLineupPicker(label, selection, change) {
-  const picker=el('details','config-multi config-trial-picker'), summary=el('summary'),
+function configStageLineupPicker(label, selection, change, {ordered=false}={}) {
+  const picker=el('details',ordered?'config-multi':'config-multi config-trial-picker'), summary=el('summary'),
     panel=el('div','config-multi-panel'), choices=el('div','config-option-list'), checks=[];
   const options = configLineupOptions().slice(1);
+  if(ordered)for(const id of selection())if(!options.some(row=>row[0]===id))options.push([id,'预设已失效']);
   summary.setAttribute('aria-label',label);
   const refresh = () => {
     const selected=selection();
-    summary.textContent=selected.size?'阵容 · '+selected.size+' 套':'当前阵容';
-    for(const [id,input] of checks)input.checked=selected.has(id);
+    const order=[...selected];
+    summary.textContent=ordered
+      ? order.map((id,index)=>(index+1)+'. '+(options.find(row=>row[0]===id)?.[1]??'预设已失效')).join('、')||'选择阵容预设'
+      : selected.size?'阵容 · '+selected.size+' 套':'当前阵容';
+    for(const [id,input,text,name] of checks){
+      input.checked=selected.has(id);
+      if(ordered)text.textContent=input.checked?(order.indexOf(id)+1)+'. '+name:name;
+    }
   };
   for (const [value, name] of options) {
     const row=el('label','config-option'), input=el('input');input.type='checkbox';
@@ -1885,7 +1894,9 @@ function configStageLineupPicker(label, selection, change) {
       change([...selected]);
       refresh();
     };
-    checks.push([value,input]);row.append(input,el('span','',name));choices.append(row);
+    const text=el('span','',name);
+    if(ordered)input.setAttribute('aria-label',name);
+    checks.push([value,input,text,name]);row.append(input,text);choices.append(row);
   }
   if(!options.length)choices.append(el('span','dim','暂无保存的阵容'));
   panel.append(choices);picker.append(summary,panel);
@@ -2958,6 +2969,14 @@ function configRenderField(spec) {
   } else if (spec.kind === 'mainlineLineups') {
     const selected=()=>new Set(configGet(spec.key) ?? (configGet('lineups.mainlinePresetId')?[configGet('lineups.mainlinePresetId')]:[]));
     const stagePicker=configStageLineupPicker(spec.label, selected, ids=>configSet(spec.key,ids));
+    control=stagePicker.picker;control.id=id;refresh=stagePicker.refresh;box.append(control);
+  } else if (spec.kind === 'worldBossLineups') {
+    const selected=()=>new Set(configGet(spec.key)?.length?configGet(spec.key):
+      (configGet('worldBoss.presetId')?[configGet('worldBoss.presetId')]:[]));
+    const stagePicker=configStageLineupPicker(spec.label,selected,ids=>{
+      configSet('worldBoss.presetId',ids[0]??'');
+      configSet(spec.key,ids);
+    },{ordered:true});
     control=stagePicker.picker;control.id=id;refresh=stagePicker.refresh;box.append(control);
   } else if (spec.kind === 'trialSettings') {
     control = el('div', 'config-order-list config-trial-settings'); control.id = id; control.tabIndex = -1;

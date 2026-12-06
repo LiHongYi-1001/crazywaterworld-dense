@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { merchantActionSeconds, merchantClosingWindow, merchantSettings, merchantTiming, optimizePurchasePlan, planMerchant } from '../src/merchant-planner.mjs';
+import { merchantActionSeconds, merchantClosingWindow, merchantEmptyRelocation, merchantSettings, merchantTiming, optimizePurchasePlan, planMerchant } from '../src/merchant-planner.mjs';
 
 const table = data => ({ data });
 const now = Date.UTC(2026, 10, 12, 4, 10) / 1000;
@@ -33,6 +33,74 @@ function fixture() {
 }
 let tests = 0;
 const test = (name, fn) => { fn(); tests++; console.log('通过：' + name); };
+
+function relocationFixture() {
+  const f = fixture();
+  Object.assign(f.market,{cityId:10,observedAt:f.now,goods:[{goodsId:1,price:75,stock:20}]});
+  f.radar.radar[1].rareGoodsId = 1;
+  f.radar.radar[2].rareGoodsId = 2;
+  const sample = f.history(20,60,{specGoodsId:2,observedAt:f.now-7200-45,goods:[{goodsId:2,price:60,stock:0}]});
+  f.markets.push(sample);
+  const relocate = extra => merchantEmptyRelocation(f.config,f.event,f.state,f.market,f.radar,f.now,f.visited,
+    { settings:f.settings, markets:f.markets, ...extra });
+  return { f, sample, relocate };
+}
+
+test('有限换港只用近期实价库存，远端有本钱可赚且优于留港才出计划', () => {
+  const { f, sample, relocate } = relocationFixture();
+  for (const specialtyByDemand of [false,true]) {
+    const plan = relocate({ specialtyByDemand });
+    assert.deepEqual([plan.kind,plan.city,plan.destination,plan.goodsId,plan.emptyRelocation],['move',10,20,2,true]);
+    assert.equal(plan.arrival-f.now,7200);
+    assert(plan.latestActionAt >= f.now);
+    assert.match(plan.label,/到港重读实价/);
+  }
+  sample.goods[0].price=170;
+  f.market.goods[0].price=20;
+  assert.match(relocate().reason,/留港补货.*更高/);
+  sample.goods[0].price=f.state.player.coins+1;
+  assert.equal(relocate(),null,'异港价格超过本金不出航');
+});
+
+test('临近刷新不空驶，有普通货可装时不被特产的补货等待挡住', () => {
+  const { f, relocate } = relocationFixture();
+  f.now = merchantTiming(f.config,f.event,f.now).nextRefreshAt-60;
+  f.market.observedAt = f.now;
+  const hold = relocate();
+  assert.deepEqual([hold.kind,hold.mode,hold.nextCheckAt],['wait','WAIT_REFRESH',f.now+60]);
+  f.market.goods[0].price=1;
+  f.market.goods.push({goodsId:2,price:170,stock:0});
+  const plan = f.plan();
+  assert.deepEqual([plan.kind,plan.goodsId],['buy',2]);
+});
+
+test('空船换港不采信只有雷达、跨期、错峰或被更新为售罄的货源', () => {
+  for (const change of [
+    ({f}) => { f.markets.length=0; },
+    ({sample}) => { sample.period++; },
+    ({sample}) => { sample.observedAt-=86400; },
+    ({sample}) => { sample.observedAt-=480; },
+    ({sample}) => { sample.goods[0].stock=NaN; },
+    ({f,sample}) => { f.markets.push({...sample,observedAt:sample.observedAt+1,goods:[{...sample.goods[0],stock:20}]}); },
+    ({f}) => { f.radar.radar[2].rareGoodsId=0; },
+    ({f}) => { f.visited=[20]; },
+    ({f}) => { f.market.goods[0].stock=19; },
+    ({f}) => { f.state.player.goods=[f.batch()]; },
+  ]) {
+    const scenario = relocationFixture();
+    change(scenario);
+    assert.equal(scenario.relocate(),null);
+  }
+});
+
+test('有限换港为两程和买卖留足时间，并拦截连续空驶', () => {
+  const { f, sample, relocate } = relocationFixture();
+  assert.match(relocate({ relocationBlocked:true }).reason,/不连续空驶/);
+  f.now=Date.UTC(2026,10,12,10,0)/1000; // 北京时间 18 点，来不及走完两程。
+  f.market.observedAt=f.now;
+  sample.observedAt=f.now-7200-45;
+  assert.equal(relocate(),null);
+});
 
 test('配置归一化与北京时间交易、刷新边界使用真实配置', () => {
   const f = fixture(), timing = merchantTiming(f.config, f.event, f.now);

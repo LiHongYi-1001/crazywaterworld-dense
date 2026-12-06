@@ -102,6 +102,11 @@ export async function readMerchantPointerAction(client, config, event, info, sco
   const intel = merchantPointerIntel(config,event,context.radar,time,options.speedUpIntelPorts);
   if (intel?.reason && !goalMode) return {kind:'wait',reason:intel.reason,nextCheckAt:intel.releaseAt,waitFor:'intel'};
   const records = Object.values(ledger?.keyRecords?.({ details:{ scope:[scope, 'merchant-advance:' + scope] } }) ?? {}), cargo = info.cargo;
+  if (info.player?.goods?.length === 0 && records.some(({confirmed,details:d}) => {
+    const move = d?.expected;
+    return confirmed && d.scope === scope && move?.request === 'TradeMoveRequest' && move.emptyRelocation === true &&
+      move.city === cargo.cityId && move.destination === cargo.moveToCityId;
+  })) return skip('空船换港自然航行，不使用商会指针');
   const overnight = records.some(({confirmed,details:d}) => {
     const move = d?.expected;
     return confirmed && d.scope === scope && move?.request === 'TradeMoveRequest' && positive(move.overnightOpen)

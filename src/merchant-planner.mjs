@@ -228,6 +228,118 @@ const profit = (price, batch, ship) => {
   return difference > 0 ? Math.ceil(difference * (1 + ship.profitMargin / 10000)) : difference;
 };
 
+// 常规配货无动作才评估空驶。雷达确认可达港和销路，货源必须有近期实价库存记录。
+export function merchantEmptyRelocation(config, event, state, market, radar, time, visited = [], options = {}) {
+  const timing = merchantTiming(config, event, time), settings = merchantSettings(options.settings);
+  const actionSeconds = merchantActionSeconds(options.settings, options.actionSeconds);
+  const { travelSeconds: travel, tradeEndTime, nextRefreshAt, previousRefreshAt, marketEpoch } = timing;
+  const { cargo, player } = state;
+  if (!positive(event?.startTime) || !positive(event.endTime) || event.startTime > time || event.endTime <= time ||
+    !timing.tradingOpen || !positive(travel) || !positive(previousRefreshAt) || !positive(nextRefreshAt) ||
+    state.period !== event.period || !positive(cargo?.cityId) || !natural(cargo.moveEndTime) || cargo.moveEndTime > time ||
+    (cargo.moveToCityId && cargo.moveToCityId !== cargo.cityId) || !Array.isArray(player?.goods) || player.goods.length ||
+    !positive(player.coins) || market?.cityId !== cargo.cityId || !natural(market.observedAt) ||
+    market.observedAt > time || time - market.observedAt > settings.quoteMaxAgeSeconds ||
+    merchantTiming(config,event,market.observedAt).marketEpoch !== marketEpoch) return null;
+  const ship = rows(config, 'TradeShipCfg').find(row => row.lv === cargo.cargoLv);
+  if (!positive(ship?.capacity) || !natural(ship.profitMargin)) return null;
+  const definitions = new Map(rows(config, 'TradeGoodsCfg').map(row => [row.goodsId, row]));
+  const validQuotes = goods => Array.isArray(goods) && new Set(goods.map(quote => quote?.goodsId)).size === goods.length &&
+    goods.every(quote => positive(quote?.price) && natural(quote.stock) && natural(definitions.get(quote.goodsId)?.maxCount) &&
+      quote.stock <= definitions.get(quote.goodsId).maxCount);
+  if (!validQuotes(market.goods)) return null;
+  const specialty = definitions.get(market.specGoodsId);
+  if (!positive(specialty?.maxCount) || !market.goods.some(q => q.goodsId === specialty.goodsId && q.stock === specialty.maxCount)) return null;
+
+  const wait = reason => ({ kind:'wait', mode:'WAIT_REFRESH', reason, nextCheckAt:nextRefreshAt });
+  const refreshGuard = Math.max(settings.refreshWaitSeconds,actionSeconds);
+  if (nextRefreshAt < tradeEndTime && nextRefreshAt - time <= refreshGuard)
+    return wait('本港特产已售罄，临近补货，留港刷新后重新核价');
+  if (options.relocationBlocked) return wait('已空船换港一次，等本港出现可装货物，不连续空驶');
+
+  const liquidationSeconds = settings.liquidationMinutes * 60;
+  const buyEnd = Math.min(tradeEndTime, event.endTime - liquidationSeconds,
+    merchantFinalCargoWindow(config,event,tradeEndTime-1,options.settings) ? tradeEndTime-Math.max(travel,liquidationSeconds) : Infinity);
+  const buyAt = time + travel + actionSeconds;
+  if (buyAt >= buyEnd || buyAt + travel + 3 * actionSeconds >= tradeEndTime ||
+    !Array.isArray(radar?.radar) || radar.radar.length < 2) return null;
+  const markets = options.loadRelocationMarkets?.() ?? options.markets;
+  if (!Array.isArray(markets) || !markets.length) return null;
+  const { ports, history } = portsAndHistory(config,event,radar,markets,time,settings,marketEpoch);
+  const rivals = visibleMerchantArrivals(state,options.actor,time);
+  const buyTiming = merchantTiming(config,event,buyAt);
+  const historyFloor = Math.max(event.startTime,timing.tradeStartTime,
+    merchantTiming(config,event,previousRefreshAt-1).previousRefreshAt ?? previousRefreshAt);
+  const sources = new Map();
+  const allowedCities = new Set(ports.map(row => row.cityId));
+  for (const sample of markets) {
+    if (!allowedCities.has(sample?.cityId) || sample.period !== event.period || sample.startTime !== event.startTime ||
+      !natural(sample.observedAt) || sample.observedAt < historyFloor || sample.observedAt > time) continue;
+    if ((sources.get(sample.cityId)?.observedAt ?? 0) <= sample.observedAt) sources.set(sample.cityId,sample);
+  }
+
+  const bestPurchase = (origin, goods, start, supply, checkingRemote) => {
+    if (start >= buyEnd) return null;
+    const maxTypes = Math.min(checkingRemote || options.specialtyByDemand ? 1 : Infinity,
+      Math.ceil((buyEnd-start)/actionSeconds), Math.floor((tradeEndTime-start-travel-actionSeconds-1)/(2*actionSeconds)));
+    if (maxTypes < 1) return null;
+    let best;
+    for (const port of ports) {
+      if (port.cityId === origin || !positive(port.specGoodsId) || visited.includes(port.cityId)) continue;
+      const offers = goods.flatMap(quote => {
+        const product = definitions.get(quote.goodsId);
+        if (port.specGoodsId === quote.goodsId || !positive(product?.capacity) || !positive(product.unitPrice)) return [];
+        const discount = (product.unitPrice - quote.price)*100;
+        if ((positive(options.settings?.minDiscountPercent) && discount < options.settings.minDiscountPercent*product.unitPrice) ||
+          (options.specialtyByDemand && (discount <= 0 || port.rareGoodsId !== quote.goodsId))) return [];
+        if (checkingRemote && port.rareGoodsId !== quote.goodsId &&
+          !history.get(port.cityId)?.goods.some(q => q.goodsId === quote.goodsId)) return [];
+        const prospective = expectedPrice(config,event,product,port,history,time,start+travel+2*actionSeconds,settings,marketEpoch);
+        if (!prospective || prospective.price <= quote.price ||
+          (prospective.price-quote.price)*100 < quote.price*(options.settings?.minPurchaseReturnPercent ?? 0)) return [];
+        const count = supply(quote,product);
+        return positive(count) ? [{ goodsId:quote.goodsId, price:quote.price, capacity:product.capacity, count,
+          unitProfit:(prospective.price-quote.price)*(1+ship.profitMargin/10000) }] : [];
+      });
+      if (!offers.length) continue;
+      const load = optimizePurchasePlan(offers,ship.capacity,player.coins,{maxTypes});
+      if (!load.purchases.length || load.profit < settings.minExpectedProfit) continue;
+      const elapsed = start - time + travel + (load.purchases.length*2+1)*actionSeconds;
+      const rate = load.profit/elapsed;
+      if (!best || rate > best.rate) best = { ...load, rate, elapsed, salePort:port.cityId };
+    }
+    return best;
+  };
+
+  let best;
+  for (const port of ports) {
+    if (port.cityId === cargo.cityId || !positive(port.specGoodsId) || visited.includes(port.cityId)) continue;
+    const sample = sources.get(port.cityId);
+    if (!sample || !validQuotes(sample.goods) || (positive(sample.specGoodsId) && sample.specGoodsId !== port.specGoodsId)) continue;
+    const sampled = merchantTiming(config,event,sample.observedAt);
+    // 跨刷新不把库存当成确定值。只参考近期在相近或更晚补货阶段仍有货的实价样本。
+    const evidenceUntil = sampled.marketEpoch === buyTiming.marketEpoch ? sample.observedAt + settings.quoteMaxAgeSeconds :
+      Math.min(buyTiming.nextRefreshAt - 1,buyTiming.previousRefreshAt + sample.observedAt - sampled.previousRefreshAt + settings.quoteMaxAgeSeconds);
+    if (buyAt > evidenceUntil) continue;
+    const pressure = merchantPortPressure(config,rivals.filter(voyage => voyage.moveEndTime >=
+      Math.max(buyTiming.previousRefreshAt,sample.observedAt)),port.cityId,buyAt);
+    const candidate = bestPurchase(port.cityId,sample.goods,buyAt,(quote,product) =>
+      product.maxCount - quote.stock - (quote.goodsId === port.specGoodsId ? Math.ceil(pressure/product.capacity) : 0),true);
+    if (candidate && (!best || candidate.rate > best.rate)) best = { ...candidate, port, evidenceUntil };
+  }
+  if (!best) return null;
+  // 偏向留港。按本港已见单价和补满的上架量估算，不靠低估本港补货来放行换港。
+  const restock = bestPurchase(cargo.cityId,market.goods,nextRefreshAt,(_quote,product)=>product.maxCount,false);
+  if (restock && restock.rate >= best.rate) return wait('留港补货的预计净利效率更高，等刷新重读报价');
+  const good = best.purchases[0];
+  return { kind:'move', mode:'TRADE', city:cargo.cityId, destination:best.port.cityId, goodsId:good.goodsId,
+    emptyRelocation:true, exploration:true, estimated:true, expectedProfit:0, arrival:time+travel,
+    latestActionAt:Math.min(tradeEndTime-best.elapsed-1,buyEnd-travel-actionSeconds-1,best.evidenceUntil-travel-actionSeconds,
+      nextRefreshAt-(nextRefreshAt<tradeEndTime ? refreshGuard : 0)-1),
+    label:'空船换港 · 前往港口 '+best.port.cityId+'，近期有货 '+definitions.get(good.goodsId).itemName+
+      '，预计采购后运往港口 '+best.salePort+' · 净利 '+best.profit+'；到港重读实价，不使用指针' };
+}
+
 export function planMerchant(config, event, state, market, radar, time, visited = [], options = {}) {
   const settings = merchantSettings(options.settings), timing = merchantTiming(config, event, time);
   const fullCargo = options.fullCargoPreview === true;
@@ -550,8 +662,11 @@ export function planMerchant(config, event, state, market, radar, time, visited 
 
   // 刷新会改变价格，不能把补货当成确定收益：仅以本港已见折价做再折扣估算。
   const refreshIn = timing.nextRefreshAt === null ? Infinity : timing.nextRefreshAt - time;
+  const buyNow = best?.totalProfit >= settings.minExpectedProfit && best.purchases.length;
+  const localSpecialty = definitions.get(specialtyId), localStock = quotes.get(specialtyId)?.stock;
+  const soldOutSpecialty = !occupied && positive(localSpecialty?.maxCount) && localStock === localSpecialty.maxCount;
   if (!fullCargo && !liquidation && free > 0 && refreshIn > 0 && refreshIn <= settings.refreshWaitSeconds &&
-    market.goods.some(quote => positive(quote.stock))) {
+    !(soldOutSpecialty && buyNow) && market.goods.some(quote => positive(quote.stock))) {
     const afterRefresh = buildRoutes(true)[0], currentProfit = Math.max(0, best?.totalProfit ?? 0);
     if (afterRefresh && afterRefresh.profit > (best?.profit ?? 0) &&
       timing.nextRefreshAt + timing.travelSeconds + (afterRefresh.batches.length + afterRefresh.purchases.length * 2 + 1) * actionSeconds < timing.tradeEndTime) {
@@ -562,7 +677,7 @@ export function planMerchant(config, event, state, market, radar, time, visited 
         '，当前方案 ' + currentProfit, { mode: 'WAIT_REFRESH', nextCheckAt: timing.nextRefreshAt });
     }
   }
-  if (best?.totalProfit >= settings.minExpectedProfit && best.purchases.length) {
+  if (buyNow) {
     const purchase = [...best.purchases].sort((a, b) =>
       (fullCargo ? Number(b.goodsId===specialtyId)-Number(a.goodsId===specialtyId) : 0) || b.gain - a.gain || a.goodsId - b.goodsId)[0];
     return { kind: 'buy', mode, city: cargo.cityId, destination: best.port.cityId, goodsId: purchase.goodsId,

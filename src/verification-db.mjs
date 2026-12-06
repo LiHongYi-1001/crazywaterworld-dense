@@ -5,6 +5,7 @@ export const verificationKinds = Object.freeze({
   declareWar:['core','宣战'], giveUpField:['core','放弃资源田'], nativeFactoryTarget:['core','切换原生生产目标'],
   buildingFinish:['core','建筑竣工'],
   manualAppointment:['core','英雄一键委任'], fleetFormation:['core','舰队阵型'], freeTrialSweep:['core','免费试炼扫荡'],
+  petRoomAssignment:['core','战备室海兽上阵'],
   mail:['rewards','邮件附件'], orderReward:['rewards','居民订单档位领奖'],
   mainline:['challenge','主线挑战'], heroRaid:['challenge','限时英雄副本'], trialChallenge:['challenge','试炼推关'],
   snowball:['challenge','雪球出招'],

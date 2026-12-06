@@ -1,4 +1,5 @@
 import { recordsInWorld, settleFleetSnapshot } from './fleet-settlement.mjs';
+import { worldBossFleetLockReason } from './world-boss-fleet-lock.mjs';
 
 const worldTaskKinds = ['chipMine','chipMineCombat','limitedBoss','limitedBossStage'];
 const pirateTaskKinds = ['pirateFirst','pirateRepeat'];
@@ -117,6 +118,8 @@ export function higherDispatchDemand(client, settings, task, id) {
  return null;
 }
 export function dispatchReservationReason(client,settings,task,id,{ignoreOwners=[]}={}) {
+ const bossLock=worldBossFleetLockReason(client);
+ if (bossLock) return bossLock;
  if(task==='chipMine'&&settings?.chipMine?.recallForPriority){
   const owner=higherDispatchDemand(client,settings,task,id);
   if(owner&&!ignoreOwners.includes(owner))return '舰队让位给'+dispatchLabels[owner];

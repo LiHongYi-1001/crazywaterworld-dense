@@ -34,7 +34,7 @@ for (const [key,label] of [
 add('gather.enabled','采集总开关','采集',{gates:['loop.world'],help:'暂停采集、钥匙开箱和工具养成时保留原有细项。'});
 for (const [key,label] of [['fishing','自动钓鱼'],['floaters','拾取海面原料漂浮物'],['antiqueFloaters','打捞海面藏品宝箱'],['diving','潜水打捞原料'],['salvage','拾荒船自动拾荒'],['upgradeFishing','钓具强化与升级'],['upgradeDiving','潜水船坞强化与升级'],['upgradeSalvage','拾荒船强化与升级'],['keyOpen','钥匙开箱']]) add('gather.'+key,label,'采集',{gates:['loop.world','gather.enabled']});
 for (const [key,label] of [['claimTasks','领取每日任务奖励'],['claimDailyChest','领取每日活跃宝箱'],['claimWeeklyChest','领取每周活跃宝箱'],['claimGift','每日免费赠礼']]) add('dailies.'+key,label,'任务与领奖',{gates:['dailies.enabled']});
-add('worldBoss.enabled','世界Boss每日首战派遣','世界与挑战',{help:'每天仅在服务器计数为0时派出一支空闲舰队；消耗汽油，结果不明确时不重复派遣。'});
+add('worldBoss.enabled','世界Boss每日自动连战','世界与挑战',{help:'每天按选定阵容顺序开启一批连战，每套一次。同队返航后再换阵，批次结束或中止须核对恢复后才解除舰队保护。固定时间以北京时间为准。'});
 add('resources.autoUpgradeFields','开启资源田更新','世界与挑战',{gates:['loop.world','resources.fieldUpgradeLoop']});
 add('resources.fieldUpgradeLoop','资源田更新随挂机','世界与挑战',{gates:['loop.world','resources.autoUpgradeFields']});
 add('appoint.enabled','活动委任优先级','英雄');

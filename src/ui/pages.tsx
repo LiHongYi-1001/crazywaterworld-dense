@@ -306,13 +306,13 @@ export function heroesPage() {
     <Panel title="英雄详细" titleAfter={<div className="hero-panel-actions"><Button type="button" size="sm" variant="outline" data-menu-route="#config-group-hero-extra">配置英雄专项养成</Button></div>}>
       <div id="equipment-view" className="progression-view" aria-live="polite" />
     </Panel>
-    <Panel title="海兽洗炼" titleAfter={<Button id="pet-reroll-refresh" size="sm" variant="outline">刷新战备室</Button>}>
-      <p id="pet-reroll-status" className="dim" role="status">等待读取在岗海兽</p>
+    <Panel title="海兽战备室" titleAfter={<Button id="pet-reroll-refresh" size="sm" variant="outline">刷新战备室</Button>}>
+      <p id="pet-reroll-status" className="dim" role="status">等待读取战备室</p>
       <div id="pet-reroll-run-panel" className="bar" hidden>
         <span id="pet-reroll-run-status" className="dim" role="status" />
         <Button id="pet-reroll-stop" size="sm" variant="outline" hidden>停止洗炼</Button>
       </div>
-      <div id="pet-reroll-results" aria-label="在岗海兽" />
+      <div id="pet-reroll-results" role="group" aria-label="海兽战备室位置" />
     </Panel>
   </div>)
 }

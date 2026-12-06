@@ -42,7 +42,8 @@ const between = (text,start,end) => {
   return text.slice(from,to);
 };
 const bossCode=between(source('ui/progression.js'),'const worldBossManual','function renderWorldBossChallenge');
-function bossBatch({fleetIds=['1远征船','2远征船'], lineups=[], readyAt=1, change, switchOnWait=false, status='confirmed'}={}) {
+const presets=[{id:'one',name:'一'},{id:'two',name:'二'}];
+function bossBatch({fleetIds=['2远征船'], lineups=presets, readyAt=1, change, switchOnWait=false, status='confirmed'}={}) {
   let now=0, checks=0;
   const account='offline-a', controller=new AbortController();
   const quote={worldId:'31',playerId:'9007199254740993',day:12345,bossId:7,grid:81,count:2,cost:300};
@@ -75,16 +76,15 @@ function bossBatch({fleetIds=['1远征船','2远征船'], lineups=[], readyAt=1,
   return {run:()=>run(batch,initial,()=>{}),events,sent,now:()=>now};
 }
 
-const both=bossBatch({readyAt:2});
-assert.equal(await both.run(),true);
-assert.deepEqual(both.events,['post','return','return','quote','post']);
-assert.deepEqual(both.sent.map(q=>[q.fleetIds,q.totalCost,q.count]),[
-  [['1远征船','2远征船'],600,2],[['1远征船','2远征船'],600,3],
-]);
-assert(!both.sent.some(q=>q.lineups));
-const presets=[{id:'one',name:'一'},{id:'two',name:'二'}];
-const rotate=bossBatch({fleetIds:['2远征船'],lineups:presets});
+for (const invalid of [{lineups:[]},{fleetIds:['1远征船','2远征船']}]) {
+  const attempt=bossBatch(invalid);
+  await assert.rejects(attempt.run(),/选择出战阵容预设/);
+  assert.deepEqual(attempt.events,[]);
+}
+const rotate=bossBatch({readyAt:2});
 assert.equal(await rotate.run(),true);
+assert.deepEqual(rotate.events,['post','return','return','quote','post']);
+assert.deepEqual(rotate.sent.map(q=>q.fleetIds),[['2远征船'],['2远征船']]);
 assert.deepEqual(rotate.sent.map(q=>[q.lineups[0],q.presetRevision,q.totalCost]),[
   [{buildingId:'2远征船',presetId:'one'},'first',300],[{buildingId:'2远征船',presetId:'two'},'first',300],
 ]);
@@ -109,7 +109,7 @@ assert.deepEqual(switched.events,['post']);
 const unknown=bossBatch({status:'unknown'});
 assert.equal(await unknown.run(),false);
 assert.deepEqual(unknown.events,['post']);
-console.log('通过：Boss 连战锁定首次条件、原队全部返航、超时及切号停手、未知确认不重发');
+console.log('通过：Boss 只用预设单队轮换，锁定首次条件，原队返航、超时及切号停手，未知确认不重发');
 
 const page=source('page.mjs');
 const stageCode=between(page,'let current = null;','let accounts = [];')+

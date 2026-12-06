@@ -172,7 +172,7 @@ export function getLineupPets(config, petList) {
     if (!Number.isSafeInteger(star) || star < 0 || !Number.isSafeInteger(level) || level < 0) throw new Error('海兽星级或等级无效');
     const speciesName = definition?.name || pet.petId;
     const details = [qualityNames[quality] || quality, star + '星', level + '级'].filter(Boolean).join(' · ');
-    return { uid, petId:pet.petId, quality, star, level, name:speciesName + '（' + details + '）', icon:iconEntry(definition?.icon) };
+    return { uid, petId:pet.petId, speciesName, quality, star, level, name:speciesName + '（' + details + '）', icon:iconEntry(definition?.icon) };
   });
 }
 

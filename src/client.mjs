@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { publicChatType } from './chat-channel.mjs';
+import { assertWorldBossFleetWrite } from './world-boss-fleet-lock.mjs';
 
 const readScope = new AsyncLocalStorage();
 const requestTimingScope = new AsyncLocalStorage();
@@ -261,6 +262,7 @@ export class GameClient extends EventEmitter {
   send(name, body, { beforeSend, onSent, deadline } = {}) {
     assertSendTime(name, deadline);
     assertBeforeSend(name, beforeSend);
+    assertWorldBossFleetWrite(this,name);
     if (this.heldByRead()) throw new Error('页面读取进行中，直接发送已拒绝，请通过请求队列重试');
     const context = readScope.getStore();
     if (context?.client === this && (!context.active || context.epoch !== this.connectionEpoch)) {
@@ -281,6 +283,7 @@ export class GameClient extends EventEmitter {
     this.emit('frame', { dir: 'out', name, seq, bytes: frame, body });
     try {
       assertBeforeSend(name, this.authorizeSend);
+      assertWorldBossFleetWrite(this,name);
       assertBeforeSend(name, beforeSend);
       assertSendTime(name, deadline);
     }
@@ -293,6 +296,7 @@ export class GameClient extends EventEmitter {
 
   sendNoSeq(name, body) {
     if (!this.connected) return false;
+    assertWorldBossFleetWrite(this,name);
     const frame = this.codec.encode(name, 0, body || {});
     this.emit('frame', { dir: 'out', name, seq: 0, bytes: frame, body });
     this.socket.send(frame);

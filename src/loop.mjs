@@ -37,10 +37,12 @@ import { activityTaskEnabled, festivalTaskExpired } from './activity-automation.
 import { serviceAppointments } from './appointments.mjs';
 import {runPirateSweeps} from './pirate-sweeps.mjs';
 import {claimGuildTitleReward} from './guild-title-rewards.mjs';
-import {runWorldBoss,claimWorldBossDamage} from './world-boss.mjs';
+import {claimWorldBossDamage,worldBossFirstBattleRule} from './world-boss.mjs';
+import {runWorldBossAutoBatch,recoverWorldBossAutoBatch} from './world-boss-auto-batch.mjs';
+import {bindWorldBossFleetLock,readWorldBossAutoBatch} from './world-boss-fleet-lock.mjs';
 import { claimOpenRank, claimFestivalActive, claimReportRewards, claimLeagueCollect, claimLeaguePass, claimWeekSupply } from './missing-rewards.mjs';
 import { claimArenaTopBonus } from './arena-top-bonus.mjs';
-import { dispatchOrder, reserveDispatch, dispatchReservationReason } from './fleet-availability.mjs';
+import { dispatchOrder, reserveDispatch, dispatchReservationReason, recordDispatchDemand } from './fleet-availability.mjs';
 import { runAllianceRadar } from './alliance-radar.mjs';
 import { claimVipDaily, claimLimitedFree, claimWeekHeroStar, claimLinkageFree, recruitWithSkipAds } from './extra-free-rewards.mjs';
 import { collectAntiqueFloaters } from './antique-floaters.mjs';
@@ -144,6 +146,7 @@ export async function runLoop(client, protocol, {
   checkPirateAdvance,
 } = {}) {
   if (!allowMutate) throw new Error('循环会持续改变账号状态，需要 --yes');
+  if (usageLedger) bindWorldBossFleetLock(client,usageLedger);
   const schedule = work => scheduleWork(() => withRoundSnapshots(client, work));
   restoreHeroBadgeGoldReservations(player,usageLedger);
   const rejected = { tasks: new Set(), world: new Set() };
@@ -241,7 +244,10 @@ export async function runLoop(client, protocol, {
         if (inWar && settings?.cityWar?.fleetIds?.includes(fleet.buildingId)) cityWarScan.invalidate(1000);
       }
     }
-    if (name === 'SCServerTimeChanged') fleetScans.clockChanged();
+    if (name === 'SCServerTimeChanged') {
+      fleetScans.clockChanged();
+      if (getSettings()?.worldBoss?.fixedTime) followWake?.();
+    }
   };
   const fleetSettingsChanged = () => { treasureScan.invalidate(); cityWarScan.invalidate(); };
   let scanOffset = client.serverClockOffsetMs || 0;
@@ -250,6 +256,7 @@ export async function runLoop(client, protocol, {
     if (Math.abs(next - scanOffset) < 200) return;
     scanOffset = next;
     if (Number.isFinite(fleetNextAt())) fleetScans.clockChanged();
+    if (getSettings()?.worldBoss?.fixedTime) followWake?.();
   };
   client.on?.('fleetScanSettingsChanged', fleetSettingsChanged);
   client.on?.('pong', fleetClockChanged);
@@ -291,6 +298,16 @@ export async function runLoop(client, protocol, {
   };
   const shopNextAt = () => isEnabled && !stop.aborted
     ? nextShopSweepAt(client,player,getSettings(),usageLedger) : Infinity;
+  let checkedBossSlot = null, bossPollAt = 0;
+  const bossSlot = rule => rule.preset && rule.startAt !== null ? JSON.stringify([rule.startAt,rule.presets.map(p=>p?.id)]) : null;
+  const bossNextAt = () => {
+    const settings=getSettings();
+    if (stop.aborted || !client.connected || !rewards || !usageLedger) return Infinity;
+    if (readWorldBossAutoBatch(usageLedger)) return bossPollAt;
+    if (!settings?.worldBoss?.enabled || !settings.worldBoss.fixedTime) return Infinity;
+    const rule=worldBossFirstBattleRule(settings,Math.floor(serverSeconds())), slot=bossSlot(rule);
+    return slot && slot!==checkedBossSlot ? rule.startAt*1000-(client.serverClockOffsetMs||0) : Infinity;
+  };
   const hasManualFactoryBatches = () => {
     if (!isEnabled || !usageLedger) return false;
     const worldId = exactAutomationId(player?.worldId), playerId = exactAutomationId(player?.playerId);
@@ -571,6 +588,7 @@ export async function runLoop(client, protocol, {
           stepLog('world')({ title: row.buildingId + '加速检查', category: city ? '城战接续' : '万吨巨轮', skipped: true, taskKey, reason: row.reason });
         }
       }
+      if (readWorldBossAutoBatch(usageLedger)) { await checkBoss(); return; }
       await checkMaintenance();
       // 城战时间窗先核实；其余任务按配置检查，空闲且无预留的舰队可共享。
       if(getSettings()?.cityWar.reserveDuringWar)await checkCityWar();
@@ -593,7 +611,10 @@ export async function runLoop(client, protocol, {
         if (task === 'cityWar') await checkCityWar();
         if (task === 'radar') await checkRadar();
         if (task === (getSettings()?.treasure.follow?'follow':'treasure')) await checkTreasure();
-        if (task === 'worldBoss'&&getSettings()?.worldBoss.enabled) await checkBoss();
+        if (task === 'worldBoss'&&getSettings()?.worldBoss.enabled) {
+          await checkBoss();
+          if (readWorldBossAutoBatch(usageLedger)) return;
+        }
         if (task === 'resField') await checkResourceFieldUpgrade();
       }
     }
@@ -640,10 +661,36 @@ export async function runLoop(client, protocol, {
       finally{maintenanceAt=version!==maintenanceVersion?0:Date.now()+fleetMaintenanceInterval(getSettings(),serverSeconds());}
     }
     async function checkBoss(){
-      if (stop.aborted || !getSettings()?.worldBoss.enabled || !rewards || !taskAvailable('world', 'worldBoss', '世界Boss首战', '世界')) return;
-      try{await runWorldBoss(client,config,player,{getSettings,ledger:usageLedger,enabled:()=>!stop.aborted&&client.connected&&getSettings().worldBoss.enabled,report:entry=>{summary.world.results.push(entry);stepLog('world')({...entry,title:entry.label,taskKey:'worldBoss'});}});}
+      const settings=getSettings();
+      if (stop.aborted || !client.connected || !rewards || !usageLedger) return;
+      const pending=readWorldBossAutoBatch(usageLedger);
+      const report=entry=>{summary.world.results.push(entry);stepLog('world')({...entry,title:entry.label,taskKey:'worldBoss'});};
+      const run=()=>runWorldBossAutoBatch(client,config,player,{getSettings,ledger:usageLedger,
+        enabled:()=>!stop.aborted&&client.connected&&getSettings()?.worldBoss?.enabled,
+        canRestore:()=>client.connected&&!stop.aborted,report});
+      if (pending) {
+        if (Date.now()<bossPollAt) return;
+        try { await run(); }
+        catch(error){phaseFailure('world','世界Boss首战',error);}
+        finally{bossPollAt=Date.now()+10000;}
+        return;
+      }
+      if (!settings?.worldBoss?.enabled) return;
+      const rule=worldBossFirstBattleRule(settings,rewards.now()), slot=bossSlot(rule);
+      if (rule.reason) {
+        recordDispatchDemand(client,'worldBoss',[]);
+        if (rewards.status('worldBoss')?.text!==rule.reason) rewards.observe('worldBoss',rule.reason);
+        if (slot) rewards.expect('worldBoss',rule.startAt);
+        return;
+      }
+      if (slot&&slot!==checkedBossSlot) {
+        checkedBossSlot=slot;
+        rewards.clear('worldBoss');
+      }
+      if (!taskAvailable('world', 'worldBoss', '世界Boss首战', '世界')) return;
+      try{await run();}
       catch(error){phaseFailure('world','世界Boss首战',error);}
-      finally{rewards?.defer('worldBoss',rewards.now()+Math.ceil(getEveryMs()/1000));}
+      finally{bossPollAt=Date.now()+10000;rewards?.defer('worldBoss',rewards.now()+Math.ceil(getEveryMs()/1000));}
     }
     async function checkTreasure() {
       if (stop.aborted || !treasureAutomationEnabled(getSettings())) return;
@@ -1428,18 +1475,19 @@ export async function runLoop(client, protocol, {
         while (isEnabled && !stop.aborted && Date.now() < nextRound()) {
           const afkAt = enabled('afk') ? (afkDeadline ?? Date.now() + 60_000) : Infinity;
           const factoryAt = factorySchedule.nextAt();
-          const fleetNext = fleetNextAt();
+          const bossLocked = Boolean(readWorldBossAutoBatch(usageLedger));
+          const fleetNext = bossLocked ? Infinity : fleetNextAt();
           const forgeNext = forgeEnabled(getSettings()) ? forgeAt : Infinity;
           const antiqueNext = antiqueEnabled(getSettings()) ? antiqueAt : Infinity;
-          const radarNext = getSettings()?.radar.enabled ? checkAt('联盟情报', radarAt) : Infinity;
+          const radarNext = !bossLocked && getSettings()?.radar.enabled ? checkAt('联盟情报', radarAt) : Infinity;
           const shipNext = shipActive() ? checkAt('guildShip.enabled', shipCheckAt) : Infinity;
-          const maintenanceNext=fleetMaintenanceEnabled(getSettings(),serverSeconds())?maintenanceAt:Infinity;
+          const maintenanceNext=!bossLocked&&fleetMaintenanceEnabled(getSettings(),serverSeconds())?maintenanceAt:Infinity;
           const merchantAt = merchantMonitoring()
             ? checkAt('merchantTrade', Math.max(merchantThrottleAt(), merchant.nextCheckAt * 1000 - (client.serverClockOffsetMs || 0))) : Infinity;
-          const mineAt = mineNextAt();
+          const mineAt = bossLocked ? Infinity : mineNextAt();
           const homeAt = homelandAt();
           const wakeAt = Math.min(activitySchedule.nextAt(), shipNext, merchantAt, homeAt, maintenanceNext,radarNext,afkAt, factoryAt,
-            factorySchedule.residentNextAt(), enabled('upgrade') ? upgradeAt : Infinity, fleetNext, forgeNext, antiqueNext, mineAt, mutualNextAt(), shopNextAt());
+            factorySchedule.residentNextAt(), enabled('upgrade') ? upgradeAt : Infinity, fleetNext, forgeNext, antiqueNext, mineAt, mutualNextAt(), shopNextAt(), bossNextAt());
           const deadline = nextRound();
           if (wakeAt >= deadline && !shipActive() && !merchantMonitoring() && !factorySchedule.active() && !Number.isFinite(mineAt)
             && !Number.isFinite(homeAt) && !residentOrdersEnabled()) break;
@@ -1462,7 +1510,9 @@ export async function runLoop(client, protocol, {
               } catch (error) { report({ label: '海商王商情检查', ...taskFailure(error) }); }
             });
           }
-          if (Math.min(maintenanceNext,fleetMaintenanceEnabled(getSettings(),serverSeconds())?maintenanceAt:Infinity,radarNext,fleetNextAt(),mineNextAt())<=Date.now()) await schedule(checkDispatch);
+          const dispatchAt = readWorldBossAutoBatch(usageLedger) ? bossNextAt()
+            : Math.min(maintenanceNext,fleetMaintenanceEnabled(getSettings(),serverSeconds())?maintenanceAt:Infinity,radarNext,fleetNextAt(),mineNextAt(),bossNextAt());
+          if(dispatchAt<=Date.now())await schedule(checkDispatch);
           if (forgeNext <= Date.now() && forgeEnabled(getSettings())) await schedule(checkForge);
           if (antiqueNext <= Date.now() && antiqueEnabled(getSettings())) await schedule(checkAntique);
 
@@ -1528,17 +1578,22 @@ export async function runLoop(client, protocol, {
           }
         }
         while(!stop.aborted&&Date.now()<nextRound()&&!activitySchedule.due()){
-          const changed=await waitWithFollow(Math.max(0,Math.min(nextRound(),activitySchedule.nextAt(),mutualNextAt(),shopNextAt())-Date.now()),signal);
+          const changed=await waitWithFollow(Math.max(0,Math.min(nextRound(),activitySchedule.nextAt(),mutualNextAt(),shopNextAt(),bossNextAt())-Date.now()),signal);
           if(stop.aborted||activitySchedule.due()||Date.now()>=nextRound())break;
           if (mutualNextAt() <= Date.now()) await schedule(() => checkGuildMutual(true));
           else if (shopNextAt() <= Date.now()) await schedule(checkShopSweeps);
-          else if(changed)await schedule(checkDispatch);else break;
+          else if(bossNextAt()<=Date.now()||changed&&!readWorldBossAutoBatch(usageLedger))await schedule(checkDispatch);
+          else if(!changed)break;
         }
       }
       catch (error) { if (!stop.aborted) throw error; }
     }
   }
   }finally{fleetScans.dispose();client.off?.('fleetScanSettingsChanged', fleetSettingsChanged);client.off?.('pong', fleetClockChanged);
+  if(client.connected&&readWorldBossAutoBatch(usageLedger))try{
+    await schedule(()=>recoverWorldBossAutoBatch(client,player,usageLedger,{enabled:()=>client.connected,
+      report:entry=>onStep?.({...entry,phase:'world',taskKey:'worldBoss'})}));
+  }catch(error){onStep?.({label:'世界Boss连战原阵容待恢复',taskKey:'worldBoss',ok:false,error:error.message});}
   if(allowMutate&&usageLedger&&getSettings()?.ultra?.restoreFormation&&client.connected)try{for(let i=0;i<50;i++){const result=await schedule(()=>serviceUltra(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>client.connected,forceRestore:true,report:entry=>onStep?.({...entry,category:'极限试炼阵容恢复'})}));if(result?.done||!result?.progress)break;}}catch(error){onStep?.({label:'极限试炼阵容恢复',category:'极限试炼',ok:false,error:error.message});}
   if(allowMutate&&usageLedger&&getSettings()?.appoint?.restore&&client.connected)try{for(let i=0;i<50;i++){const result=await schedule(()=>serviceActivityAppointments(client,config,{player,getSettings,ledger:usageLedger,enabled:()=>client.connected,forceRestore:true,report:entry=>onStep?.({...entry,category:'活动委任恢复'})}));if(result?.done||!result?.progress)break;}}catch(error){onStep?.({label:'活动委任恢复',category:'活动委任',ok:false,error:error.message});}
   cancelCatcherPhysics(client);endAdRound(client);unsubscribeFollow();unsubscribeCityFollow();unsubscribeMaintenance();unsubscribeCitySpeed();unsubscribeMerchant();unsubscribeMine();client.off?.('chipMineSettingsChanged', mineSettingsChanged);client.off?.('loopIntervalChanged', intervalChanged);client.off?.('guildMutualSettingsChanged', intervalChanged);client.off?.('message', shipPush);client.off?.('activitySettingsChanged', shipSettingsChanged);factorySchedule.dispose();activitySchedule.dispose();watchFleetMaintenance(client).hold([]);followWake=null;}

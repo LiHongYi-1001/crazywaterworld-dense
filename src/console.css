@@ -93,6 +93,7 @@ body .console-feedback {
 .gear-filter-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,118px),1fr)); gap:5px; padding-block:5px }
 .gear-filter-grid select { width:100%; min-width:0 }
 .gear-list-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 8px; padding:5px 0; border-bottom:1px solid var(--line) }
+.pet-room-actions { display:flex; align-items:center; gap:4px }
 .gear-item-label { display:flex; align-items:center; gap:6px; min-width:0; overflow-wrap:anywhere }
 .gear-item-label .ico,.merchant-profit-item .ico { flex:none }
 .hero-gear-item { flex-wrap:wrap; gap:3px 4px }
@@ -357,6 +358,9 @@ body:has(#lineup-dialog[open]) { overflow:hidden }
 .hero-gear-choice-item .gear-picture-stars { display:none }
 .hero-gear-choice-name { min-width:0; overflow-wrap:anywhere }
 .hero-gear-choice-name > small { display:block; font-size:11px }
+.pet-room-picker { grid-template-columns:repeat(auto-fill,minmax(min(100%,146px),1fr)); gap:6px }
+.pet-room-picker[hidden] { display:none }
+.pet-room-choice { gap:6px; padding:5px; font-size:12px; line-height:1.3 }
 .hero-gear-choice-affixes { display:grid; gap:2px; min-width:0 }
 .hero-gear-choice-affix { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px; overflow-wrap:anywhere }
 .hero-gear-choice-affix > span:last-child { white-space:nowrap; font-variant-numeric:tabular-nums }

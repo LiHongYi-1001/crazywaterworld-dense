@@ -1,7 +1,7 @@
 import { limitOrUnlimited } from './configured-limits.mjs';
 import { merchantExtras,merchantTargetReached,merchantFirstTrip,merchantShipmentKey,readMerchantEveningDeparture,readMerchantResourceAction } from './merchant-strategy.mjs';
 import { exactAutomationId } from './automation-policy.mjs';
-import { merchantActionSeconds, merchantClosingWindow, merchantFinalCargoWindow, merchantSettings, merchantTiming, planMerchant as optimizeMerchant } from './merchant-planner.mjs';
+import { merchantActionSeconds, merchantClosingWindow, merchantEmptyRelocation, merchantFinalCargoWindow, merchantSettings, merchantTiming, planMerchant as optimizeMerchant } from './merchant-planner.mjs';
 import { merchantPointerIntel } from './merchant-speed.mjs';
 import { merchantJournalSummary, readMerchantJournal, recordMerchantSnapshot, recordMerchantTrade, replayMerchantJournal } from './merchant-journal.mjs';
 import { merchantUsesMonitor, watchMerchant } from './merchant-monitor.mjs';
@@ -202,6 +202,16 @@ function visitedPorts(records, scope, epoch) {
     .map(record => record.details.expected.city);
 }
 
+function lastMoveWasEmpty(records, scope) {
+  let last;
+  for (const record of Object.values(records)) {
+    const e = record.details?.expected;
+    if (record.confirmed && record.details?.scope === scope && e?.request === 'TradeMoveRequest' &&
+      positive(e.start) && (!last || e.start >= last.start)) last = e;
+  }
+  return last?.emptyRelocation === true;
+}
+
 const wholePacking = options => !options?.enabled || options.packing !== 'optimized';
 const inPort = (cargo, time) => positive(cargo?.cityId) && natural(cargo.moveEndTime) && cargo.moveEndTime <= time
   && (!cargo.moveToCityId || cargo.moveToCityId === cargo.cityId);
@@ -381,6 +391,7 @@ async function shareReport(client, config, ctx, event, state, market, allowed, a
 
 function selectMerchantPlan(config, event, state, market, radar, time, visited, {
   settings, actionSeconds, hasGuild = true, markets = [], actor, upgradeBeforeSale, recorded = false,
+  relocationBlocked, loadRelocationMarkets,
 } = {}) {
   const historicalPacking = recorded && (!settings?.packing || ['single','reference'].includes(settings.packing));
   if (merchantFinalCargoWindow(config,event,time,settings)) {
@@ -397,18 +408,22 @@ function selectMerchantPlan(config, event, state, market, radar, time, visited, 
   }
   if (historicalPacking) return local;
   const packingSettings = settings?.enabled ? settings : {};
-  if (!wholePacking(settings)) return optimizeMerchant(config,event,state,market,radar,time,visited,
-    { settings:packingSettings,markets,actionSeconds,actor,specialtyByDemand:true });
+  const specialtyByDemand = !wholePacking(settings);
   const options = { settings:packingSettings, markets, actionSeconds, actor, allowExplore:false,
-    profitableOnly:true, limitKindsToWindow:true, upgradeBeforeSale,
+    profitableOnly:true, limitKindsToWindow:true, upgradeBeforeSale, specialtyByDemand,
   };
-  const wholeCargo = optimizeMerchant(config,event,state,market,radar,time,visited,options);
-  const discount = merchantSettings(settings).estimateDiscountPercent;
-  if (!settings?.enabled || isMerchantPresetMode(settings.mode) || wholeCargo.kind !== 'wait' || wholeCargo.mode !== 'TRADE' ||
-    discount === 0 || discount === 100) return wholeCargo;
-  const thin = optimizeMerchant(config,event,state,market,radar,time,visited,
-    { ...options, settings:{ ...settings, estimateDiscountPercent:0 } });
-  return thin.estimated && thin.expectedProfit > 0 ? { ...thin, mode:'THIN_MARGIN', label:'薄利参考路线 · '+thin.label } : wholeCargo;
+  const plan = optimizeMerchant(config,event,state,market,radar,time,visited,options);
+  if (!settings?.enabled || plan.kind !== 'wait' || plan.mode !== 'TRADE') return plan;
+  if (!specialtyByDemand && !isMerchantPresetMode(settings.mode)) {
+    const discount = merchantSettings(settings).estimateDiscountPercent;
+    if (discount > 0 && discount < 100) {
+      const thin = optimizeMerchant(config,event,state,market,radar,time,visited,
+        { ...options, settings:{ ...settings, estimateDiscountPercent:0 } });
+      if (thin.estimated && thin.expectedProfit > 0) return { ...thin, mode:'THIN_MARGIN', label:'薄利参考路线 · '+thin.label };
+    }
+  }
+  if ((settings.eveningVoyage || settings.closeAndOvernight) && merchantClosingWindow(config,event,time).active) return plan;
+  return merchantEmptyRelocation(config,event,state,market,radar,time,visited,{ ...options, relocationBlocked, loadRelocationMarkets }) ?? plan;
 }
 
 async function selectMerchantVoyage(client, config, event, state, market, radar, time, visited, context) {
@@ -515,7 +530,7 @@ export function readMerchantHistory(config, ledger, { event, period, startTime, 
   const goodName = id => table(config, 'TradeGoodsCfg').find(good => good.goodsId === id)?.itemName ?? String(id ?? '—');
   const recent = entries.filter(entry => entry.type === 'trade').slice(-20).reverse().map(entry => ({
     time: entry.time, status: entry.status, request: entry.expected.request, city: entry.expected.city,
-    goods: goodName(entry.expected.goodsId), pid: entry.expected.pid, count: entry.expected.count,
+    goods: entry.expected.emptyRelocation ? '空载换港' : goodName(entry.expected.goodsId), pid: entry.expected.pid, count: entry.expected.count,
     proceeds: entry.metrics.sells ? entry.metrics.sellProceeds : null,
     net: entry.metrics.sells ? entry.metrics.realizedProfit : null,
     cost: entry.metrics.buys ? entry.metrics.buyCost : null,
@@ -599,7 +614,7 @@ export async function readMerchantPreview(client, config, settings, ledger, play
   const targetReached = options.enabled && positive(options.profitTarget) && profit != null && profit >= options.profitTarget;
   const plan = await selectMerchantVoyage(client,config,event,state,market,radar,time,visited,
     {settings:options,actionSeconds,hasGuild,markets,ledger,actor:player,upgradeBeforeSale:upgradeBeforeSale(settings),
-      eveningAllowed:!tradeBlocker && !pendingTrade && !targetReached});
+      eveningAllowed:!tradeBlocker && !pendingTrade && !targetReached,relocationBlocked:lastMoveWasEmpty(records,scope)});
   const comparisonOptions = { settings:options.enabled ? options : {}, markets, actionSeconds, actor:player,
     allowExplore:false, profitableOnly:true, limitKindsToWindow:true, includePackingDetails:true,
   };
@@ -776,21 +791,25 @@ export async function merchantProgress(config, event, state, player, time, ask, 
   if (!positive(cargo.cityId)) return wait('等待商船位置同步');
   const timing = merchantTiming(config, event, time), preferences = settings?.merchant;
   let markets;
+  const loadMarkets = () => {
+    try { return markets ??= marketHistory(readMerchantJournal(ledger, event)); }
+    catch { return markets ??= []; }
+  };
   if (!wholePacking(preferences) && timing.previousRefreshAt === timing.tradeStartTime) {
-    try { markets = marketHistory(readMerchantJournal(ledger, event)); }
-    catch { /* 历史暂不可读，沿用本港实价与配置参考价。 */ }
+    loadMarkets();
   }
   const plan = await readMerchantPlan(config, event, state, time, ask, visitedPorts(records, scope, marketEpoch(config, time)),
-    preferences, { hasGuild: !!exactGuild(player.guildId), markets, actionSeconds: merchantActionSeconds(settings) });
+    preferences, { hasGuild: !!exactGuild(player.guildId), markets, actionSeconds: merchantActionSeconds(settings),actor:player,
+      relocationBlocked:lastMoveWasEmpty(records,scope),loadRelocationMarkets:loadMarkets });
   if (plan.kind === 'wait') return wait(plan.reason);
-  progress.push('计划' + ({buy:'买入', sell:'卖出', move:'走商'})[plan.kind] + '：' + goodsName(plan.goodsId));
+  progress.push(plan.emptyRelocation ? '计划空船换港' : '计划' + ({buy:'买入', sell:'卖出', move:'走商'})[plan.kind] + '：' + goodsName(plan.goodsId));
   progress.push('目标城池：' + (plan.kind === 'buy' && !plan.destination ? '买入后按商情选城' : cityName(plan.destination ?? plan.city)));
   return progress.join(' · ');
 }
 
 const samePlan = (a, b) =>
   a.kind === b.kind &&
-  ['city', 'destination', 'goodsId', 'pid', 'count', 'price','overnightOpen','openingSpecialty'].every((k) => a[k] === b[k]) &&
+  ['city', 'destination', 'goodsId', 'pid', 'count', 'price','overnightOpen','openingSpecialty','emptyRelocation'].every((k) => a[k] === b[k]) &&
   a.closing?.pointers === b.closing?.pointers && a.closing?.batches === b.closing?.batches && a.closing?.deadline === b.closing?.deadline;
 function actionMatched(e, s, before) {
   if (!s?.cargo || !Array.isArray(s.goods)) return false;
@@ -926,7 +945,6 @@ export async function merchantActivity(client, config, ctx) {
   const currentEpoch = epoch();
   const monitorRevision = () => monitor?.revision;
   let initialRevision = monitorRevision();
-  const currentVisited = () => visitedPorts(ctx.ledger?.keyRecords({ details:{ scope } }) ?? {}, scope, currentEpoch);
   const ask = (name, body) => read(client, name, body);
   const actionSeconds = tradingCadence(settings,client,ctx.everyMs);
   const pointerQuotes = preferences?.enabled && preferences.allowSpeed;
@@ -970,7 +988,12 @@ export async function merchantActivity(client, config, ctx) {
   }
   const planContext = {settings:preferences,actionSeconds,hasGuild,markets,ledger:ctx.ledger,actor:ctx.player,
     upgradeBeforeSale:upgradeBeforeSale(settings),eveningAllowed:!targetReached && !firstWait};
-  const plan = await selectMerchantVoyage(client,config,event,info,current?.market,current?.radar,currentTime,currentVisited(),planContext);
+  const select = (state,quotes,time) => {
+    const records = ctx.ledger?.keyRecords({ details:{ scope } }) ?? {};
+    return selectMerchantVoyage(client,config,event,state,quotes?.market,quotes?.radar,time,visitedPorts(records,scope,currentEpoch),
+      { ...planContext,relocationBlocked:lastMoveWasEmpty(records,scope) });
+  };
+  const plan = await select(info,current,currentTime);
   if (monitorRevision() === initialRevision) {
     monitor?.observe({ config, event, state: info, time: currentTime, market: current?.market, radar: current?.radar, plan, settings, actor:ctx.player });
   }
@@ -995,7 +1018,7 @@ export async function merchantActivity(client, config, ctx) {
   if(merchantTargetReached(preferences,fresh,ctx.ledger,scope,clock(client)) && (plan.kind!=='sell' || preferences.closeout==='hold'))return waiting(ctx,'已达利润目标，下一轮核对持货收尾');
   if (fresh.period !== event.period || !allowed()) return waiting(ctx, '期数或活动状态已变化');
   const quotes = await observe(fresh, clock(client), false);
-  const verified = await selectMerchantVoyage(client,config,event,fresh,quotes.market,quotes.radar,clock(client),currentVisited(),planContext);
+  const verified = await select(fresh,quotes,clock(client));
   if (!samePlan(plan, verified) || epoch() !== currentEpoch)
     return waiting(ctx, '港口价格、库存或目的港已变化，下一轮重算');
   const state = fingerprint(fresh);
@@ -1054,8 +1077,8 @@ export async function merchantActivity(client, config, ctx) {
       accept: (r) => r.player?.profit > state.profit
     });
   }
-  if (!Array.isArray(state.goods) || !state.goods.some(good => positive(good?.num)))
-    return waiting(ctx, '等待确认货舱有货后再发船');
+  if (!Array.isArray(state.goods) || (verified.emptyRelocation ? state.goods.length !== 0 : !state.goods.some(good => positive(good?.num))))
+    return waiting(ctx, verified.emptyRelocation ? '货舱已变化，取消空船换港' : '等待确认货舱有货后再发船');
   const expected = {
     request: 'TradeMoveRequest',
     city: plan.city,
@@ -1063,6 +1086,7 @@ export async function merchantActivity(client, config, ctx) {
     goodsId: plan.goodsId,
     start: clock(client),
     marketEpoch: currentEpoch,
+    ...(verified.emptyRelocation && {emptyRelocation:true,exploration:true}),
     ...(verified.overnightOpen && { overnightOpen:verified.overnightOpen }),
     ...(verified.closing && { accelerationReason:'evening', useNum:verified.closing.pointers,
       evidenceExpiresAt:verified.closing.deadline, latestDeparture:verified.latestActionAt, cargoSignature:merchantShipmentKey(state.goods),

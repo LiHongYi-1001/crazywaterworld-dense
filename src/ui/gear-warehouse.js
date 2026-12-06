@@ -27,14 +27,14 @@ function syncGearWarehouse() {
     $('gear-search').value = '';
     clear($('gear-results')); clear($('gear-filters')); clear($('gear-pages'));
     clear($('pet-reroll-results'));
-    $('pet-reroll-status').textContent='等待读取在岗海兽';
+    $('pet-reroll-status').textContent='等待读取战备室';
     paintGearRun();
   }
   if (gearDialog.open && !gearDetailVisible()) gearDialog.close();
   if (!gearViewVisible()) { clearTimeout(gearTimer); gearTimer = null; return; }
   if (!current || !snapshot.connected || snapshot.paused || disconnected.has(current)) {
     $('gear-status').textContent = '连接当前角色后查看仓库';
-    $('pet-reroll-status').textContent='连接当前角色后查看在岗海兽';
+    $('pet-reroll-status').textContent='连接当前角色后查看战备室';
     if (gearDialog.open) gearDialog.close();
     return;
   }
@@ -88,7 +88,7 @@ async function loadGearWarehouse(kind = 'equipment', repeatAfterLoad = false, qu
   store.loading = true;
   paintGearDetailState();
   refresh.disabled = true;
-  status.textContent = pet ? '正在读取在岗海兽…' : '正在读取仓库…';
+  status.textContent = pet ? '正在读取战备室…' : '正在读取仓库…';
   try {
     const [data, run] = await Promise.all(pairedQueries(queryApi,
       () => queryApi(pet?'/api/pet-reroll':'/api/gear-warehouse?view=list'), () => queryApi('/api/gear-warehouse/auto')));
@@ -213,8 +213,8 @@ function gearPicture(item, size) {
   return picture;
 }
 
-function gearMeta(row) {
-  if (row.kind === 'pet') return [gearQualityName(row), row.level == null ? '' : row.level + ' 级', row.room,
+function gearMeta(row, includeRoom = true) {
+  if (row.kind === 'pet') return [gearQualityName(row), row.level == null ? '' : row.level + ' 级', includeRoom ? row.room : '',
     row.scheme === 1 || row.scheme === 2 ? '方案 ' + row.scheme : '方案待同步',
     row.pending.length ? '有待选词条' : ''].filter(Boolean).join(' · ');
   return [gearQualityName(row), row.level == null ? '' : row.level + ' 级', row.career,
@@ -222,16 +222,100 @@ function gearMeta(row) {
 }
 
 function paintPetRerolls() {
-  const { rows } = gearState.pets.data, host = clear($('pet-reroll-results'));
-  $('pet-reroll-status').textContent = rows.length ? '在岗海兽 ' + rows.length + ' 头' : '当前战备室没有在岗海兽';
-  for (const row of rows) {
+  const {rows,rooms,pendingAssignment} = gearState.pets.data, host = clear($('pet-reroll-results'));
+  const petsByRoom = new Map(rows.map(row=>[row.buildingId,row]));
+  $('pet-reroll-status').textContent = '在岗海兽 ' + rows.length + '/' + rooms.length
+    + (pendingAssignment ? ' · 前次操作待确认' : '');
+  for (const room of rooms) {
+    const row = petsByRoom.get(room.buildingId), position = room.position + ' 号位';
     const entry = el('div','gear-list-row'), title = el('div','gear-item-label'), labels = el('div');
-    labels.append(el('strong','',row.name), el('span','gear-item-note dim',gearMeta(row)));
-    title.append(gearPicture(row,26),labels);
-    const button = smallButton(row.quotes.length || row.pending.length ? '洗炼' : '查看');
-    button.setAttribute('aria-label',button.textContent + row.room + '的' + row.name);
-    button.onclick = () => openGearDetail(row,'heroes');
-    entry.append(title,button); host.append(entry);
+    labels.append(el('strong','',position + (row ? ' · ' + row.name : '')));
+    if (row) title.append(gearPicture(row,26));
+    labels.append(el('span','gear-item-note dim',row ? gearMeta(row,false) : room.reason || '空位'));
+    title.append(labels);
+    const actions = el('div','pet-room-actions');
+    const change = smallButton(row ? '更换' : '上阵');
+    change.setAttribute('aria-label',position + (row ? '更换海兽' : '海兽上阵'));
+    change.disabled = !room.level || !!pendingAssignment || !!gearState.pets.assigning;
+    change.onclick = () => void openPetRoomChange(room,row);
+    actions.append(change);
+    if (row) {
+      const inspect = smallButton(row.quotes.length || row.pending.length ? '洗炼' : '查看');
+      inspect.setAttribute('aria-label',inspect.textContent + row.room + '的' + row.name);
+      inspect.onclick = () => openGearDetail(row,'heroes');
+      actions.append(inspect);
+    }
+    entry.append(title,actions); host.append(entry);
+  }
+}
+
+async function openPetRoomChange(room, pet) {
+  const owner = gearState, position = room.position + ' 号位';
+  if (!owner || owner.pets.assigning) return;
+  const active = () => gearState===owner && owner.scope===activityAccountScope();
+  const picker = el('fieldset','hero-gear-picker pet-room-picker');
+  picker.hidden = true;
+  picker.append(el('legend','sr-only','选择海兽'));
+  const selected = () => picker.querySelector('input:checked')?.value;
+  const status = el('p','dim','正在读取未上阵海兽…');
+  status.setAttribute('role','status');
+  const currentPet = el('p','dim',pet ? '当前海兽 ' + pet.name : '当前位置为空');
+  const route = '/api/pet-room/assignment';
+  let choices;
+  openConfirm(position + (pet ? '更换海兽' : '海兽上阵'),[currentPet,picker,status],async()=>{
+    const uid = selected();
+    if (!active() || !choices?.previewKey || !uid || owner.pets.assigning) return;
+    owner.pets.assigning = true;
+    paintPetRerolls();
+    try {
+      const result = await call(route,{method:'POST',body:JSON.stringify({
+        confirm:true,buildingId:room.buildingId,uid,previewKey:choices.previewKey,
+      })});
+      if (active()) showFeedback('pet-room-assignment',result.label,result.status==='confirmed'?'success':'info');
+    } finally {
+      owner.pets.assigning = false;
+      if (active()) await loadGearWarehouse('pet',true);
+    }
+  },pet ? '确认更换' : '确认上阵');
+  const modalActive = () => active() && $('modal').open && picker.isConnected;
+  $('m-ok').disabled = true;
+  try {
+    choices = await call(route+'?buildingId='+encodeURIComponent(room.buildingId),undefined,{quiet:true});
+    if (!modalActive()) return;
+    if (choices.room.uid!==room.uid) {
+      status.textContent = '该位置状态已变化，请重新打开选择海兽';
+      void loadGearWarehouse('pet',true);
+      return;
+    }
+    if (choices.pending || !choices.pets.length) {
+      status.textContent = choices.pending ? '前次战备室操作待确认，请刷新后查看' : '没有可上阵的空闲海兽';
+      return;
+    }
+    const identities = new Map();
+    for (const pet of choices.pets) {
+      const key = JSON.stringify([pet.name,pet.grade]);
+      identities.set(key,(identities.get(key) ?? 0)+1);
+    }
+    for (const pet of choices.pets) {
+      const card = el('label','hero-gear-choice-card hero-gear-choice-item pet-room-choice');
+      const radio = el('input'); radio.type='radio'; radio.name='pet-room-choice'; radio.value=pet.uid;
+      const name = pet.speciesName ?? pet.name;
+      const quality = gearQualityName({qualityCode:pet.quality,qualityName:pet.quality});
+      const picture = gearPicture({...pet,name,qualityCode:pet.quality},32);
+      picture.setAttribute('aria-hidden','true');
+      const details = el('span','hero-gear-choice-name');
+      const meta = [quality,pet.grade==null ? '' : pet.grade+' 阶',pet.star+' 星',pet.level+' 级'].filter(Boolean).join(' · ');
+      details.append(el('strong','',name),el('small','dim',meta));
+      if (identities.get(JSON.stringify([pet.name,pet.grade]))>1)
+        details.append(el('small','dim','编号 '+pet.uid));
+      card.append(radio,picture,details);
+      picker.append(card);
+    }
+    picker.hidden = false;
+    picker.onchange = () => { if (modalActive()) $('m-ok').disabled = !selected(); };
+    status.textContent = '';
+  } catch (error) {
+    if (modalActive()) status.textContent = error.message;
   }
 }
 
