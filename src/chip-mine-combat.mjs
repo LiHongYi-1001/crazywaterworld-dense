@@ -290,7 +290,7 @@ function mineProfileLookup(client, player, state, prefs, returns, observeIdentit
   return { link, namesFor };
 }
 
-async function campaignRows(client){const rows=[];let total=Infinity;for(let pageNo=0;pageNo<200&&rows.length<total;pageNo++){const page=await read(client,'CampaignReports',{pageNo});if(!Array.isArray(page.reports)||!natural(page.total)||page.total>20000)throw Error('本人战报分页未完整返回或超过核验范围');total=page.total;if(!page.reports.length)break;rows.push(...page.reports);}if(rows.length<total||new Set(rows.map(r=>exactAutomationId(r.uid))).size!==rows.length)throw Error('本人战报未读完整或编号重复');return rows;}
+async function campaignRows(client){const byUid=new Map();let total=Infinity;for(let pageNo=0;pageNo<200&&byUid.size<total;pageNo++){const page=await read(client,'CampaignReports',{pageNo});if(!Array.isArray(page.reports)||!natural(page.total)||page.total>20000)throw Error('本人战报分页未完整返回或超过核验范围');total=page.total;if(!page.reports.length)break;for(const r of page.reports)byUid.set(exactAutomationId(r.uid),r);}return [...byUid.values()];}
 export async function planMineCombat(client,config,player,settings,ledger,state,{mapLoader,manual}={}){
  const base = settings.chipMine;
  const p = manual ? { ...base, enabled:true, occupy:true, occupyWindows:[], occupyStartMinute:0, occupyEndMinute:0, chase:false, fleetModes:{}, fleetMineQuality:{},
