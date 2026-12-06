@@ -62,6 +62,17 @@ body .console-feedback {
   inset-inline-end:calc(max(0px, (100% - var(--console-max-width)) / 2) + var(--console-gutter));
   width:calc((min(var(--console-max-width),100%) - 2 * var(--console-gutter)) * .6);
 }
+@media (max-width: 640px) {
+  body .console-feedback {
+    inset-inline-end: var(--console-gutter);
+    width: min(220px, 56vw);
+  }
+  body .console-feedback-card {
+    padding: 6px 8px;
+    font-size: 12px;
+    line-height: 1.35;
+  }
+}
 .headline { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:6px 8px; padding-block:8px }
 .connection,.header-actions,.journal-top,.page-heading,.bar,.who,.acct .top,.foot { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
 .mast-icon { display:grid; place-items:center; width:35px; height:35px; border-radius:10px; background:transparent }

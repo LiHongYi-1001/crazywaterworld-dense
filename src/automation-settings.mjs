@@ -832,7 +832,7 @@ export function validateSettings(input, { partial = false, catalog = null } = {}
 
 // 折扣规则的固定商品使用游戏实际物品 ID，工厂产物另从生产配置补充。
 const ALLOW_DISCOUNT = new Set([
-  'GOLD', '抽卡券', '藏品券', '建筑蓝图',
+  'GOLD', '抽卡券', '英雄招募卡', '藏品券', '建筑蓝图', '原料自选包', '玉米',
   '宠物经验', '精铁', '蓝技能书', '紫技能书', '初级专武材料', '中级专武材料', '高级专武材料',
   '蓝藏品经验', '紫藏品经验', '橙藏品经验', '保险箱钥匙', '加速器',
   '红装备洗炼石', '红宠物洗炼石', '蓝卡万能碎片', '紫卡万能碎片',
@@ -858,7 +858,9 @@ export function settingsCatalog(config, {guildAidSeason = 0, client} = {}) {
   const materialLabels = new Map(materials.map(row=>[row.value,row.label]));
   const items = ids => unique(ids.filter(id=>typeof id==='string'&&id).map(id=>option(id,materialLabels.get(id)??id)));
   const factoryProductIds = rows('BuildingProduceCfg').map(row=>row.itemId);
-  const discountProductIds = [...ALLOW_DISCOUNT].filter(id=>materialLabels.has(id)).concat(factoryProductIds);
+  const farmProductIds = rows('FarmlandPlantCfg').flatMap(row=>[row.seedId, row.cropId, row.itemId].filter(Boolean));
+  const jumpShopIds = rows('ItemJumpCfg').filter(row=>Array.isArray(row.accessList)&&row.accessList.includes('折扣商店')).map(row=>row.id);
+  const discountProductIds = [...ALLOW_DISCOUNT].filter(id=>materialLabels.has(id)).concat(factoryProductIds, farmProductIds, jumpShopIds);
   const recruitTiers = kind => recruitRewardTiers(config,kind,guildAidSeason).map(row => option(row.times,'第 '+row.id+' 档 · '+row.times+' 次'));
   return {
     heroRecruitTiers:recruitTiers('hero'), antiqueRecruitTiers:recruitTiers('antique'),
