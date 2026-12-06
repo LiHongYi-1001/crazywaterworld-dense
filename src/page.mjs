@@ -1739,16 +1739,51 @@ let stageVersion = 0;
 let stageAccount = null;
 let stagePreferencesReady = false;
 
+function ensureStageChallengeLineupsHost() {
+  let host = $('stage-challenge-lineups');
+  if (host) return host;
+  const oldSelect = $('stage-challenge-lineup');
+  if (!oldSelect) return null;
+  host = document.createElement('div');
+  host.id = 'stage-challenge-lineups';
+  host.setAttribute('aria-label', '主线挑战阵容');
+  host.style.cssText = 'width:100%;max-width:100%;box-sizing:border-box;';
+  const label = oldSelect.closest('label');
+  if (label) {
+    const wrap = document.createElement('div');
+    wrap.className = 'world-boss-fleet-picker';
+    wrap.style.cssText = 'width:100%;max-width:100%;box-sizing:border-box;min-width:0;';
+    wrap.append(host);
+    label.replaceWith(wrap);
+  } else {
+    oldSelect.replaceWith(host);
+  }
+  return host;
+}
 function stagePreferences() {
-  return { maxFailures: Number($('stage-failures').value), lineupPresetId: $('stage-challenge-lineup').value };
+  const host = ensureStageChallengeLineupsHost();
+  const ids = Array.isArray(host?.selectedIds) ? host.selectedIds : [];
+  return {
+    maxFailures: Number($('stage-failures').value),
+    lineupPresetId: ids[0] ?? '',
+    lineupPresetIds: ids,
+  };
 }
 function renderStages(data) {
+  window.lastStageData = data;
+  const host = ensureStageChallengeLineupsHost();
+  const waitingPrefs = Boolean(host?.savedPreferenceIds);
   $('stage-failures').min = '0';
-  $('stage-start').disabled = !current || data.running || data.automaticBusy || data.formationSaving
-    || Boolean($('stage-challenge-lineup').dataset.savedPreference);
+  $('stage-start').disabled = !current || data.running || data.automaticBusy || data.formationSaving || waitingPrefs;
   $('stage-stop').disabled = !data.running || data.stopping;
   $('stage-failures').disabled = data.running;
-  $('stage-challenge-lineup').disabled = data.running || data.automaticBusy;
+  if (host) {
+    const nextDisabled = String(Boolean(data.running || data.automaticBusy));
+    if (host.dataset.disabled !== nextDisabled) {
+      host.dataset.disabled = nextDisabled;
+      if (typeof renderStageChallengeLineups === 'function') renderStageChallengeLineups();
+    }
+  }
   if (data.running) {
     $('stage-failures').value = data.maxFailures;
   }
@@ -1767,8 +1802,12 @@ async function refreshStages() {
     stageAccount = account;
     stagePreferencesReady = false;
     $('stage-failures').value = 3;
-    $('stage-challenge-lineup').value = '';
-    delete $('stage-challenge-lineup').dataset.savedPreference;
+    const host = ensureStageChallengeLineupsHost();
+    if (host) {
+      host.selectedIds = [];
+      delete host.savedPreferenceIds;
+      if (typeof renderStageChallengeLineups === 'function') renderStageChallengeLineups();
+    }
     $('stage-start').disabled = $('stage-stop').disabled = true;
     $('stage-view').textContent = '正在读取状态';
     $('stage-next').textContent = '下一关未同步';
@@ -1781,9 +1820,15 @@ async function refreshStages() {
     if (!stagePreferencesReady) {
       stagePreferencesReady = true;
       $('stage-failures').value = data.manualPreferences?.maxFailures ?? 3;
-      const lineup = $('stage-challenge-lineup');
-      lineup.dataset.savedPreference = data.manualPreferences?.lineupPresetId ?? '';
-      fillChallengeLineups(lineup);
+      const host = ensureStageChallengeLineupsHost();
+      if (host) {
+        const savedList = Array.isArray(data.manualPreferences?.lineupPresetIds)
+          ? data.manualPreferences.lineupPresetIds
+          : (data.manualPreferences?.lineupPresetId ? [data.manualPreferences.lineupPresetId] : []);
+        host.savedPreferenceIds = savedList;
+        host.selectedIds = [...savedList];
+        if (typeof renderStageChallengeLineups === 'function') renderStageChallengeLineups();
+      }
     }
     renderStages(data);
   } catch (error) {
@@ -1808,9 +1853,9 @@ async function stageCommand(start) {
     if (account === current) { reportError(error); }
   } finally { refreshStages(); }
 }
+ensureStageChallengeLineupsHost();
 $('stage-start').onclick = () => stageCommand(true);
 $('stage-stop').onclick = () => stageCommand(false);
-$('stage-challenge-lineup').addEventListener('change', event => { delete event.target.dataset.savedPreference; });
 
 let loopVersion = 0;
 let loopAccount = null;

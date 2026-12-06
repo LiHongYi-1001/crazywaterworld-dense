@@ -1,10 +1,6 @@
-let lineupView = null, lineupOwner = null, lineupLoad = null, lineupEdit = null, lineupSaving = null;
-const lineupDrafts = new Map();
-const lineupDraftKey = (account, id) => JSON.stringify([account, id ?? '']);
-
 function fillChallengeLineups(select) {
   const selected = select.dataset.savedPreference ?? select.value;
-  const hasView = lineupOwner === current && lineupView;
+  const hasView = typeof lineupOwner !== 'undefined' && lineupOwner === current && typeof lineupView !== 'undefined' && lineupView;
   const presets = hasView ? lineupView.presets ?? [] : [];
   select.replaceChildren(new Option('当前游戏阵容', ''), ...presets.map(preset => new Option(preset.name, preset.id)));
   select.value = presets.some(preset => preset.id === selected) ? selected : '';
@@ -24,10 +20,95 @@ function fillChallengeLineups(select) {
   select.lineupPreview.disabled = !select.value;
 }
 
+var lineupView = null, lineupOwner = null, lineupLoad = null, lineupEdit = null, lineupSaving = null;
+const lineupDrafts = new Map();
+const lineupDraftKey = (account, id) => JSON.stringify([account, id ?? '']);
+
+function renderStageChallengeLineups() {
+  const host = $('stage-challenge-lineups');
+  if (!host) return;
+  const hasView = lineupOwner === current && lineupView;
+  const presets = hasView ? lineupView.presets ?? [] : [];
+  const validIds = new Set(presets.map(p => p.id));
+  if (hasView && Array.isArray(host.savedPreferenceIds)) {
+    host.selectedIds = host.savedPreferenceIds.filter(id => validIds.has(id));
+    delete host.savedPreferenceIds;
+  } else if (hasView && Array.isArray(host.selectedIds)) {
+    host.selectedIds = host.selectedIds.filter(id => validIds.has(id));
+  }
+  const selectedIds = Array.isArray(host.selectedIds) ? host.selectedIds : [];
+  const disabled = Boolean(host.dataset.disabled === 'true');
+
+  if (!host.dropdown) {
+    const dropdown = host.dropdown = el('details', 'config-multi');
+    dropdown.style.cssText = 'width:100%;max-width:100%;box-sizing:border-box;';
+    const summary = host.summary = el('summary', '', '选择阵容（下拉勾选多个阵容，默认当前游戏阵容）');
+    summary.style.cssText = 'max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;';
+    const panel = el('div', 'config-multi-panel');
+    panel.style.cssText = 'width:100%;max-width:100%;min-width:0;box-sizing:border-box;';
+    const list = host.list = el('div', 'config-option-list');
+    const hint = el('p', 'config-help', '勾选多个阵容后，按勾选顺序轮流尝试推关（单套战败后自动换下一套，所选阵容均达失败上限才停止），战后自动恢复原游戏阵容；未勾选时使用当前游戏阵容。');
+    hint.style.cssText = 'white-space:normal;word-break:break-word;';
+    panel.append(list, hint);
+    dropdown.append(summary, panel);
+    host.replaceChildren(dropdown);
+  }
+
+  const syncSummary = () => {
+    const chosen = (host.selectedIds || []).map(id => presets.find(p => p.id === id)).filter(Boolean);
+    host.summary.textContent = chosen.length
+      ? '已选 ' + chosen.length + ' 套阵容：' + chosen.map((p, idx) => (idx + 1) + '.' + p.name).join('  ')
+      : (presets.length ? '选择阵容（下拉勾选多个阵容，默认当前游戏阵容）' : '当前游戏阵容（暂无已保存预设）');
+    if (typeof renderStages === 'function' && window.lastStageData) renderStages(window.lastStageData);
+  };
+
+  host.list.replaceChildren();
+  if (!presets.length) {
+    host.list.append(el('p', 'dim', '暂未保存任何阵容预设，请在「我的阵容」中新建预设后勾选。'));
+  } else {
+    for (const preset of presets) {
+      const row = el('div', 'bar');
+      row.style.justifyContent = 'space-between';
+      row.style.margin = '4px 0';
+      const label = el('label', 'config-option');
+      const check = el('input');
+      check.type = 'checkbox';
+      check.checked = selectedIds.includes(preset.id);
+      check.disabled = disabled;
+      check.onchange = () => {
+        const cur = Array.isArray(host.selectedIds) ? [...host.selectedIds] : [];
+        if (check.checked) {
+          if (!cur.includes(preset.id)) cur.push(preset.id);
+        } else {
+          const idx = cur.indexOf(preset.id);
+          if (idx !== -1) cur.splice(idx, 1);
+        }
+        host.selectedIds = cur;
+        delete host.savedPreferenceIds;
+        syncSummary();
+      };
+      label.append(check, el('span', '', preset.name));
+      const preview = lineupEditorButton('查看');
+      preview.onclick = e => {
+        e.preventDefault();
+        openSavedLineup(preset, preview);
+      };
+      row.append(label, preview);
+      host.list.append(row);
+    }
+  }
+  syncSummary();
+}
+
 function lineupAccountChanged() {
   lineupEdit?.remember?.();
   lineupOwner = current;
-  delete $('stage-challenge-lineup').dataset.savedPreference;
+  const stageHost = $('stage-challenge-lineups');
+  if (stageHost) {
+    stageHost.selectedIds = [];
+    delete stageHost.savedPreferenceIds;
+    renderStageChallengeLineups();
+  }
   lineupView = lineupLoad = lineupEdit = lineupSaving = null;
   if ($('lineup-dialog').open) $('lineup-dialog').close();
   clear($('lineup-form'));
@@ -164,7 +245,8 @@ function paintLineupPresets() {
   const canEdit = view?.ready && !view.busy && !view.recovery.pending && !lineupSaving && !lineupEdit;
   $('lineup-new').disabled = $('lineup-recommend').disabled = !canEdit;
   $('lineup-refresh').disabled = !current || Boolean(lineupLoad || lineupSaving);
-  for (const select of document.querySelectorAll('#stage-challenge-lineup, [data-trial-lineup], [data-hero-raid-lineup]')) fillChallengeLineups(select);
+  for (const select of document.querySelectorAll('[data-trial-lineup], [data-hero-raid-lineup]')) fillChallengeLineups(select);
+  renderStageChallengeLineups();
   if (!view) { if (!lineupLoad) lineupMessage(current ? '尚未读取阵容' : '请先选择账号'); return; }
   if (view.recovery.pending) {
     const record = view.recovery;

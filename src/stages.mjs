@@ -77,32 +77,57 @@ async function challengeStage(client, player, stage, options) {
 }
 
 export async function runStages(client, player, config, {
-  maxFailures = 3, allowMutate = false, onStep = () => {}, onBattle = () => {},
+  maxFailures = 3, presetIds = [], allowMutate = false, onStep = () => {}, onBattle = () => {},
   signal, wait, beforeBattle, enabled = () => true, schedule = work => work(), executeBattle = work => work(),
 } = {}) {
   maxFailures = stageFailureLimit(maxFailures);
+  const queue = Array.isArray(presetIds) && presetIds.length ? presetIds : [''];
   let stage = player?.mainlineStage;
   const rows = stageRows(player, config);
   let wins = 0;
   let failures = 0;
+  let lineupLosses = queue.map(() => 0);
   for (;;) {
     signal?.throwIfAborted();
     const reason = stageRestriction(rows, stage, player.level);
     if (reason) return { wins, reason };
     if (!allowMutate) return { wins, reason: `可从第 ${stage} 关开始，同一关连续失败 ${maxFailures} 次停止。预览结束` };
+    const limit = limitOrUnlimited(maxFailures);
+    const candidates = queue
+      .map((presetId, index) => ({ presetId, index, losses: lineupLosses[index] ?? 0 }))
+      .filter(row => row.losses < limit)
+      .sort((a, b) => a.losses - b.losses || a.index - b.index);
+    const chosen = candidates[0];
+    if (!chosen) {
+      return {
+        wins,
+        reason: queue.length > 1
+          ? `第 ${stage} 关所选 ${queue.length} 套阵容均达到战败上限（各 ${maxFailures} 次），已停止`
+          : `第 ${stage} 关连续战败 ${failures} 次，已停止`,
+      };
+    }
     const won = await schedule(() => executeBattle(() => challengeStage(client, player, stage, {
       signal, wait, enabled, prepare: beforeBattle ? async () => { await beforeBattle(signal); } : undefined,
-    }), { mode: 'mainline', enabled, signal }));
+    }), { mode: 'mainline', presetId: chosen.presetId, enabled, signal }));
     if (!won) {
       failures++;
-      onBattle({ stage, won: false, wins, failures });
-      if (failures >= limitOrUnlimited(maxFailures)) return { wins, reason: `第 ${stage} 关连续战败 ${failures} 次，已停止` };
+      lineupLosses[chosen.index] = chosen.losses + 1;
+      onBattle({ stage, won: false, wins, failures, presetId: chosen.presetId, lineupIndex: chosen.index });
+      if (lineupLosses.every(count => count >= limit)) {
+        return {
+          wins,
+          reason: queue.length > 1
+            ? `第 ${stage} 关所选 ${queue.length} 套阵容均达到战败上限（各 ${maxFailures} 次），已停止`
+            : `第 ${stage} 关连续战败 ${failures} 次，已停止`,
+        };
+      }
       continue;
     }
     onStep(stage);
     wins++;
     failures = 0;
-    onBattle({ stage, won: true, wins, failures });
+    lineupLosses = queue.map(() => 0);
+    onBattle({ stage, won: true, wins, failures, presetId: chosen.presetId, lineupIndex: chosen.index });
     stage++;
   }
 }
@@ -248,12 +273,12 @@ export function createStageTask() {
   const view = () => ({ ...state });
   return {
     view, settled:() => job,
-    start({ maxFailures }, open, onError) {
+    start({ maxFailures, presetIds = [] }, open, onError) {
       if (controller) throw new Error('这个账号已经开启了主线推关');
       maxFailures = stageFailureLimit(maxFailures);
       controller = new AbortController();
       const { signal } = controller;
-      state = { running: true, stopping: false, maxFailures, stage: null, wins: 0, failures: 0, reason: '正在准备' };
+      state = { running: true, stopping: false, maxFailures, presetIds, stage: null, wins: 0, failures: 0, reason: '正在准备' };
       job = (async () => {
         let unknown = false;
         let player;
@@ -263,7 +288,7 @@ export function createStageTask() {
           state.stage = player?.mainlineStage;
           state.reason = '挑战中';
           const result = await runStages(client, player, config, {
-            allowMutate: true, signal, maxFailures, beforeBattle, enabled, schedule, executeBattle,
+            allowMutate: true, signal, maxFailures, presetIds, beforeBattle, enabled, schedule, executeBattle,
             onBattle({ stage, won, wins, failures }) {
               if (won) player.mainlineStage = stage + 1;
               Object.assign(state, { stage: player.mainlineStage, wins, failures, reason: won ? `第 ${stage} 关胜利` : `第 ${stage} 关战败` });
