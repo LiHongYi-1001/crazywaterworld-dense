@@ -2,6 +2,8 @@ import { exactAutomationId } from './automation-policy.mjs';
 
 const watchers = new WeakMap();
 const freshnessSeconds = 30;
+const followRecheckMs = 1000;
+const maxFollowRecheckMs = 8000;
 const integer = (value, minimum = 1) => Number.isSafeInteger(value) && value >= minimum;
 const nowOf = client => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
 const fleetIdOf = value => typeof value === 'string' && /^[1-9]\d*远征船$/.test(value);
@@ -22,6 +24,7 @@ function observeFleet(raw) {
 
 const signature = row => row && [row.guildId, row.state, row.atCity, row.fromCity,
   row.toCity, row.startedAt, row.arrivesAt, row.otherTask].join(':');
+const voyageKey = leg => leg && [leg.fromCity, leg.cityId, leg.startedAt].join(':');
 
 function flight(row, previous, now) {
   if (!integer(row.fromCity) || !integer(row.toCity) || row.fromCity === row.toCity
@@ -48,12 +51,42 @@ function observedLeg(row, previous, now) {
 
 function watcherFor(client) {
   if (watchers.has(client)) return watchers.get(client);
-  const fleets = new Map(), listeners = new Set();
+  const fleets = new Map(), listeners = new Set(), rechecks = new Map();
   let context, epoch, playerId, guildId, startTime, endTime, version = 0;
   let listening = false, order = 0, generation = 0, latestRead = 0;
   let readAllyId, latestRelevantPush = 0;
-  const clear = () => { context = undefined; fleets.clear(); };
+  const clear = () => { context = undefined; fleets.clear(); rechecks.clear(); };
   const invalidate = () => { generation++; clear(); };
+
+  // 版本还要反映冲突，防止旧计划发包。它不是同一航程持续立即复核的依据。
+  function queueRecheck(changed, id, previous, leg, rowSignature) {
+    const trip = voyageKey(leg ?? previous?.leg);
+    let pending = rechecks.get(id);
+    const first = pending?.trip !== trip;
+    if (first) {
+      pending = { trip, dueAt:0, retryMs:followRecheckMs };
+      rechecks.set(id,pending);
+    }
+    const conflict = previous?.conflicted || pending.pushSignature === rowSignature;
+    pending.pushSignature = rowSignature;
+    if (first && leg && trip !== voyageKey(previous?.lastLeg)) {
+      changed.push({fleetId:id, delayMs:0});
+      return;
+    }
+    const now = Date.now();
+    if (now < pending.dueAt) return;
+    const delay = conflict ? pending.retryMs : followRecheckMs;
+    pending.dueAt = now + delay;
+    pending.retryMs = conflict ? Math.min(maxFollowRecheckMs, delay * 2) : followRecheckMs;
+    changed.push({fleetId:id, delayMs:delay});
+  }
+
+  function confirmRecheck(id, leg, rowSignature) {
+    const pending = rechecks.get(id);
+    if (pending && pending.trip === voyageKey(leg) && pending.pushSignature === rowSignature)
+      pending.retryMs = followRecheckMs;
+  }
+
   function beginRead(allyId) {
     if (!listening) {
       client.on?.('message', ({ name, body } = {}) => {
@@ -101,10 +134,17 @@ function watcherFor(client) {
     const now = nowOf(client);
     for (const [id, row] of updates) {
       const previous = fleets.get(id);
+      const rowSignature = signature(row), sameRow = signature(previous?.row) === rowSignature;
       if (previous?.order > eventOrder) {
         // 查询发出后才收到的推送与回包冲突时，等待下一次有序回读。
-        if (previous.push && !previous.conflicted && signature(previous.row) !== signature(row))
-          fleets.set(id, { ...previous, conflicted:true, revision:++version });
+        if (previous.push && !previous.conflicted) {
+          if (sameRow) confirmRecheck(id, previous.leg, rowSignature);
+          else {
+            const conflicting = { ...previous, conflicted:true, revision:++version };
+            fleets.set(id, conflicting);
+            if (conflicting.leg) queueRecheck(changed, id, conflicting, conflicting.leg, signature(conflicting.row));
+          }
+        }
         continue;
       }
       const leg = row?.guildId === guildId ? observedLeg(row, previous, now) : null;
@@ -112,10 +152,11 @@ function watcherFor(client) {
       // 到港或返航后，迟到的相同行程快照不能让舰队重新变成去程。
       if (leg && last && (leg.startedAt < last.startedAt || leg.startedAt === last.startedAt
         && (!previous.leg || row.state === 2 && previous.row.state !== 2))) continue;
-      const different = !previous || previous.conflicted || signature(previous.row) !== signature(row);
+      const different = !previous || previous.conflicted || !sameRow;
       const revision = different ? ++version : previous.revision;
       fleets.set(id, { row, leg, lastLeg: leg ?? last, revision, seenAt:observedAt, order:eventOrder, push });
-      if (push && different && (leg || previous?.leg)) changed.push(id);
+      if (!push) confirmRecheck(id, leg, rowSignature);
+      if (push && different && (leg || previous?.leg)) queueRecheck(changed, id, previous, leg, rowSignature);
     }
     if (!push) {
       // 回读缺少该舰队时暂停跟随。保留近一次航程次序及回读发出后收到的推送。
@@ -125,7 +166,8 @@ function watcherFor(client) {
         fleets.set(id, { ...entry, order:eventOrder, push:false, conflicted:true, revision });
       }
     }
-    if (changed.length) for (const listener of listeners) listener({ playerId, guildId, fleetIds:changed });
+    if (changed.length) for (const listener of listeners) listener({ playerId, guildId,
+      fleetIds:changed.map(row=>row.fleetId), rechecks:changed });
   }
   const watcher = {
     beginRead,

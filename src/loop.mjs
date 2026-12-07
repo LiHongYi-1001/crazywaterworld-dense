@@ -388,12 +388,19 @@ export async function runLoop(client, protocol, {
     if(stop.aborted||!client.connected||!treasureAutomationEnabled(getSettings())||!treasureWindow().open||!matchesFollowDeparture(fleet,preferences,exactAutomationId(player?.playerId),travel.current()))return;
     treasureScan.invalidate();
   });
-  const unsubscribeCityFollow = subscribeCityWarFollow(client, ({playerId, guildId, fleetIds}) => {
+  let cityFollowWakePending = false;
+  const cityFollowWakeAt = () => cityFollowWakePending && !readWorldBossAutoBatch(usageLedger)
+    ? cityWarScan.nextAt() : Infinity;
+  const unsubscribeCityFollow = subscribeCityWarFollow(client, ({playerId, guildId, rechecks}) => {
     const settings = getSettings(), war = settings?.cityWar;
     if (stop.aborted || !client.connected || scanEpoch !== client.connectionEpoch || !cityWarEnabled(settings)
-      || exactAutomationId(war.followPlayerId) !== playerId || exactAutomationId(player?.guildId) !== guildId
-      || !war.fleetIds.some(id => fleetIds.includes(cityWarFollowFleet(war,id)))) return;
-    cityWarScan.invalidate();
+      || exactAutomationId(war.followPlayerId) !== playerId || exactAutomationId(player?.guildId) !== guildId) return;
+    const following = new Set(war.fleetIds.map(id=>cityWarFollowFleet(war,id)));
+    const delay = Math.min(Infinity,...rechecks.filter(row=>following.has(row.fleetId)).map(row=>row.delayMs));
+    if (Number.isFinite(delay)) {
+      cityFollowWakePending = true;
+      cityWarScan.invalidate(delay);
+    }
   });
   const unsubscribeMaintenance=watchFleetMaintenance(client).subscribe(()=>{
     if(stop.aborted||!client.connected||!fleetMaintenanceEnabled(getSettings(),serverSeconds()))return;
@@ -737,9 +744,10 @@ export async function runLoop(client, protocol, {
     }
 
     async function checkCityWar() {
-      if (stop.aborted || !cityWarEnabled(getSettings())) { cityWarState = null; reserveDispatch(client,'cityWar',[]); return; }
+      if (stop.aborted || !cityWarEnabled(getSettings())) { cityFollowWakePending = false; cityWarState = null; reserveDispatch(client,'cityWar',[]); return; }
       if (cityWarPreference !== getSettings().cityWar && cityWarScan.nextAt() > Date.now()) cityWarScan.invalidate();
       if (cityWarScan.nextAt() > Date.now()) return;
+      cityFollowWakePending = false;
       if (!taskAvailable('world', '城战接续', '城战接续', '世界')) {
         cityWarState = null; reserveDispatch(client, 'cityWar', []); return;
       }
@@ -1580,11 +1588,11 @@ export async function runLoop(client, protocol, {
           }
         }
         while(!stop.aborted&&Date.now()<nextRound()&&!activitySchedule.due()){
-          const changed=await waitWithFollow(Math.max(0,Math.min(nextRound(),activitySchedule.nextAt(),mutualNextAt(),shopNextAt(),bossNextAt())-Date.now()),signal);
+          const changed=await waitWithFollow(Math.max(0,Math.min(nextRound(),activitySchedule.nextAt(),mutualNextAt(),shopNextAt(),bossNextAt(),cityFollowWakeAt())-Date.now()),signal);
           if(stop.aborted||activitySchedule.due()||Date.now()>=nextRound())break;
           if (mutualNextAt() <= Date.now()) await schedule(() => checkGuildMutual(true));
           else if (shopNextAt() <= Date.now()) await schedule(checkShopSweeps);
-          else if(bossNextAt()<=Date.now()||changed&&!readWorldBossAutoBatch(usageLedger))await schedule(checkDispatch);
+          else if(bossNextAt()<=Date.now()||cityFollowWakeAt()<=Date.now()||changed&&!readWorldBossAutoBatch(usageLedger))await schedule(checkDispatch);
           else if(!changed)break;
         }
       }

@@ -1017,6 +1017,62 @@ try {
     assert.equal(outcome.step.follow.trip.fleetId,'3远征船');
     assert.deepEqual(f.client.writes,[{name:'MoveFleetsToCityRequest',body:{buildingId:['1远征船'],cityId:2}}]);
   });
+  await test('重复同航程推送与旧回包持续冲突时合并退避，不连续复核或发出派遣', async () => {
+    const realNow=Date.now, start=Date.now(), stop=new AbortController();
+    let clock=start, seeded=false, writes=0;
+    const reads=[];
+    Date.now=()=>clock;
+    const watchdog=setTimeout(()=>stop.abort(),4500);
+    try {
+      const f=warForgeFixture(), settings=warForgeSettings();
+      f.client.setMaxListeners(50);
+      settings.forge.enabled=false;
+      const allyId='9007199254744551';
+      Object.assign(settings.cityWar,{mode:'follow',fleetIds:['1远征船'],followPlayerId:allyId,followDefault:'3远征船',
+        nativeCount:0,autoRepair:false,checkEverySeconds:60});
+      const seconds=Math.floor(start/1000);
+      for(const row of f.state.fleets)Object.assign(row,{state:2,targetCityId:3,moveStartTs:seconds-5,moveEndTs:seconds+600,
+        autoFight:{isOn:false,todayTimes:0}});
+      const a={owner:{playerId:allyId,guildId:f.player.guildId},buildingId:'3远征船',state:2,cityId:1,startCityId:1,targetCityId:2,
+        moveStartTs:seconds-1,moveEndTs:seconds+120};
+      const b={...a,moveEndTs:a.moveEndTs+12}, type=f.protocol.SCFleet;
+      const wire=row=>type.decode(type.encode({fleets:[row]}).finish());
+      const push=row=>f.client.emit('message',{name:'SCFleet',body:wire(row)});
+      const request=f.client.request;
+      f.client.sendWatch=async name=>{writes++;throw Object.assign(Error('本夹具不允许写请求 '+name),{notSent:true});};
+      f.client.request=async (name,body,responseName,...extra)=>{
+        const response=responseName??name.replace(/Request$/,'Response');
+        const reply=await request(name,body,response,...extra);
+        if(name==='WorldInfoRequest'){
+          reads.push(clock-start);
+          if(seeded){
+            // 服务器先推送较新的预计抵达时间，再返回旧快照，重复推送不应形成即时复核闭环。
+            for(let i=0;i<8;i++)push(b);
+            reply.fleets.push(...wire(a).fleets);
+          }
+          if(reads.length>=20)stop.abort();
+        }
+        f.client.emit('message',{name:response,body:reply});
+        return reply;
+      };
+      const usage=createUsageLedger('跟随冲突隔离样本',{file:path.join(folder,'follow-backoff-'+(++sequence)+'.json'),now:()=>clock});
+      await runLoop(f.client,f.protocol,{
+        config:f.config,player:f.player,getSettings:()=>settings,usageLedger:usage,
+        allowMutate:true,isEnabled:()=>false,rounds:0,everyMs:60000,stop:stop.signal,
+        sleep(ms,signal){
+          if(!seeded) {
+            seeded=true;push(a);
+            return new Promise(resolve=>signal?.aborted?resolve():signal?.addEventListener('abort',resolve,{once:true}));
+          }
+          if(clock+ms>start+25000){stop.abort();return Promise.resolve();}
+          clock+=Math.max(ms,1);return Promise.resolve();
+        },
+      });
+      assert.deepEqual(reads,[0,0,1000,2000,4000,8000,16000,24000],
+        '首航即时，同航程合并一秒，后续冲突按一、二、四、八秒间隔复核');
+      assert.equal(writes,0);assert.deepEqual(f.client.writes,[]);
+    } finally { Date.now=realNow;clearTimeout(watchdog); }
+  });
   await test('预算预留按实际额核销幂等，非法回填不改额度，跨日不计入新日', () => {
     const f = fixture();
     const ticket = f.ledger.reserve({ diamonds:40 }, {}, {}, { uniqueKey:'speed-ledger-test' });

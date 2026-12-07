@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { beginCityWarFollowRead, cityWarFollowCurrent, readCityWarFollow } from '../src/city-war-follow.mjs';
+import { beginCityWarFollowRead, cityWarFollowCurrent, readCityWarFollow, subscribeCityWarFollow } from '../src/city-war-follow.mjs';
 
 const originalNow = Date.now;
 const time = 1796205600;
@@ -26,6 +26,7 @@ try {
       read: (fleet, token) => readCityWarFollow(client, fleet ? [fleet] : [], cities, state, allyId, token),
       push: fleet => client.emit('message', { name:'SCFleet', body:{ fleets:[fleet] } }),
       current: plan => cityWarFollowCurrent(client, plan, plan.trips[0]),
+      subscribe: listener => subscribeCityWarFollow(client,listener),
     };
   }
 
@@ -87,8 +88,44 @@ try {
   assert.deepEqual(friendly.read(returned).trips.map(t=>[t.fromCityId,t.cityId,t.direction]),[[city.id,home.id,'defence']],
     '未确认上一趟已经参加战斗时，不因起点终点对调而丢弃盟内调防');
 
+  const coalesced = fixture(), wakes = [];
+  const firstPlan = coalesced.read(outbound);
+  assert(coalesced.current(firstPlan));
+  coalesced.subscribe(({rechecks})=>wakes.push(...rechecks));
+  for (let i=0;i<12;i++) coalesced.push(outbound);
+  assert.deepEqual(wakes,[],'没有状态变化的同航程推送不唤醒');
+  for (let i=1;i<=30;i++) coalesced.push({...outbound,moveEndTs:outbound.moveEndTs+i});
+  assert.deepEqual(wakes,[{fleetId,delayMs:1000}],'同航程的密集变化合并一次');
+  assert(!coalesced.current(firstPlan),'限流不削弱发送前的版本检查');
+  coalesced.push(moved);
+  assert.deepEqual(wakes,[{fleetId,delayMs:1000},{fleetId,delayMs:0}],'同舰队的真正新航程不等待旧航程的延时');
+
+  let tick=time*1000;
+  Date.now=()=>tick;
+  const recovering=fixture(), retries=[], newer={...outbound,moveEndTs:outbound.moveEndTs+12};
+  recovering.read(outbound);
+  recovering.subscribe(({rechecks})=>retries.push(...rechecks.map(row=>row.delayMs)));
+  const conflict=()=>{
+    const read=recovering.begin();
+    recovering.push(newer);
+    assert.deepEqual(recovering.read(outbound,read).trips,[]);
+  };
+  conflict();
+  tick+=1000;conflict();
+  tick+=1000;conflict();
+  assert.deepEqual(retries,[1000,1000,2000]);
+  tick+=2000;
+  assert.equal(recovering.read(newer).trips.length,1,'一致回读恢复可跟随状态');
+  const laterStale=recovering.begin();
+  recovering.push(newer); // 相同且无冲突，只更新观测顺序。
+  assert.deepEqual(recovering.read(outbound,laterStale).trips,[]);
+  assert.deepEqual(retries,[1000,1000,2000,1000],'一致回读后发生新冲突，无须等下次推送，从基本间隔复核');
+  recovering.push(newer);
+  assert.equal(retries.length,4,'与已排队的冲突复核合并');
+
   console.log('通过：城战行程的回读与推送排序、漏报阻断和恢复');
   console.log('通过：按本盟出发地识别进攻与防守，反向行军不直接判成返航');
+  console.log('通过：同航程合并复核、新航程先行，发送前版本检查仍有效');
 } finally {
   Date.now = originalNow;
 }
