@@ -8,8 +8,9 @@
 
 桌面源码包自身版本为 1.0.0，Android 应用版本为 2.0.7。
 
-- [电脑版部署教程 PDF](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) · [电脑版快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Desktop.md)
-- [Android 安装教程 PDF](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-android-install-guide-2.0.7.pdf) · [Android 快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Android.md)
+- 教程索引：[docs/教程下载索引.md](docs/教程下载索引.md)
+- `crazywaterworld-desktop-deployment-guide-1.0.0.pdf`：[仓库内 PDF](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) · [Release 下载](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) · [电脑版快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Desktop.md)
+- `crazywaterworld-android-install-guide-2.0.7.pdf`：[仓库内 PDF](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) · [Release 下载](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-android-install-guide-2.0.7.pdf) · [Android 快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Android.md)
 
 两份 PDF 教程都包含小白操作步骤、免责声明和支付宝自愿支持码。
 
