@@ -2,11 +2,11 @@
 
 `crazywaterworld-dense` 是《疯狂水世界》的本地网页控制台，提供多角色托管、手动操作、任务配置、只读预览和运行日志。系统用户与游戏角色分别管理，每个角色有自己的任务设置、资源保留量和每日上限。页面支持桌面和窄屏浏览。
 
-## 多平台下载
+## 电脑版与 Android 下载
 
-电脑版源码、Android 安装包以及 iOS、HarmonyOS 工程包统一发布在 [GitHub Releases 最新版本](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest)。Android 2.0.7 已由用户在华为平板实测可正常使用，具体设备型号和系统版本未提供。
+电脑版源码包和 Android 安装包统一发布在 [GitHub Releases 最新版本](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest)。Android 2.0.7 已由用户在华为平板实测可正常使用，具体设备型号和系统版本未提供。
 
-iOS 工程包提供 Xcode 源码，HarmonyOS 工程包提供 DevEco Studio 源码。两者均保留在发布资产中，目前没有签名 IPA 或 HAP 安装包。桌面源码包自身版本为 1.0.0，Android 应用版本为 2.0.7。
+桌面源码包自身版本为 1.0.0，Android 应用版本为 2.0.7。
 
 [快速开始](#快速开始) · [设置系统管理员](#设置系统管理员) · [同步游戏图片](#同步游戏图片) · [页面入口](#页面入口) · [常用命令](#常用命令) · [项目文档](#项目文档) · [更新日志](CHANGELOG.md)
 
