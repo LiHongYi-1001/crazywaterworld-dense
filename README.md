@@ -8,6 +8,11 @@
 
 桌面源码包自身版本为 1.0.0，Android 应用版本为 2.0.7。
 
+- [电脑版部署教程 PDF](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) · [电脑版快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Desktop.md)
+- [Android 安装教程 PDF](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-android-install-guide-2.0.7.pdf) · [Android 快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Android.md)
+
+两份 PDF 教程都包含小白操作步骤、免责声明和支付宝自愿支持码。
+
 [快速开始](#快速开始) · [设置系统管理员](#设置系统管理员) · [同步游戏图片](#同步游戏图片) · [页面入口](#页面入口) · [常用命令](#常用命令) · [项目文档](#项目文档) · [更新日志](CHANGELOG.md)
 
 ## 代码来源
