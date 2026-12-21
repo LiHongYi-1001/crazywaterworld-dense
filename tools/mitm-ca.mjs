@@ -14,12 +14,38 @@ export const CA_KEY = path.join(CA_DIR, 'ca.key');
 export const CA_CRT = path.join(CA_DIR, 'ca.crt');
 const LEAF_KEY = path.join(CA_DIR, 'leaf.key');
 const SERIAL = path.join(CA_DIR, 'ca.srl');
+const OPENSSL_CONFIG = path.join(CA_DIR, 'capture-openssl.cnf');
+const OPENSSL_CONFIG_TEXT = [
+  '[ req ]',
+  'default_bits = 2048',
+  'distinguished_name = req_distinguished_name',
+  'prompt = no',
+  '',
+  '[ req_distinguished_name ]',
+  'CN = CrazyWaterWorld Local Test CA',
+  'O = CrazyWaterWorld Local Test CA',
+  'C = CN',
+  '',
+].join('\n');
 
 export const CA_CN = 'CrazyWaterWorld Local Test CA';
 
 let openssl = process.env.CW_OPENSSL || 'openssl';
 
+function requestConfigArgs() {
+  privateDataPath(OPENSSL_CONFIG);
+  fs.mkdirSync(CA_DIR, { recursive: true });
+  // A Windows process can inherit OPENSSL_CONF from a different OpenSSL
+  // installation. Use a small local config so certificate creation does not
+  // depend on that installation's default path.
+  fs.writeFileSync(OPENSSL_CONFIG, OPENSSL_CONFIG_TEXT, 'utf8');
+  return ['-config', OPENSSL_CONFIG];
+}
+
 function run(args) {
+  if (args[0] === 'req' && !args.includes('-config')) {
+    args = ['req', ...requestConfigArgs(), ...args.slice(1)];
+  }
   const options = {
     env: { ...process.env, MSYS_NO_PATHCONV: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],

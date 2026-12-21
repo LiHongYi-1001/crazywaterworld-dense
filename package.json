@@ -16,7 +16,7 @@
     "test:extra": "node tools/run-selftests.mjs extra",
     "test:merge": "node tools/run-selftests.mjs merge",
     "test:level16": "node tools/selftest-trial-sweeps.mjs && node tools/selftest-hero-equipment.mjs && node tools/selftest-guild.mjs && node tools/selftest-fleet-formation.mjs && node tools/selftest-pirate-hunt.mjs",
-    "test:capture": "node tools/selftest-raw-capture.mjs && node tools/selftest-douyin-cli.mjs",
+    "test:capture": "node tools/selftest-openssl-config.mjs && node tools/selftest-raw-capture.mjs && node tools/selftest-douyin-cli.mjs",
     "test:wxapkg": "node tools/selftest-wxapkg.mjs",
     "test:wechat": "node tools/selftest-wechat-capture.mjs && node tools/selftest-wechat-cli.mjs",
     "capture": "node tools/capture-credentials.mjs",

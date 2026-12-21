@@ -16,7 +16,7 @@ export function createCaptureJournal(file = path.join(DATA_DIR, 'capture-session
 }
 
 const hasChanges = record => !!(record?.proxy?.pending.length || record?.ca || record?.files?.length);
-const isMaterialName = name => typeof name === 'string' && /^(?:ca\.(?:crt|key)|leaf\.key|leaf-[a-z0-9._-]+\.(?:crt|key))$/i.test(name);
+const isMaterialName = name => typeof name === 'string' && /^(?:ca\.(?:crt|key)|capture-openssl\.cnf|leaf\.key|leaf-[a-z0-9._-]+\.(?:crt|key))$/i.test(name);
 
 function materialDirectory(ca) {
   if (!ca.CA_DIR) return null;
@@ -30,7 +30,7 @@ export function newCaptureMaterialCandidates(ca, host) {
   const dir = materialDirectory(ca);
   if (!dir) return [];
   const safe = host.replace(/[^a-zA-Z0-9.-]/g, '_');
-  const names = ['ca.crt', 'ca.key', 'leaf.key', `leaf-${safe}.crt`, `leaf-${safe}.key`];
+  const names = ['ca.crt', 'ca.key', 'capture-openssl.cnf', 'leaf.key', `leaf-${safe}.crt`, `leaf-${safe}.key`];
   return names.filter(name => !fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }));
 }
 
@@ -78,7 +78,7 @@ function validated(record) {
   if (trustBefore !== undefined && (!/^[0-9a-f]{64}$/.test(trustBefore?.owner ?? '') || !Array.isArray(trustBefore.stores)
     || new Set(trustBefore.stores).size !== trustBefore.stores.length
     || trustBefore.stores.some(name => !['machineRoot', 'machineCA', 'userRoot', 'userCA'].includes(name)))) throw bad();
-  if (record.files !== undefined && (!Array.isArray(record.files) || record.files.length > 5
+  if (record.files !== undefined && (!Array.isArray(record.files) || record.files.length > 6
     || record.files.some(file => !isMaterialName(file?.name) || !/^\d+:\d+:[0-9a-f]{64}$/.test(file.identity ?? ''))
     || new Set(record.files.map(file => file.name)).size !== record.files.length)) throw bad();
   if (record.proxy) {

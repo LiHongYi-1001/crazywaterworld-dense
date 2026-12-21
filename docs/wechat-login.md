@@ -98,6 +98,8 @@ sequenceDiagram
 保存修改前的代理快照；保留原先已安装的 CA；成功、失败、取消及超时后清理本次改动。
 采集仅解密明确的游戏网关，其他 CONNECT 流量原样转发。CLI 成功写入时才替换旧凭证。
 
+若日志出现 `Can't open ... openssl.cnf`，说明本地 CA 尚未生成，抓包代理还没有启动。证书请求会显式使用项目生成的 OpenSSL 配置，不依赖 Windows 上其他 OpenSSL 安装留下的全局配置路径。更新后请重启控制台再试。
+
 协议定义已恢复至工具默认读取路径 `work/extracted/_src_chunks_/src/chunks/game.js`。
 解包内容、原包与个人凭证均位于 Git 忽略目录，不随源代码提交。
 
