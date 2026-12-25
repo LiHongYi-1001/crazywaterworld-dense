@@ -1,6 +1,25 @@
 # 更新日志
 
-按日期倒序整理功能与修复；未提交的本地整合单独标记。
+按日期倒序记录发行包与仓库源码的变化。[开发日志](docs/开发日志.md) · [安装与升级](docs/教程下载索引.md)
+
+## 2026-12-25 · 双旦活动与圣诞派对
+
+**[Android 2.0.7 修订版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-android-arm64-2.0.7.apk)** · **[Windows 1.0.0 修订版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-desktop-source-1.0.0-20261225.zip)** · [发布说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-25)
+
+- 两端新增 **活动 → 双旦活动**。11 项任务可逐项设置、执行一次或随账号挂机。九项领奖覆盖签到、活跃、零元礼包、锦鲤、宾果、圣诞星愿、美食盛宴、派对图鉴与双旦战令。
+- 圣诞派对增加 **自动合成棋子** 和 **使用采摘篮**。先合成同类棋子，空位足够时每次用 1 个已有篮子，采摘后继续合成。旧账号升级后这两项默认关闭。**全选 11 项会使用采摘篮，保留量为 0 表示允许用完。** 不购买篮子，不花钻石。
+- 电脑版修复 Windows 启动脚本默认端口冲突，改用 `17324`，保留 `CW_PORT` 自定义端口。请下载带 `20261225` 日期的源码 ZIP。
+- Android 内部版本与脚本缓存编号从 9 升至 10，更新内置协议和资源，修复部分 ARM64 转译环境下服务退出的问题。保留原包名与签名，支持覆盖上期版本。**用户反馈小米 14 和华为平板均已通过实机测试。**
+
+[图文说明与停止条件](docs/releases/2026-12-25/CHANGELOG-20261225.md) · [文件差异](docs/releases/2026-12-25/file-changes-20261225.csv) · [附件校验](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/SHA256SUMS.txt)
+
+## 2026-12-21 · 仓库源码
+
+- 修复全局 OpenSSL 配置对本地证书工具的影响，补充相关测试。[查看提交](https://github.com/LiHongYi-1001/crazywaterworld-dense/commit/06dbd03b07aa491a762005d466bc6b47b2995c64)
+
+## 2026-12-19 · 电脑版和 Android 首次联合发布
+
+- 旧版源码 ZIP、ARM64 APK 和两端安装教程仍可在[历史发布页](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-19)下载。
 
 ## 2026-11-08（追加：上游三次合并：手机号登录与区服名）
 

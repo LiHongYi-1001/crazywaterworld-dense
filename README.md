@@ -1,20 +1,33 @@
 # 疯狂水世界 · 电脑版与 Android 多平台工具
 
-`crazywaterworld-dense` 是《疯狂水世界》的本地网页控制台，提供多角色托管、手动操作、任务配置、只读预览和运行日志。系统用户与游戏角色分别管理，每个角色有自己的任务设置、资源保留量和每日上限。页面支持桌面和窄屏浏览。
+在电脑或 Android 设备上管理《疯狂水世界》的多个角色，按角色配置任务、保留资源和每日上限。控制台提供手动操作、挂机、只读预览和运行日志。
 
 ## 电脑版与 Android 下载
 
-电脑版源码包和 Android 安装包统一发布在 [GitHub Releases 最新版本](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest)。Android 2.0.7 已由用户在华为平板实测可正常使用，具体设备型号和系统版本未提供。
+**[2026 年 12 月 25 日双端修订版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-25)**　[更新日志](CHANGELOG.md) · [开发日志](docs/开发日志.md) · [教程索引](docs/教程下载索引.md) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/SHA256SUMS.txt)
 
-桌面源码包自身版本为 1.0.0，Android 应用版本为 2.0.7。
+| 平台 | 直接下载 | 安装与升级 |
+| --- | --- | --- |
+| Android 手机 / 平板 | [**2.0.7 APK · ARM64**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-android-arm64-2.0.7.apk) | Android 7.0 及以上，内部版本 10。[安装说明](docs/releases/2026-12-25/README-Android.md) · [图文教程](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) |
+| Windows 10 / 11 | [**1.0.0 源码 ZIP · 20261225**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-desktop-source-1.0.0-20261225.zip) | 需要 Node.js 20.19+（20.x）或 22.12+。启动脚本默认端口 `17324`。[部署说明](docs/releases/2026-12-25/README-Desktop.md) · [图文教程](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) |
 
-- 教程索引：[docs/教程下载索引.md](docs/教程下载索引.md)
-- `crazywaterworld-desktop-deployment-guide-1.0.0.pdf`：[仓库内 PDF](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) · [Release 下载](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) · [电脑版快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Desktop.md)
-- `crazywaterworld-android-install-guide-2.0.7.pdf`：[仓库内 PDF](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) · [Release 下载](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/crazywaterworld-android-install-guide-2.0.7.pdf) · [Android 快速说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/latest/download/README-Android.md)
+**用户反馈 Android 修订版已在小米 14 和华为平板上通过实机测试。** APK 与 12 月 19 日版同名，内部版本从 9 升至 10。升级前请先备份账号、暂停挂机。两端请避免同时托管同一账号。
 
-两份 PDF 教程都包含小白操作步骤、免责声明和支付宝自愿支持码。
+> 下载双旦活动版请使用上表中的 APK 或文件名带 `20261225` 的 ZIP。GitHub 自动生成的 “Source code” 和 “Code → Download ZIP” 对应仓库多用户版，使用下方的[源码部署步骤](#快速开始)。
 
-[快速开始](#快速开始) · [设置系统管理员](#设置系统管理员) · [同步游戏图片](#同步游戏图片) · [页面入口](#页面入口) · [常用命令](#常用命令) · [项目文档](#项目文档) · [更新日志](CHANGELOG.md)
+### 双旦活动与圣诞派对
+
+1. 打开 **活动 → 双旦活动**，先填写 **采摘篮保留数量**。例如填 5，至少会留下 5 个。默认 0 允许用完已有采摘篮。
+2. 打开 **开启自动挂机**，选择 **自动合成棋子**、**使用采摘篮** 和 **图鉴奖励**。只想领奖时，保持合成和采摘关闭。**开启全部 11 项自动任务会消耗已有采摘篮。**
+3. 确认保存后点击 **开始挂机**。两项棋盘任务一起开启时，先合成，再按需采摘，每次使用 1 个篮子，随后继续合成。不会购买篮子或花钻石。
+
+[查看设置图](docs/releases/2026-12-25/christmas-party-settings.png) · [11 项任务与停止条件](docs/releases/2026-12-25/CHANGELOG-20261225.md) · [全部发行版本](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases)
+
+本期按北京时间 2026 年 12 月 21 日 00:00 至 2027 年 1 月 4 日 00:00 开放，奖励展示至 1 月 6 日 00:00。各账号以服务器下发的活动时间为准。
+
+只使用自己的账号。自动操作会改变游戏进度，可能带来账号风险。请妥善保管备份文件和日志，避免公开个人资料。
+
+[快速开始](#快速开始) · [设置系统管理员](#设置系统管理员) · [更新微信包与游戏资源](#更新微信包与游戏资源) · [页面入口](#页面入口) · [常用命令](#常用命令) · [项目文档](#项目文档) · [更新日志](CHANGELOG.md)
 
 ## 代码来源
 
@@ -23,6 +36,8 @@
 微信扫码模块另有来源和版权说明。 [微信扫码模块说明](src/wechat/NOTICE.md)
 
 ## 快速开始
+
+以下步骤适用于仓库多用户版，系统用户与游戏角色分别管理。双旦活动版请按[电脑版部署说明](docs/releases/2026-12-25/README-Desktop.md)或[Android 安装说明](docs/releases/2026-12-25/README-Android.md)操作。
 
 ### 准备环境
 
@@ -182,8 +197,8 @@ powershell.exe -NoProfile -File .\tools\export-wechat-wxapkg.ps1
 - 微信登录及扫码方案、益世界 APP 登录和系统账号权限。 [微信登录](docs/wechat-login.md) · [扫码方案对照](docs/wechat-qr-comparison.md) · [APP 登录](docs/phone-login.md) · [系统登录与用户管理](docs/系统登录与用户管理.md)
 - 用量账本、操作核验、备份与恢复。 [SQLite 账本改造说明](docs/SQLite账本改造方案.md)
 - macOS 源码启动和微信资源定位。 [macOS 适配](docs/macos-adaptation.md)
-- 历次功能调整与修复。 [更新日志](CHANGELOG.md)
+- 历次功能调整、双端测试记录和安装步骤。 [更新日志](CHANGELOG.md) · [开发日志](docs/开发日志.md) · [教程下载索引](docs/教程下载索引.md)
 
 ## 许可证
 
-本项目采用 ISC 许可证，第三方组件的来源和版权见各自的声明。 [项目许可证](LICENSE)
+仓库多用户版采用 [ISC 许可证](LICENSE)。本次单独发布的桌面源码包按[包内许可](docs/releases/2026-12-25/LICENSE-Desktop.txt)供非商业学习交流使用。第三方组件和既有授权内容依各自许可执行。
