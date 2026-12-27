@@ -2,6 +2,17 @@
 
 按日期倒序记录发行包与仓库源码的变化。[开发日志](docs/开发日志.md) · [安装与升级](docs/教程下载索引.md)
 
+## 2026-12-27 · 双旦签到与圣诞派对修复
+
+[电脑版 1.0.0 · 20261227](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/crazywaterworld-desktop-source-1.0.0-20261227.zip) · [Android 2.0.7 · 内部版本 11](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/crazywaterworld-android-arm64-2.0.7.apk) · [发布说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-27)
+
+- **免费签到** 按北京时间从正式开放日算起，修复预告日导致的日期偏移。每天只处理当天的免费奖励，日期冲突或换日前最后 30 秒跳过。
+- **采摘篮与棋子合成** 按实际新增棋子逐格核对，并检查库存减少 1 个。棋盘或库存延迟时补读一次，避免重复操作。旧采摘待确认期间又获得篮子时，满足条件可恢复后续合成和采摘。
+- **棋盘状态** 新增「核对棋盘」与「按当前棋盘恢复」。仅在旧记录仍待确认时使用。恢复当轮不动棋盘，旧结果按未知归档。**保留量为 0 时下一轮可继续用完篮子。**
+- **升级** 电脑端请下载带 `20261227` 的 ZIP，启动新版后刷新网页。Android 同名 APK 内部版本从 10 升至 11，支持覆盖升级。两端均请先暂停挂机并备份，保留原有账本。
+
+[图文恢复步骤](docs/releases/2026-12-27/CHANGELOG-20261227.md) · [文件差异](docs/releases/2026-12-27/file-changes-20261227.csv) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/SHA256SUMS.txt)
+
 ## 2026-12-25 · 双旦活动与圣诞派对
 
 **[Android 2.0.7 修订版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-android-arm64-2.0.7.apk)** · **[Windows 1.0.0 修订版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-desktop-source-1.0.0-20261225.zip)** · [发布说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-25)

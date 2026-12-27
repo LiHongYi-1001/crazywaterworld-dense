@@ -4,24 +4,26 @@
 
 ## 电脑版与 Android 下载
 
-**[2026 年 12 月 25 日双端修订版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-25)**　[更新日志](CHANGELOG.md) · [开发日志](docs/开发日志.md) · [教程索引](docs/教程下载索引.md) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/SHA256SUMS.txt)
+**[2026 年 12 月 27 日双旦修复版](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-27)**　[更新日志](CHANGELOG.md) · [开发日志](docs/开发日志.md) · [教程索引](docs/教程下载索引.md) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/SHA256SUMS.txt)
 
 | 平台 | 直接下载 | 安装与升级 |
 | --- | --- | --- |
-| Android 手机 / 平板 | [**2.0.7 APK · ARM64**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-android-arm64-2.0.7.apk) | Android 7.0 及以上，内部版本 10。[安装说明](docs/releases/2026-12-25/README-Android.md) · [图文教程](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) |
-| Windows 10 / 11 | [**1.0.0 源码 ZIP · 20261225**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-25/crazywaterworld-desktop-source-1.0.0-20261225.zip) | 需要 Node.js 20.19+（20.x）或 22.12+。启动脚本默认端口 `17324`。[部署说明](docs/releases/2026-12-25/README-Desktop.md) · [图文教程](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) |
+| Android 手机 / 平板 | [**2.0.7 APK · ARM64**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/crazywaterworld-android-arm64-2.0.7.apk) | Android 7.0 及以上，内部版本 11。[安装说明](docs/releases/2026-12-27/README-Android.md) · [图文教程](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) |
+| Windows 10 / 11 | [**1.0.0 源码 ZIP · 20261227**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/crazywaterworld-desktop-source-1.0.0-20261227.zip) | 需要 Node.js 20.19+（20.x）或 22.12+。启动脚本默认端口 `17324`。[部署说明](docs/releases/2026-12-27/README-Desktop.md) · [图文教程](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) |
 
-**用户反馈 Android 修订版已在小米 14 和华为平板上通过实机测试。** APK 与 12 月 19 日版同名，内部版本从 9 升至 10。升级前请先备份账号、暂停挂机。两端请避免同时托管同一账号。
+**本期修复免费签到漏领、采摘和自动合成停滞的问题。** APK 文件名和显示版本不变，请认准内部版本 11。升级前先暂停挂机并备份，保留原有账本。Android 14 模拟器已验证从内部版本 10 覆盖升级至 11，原设置保留。小米 14 和华为平板的实机通过反馈来自 12 月 25 日的内部版本 10。
 
-> 下载双旦活动版请使用上表中的 APK 或文件名带 `20261225` 的 ZIP。GitHub 自动生成的 “Source code” 和 “Code → Download ZIP” 对应仓库多用户版，使用下方的[源码部署步骤](#快速开始)。
+> 下载双旦活动版请使用上表中的 APK 或文件名带 `20261227` 的 ZIP。GitHub 自动生成的 “Source code” 和 “Code → Download ZIP” 对应仓库多用户版，使用下方的[源码部署步骤](#快速开始)。
 
 ### 双旦活动与圣诞派对
 
 1. 打开 **活动 → 双旦活动**，先填写 **采摘篮保留数量**。例如填 5，至少会留下 5 个。默认 0 允许用完已有采摘篮。
-2. 打开 **开启自动挂机**，选择 **自动合成棋子**、**使用采摘篮** 和 **图鉴奖励**。只想领奖时，保持合成和采摘关闭。**开启全部 11 项自动任务会消耗已有采摘篮。**
+2. 打开 **开启自动挂机**，按需选择 **免费签到**、**自动合成棋子**、**使用采摘篮** 和 **图鉴奖励**。只想领奖时，保持合成和采摘关闭。**开启全部 11 项自动任务会消耗已有采摘篮。**
 3. 确认保存后点击 **开始挂机**。两项棋盘任务一起开启时，先合成，再按需采摘，每次使用 1 个篮子，随后继续合成。不会购买篮子或花钻石。
 
-[查看设置图](docs/releases/2026-12-25/christmas-party-settings.png) · [11 项任务与停止条件](docs/releases/2026-12-25/CHANGELOG-20261225.md) · [全部发行版本](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases)
+**读懂运行日志**　签到按正式开放日计算，预告日不计入。若日志同时显示「已跳过」和「已按当前棋盘和 … 个采摘篮恢复」，说明这轮只归档旧记录，下一轮会按原设置继续。若仍提示待确认，等上次操作满 1 分钟后进入 **圣诞派对 · 棋盘状态 → 核对棋盘**。先比对库存和空位，确认一致再点 **按当前棋盘恢复**。核对和恢复都不会消耗篮子。
+
+[设置示例](docs/releases/2026-12-27/christmas-party-settings.png) · [核对棋盘示例](docs/releases/2026-12-27/party-review.png) · [修复详情与停止条件](docs/releases/2026-12-27/CHANGELOG-20261227.md) · [全部发行版本](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases)
 
 本期按北京时间 2026 年 12 月 21 日 00:00 至 2027 年 1 月 4 日 00:00 开放，奖励展示至 1 月 6 日 00:00。各账号以服务器下发的活动时间为准。
 
@@ -37,7 +39,7 @@
 
 ## 快速开始
 
-以下步骤适用于仓库多用户版，系统用户与游戏角色分别管理。双旦活动版请按[电脑版部署说明](docs/releases/2026-12-25/README-Desktop.md)或[Android 安装说明](docs/releases/2026-12-25/README-Android.md)操作。
+以下步骤适用于仓库多用户版，系统用户与游戏角色分别管理。双旦活动版请按[电脑版部署说明](docs/releases/2026-12-27/README-Desktop.md)或[Android 安装说明](docs/releases/2026-12-27/README-Android.md)操作。
 
 ### 准备环境
 
@@ -201,4 +203,4 @@ powershell.exe -NoProfile -File .\tools\export-wechat-wxapkg.ps1
 
 ## 许可证
 
-仓库多用户版采用 [ISC 许可证](LICENSE)。本次单独发布的桌面源码包按[包内许可](docs/releases/2026-12-25/LICENSE-Desktop.txt)供非商业学习交流使用。第三方组件和既有授权内容依各自许可执行。
+仓库多用户版采用 [ISC 许可证](LICENSE)。本次单独发布的桌面源码包按[包内许可](docs/releases/2026-12-27/LICENSE-Desktop.txt)供非商业学习交流使用。第三方组件和既有授权内容依各自许可执行。
