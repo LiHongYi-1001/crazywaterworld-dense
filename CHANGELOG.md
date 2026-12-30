@@ -2,6 +2,18 @@
 
 按日期倒序记录发行包与仓库源码的变化。[开发日志](docs/开发日志.md) · [安装与升级](docs/教程下载索引.md)
 
+## 2026-12-29 · Windows 与 Android r19
+
+[Windows 1.0.0 · r19](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/crazywaterworld-desktop-source-1.0.0-20261229-r19.zip) · [Android 2.0.7 · 内部版本 19](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/crazywaterworld-android-arm64-2.0.7-r19.apk) · [发布页](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-29) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/SHA256SUMS.txt)
+
+- **联盟城战** 在配置页显示最近检查、逐队状态、出征和维修用油。新增可选的「刷功勋 · 本盟队数最少」策略，升级保留原策略。
+- **万吨巨轮** 支持按北京时间选择参与整点，按小时查看当天出征。游戏奖励、工具已确认出征与待确认次数分开统计。
+- **家园合成工坊** 修复打捞网产出过滤漏斗后一直待确认的问题。能核实的旧记录按原预留结算一次，无法核实的继续暂停。
+- **海商王** 识别独立开期消息，修复活动已开放却未显示的问题。另增加双旦「破浪迎新」，修复开服冲榜和益世界 APP 广告奖励。
+- **升级** 先暂停并备份。Windows 使用带 `-r19.zip` 的独立版。Android 显示版本仍为 2.0.7，内部版本升至 19，请覆盖同签名旧版并保留数据。
+
+[八批变更与界面图解](docs/releases/2026-12-29/CHANGELOG-20261229.md) · [文件差异](docs/releases/2026-12-29/file-changes-20261229.csv) · [Windows 部署](docs/releases/2026-12-29/README-Desktop.md) · [Android 安装](docs/releases/2026-12-29/README-Android.md)
+
 ## 2026-12-27 · 双旦签到与圣诞派对修复
 
 [电脑版 1.0.0 · 20261227](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/crazywaterworld-desktop-source-1.0.0-20261227.zip) · [Android 2.0.7 · 内部版本 11](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-27/crazywaterworld-android-arm64-2.0.7.apk) · [发布说明](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-27)
