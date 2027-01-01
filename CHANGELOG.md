@@ -2,6 +2,26 @@
 
 按日期倒序记录发行包与仓库源码的变化。[开发日志](docs/开发日志.md) · [安装与升级](docs/教程下载索引.md)
 
+## 2027-01-01 · Windows 与 Android r20
+
+[Windows 1.0.0 · r20](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-31/crazywaterworld-desktop-source-1.0.0-20261231-r20.zip) · [Android 2.0.7 · 内部版本 20](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-31/crazywaterworld-android-arm64-2.0.7-r20.apk) · [发布页](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-31) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-31/SHA256SUMS.txt)
+
+本次发布使用 2026 年 12 月 31 日的构建。两端各自保存账号和设置。
+
+### Windows 1.0.0
+
+- **按累计时长领取挂机奖励。** 在 **挂机配置 → 世界 → 推关与试炼** 打开 **自动领取挂机奖励**，下方会出现 **累计挂机时长**。填 **0** 等到满额再领。填 **1–24** 的整数，按本段累计小时数领取。若提前满额，按满额时间领取。每个角色可以单独配置，无需开启主线自动挑战。
+- **界面音效。** 点击右上角的小喇叭，可分别开关水滴点击声和带气泡的潮声，调节音量或点 **试听**。默认音量 30%，关闭总开关时保留原选择。页面隐藏或失去焦点时暂停发声。
+- 升级保留领奖开关。旧配置和旧备份没有时长时，仍按满额领取。重启或重连后按游戏记录的本段开始时间继续计算。
+
+### Android 2.0.7 · 内部版本 20
+
+- 同步按累计时长领奖和满额优先规则。手机上如果看不到「推关与试炼」，请在「世界」下方的分组栏向左滑动。开启领奖后即可填写小时数。
+- 支持触摸调音、试听和一键静音。音效偏好仅保存在本机，切换到其他应用时暂停发声。
+- 内部版本从 19 升至 20，沿用原包名和签名。升级前先备份，再覆盖安装。首次打开后等内置程序更新完成，核对角色和开关。
+
+[更新图解](docs/releases/2026-12-31/CHANGELOG-20261231.md) · [文件差异](docs/releases/2026-12-31/file-changes-20261231.csv) · [Windows 部署](docs/releases/2026-12-31/README-Desktop.md) · [Android 安装](docs/releases/2026-12-31/README-Android.md)
+
 ## 2026-12-29 · Windows 与 Android r19
 
 [Windows 1.0.0 · r19](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/crazywaterworld-desktop-source-1.0.0-20261229-r19.zip) · [Android 2.0.7 · 内部版本 19](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/crazywaterworld-android-arm64-2.0.7-r19.apk) · [发布页](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-29) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/SHA256SUMS.txt)

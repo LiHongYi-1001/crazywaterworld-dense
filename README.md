@@ -4,18 +4,20 @@
 
 ## 电脑版与 Android 下载
 
-**[2026 年 12 月 29 日 · r19](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-29)** · [本版更新与图解](docs/releases/2026-12-29/CHANGELOG-20261229.md) · [更新日志](CHANGELOG.md) · [开发日志](docs/开发日志.md) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/SHA256SUMS.txt) · [教程索引](docs/教程下载索引.md)
+**[r20 · 2027 年 1 月 1 日发布](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/tag/multi-platform-2026-12-31)** · [本版更新与图解](docs/releases/2026-12-31/CHANGELOG-20261231.md) · [更新日志](CHANGELOG.md) · [开发日志](docs/开发日志.md) · [SHA-256 校验清单](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-31/SHA256SUMS.txt) · [教程索引](docs/教程下载索引.md)
 
 | 平台 | 直接下载 | 安装与升级 |
 | --- | --- | --- |
-| Android 手机 / 平板 | [**2.0.7 APK · ARM64 · r19**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/crazywaterworld-android-arm64-2.0.7-r19.apk) | Android 7.0 及以上，内部版本 19。[安装说明](docs/releases/2026-12-29/README-Android.md) · [图文教程](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) |
-| Windows 10 / 11 | [**1.0.0 源码 ZIP · r19**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-29/crazywaterworld-desktop-source-1.0.0-20261229-r19.zip) | 需要 Node.js 20.19+（20.x）或 22.12+。启动脚本默认端口 `17324`。[部署说明](docs/releases/2026-12-29/README-Desktop.md) · [图文教程](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) |
+| Android 手机 / 平板 | [**2.0.7 APK · ARM64 · r20**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-31/crazywaterworld-android-arm64-2.0.7-r20.apk) | Android 7.0 及以上，内部版本 20。[安装说明](docs/releases/2026-12-31/README-Android.md) · [图文教程](docs/downloads/crazywaterworld-android-install-guide-2.0.7.pdf) |
+| Windows 10 / 11 | [**1.0.0 源码 ZIP · r20**](https://github.com/LiHongYi-1001/crazywaterworld-dense/releases/download/multi-platform-2026-12-31/crazywaterworld-desktop-source-1.0.0-20261231-r20.zip) | 需要 Node.js 20.19+（20.x）或 22.12+。启动脚本默认端口 `17324`。[部署说明](docs/releases/2026-12-31/README-Desktop.md) · [图文教程](docs/downloads/crazywaterworld-desktop-deployment-guide-1.0.0.pdf) |
 
-**r19 新增联盟城战运行状态和万吨巨轮当日明细**，并修复家园合成工坊待确认、海商王开放后未识别的问题。升级后打开 **挂机配置 → 世界**，点开「联盟城战」或「万吨巨轮」即可查看。前往 [本版更新日志](docs/releases/2026-12-29/CHANGELOG-20261229.md) 查看截图和 r12 至 r19 的完整变化。
+**r20 新增按累计时长领奖和界面音效。** 在 **挂机配置 → 世界 → 推关与试炼** 打开 **自动领取挂机奖励**，下方会出现 **累计挂机时长**。填 **0** 等到满额再领。填 **1–24** 的整数，按本段累计小时数领取。若提前满额，按满额时间领取。无需开启主线自动挑战。
 
-**升级前先暂停挂机并备份，保留用量账本。** Windows 请停止旧控制台后迁移数据，再运行新版脚本。Android 请覆盖安装同签名旧版，勿先卸载或清空数据。显示版本仍为 2.0.7，本期内部版本为 19。
+点击右上角的小喇叭，可分别开关水滴点击声和带气泡的潮声，调节音量或点 **试听**。[查看两项设置的截图](docs/releases/2026-12-31/CHANGELOG-20261231.md) · [查看 r19 的城战与巨轮运行状态](docs/releases/2026-12-29/CHANGELOG-20261229.md)
 
-> 请下载上表文件名带 `-r19` 的 ZIP 或 APK。GitHub 自动生成的 Source code 和 Code → Download ZIP 对应[仓库多用户版](#快速开始)。
+**升级前先暂停挂机并备份，保留用量账本。** Windows 请停止旧控制台后迁移数据，再运行新版脚本。Android 请覆盖安装同签名旧版，勿先卸载或清空数据。显示版本仍为 2.0.7，本期内部版本为 20。文件名和标签中的 2026 年 12 月 31 日为构建日期。
+
+> 请下载上表文件名带 `-r20` 的 ZIP 或 APK。GitHub 自动生成的 Source code 和 Code → Download ZIP 对应[仓库多用户版](#快速开始)。
 
 ### 双旦活动与圣诞派对
 
@@ -41,7 +43,7 @@
 
 ## 快速开始
 
-以下步骤适用于仓库多用户版，系统用户与游戏角色分别管理。r19 请按[电脑版部署说明](docs/releases/2026-12-29/README-Desktop.md)或[Android 安装说明](docs/releases/2026-12-29/README-Android.md)操作。
+以下步骤适用于仓库多用户版，系统用户与游戏角色分别管理。r20 请按[电脑版部署说明](docs/releases/2026-12-31/README-Desktop.md)或[Android 安装说明](docs/releases/2026-12-31/README-Android.md)操作。
 
 ### 准备环境
 
@@ -205,4 +207,4 @@ powershell.exe -NoProfile -File .\tools\export-wechat-wxapkg.ps1
 
 ## 许可证
 
-仓库多用户版采用 [ISC 许可证](LICENSE)。本次单独发布的桌面源码包按[包内许可](docs/releases/2026-12-29/LICENSE-Desktop.txt)供非商业学习交流使用。第三方组件和既有授权内容依各自许可执行。
+仓库多用户版采用 [ISC 许可证](LICENSE)。本次单独发布的桌面源码包按[包内许可](docs/releases/2026-12-31/LICENSE-Desktop.txt)供非商业学习交流使用。第三方组件和既有授权内容依各自许可执行。
